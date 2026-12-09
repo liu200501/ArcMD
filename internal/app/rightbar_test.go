@@ -64,8 +64,16 @@ func TestRightbarSearchFindsText(t *testing.T) {
 	if len(hits) == 0 {
 		t.Fatalf("no hits for Zebra; texts=%q", tt.Texts())
 	}
+	// The result appears as a file row; its matching line shows once the row
+	// is expanded.
+	if !tt.HasText("Welcome") {
+		t.Fatalf("the result file row is not shown: %q", tt.Texts())
+	}
+	a.rightbar.expanded = map[string]bool{a.doc.space.ID + "\x00" + a.doc.rel: true}
+	a.rightbar.gen++
+	settle(tt)
 	if !tt.HasText("Zebra") {
-		t.Fatalf("the result row is not shown: %q", tt.Texts())
+		t.Fatalf("the expanded context does not show the match: %q", tt.Texts())
 	}
 }
 
