@@ -99,23 +99,28 @@ archives and `update-<platform>.json` manifests.
 
 ## Publish a release
 
-To publish a release, first set the same version in `mygo.json` and
-`internal/app/app.go`, update both README badges, and add a `## X.Y.Z`
-section to `CHANGELOG.md`. The changelog supplies the release notes both
-on GitHub and in the application's updater. Commit the prepared source,
-then push the matching tag:
+The tag a release is built from gives its version: the packages, the installer,
+the update manifest and the version the app reports all follow it, and no
+version number has to be edited in the source first. Add a `## X.Y.Z` section
+to `CHANGELOG.md` (it supplies the release notes both on GitHub and in the
+application's updater), commit, then run **Build Windows** and enter the tag,
+with or without its leading `v`:
 
 ```sh
-git tag v0.8.3
-git push origin v0.8.3
+gh workflow run build.yml -f tag=v0.8.3
 ```
 
-The workflow rejects mismatched tag/package/app versions. After every
-package job succeeds, it verifies the downloads, creates a draft GitHub
-Release, uploads the packages and `SHA256SUMS.txt`, then publishes it.
-Tags such as `v0.2.0-beta.1` produce prereleases. A retry can finish a draft
-but cannot replace an already published release. Only the release job has
-write permission, using GitHub's built-in `GITHUB_TOKEN`.
+`go run ./tools/ci build <platform> -version <tag>` does the same locally: it
+links the version into `internal/app.Version` and names the packages after it,
+so a build from source says `0.0.0-dev` until a version is given. A tag that
+is not `X.Y.Z` or `X.Y.Z-prerelease` is refused before the build starts.
+
+After every package job succeeds, the workflow verifies the downloads, creates
+a draft GitHub Release tagged `v<version>`, uploads the packages and
+`SHA256SUMS.txt`, then publishes it. Tags such as `v0.2.0-beta.1` produce
+prereleases. A retry can finish a draft but cannot replace an already published
+release. Only the release job has write permission, using GitHub's built-in
+`GITHUB_TOKEN`.
 
 For a validation run without publishing, push a preparation branch and use
 **Run workflow** with that branch selected. Manual runs build all five

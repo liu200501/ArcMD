@@ -43,7 +43,11 @@ import (
 )
 
 // Version is ArcMD's version, which plugins' engines are checked against.
-const Version = "0.8.3"
+// It is a variable rather than a constant because tools/ci links the release
+// version into the binary (-ldflags -X): the tag a release is built from is
+// the only place a version is written, and a build from source without it
+// says 0.0.0-dev.
+var Version = "0.0.0-dev"
 
 // Config says where ArcMD keeps its files.
 type Config struct {

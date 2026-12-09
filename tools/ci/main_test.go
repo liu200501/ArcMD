@@ -29,24 +29,74 @@ func TestVersionGates(t *testing.T) {
 	}
 }
 
+// testVersionGates checks that mygo.json is read on a Windows checkout too,
+// whatever its line endings: the version a build is named with no longer has
+// to be written into the source.
 func testVersionGates(t *testing.T, newline string) {
 	t.Helper()
 	root := t.TempDir()
-	write(t, root, "mygo.json", `{"name":"ArcMD","slug":"arcmd","version":"0.0.1"}`)
-	write(t, root, "internal/app/app.go", "package app"+newline+"const Version = \"0.0.1\""+newline)
-	env := map[string]string{"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v0.0.1"}
-	get := func(k string) string { return env[k] }
-	if _, err := metadata(root, get); err != nil {
+	write(t, root, "mygo.json", `{"name":"ArcMD","slug":"arcmd","version":"0.0.1"}`+newline)
+	if _, err := metadata(root); err != nil {
 		t.Fatal(err)
 	}
-	env["GITHUB_REF_NAME"] = "v0.2.0"
-	if _, err := metadata(root, get); err == nil {
-		t.Fatal("mismatched tag accepted")
+	write(t, root, "mygo.json", `{"name":"ArcMD","slug":"arcmd","version":"0.1"}`+newline)
+	if _, err := metadata(root); err == nil {
+		t.Fatal("malformed mygo.json version accepted")
 	}
-	env["GITHUB_REF_NAME"] = "v0.0.1"
-	write(t, root, "internal/app/app.go", "const Version = \"0.2.0\""+newline)
-	if _, err := metadata(root, get); err == nil {
-		t.Fatal("mismatched app version accepted")
+}
+
+// TestReleaseVersion covers the tag a release is built from: the one place a
+// version is written, with the prefix v optional.
+func TestReleaseVersion(t *testing.T) {
+	for _, tt := range []struct {
+		tag, want string
+		ok        bool
+	}{
+		{"v2.0.0", "2.0.0", true},
+		{"2.0.0", "2.0.0", true},
+		{" v0.8.3 ", "0.8.3", true},
+		{"v2.0.0-beta.1", "2.0.0-beta.1", true},
+		{"", "", false},
+		{"v2", "", false},
+		{"vv2.0.0", "", false},
+		{"v2.0.0/x", "", false},
+		{"latest", "", false},
+	} {
+		got, err := releaseVersion(tt.tag)
+		if tt.ok && (err != nil || got != tt.want) {
+			t.Fatalf("releaseVersion(%q) = %q, %v", tt.tag, got, err)
+		}
+		if !tt.ok && err == nil {
+			t.Fatalf("releaseVersion(%q) = %q, want an error", tt.tag, got)
+		}
+	}
+}
+
+func TestBuildArgs(t *testing.T) {
+	for _, tt := range []struct {
+		args   []string
+		target string
+		tag    string
+		ok     bool
+	}{
+		{[]string{"windows/amd64"}, "windows/amd64", "", true},
+		{[]string{"windows/amd64", "-version", "v2.0.0"}, "windows/amd64", "v2.0.0", true},
+		{[]string{"windows/amd64", "-version=2.0.0"}, "windows/amd64", "2.0.0", true},
+		{[]string{"windows/amd64", "--version", "v2.0.0"}, "windows/amd64", "v2.0.0", true},
+		{[]string{"windows/amd64", "--version=v1.0.0"}, "windows/amd64", "v1.0.0", true},
+		{[]string{}, "", "", false},
+		{[]string{"-version", "v2.0.0"}, "", "", false},
+		{[]string{"windows/amd64", "-version"}, "", "", false},
+		{[]string{"windows/amd64", "-version", "v2.0.0", "-version", "v2.0.1"}, "", "", false},
+		{[]string{"windows/amd64", "-debug"}, "", "", false},
+	} {
+		target, tag, err := buildArgs(tt.args)
+		if tt.ok && (err != nil || target != tt.target || tag != tt.tag) {
+			t.Fatalf("buildArgs(%q) = %q, %q, %v", tt.args, target, tag, err)
+		}
+		if !tt.ok && err == nil {
+			t.Fatalf("buildArgs(%q) accepted", tt.args)
+		}
 	}
 }
 func TestUnsupportedBackend(t *testing.T) {

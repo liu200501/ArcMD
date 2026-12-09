@@ -328,7 +328,27 @@ func TestUpdateToastWhileSidebarHidden(t *testing.T) {
 	}
 }
 
+// newestReleaseNotesVersion is the version CHANGELOG.md opens with: the newest
+// release a build carries notes for. A build from source says 0.0.0-dev, which
+// no release has notes for.
+func newestReleaseNotesVersion(t *testing.T, changelog string) string {
+	t.Helper()
+	for _, line := range strings.Split(changelog, "\n") {
+		v, ok := strings.CutPrefix(line, "## ")
+		if ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	t.Fatal("CHANGELOG.md has no release section")
+	return ""
+}
+
 func TestUpdatedCardAfterRestart(t *testing.T) {
+	// The card shows the release this launch updated to, with its notes: the
+	// newest release in the changelog stands in for the built version.
+	built := Version
+	Version = newestReleaseNotesVersion(t, arcmd.Changelog)
+	defer func() { Version = built }()
 	dir := t.TempDir()
 	cfg := Config{ConfigDir: filepath.Join(dir, "config"), DocumentsDir: filepath.Join(dir, "docs")}
 	store := prefs.Store{Path: filepath.Join(cfg.ConfigDir, "prefs.json")}

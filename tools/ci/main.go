@@ -26,30 +26,32 @@ type config struct {
 	Version string `json:"version"`
 }
 
-func metadata(root string, getenv func(string) string) (config, error) {
+func metadata(root string) (config, error) {
 	var c config
 	if err := toolutil.ReadJSON(filepath.Join(root, "mygo.json"), &c); err != nil {
 		return c, err
 	}
-	if !regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`).MatchString(c.Version) {
+	if !versionPattern.MatchString(c.Version) {
 		return c, fmt.Errorf("mygo.json version must be X.Y.Z or X.Y.Z-prerelease")
 	}
 	if c.Name == "" || c.Slug == "" || strings.ContainsAny(c.Name+c.Slug, `/\`) {
 		return c, fmt.Errorf("package name and slug must be nonempty filenames")
 	}
-	data, err := os.ReadFile(filepath.Join(root, "internal/app/app.go"))
-	if err != nil {
-		return c, err
-	}
-	// Windows checkouts may use CRLF even though the source is stored as LF.
-	match := regexp.MustCompile(`(?m)^const Version = "([^"]+)"\r?$`).FindSubmatch(data)
-	if len(match) != 2 || string(match[1]) != c.Version {
-		return c, fmt.Errorf("mygo.json version must match internal/app.Version")
-	}
-	if getenv("GITHUB_REF_TYPE") == "tag" && getenv("GITHUB_REF_NAME") != "v"+c.Version {
-		return c, fmt.Errorf("release tag must match v%s", c.Version)
-	}
 	return c, nil
+}
+
+// versionPattern is a semantic version, as mygo.json and a release tag hold one.
+var versionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`)
+
+// releaseVersion normalizes the tag a release is built from: the tag prefix v
+// is dropped, so v2.0.0 and 2.0.0 name the same release, and anything that is
+// not a version is refused before a build starts.
+func releaseVersion(tag string) (string, error) {
+	v := strings.TrimPrefix(strings.TrimSpace(tag), "v")
+	if !versionPattern.MatchString(v) {
+		return "", fmt.Errorf("release version %q must be X.Y.Z or X.Y.Z-prerelease, as the tag v2.0.0 gives 2.0.0", tag)
+	}
+	return v, nil
 }
 
 func checkBackend(imports []string, target string) error {
@@ -216,27 +218,83 @@ func portableZIP(source, target string, excluded []string) (err error) {
 	return closeErr
 }
 
+// appVersionSymbol is internal/app.Version, which the linker sets from the
+// version of the build, so that a release tag is the only place a version is
+// written.
+const appVersionSymbol = "github.com/Ciao1019/ArcMD/internal/app.Version"
+
+// buildArgs splits the arguments of build: the platform, then the optional
+// -version <tag> that a release's tag gives.
+func buildArgs(args []string) (target, tag string, err error) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return "", "", fmt.Errorf("expected build <platform> [-version <tag>]")
+	}
+	target, args = args[0], args[1:]
+	for len(args) > 0 {
+		arg := args[0]
+		var value string
+		consumed := 1
+		switch {
+		case arg == "-version" || arg == "--version":
+			if len(args) < 2 {
+				return "", "", fmt.Errorf("%s needs a tag, as -version v2.0.0", arg)
+			}
+			value, consumed = args[1], 2
+		case strings.HasPrefix(arg, "-version="):
+			value = strings.TrimPrefix(arg, "-version=")
+		case strings.HasPrefix(arg, "--version="):
+			value = strings.TrimPrefix(arg, "--version=")
+		default:
+			return "", "", fmt.Errorf("unexpected argument %q", arg)
+		}
+		if tag != "" {
+			return "", "", fmt.Errorf("-version given more than once")
+		}
+		if strings.TrimSpace(value) == "" {
+			return "", "", fmt.Errorf("%s needs a tag, as -version v2.0.0", arg)
+		}
+		tag, args = value, args[consumed:]
+	}
+	return target, tag, nil
+}
+
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Println("Usage: go run ./tools/ci version | build <darwin/arm64|darwin/amd64|windows/amd64|linux/amd64|linux/arm64>")
+		fmt.Println("Usage: go run ./tools/ci version | build <darwin/arm64|darwin/amd64|windows/amd64|linux/amd64|linux/arm64> [-version <tag>]")
+		fmt.Println("A release's tag gives the version: -version v2.0.0 builds ArcMD 2.0.0,")
+		fmt.Println("named so in place of mygo.json's version, in the packages and in the app.")
 		return nil
 	}
-	if !(len(args) == 1 && args[0] == "version") && !(len(args) == 2 && args[0] == "build") {
+	command := args[0]
+	if command != "version" && command != "build" {
 		return fmt.Errorf("expected version or build <platform>")
 	}
 	root, err := toolutil.Root()
 	if err != nil {
 		return err
 	}
-	c, err := metadata(root, os.Getenv)
+	c, err := metadata(root)
 	if err != nil {
 		return err
 	}
-	if args[0] == "version" {
+	if command == "version" {
+		if len(args) > 1 {
+			return fmt.Errorf("version takes no arguments")
+		}
 		fmt.Println(c.Version)
 		return nil
 	}
-	target := args[1]
+	target, tag, err := buildArgs(args[1:])
+	if err != nil {
+		return err
+	}
+	if tag != "" {
+		version, err := releaseVersion(tag)
+		if err != nil {
+			return err
+		}
+		c.Version = version
+	}
 	if !slices.Contains([]string{"darwin/amd64", "darwin/arm64", "windows/amd64", "windows/386", "linux/amd64", "linux/arm64"}, target) {
 		return fmt.Errorf("unsupported platform %q", target)
 	}
@@ -253,15 +311,22 @@ func run(args []string) error {
 	if err := checkBackend(pkg.Imports, target); err != nil {
 		return err
 	}
-	version, err := toolutil.Output(root, nil, "go", "list", "-m", "-f", "{{.Version}}", mygo)
+	mygoVersion, err := toolutil.Output(root, nil, "go", "list", "-m", "-f", "{{.Version}}", mygo)
 	if err != nil {
 		return err
 	}
-	if version == "" {
+	if mygoVersion == "" {
 		return fmt.Errorf("go.mod must pin a released MyGo version")
 	}
-	env = toolutil.Env(os.Environ(), map[string]string{"GOOS": "", "GOARCH": "", "CGO_ENABLED": "0"})
-	if err := toolutil.Run(context.Background(), root, env, os.Stdout, "go", "run", mygo+"/cmd/mygo@"+version, "build", "-platform", target, "-o", "dist"); err != nil {
+	// mygo build names the packages, the installer and the update manifest with
+	// this version; the -X after its own flags then puts the same version into
+	// the app, which plugins' engines, MCP and the updater read.
+	ldflags := "-X " + appVersionSymbol + "=" + c.Version
+	if extra := strings.TrimSpace(os.Getenv("MYGO_LDFLAGS")); extra != "" {
+		ldflags = extra + " " + ldflags
+	}
+	env = toolutil.Env(os.Environ(), map[string]string{"GOOS": "", "GOARCH": "", "CGO_ENABLED": "0", "MYGO_LDFLAGS": ldflags})
+	if err := toolutil.Run(context.Background(), root, env, os.Stdout, "go", "run", mygo+"/cmd/mygo@"+mygoVersion, "build", "-platform", target, "-version", c.Version, "-o", "dist"); err != nil {
 		return err
 	}
 	names, err := collect(root, c, target)

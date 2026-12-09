@@ -3,12 +3,15 @@ name: Build Windows
 # 编译 workflow：只在 Windows AMD64 上构建，仅手动触发（普通 push 不跑）。
 # 产物：单文件 exe、安装包 exe，以及目录产物打包成的标准 zip；
 # 构建结束自动上传到 GitHub Releases（标题默认跟着 tag）。
+#
+# 版本只有这一处来源：下面输入的 tag。程序里的版本、包文件名、安装包内部
+# 版本与 Release 标签都跟着它；源码与 mygo.json 里没有要同步改的版本号。
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布 tag（形如 v0.2.0，须与 mygo.json 的版本一致）'
+        description: '发布 tag（形如 v2.0.0，开头的 v 可省略）'
         required: true
         type: string
 
@@ -55,21 +58,25 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -timeout 20m ./...
-      - name: Check tag matches version
+      - name: Resolve version
         env:
           TAG: ${{ inputs.tag }}
         run: |
-          version=$(go run ./tools/ci version)
-          if [[ "$TAG" != "v$version" ]]; then
-            echo "输入的 tag（$TAG）与 mygo.json 的版本（v$version）不一致。" >&2
+          # tag 就是版本：去掉空白与开头的 v 之后，必须是 X.Y.Z 或 X.Y.Z-预发布。
+          version=${TAG#v}
+          version=$(printf '%s' "$version" | tr -d '[:space:]')
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "tag 必须是 vX.Y.Z 或 X.Y.Z（可带 -预发布后缀），现在是「$TAG」。" >&2
             exit 1
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "版本：$version"
       - name: Build Windows amd64 packages
         env:
           TARGET_PLATFORM: windows/amd64
           # 为已安装客户端签名更新包；没有该密钥时构建不签名。
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
-        run: go run ./tools/ci build "$TARGET_PLATFORM"
+        run: go run ./tools/ci build "$TARGET_PLATFORM" -version "v$VERSION"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-amd64
@@ -81,32 +88,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          release_tag="v$VERSION"
           # 发布说明取自 CHANGELOG.md 中该版本的段落。
-          awk -v version="${RELEASE_TAG#v}" '
+          awk -v version="$VERSION" '
             $0 == "## " version { found = 1; next }
             found && /^## / { exit }
             found { print }
           ' CHANGELOG.md > release-notes.md
           if ! test -s release-notes.md; then
-            echo 'CHANGELOG.md 中缺少该版本的发布说明。' >&2
+            echo "CHANGELOG.md 中缺少 $VERSION 的发布说明（需有一节「## $VERSION」）。" >&2
             exit 1
           fi
           prerelease=()
-          if [[ "$RELEASE_TAG" == *-* ]]; then
+          if [[ "$VERSION" == *-* ]]; then
             prerelease=(--prerelease)
           fi
           # 先上传到草稿再公开；重跑只补全草稿，绝不覆盖已发布的 release。
-          if is_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
+          if is_draft=$(gh release view "$release_tag" --json isDraft --jq .isDraft); then
             if [[ "$is_draft" != true ]]; then
-              echo "拒绝覆盖已发布的 release：$RELEASE_TAG" >&2
+              echo "拒绝覆盖已发布的 release：$release_tag" >&2
               exit 1
             fi
           else
-            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --draft \
-              --title "ArcMD $RELEASE_TAG" \
+            gh release create "$release_tag" --target "$GITHUB_SHA" --draft \
+              --title "ArcMD $release_tag" \
               --notes-file release-notes.md "${prerelease[@]}"
           fi
-          gh release upload "$RELEASE_TAG" dist/release/* --clobber
-          gh release edit "$RELEASE_TAG" --draft=false "${prerelease[@]}"
+          gh release upload "$release_tag" dist/release/* --clobber
+          gh release edit "$release_tag" --draft=false "${prerelease[@]}"
