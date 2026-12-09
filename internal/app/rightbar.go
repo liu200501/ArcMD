@@ -33,6 +33,11 @@ type rightbarState struct {
 	folder string
 	// sort orders the results: "name", "mtime" or "matches".
 	sort string
+	// caseSensitive and wholeWord tune the search, as Obsidian's options do.
+	caseSensitive bool
+	wholeWord     bool
+	// showMeaning toggles the "what this search means" explainer panel.
+	showMeaning bool
 	// collapsed holds the folder paths whose result group is folded shut.
 	collapsed map[string]bool
 	// expanded holds the "space\x00path" of results whose context lines show.
@@ -122,10 +127,19 @@ func (a *App) rightbarResults() []search.Hit {
 		key += "\x00dir:" + a.rightbar.folder
 	}
 	key += "\x00sort:" + a.rightbar.sort
+	if a.rightbar.caseSensitive {
+		key += "\x00case"
+	}
+	if a.rightbar.wholeWord {
+		key += "\x00word"
+	}
 	if key == a.rightbar.resultsKey {
 		return a.rightbar.results
 	}
-	hits := a.liveIndex().SearchMulti(q, nil, 200)
+	hits := a.liveIndex().SearchMultiOpts(q, nil, 200, search.Opts{
+		CaseSensitive: a.rightbar.caseSensitive,
+		WholeWord:     a.rightbar.wholeWord,
+	})
 	if !a.rightbar.allSpaces {
 		if sp := a.state.ActiveSpace(); sp != nil {
 			kept := hits[:0]
@@ -305,6 +319,9 @@ func (a *App) rightbarSearch() {
 				})
 			})
 		})
+		// The search options row, as Obsidian's panel: case sensitivity, whole
+		// words, and the explainer of what the search means.
+		a.rightbarSearchOptions()
 		// The result list rebuilds whenever the query, the scope, the sort or
 		// the index changes, so typing shows matches at once.
 		type searchView struct {
@@ -336,6 +353,7 @@ func (a *App) rightbarSearch() {
 			// The count and sort row, underlined like Obsidian's results info.
 			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Padding(0, 6, 6, 6)).Children(func() {
 				ui.Text(fmt.Sprintf(i18n.T("%d 个结果"), len(hits))).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.Font("monospace"), style.Grow(1))
+				a.rightbarExpandAllBtn(hits)
 				a.rightbarSortMenu()
 			})
 			ui.Box().Style(style.Height(1), style.Margin(0, 6), style.Background(style.Palette.Border.Alpha(0.5)))
@@ -705,6 +723,144 @@ func (a *App) rightbarBacklinks() {
 
 // rightbarLinkRow is a backlink row: the linking document's name and the line
 // that holds the link.
+// rightbarSearchOptions is the row of search toggles under the query box:
+// case sensitivity, whole words, and the explainer of what the search means,
+// as Obsidian's search panel offers.
+func (a *App) rightbarSearchOptions() {
+	t := ui.Current().Theme()
+	toggle := func(key string, icon *ui.SVG, label, tip string, on *bool) {
+		active := *on
+		b := ui.ButtonBase().Key(key).Style(style.Height(24), style.Width(24), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(label).Tooltip(tip)
+		b.Style(style.Hover(style.Background(hoverFill(t))))
+		if active {
+			b.Style(style.Background(t.Accent.Alpha(0.16)))
+		}
+		b.Children(func() {
+			ink := style.Palette.TextMuted
+			if active {
+				ink = t.Accent
+			}
+			ui.Icon(icon).Style(style.FontSize(14), style.TextColor(ink))
+		})
+		b.OnClick(func() {
+			*on = !active
+			a.rightbar.resultsKey = ""
+			a.modelChanged()
+		})
+	}
+	ui.Row().Style(style.Gap(2), style.Align(style.Center)).Children(func() {
+		toggle("rightbar-case", iconCaseSensitive, i18n.T("区分大小写"), i18n.T("区分大小写"), &a.rightbar.caseSensitive)
+		toggle("rightbar-word", iconWholeWord, i18n.T("全词匹配"), i18n.T("全词匹配"), &a.rightbar.wholeWord)
+		ui.Box().Style(style.Grow(1))
+		meaning := a.rightbar.showMeaning
+		mb := ui.ButtonBase().Key("rightbar-meaning").Style(style.Height(24), style.Padding(0, 8), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(i18n.T("说明搜索含义")).Tooltip(i18n.T("说明搜索含义"))
+		mb.Style(style.Hover(style.Background(hoverFill(t))))
+		if meaning {
+			mb.Style(style.Background(t.Accent.Alpha(0.16)))
+		}
+		mb.Children(func() {
+			ui.Row().Style(style.Gap(4), style.Align(style.Center)).Children(func() {
+				ink := style.Palette.TextMuted
+				if meaning {
+					ink = t.Accent
+				}
+				ui.Icon(iconInfo).Style(style.FontSize(13), style.TextColor(ink))
+				ui.Text(i18n.T("说明")).Style(style.FontSize(11.5), style.TextColor(ink), style.NoWrap(true))
+			})
+		})
+		mb.OnClick(func() {
+			a.rightbar.showMeaning = !meaning
+			a.modelChanged()
+		})
+	})
+	if a.rightbar.showMeaning {
+		a.rightbarMeaningPanel()
+	}
+}
+
+// rightbarMeaningPanel explains what the current search means: its scope, the
+// matching rules, and how results are grouped.
+func (a *App) rightbarMeaningPanel() {
+	t := ui.Current().Theme()
+	scope := i18n.T("当前空间")
+	if a.rightbar.allSpaces {
+		scope = i18n.T("所有空间")
+	}
+	if a.rightbar.folder != "" {
+		scope = fmt.Sprintf(i18n.T("「%s」文件夹"), a.rightbar.folder)
+	}
+	match := i18n.T("不区分大小写")
+	if a.rightbar.caseSensitive {
+		match = i18n.T("区分大小写")
+	}
+	if a.rightbar.wholeWord {
+		match += i18n.T("，全词匹配")
+	}
+	sort := i18n.T("文件名")
+	switch a.rightbar.sort {
+	case "matches":
+		sort = i18n.T("匹配数")
+	case "mtime":
+		sort = i18n.T("修改时间")
+	}
+	lines := []string{
+		fmt.Sprintf(i18n.T("搜索范围：%s"), scope),
+		fmt.Sprintf(i18n.T("匹配方式：%s"), match),
+		i18n.T("多个关键词用空格分隔，需同时出现（AND）。"),
+		fmt.Sprintf(i18n.T("结果按「%s」排序，按文件夹分组。"), sort),
+	}
+	ui.Column().Key("rightbar-meaning-panel").Style(style.Gap(3), style.Padding(8, 10), style.Radius(7), style.Background(style.Palette.Border.Alpha(0.10))).Children(func() {
+		for _, ln := range lines {
+			ui.Row().Style(style.Gap(6), style.Align(style.Start)).Children(func() {
+				ui.Box().Style(style.Width(4), style.Height(4), style.Margin(7, 0, 0, 0), style.Radius(2), style.Background(t.Accent.Alpha(0.6)), style.NoShrink(true))
+				ui.Text(ln).Style(style.FontSize(11.5), style.LineHeight(1.4), style.TextColor(style.Palette.TextMuted), style.Grow(1), style.MinWidth(0))
+			})
+		}
+	})
+}
+
+// rightbarExpandAllBtn folds or unfolds every result at once: files show or
+// hide their matching lines, as Obsidian's "collapse all" / "expand all".
+func (a *App) rightbarExpandAllBtn(hits []search.Hit) {
+	t := ui.Current().Theme()
+	anyExpanded := false
+	for _, h := range hits {
+		if a.rightbar.expanded[h.Space+"\x00"+h.Path] {
+			anyExpanded = true
+			break
+		}
+	}
+	label := i18n.T("展开所有")
+	if anyExpanded {
+		label = i18n.T("折叠所有")
+	}
+	b := ui.ButtonBase().Key("rightbar-expand-all").Style(style.Height(22), style.Padding(0, 7), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(hoverFill(t)))).Label(label).Tooltip(label)
+	b.Children(func() {
+		ui.Row().Style(style.Gap(3), style.Align(style.Center)).Children(func() {
+			icon := iconChevronsUpDown
+			if anyExpanded {
+				icon = iconChevronsUpDown
+			}
+			ui.Icon(icon).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
+			ui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
+		})
+	})
+	b.OnClick(func() {
+		if a.rightbar.expanded == nil {
+			a.rightbar.expanded = map[string]bool{}
+		}
+		if anyExpanded {
+			a.rightbar.expanded = map[string]bool{}
+		} else {
+			for _, h := range hits {
+				a.rightbar.expanded[h.Space+"\x00"+h.Path] = true
+			}
+		}
+		a.rightbar.gen++
+		a.modelChanged()
+	})
+}
+
 // rightbarSortMenu is the sort control beside the result count: file name,
 // most matches, or newest first.
 func (a *App) rightbarSortMenu() {
