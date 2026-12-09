@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/search"
@@ -325,19 +326,21 @@ func (a *App) rightbarSearch() {
 		}, func(searchView) {
 			hits := a.rightbarResults()
 			if strings.TrimSpace(a.rightbar.query) == "" {
-				ui.Text(i18n.T("输入关键词，搜索文档内容。")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Padding(6, 4))
+				ui.Text(i18n.T("输入关键词，搜索文档内容。")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Padding(4, 8))
 				return
 			}
 			if len(hits) == 0 {
-				ui.Text(i18n.T("没有匹配的文档")).Style(style.FontSize(12.5), style.TextColor(style.Palette.TextMuted), style.Padding(6, 4))
+				ui.Text(i18n.T("没有匹配的文档")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Padding(4, 8))
 				return
 			}
-			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Padding(2, 4)).Children(func() {
-				ui.Text(fmt.Sprintf(i18n.T("%d 个结果"), len(hits))).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.Grow(1))
+			// The count and sort row, underlined like Obsidian's results info.
+			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Padding(0, 6, 6, 6)).Children(func() {
+				ui.Text(fmt.Sprintf(i18n.T("%d 个结果"), len(hits))).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.Font("monospace"), style.Grow(1))
 				a.rightbarSortMenu()
 			})
-			ui.ScrollView().Key("rightbar-results").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
-				ui.Column().Style(style.Gap(0)).Children(func() {
+			ui.Box().Style(style.Height(1), style.Margin(0, 6), style.Background(style.Palette.Border.Alpha(0.5)))
+			ui.ScrollView().Key("rightbar-results").Style(style.Grow(1), style.MinHeight(0), style.Padding(4, 4)).Children(func() {
+				ui.Column().Style(style.Gap(2)).Children(func() {
 					root := a.buildResultTree(hits)
 					a.renderResultTree(root, 0)
 				})
@@ -452,34 +455,53 @@ func (a *App) renderFileRow(n *resultNode, depth int) {
 	h := n.hits[0]
 	expanded := a.rightbar.expanded[n.path]
 	t := ui.Current().Theme()
-	row := ui.Column().Key("rb-file:" + n.path).Style(style.Gap(2))
-	head := ui.Row().Style(style.Height(26), style.Padding(0, 8), style.Radius(6), style.Gap(6), style.Align(style.Center), style.Cursor(style.CursorPointer))
-	head.Style(style.PaddingStart(8 + float32(depth)*12))
-	head.Style(style.Hover(style.Background(hoverFill(t))))
-	head.Children(func() {
-		ui.Icon(iconFile).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-		ui.Text(n.name).Style(style.FontSize(13), style.FontWeight(500), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
-		if h.Count > 1 {
-			ui.Text(fmt.Sprintf(i18n.T("%d 处"), h.Count)).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-		}
-	})
-	head.OnClick(func() {
-		if a.rightbar.expanded == nil {
-			a.rightbar.expanded = map[string]bool{}
-		}
-		a.rightbar.expanded[n.path] = !expanded
-		a.rightbar.gen++
-		a.modelChanged()
-	})
-	row.Children(func() {})
-	row.OnClick(func() { a.openAtTextTerm(n.space, n.rel, a.rightbar.query, h.Term) })
-	if expanded {
-		row.Children(func() {
-			for _, line := range a.resultContext(n.space, n.rel, a.rightbar.query) {
-				a.renderContextLine(n.space, n.rel, line, depth+1)
+
+	// The file title, then (when expanded) its matching lines, wrapped in one
+	// rounded card with a hairline border, as Obsidian's search groups them.
+	card := ui.Column().Key("rb-file:"+n.path).Style(style.Gap(0), style.Margin(2, 0), style.Radius(6), style.Overflow(style.Clip))
+	card.Style(style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.6)))
+	card.Style(style.PaddingStart(float32(depth) * 6))
+
+	card.Children(func() {
+		head := ui.Row().Style(style.Height(28), style.Padding(0, 8), style.Gap(6), style.Align(style.Center), style.Cursor(style.CursorPointer))
+		head.Style(style.Hover(style.Background(hoverFill(t))))
+		head.Children(func() {
+			ui.Icon(func() *ui.SVG {
+				if expanded {
+					return iconChevronDown
+				}
+				return iconChevronRight
+			}()).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+			nameColor := style.Palette.Text
+			if expanded {
+				nameColor = t.Accent
+			}
+			ui.Text(n.name).Style(style.FontSize(13), style.FontWeight(500), style.SingleLine(true), style.Grow(1), style.MinWidth(0), style.TextColor(nameColor))
+			if h.Count > 1 {
+				ui.Text(fmt.Sprintf(i18n.T("%d 处"), h.Count)).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
 			}
 		})
+		head.OnClick(func() {
+			if a.rightbar.expanded == nil {
+				a.rightbar.expanded = map[string]bool{}
+			}
+			a.rightbar.expanded[n.path] = !expanded
+			a.rightbar.gen++
+			a.modelChanged()
+		})
+	})
+	if expanded {
+		lines := a.resultContext(n.space, n.rel, a.rightbar.query)
+		card.Children(func() {
+			box := ui.Column().Style(style.Gap(0), style.Overflow(style.Clip), style.Radius(5), style.Margin(0, 4), style.Background(style.Palette.Border.Alpha(0.10)))
+			box.Children(func() {
+				for i, line := range lines {
+					a.renderContextLine(n.space, n.rel, line, i == len(lines)-1)
+				}
+			})
+		})
 	}
+	card.OnClick(func() { a.openAtTextTerm(n.space, n.rel, a.rightbar.query, h.Term) })
 }
 
 // contextLine is one line of a result's surrounding text, with the matched
@@ -507,13 +529,25 @@ func (a *App) documentTextForSearch(space, rel string) string {
 			return ""
 		}
 		if b, err := os.ReadFile(full); err == nil {
-			return string(b)
+			return plainTextOfFile(rel, string(b))
 		}
 		return ""
 	}
 	text, err := vault.Read(sp.Root, rel)
 	if err != nil {
 		return ""
+	}
+	return plainTextOfFile(rel, text)
+}
+
+// plainTextOfFile turns a document's on-disk text into readable plain text: an
+// old .arcmd JSON document is decoded to its plain text, while a Markdown file
+// is returned as is (its light markup reads fine in a context line).
+func plainTextOfFile(rel, text string) string {
+	if strings.EqualFold(path.Ext(rel), ".arcmd") || strings.HasPrefix(strings.TrimSpace(text), `{"format":"arcmd"`) {
+		if doc, err := model.Decode(text); err == nil {
+			return doc.PlainText()
+		}
 	}
 	return text
 }
@@ -565,20 +599,29 @@ func (a *App) resultContext(space, rel, query string) []contextLine {
 	return out
 }
 
-func (a *App) renderContextLine(space, rel string, line contextLine, depth int) {
+// renderContextLine draws one context line inside a file's card: the matched
+// range carries a highlight background only (no bold), and lines wrap rather
+// than truncate, so a wrapped paragraph reads in full.
+func (a *App) renderContextLine(space, rel string, line contextLine, last bool) {
 	t := ui.Current().Theme()
-	row := ui.Row().Style(style.Padding(1, 8), style.Radius(5), style.Cursor(style.CursorPointer))
-	row.Style(style.PaddingStart(8 + float32(depth)*12))
+	row := ui.Column().Style(style.Padding(6, 10), style.Cursor(style.CursorPointer))
+	if !last {
+		row.Style(style.BorderWidth(0), style.BorderColor(style.Palette.Border.Alpha(0.4)))
+	}
 	row.Style(style.Hover(style.Background(hoverFill(t))))
 	row.Children(func() {
+		ink := style.Palette.TextMuted
+		if line.match[0] >= 0 {
+			ink = style.Palette.Text
+		}
 		if line.match[0] >= 0 && line.match[1] <= len(line.text) {
 			ui.RichText(func() {
 				ui.Text(line.text[:line.match[0]])
-				ui.Text(line.text[line.match[0]:line.match[1]]).Style(style.TextColor(t.Text), style.FontWeight(600), style.Background(searchMark(t)), style.Radius(3))
+				ui.Text(line.text[line.match[0]:line.match[1]]).Style(style.Background(searchMark(t)), style.Radius(2))
 				ui.Text(line.text[line.match[1]:])
-			}).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))
+			}).Style(style.FontSize(12), style.LineHeight(1.4), style.TextColor(ink), style.Wrap(true))
 		} else {
-			ui.Text(line.text).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))
+			ui.Text(line.text).Style(style.FontSize(12), style.LineHeight(1.4), style.TextColor(ink), style.Wrap(true))
 		}
 	})
 	row.OnClick(func() { a.openAtTextTerm(space, rel, a.rightbar.query, "") })
