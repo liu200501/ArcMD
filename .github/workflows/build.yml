@@ -1,18 +1,23 @@
-name: CI and packages
+name: Build Windows
+
+# 编译 workflow：只在 Windows AMD64 上构建，仅手动触发（普通 push 不跑）。
+# 产物：单文件 exe、安装包 exe，以及目录产物打包成的标准 zip；
+# 构建结束自动上传到 GitHub Releases（标题默认跟着 tag）。
 
 on:
-  push:
-    branches: [main, master]
-    tags: ['v*']
-  pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布 tag（形如 v0.2.0，须与 mygo.json 的版本一致）'
+        required: true
+        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CGO_ENABLED: '0'
@@ -23,10 +28,10 @@ defaults:
     shell: bash
 
 jobs:
-  check:
-    name: Check and test
-    runs-on: macos-15
-    timeout-minutes: 20
+  build:
+    name: Build Windows amd64
+    runs-on: windows-2022
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -39,8 +44,6 @@ jobs:
         run: |
           go mod download
           go mod verify
-      - name: Check package version
-        run: go run ./tools/ci version
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
@@ -51,164 +54,59 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -timeout 15m ./...
-      - name: Validate workflow
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -color
-      - name: Document Windows 32-bit limitation
-        run: |
-          {
-            echo '### Platform support'
-            echo 'Windows 32-bit is not packaged: the pinned MyGo revision selects its unsupported backend for windows/386. A successful cross-compile does not produce a working GUI.'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  package:
-    name: Package ${{ matrix.target }}
-    needs: check
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: darwin-amd64
-            platform: darwin/amd64
-            runner: macos-15
-          - target: darwin-arm64
-            platform: darwin/arm64
-            runner: macos-15
-          - target: windows-amd64
-            platform: windows/amd64
-            runner: windows-2022
-          # MyGo has no windows/386 GUI backend. Do not ship its stub binary.
-          - target: linux-amd64
-            platform: linux/amd64
-            runner: ubuntu-24.04
-          - target: linux-arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - name: Download dependencies
-        run: go mod download
-      - name: Test case-sensitive file operations
-        if: matrix.target == 'linux-amd64'
-        run: go test ./internal/vault
-      - name: Test Windows platform behavior
-        if: matrix.target == 'windows-amd64'
         run: go test -timeout 20m ./...
-      - name: Build and collect packages
+      - name: Check tag matches version
         env:
-          TARGET_PLATFORM: ${{ matrix.platform }}
-          # Signs the update archives and manifests that installed apps
-          # download (mygo.json "updates"). Without it the packages build
-          # unsigned and installed apps are not offered this release.
+          TAG: ${{ inputs.tag }}
+        run: |
+          version=$(go run ./tools/ci version)
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "输入的 tag（$TAG）与 mygo.json 的版本（v$version）不一致。" >&2
+            exit 1
+          fi
+      - name: Build Windows amd64 packages
+        env:
+          TARGET_PLATFORM: windows/amd64
+          # 为已安装客户端签名更新包；没有该密钥时构建不签名。
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
-        run: |
-          if [[ "$GITHUB_REF_TYPE" == tag && -z "$MYGO_UPDATER_PRIVATE_KEY" ]]; then
-            echo 'Release builds require MYGO_UPDATER_PRIVATE_KEY.' >&2
-            exit 1
-          fi
-          go run ./tools/ci build "$TARGET_PLATFORM"
-      - name: Build Arch Linux package
-        if: matrix.target == 'linux-amd64'
-        run: |
-          docker run --rm --network none \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            -v "$PWD/dist/linux-amd64:/out" \
-            archlinux:base-devel@sha256:97119fd9e21219b02b3c14ba256c9d3c0d031d07fc26c836c41ed793beeb5b74 \
-            bash -euxo pipefail -c '
-              useradd --create-home builder
-              cp -a /out /tmp/build
-              chown -R builder:builder /tmp/build
-              su builder -c "cd /tmp/build && makepkg --nodeps --clean --noconfirm"
-              install -o "$HOST_UID" -g "$HOST_GID" -m 0644 /tmp/build/arcmd-*.pkg.tar.zst /out/
-            '
-          shopt -s nullglob
-          arch_pkgs=(dist/linux-amd64/arcmd-*.pkg.tar.zst)
-          if [[ ${#arch_pkgs[@]} -ne 1 || ! -f "${arch_pkgs[0]}" || ! -s "${arch_pkgs[0]}" ]]; then
-            echo "Expected exactly one non-empty Arch package, found ${#arch_pkgs[@]}" >&2
-            exit 1
-          fi
-          arch_pkg=${arch_pkgs[0]##*/}
-          cp "dist/linux-amd64/$arch_pkg" dist/release/
-          printf '%s  %s\n' "$(sha256sum "dist/release/$arch_pkg" | cut -d' ' -f1)" "$arch_pkg" >> dist/release/SHA256SUMS-linux-amd64.txt
-          sort -k2 -o dist/release/SHA256SUMS-linux-amd64.txt dist/release/SHA256SUMS-linux-amd64.txt
+        run: go run ./tools/ci build "$TARGET_PLATFORM"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: packages-${{ matrix.target }}
+          name: windows-amd64
           path: dist/release/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-
-  release:
-    name: Publish GitHub release
-    needs: [check, package]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        with:
-          pattern: packages-*
-          path: release
-          merge-multiple: true
-      - name: Verify and combine checksums
-        working-directory: release
-        run: |
-          shopt -s nullglob
-          manifests=(SHA256SUMS-*.txt)
-          if [[ ${#manifests[@]} -ne 5 ]]; then
-            echo 'Expected checksums from all five package jobs.' >&2
-            exit 1
-          fi
-          for manifest in "${manifests[@]}"; do
-            sha256sum --check "$manifest"
-          done
-          cat "${manifests[@]}" | sort -k2 > SHA256SUMS.txt
-          rm -- "${manifests[@]}"
-      - name: Publish packages
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          # 发布说明取自 CHANGELOG.md 中该版本的段落。
           awk -v version="${RELEASE_TAG#v}" '
             $0 == "## " version { found = 1; next }
             found && /^## / { exit }
             found { print }
           ' CHANGELOG.md > release-notes.md
           if ! test -s release-notes.md; then
-            echo 'Missing release notes in CHANGELOG.md.' >&2
+            echo 'CHANGELOG.md 中缺少该版本的发布说明。' >&2
             exit 1
           fi
           prerelease=()
           if [[ "$RELEASE_TAG" == *-* ]]; then
             prerelease=(--prerelease)
           fi
-          # Upload everything to a draft before making it public. A retry may
-          # complete its draft, but must never overwrite an existing release.
+          # 先上传到草稿再公开；重跑只补全草稿，绝不覆盖已发布的 release。
           if is_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
             if [[ "$is_draft" != true ]]; then
-              echo 'Refusing to overwrite a published release' >&2
+              echo "拒绝覆盖已发布的 release：$RELEASE_TAG" >&2
               exit 1
             fi
           else
-            gh release create "$RELEASE_TAG" --verify-tag --draft \
+            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --draft \
               --title "ArcMD $RELEASE_TAG" \
               --notes-file release-notes.md "${prerelease[@]}"
           fi
-          gh release upload "$RELEASE_TAG" release/* --clobber
+          gh release upload "$RELEASE_TAG" dist/release/* --clobber
           gh release edit "$RELEASE_TAG" --draft=false "${prerelease[@]}"
