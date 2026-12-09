@@ -101,14 +101,20 @@ archives and `update-<platform>.json` manifests.
 
 The tag a release is built from gives its version: the packages, the installer,
 the update manifest and the version the app reports all follow it, and no
-version number has to be edited in the source first. Add a `## X.Y.Z` section
-to `CHANGELOG.md` (it supplies the release notes both on GitHub and in the
-application's updater), commit, then run **Build Windows** and enter the tag,
-with or without its leading `v`:
+version number has to be edited in the source first. Run **Build Windows** and
+enter the tag, with or without its leading `v`, plus the release notes if the
+GitHub release should have them:
 
 ```sh
-gh workflow run build.yml -f tag=v0.8.3
+gh workflow run build.yml -f tag=v2.0.0 -f notes='第一行\n\n- 要点一\n- 要点二'
 ```
+
+The `notes` input takes the release body, with `\n` for line breaks; left
+empty, the body comes from `CHANGELOG.md`'s `## X.Y.Z` section. That section
+is also what the app shows: the built-in read-only changelog and the
+"更新日志" of the updater are cut from `CHANGELOG.md` at build time, so a
+release without a section there gets a release body but no notes inside the
+app. A release with neither is refused before anything is published.
 
 `go run ./tools/ci build <platform> -version <tag>` does the same locally: it
 links the version into `internal/app.Version` and names the packages after it,

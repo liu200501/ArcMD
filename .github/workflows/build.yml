@@ -6,6 +6,9 @@ name: Build Windows
 #
 # 版本只有这一处来源：下面输入的 tag。程序里的版本、包文件名、安装包内部
 # 版本与 Release 标签都跟着它；源码与 mygo.json 里没有要同步改的版本号。
+#
+# 发布说明也可以直接在这个页面的 notes 输入框里写（换行用 \n），不用改
+# CHANGELOG.md；留空时才去 CHANGELOG.md 取对应段落。
 
 on:
   workflow_dispatch:
@@ -13,6 +16,10 @@ on:
       tag:
         description: '发布 tag（形如 v2.0.0，开头的 v 可省略）'
         required: true
+        type: string
+      notes:
+        description: '本版发布说明（换行写 \n；留空则取 CHANGELOG.md 该版本段落）'
+        required: false
         type: string
 
 permissions:
@@ -88,16 +95,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          NOTES_INPUT: ${{ inputs.notes }}
         run: |
           release_tag="v$VERSION"
-          # 发布说明取自 CHANGELOG.md 中该版本的段落。
-          awk -v version="$VERSION" '
-            $0 == "## " version { found = 1; next }
-            found && /^## / { exit }
-            found { print }
-          ' CHANGELOG.md > release-notes.md
+          # 发布说明优先用 notes 输入框里写的，其中的 \n 换成换行；
+          # 没写时才取 CHANGELOG.md 中该版本的段落。
+          notes=${NOTES_INPUT//\\n/$'\n'}
+          if [[ -n "${notes//[[:space:]]/}" ]]; then
+            printf '%s\n' "$notes" > release-notes.md
+          else
+            awk -v version="$VERSION" '
+              $0 == "## " version { found = 1; next }
+              found && /^## / { exit }
+              found { print }
+            ' CHANGELOG.md > release-notes.md
+          fi
           if ! test -s release-notes.md; then
-            echo "CHANGELOG.md 中缺少 $VERSION 的发布说明（需有一节「## $VERSION」）。" >&2
+            echo "发布说明为空：在 notes 输入框里写一段，或在 CHANGELOG.md 加一节「## $VERSION」。" >&2
             exit 1
           fi
           prerelease=()
