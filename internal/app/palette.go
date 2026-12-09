@@ -481,6 +481,11 @@ func (a *App) actions() []action {
 		ask = i18n.T("关闭助手")
 	}
 	cmdKey(ask, a.keyLabel("ask"), "问答 提问 向当前空间提问 关闭问答 ai ask assistant", a.toggleQA)
+	rbLabel := i18n.T("右侧栏：搜索 / 大纲 / 反向链接")
+	cmdKey(rbLabel, a.keyLabel("rightbar"), "右侧栏 侧栏 搜索 全文搜索 大纲 反向链接 rightbar sidebar search outline backlinks", a.toggleRightbar)
+	cmdKey(i18n.T("右侧栏：全文搜索"), "", "右侧栏 搜索 全文搜索 search rightbar", func() { a.openRightbarTab("search") })
+	cmdKey(i18n.T("右侧栏：大纲"), "", "右侧栏 大纲 outline rightbar", func() { a.openRightbarTab("outline") })
+	cmdKey(i18n.T("右侧栏：反向链接"), "", "右侧栏 反向链接 backlinks rightbar", func() { a.openRightbarTab("backlinks") })
 	cmdKey(i18n.T("助手：新对话"), "", "问答 问答：新对话 新对话 ai ask assistant", func() { a.qa.open = true; a.clearQA() })
 	modeHint := i18n.T("当前：助手")
 	nextMode := agent.ModeAsk
@@ -1073,7 +1078,7 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	if ed.ReadOnly {
 		lock = i18n.T("解锁文档")
 	}
-	cmd(lock, "", func() { ed.SetReadOnly(!ed.ReadOnly) })
+	cmd(lock, a.keyLabel("reading-mode"), func() { ed.SetReadOnly(!ed.ReadOnly) })
 	cmd(i18n.T("阅读设置…"), "", func() { a.openSettings(tabAppearance) })
 	cmd(i18n.T("跳转脚注 / 返回正文"), "", func() { ed.FollowFootnote() })
 	cmd(i18n.T("查找"), a.keyLabel("find"), func() { ed.OpenFind(false) })
@@ -1082,6 +1087,7 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 		return
 	}
 	cmd(i18n.T("查找和替换"), a.keyLabel("replace"), func() { ed.OpenFind(true) })
+	cmd(i18n.T("折叠 / 展开所有代码块"), a.keyLabel("toggle-code-folds"), after(func() { ed.ToggleAllCodeFolds() }))
 	for _, n := range []int{500, 1000, 2000, 3000, 5000} {
 		cmd(fmt.Sprintf(i18n.T("字数目标：%d 字"), n), "", after(func() { ed.SetGoal(n) }))
 	}

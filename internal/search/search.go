@@ -540,6 +540,262 @@ func WorthMulti(query string) bool {
 	return false
 }
 
+// Opts tunes a search: case sensitivity and whole-word matching, as Obsidian's
+// search panel offers. The zero value matches case-insensitively without whole
+// words, as Search and SearchMulti do.
+type Opts struct {
+	CaseSensitive bool
+	WholeWord     bool
+}
+
+// SearchMultiOpts is SearchMulti with case sensitivity and whole-word control.
+// With the zero Opts it behaves exactly as SearchMulti.
+func (ix *Index) SearchMultiOpts(query string, live *Live, limit int, opts Opts) []Hit {
+	if !opts.CaseSensitive && !opts.WholeWord {
+		return ix.SearchMulti(query, live, limit)
+	}
+	rawTerms := strings.Fields(strings.TrimSpace(query))
+	if len(rawTerms) == 0 || limit <= 0 || !WorthMulti(query) {
+		return nil
+	}
+	var terms []string
+	var runes [][]rune
+	seenTerm := make(map[string]bool, len(rawTerms))
+	for _, t := range rawTerms {
+		key := t
+		if !opts.CaseSensitive {
+			key = strings.Map(unicode.ToLower, t)
+		}
+		if seenTerm[key] {
+			continue
+		}
+		seenTerm[key] = true
+		terms = append(terms, t)
+		runes = append(runes, matchRunes(t, opts.CaseSensitive))
+	}
+	findOne := func(text string, q []rune) (int, int) {
+		return findOpt(text, q, opts)
+	}
+	findOneBytes := func(text []byte, q []rune) (int, int) {
+		return findBytesOpt(text, q, opts)
+	}
+	type ranked struct {
+		hit   Hit
+		score int
+	}
+	var results []ranked
+	firstHits := make([]int, len(runes))
+	recordHit := func(space, path, text string, totalCount int) {
+		anchorIdx, anchorRune, distinctLine := bestMultiSnippetAnchorOpt(text, runes, terms, firstHits, opts)
+		snippet, match := snip(text, anchorRune, len(runes[anchorIdx]))
+		score := totalCount + distinctLine*1000
+		results = append(results, ranked{
+			hit:   Hit{Space: space, Path: path, Count: totalCount, Snippet: snippet, Match: match, Term: terms[anchorIdx]},
+			score: score,
+		})
+	}
+	ix.eachScan(live,
+		func(space, path, text string) {
+			totalCount := 0
+			for i, q := range runes {
+				c, first := findOne(text, q)
+				if c == 0 {
+					return
+				}
+				totalCount += c
+				firstHits[i] = first
+			}
+			recordHit(space, path, text, totalCount)
+		},
+		func(space, path string, text []byte) {
+			totalCount := 0
+			for i, q := range runes {
+				c, first := findOneBytes(text, q)
+				if c == 0 {
+					return
+				}
+				totalCount += c
+				firstHits[i] = first
+			}
+			recordHit(space, path, string(text), totalCount)
+		},
+	)
+	slices.SortStableFunc(results, func(a, b ranked) int { return b.score - a.score })
+	n := min(len(results), limit)
+	hits := make([]Hit, n)
+	for i := 0; i < n; i++ {
+		hits[i] = results[i].hit
+	}
+	return hits
+}
+
+// matchRunes turns a term into the rune sequence to match, lowercased unless
+// the search is case-sensitive.
+func matchRunes(term string, caseSensitive bool) []rune {
+	if caseSensitive {
+		return []rune(term)
+	}
+	return []rune(strings.Map(unicode.ToLower, term))
+}
+
+// isWordRune reports whether r is a word character for whole-word matching:
+// letters and digits, so CJK characters count as words too.
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// findOpt is find with case sensitivity and whole-word matching.
+func findOpt(text string, q []rune, opts Opts) (count, first int) {
+	if !opts.WholeWord {
+		if opts.CaseSensitive {
+			return findCase(text, q)
+		}
+		return find(text, q)
+	}
+	first = -1
+	qLen := len(q)
+	if qLen == 0 || len(text) < qLen {
+		return 0, -1
+	}
+	runes := []rune(text)
+	n := len(runes)
+	for i := 0; i+qLen <= n; i++ {
+		ok := true
+		for j := 0; j < qLen; j++ {
+			r := runes[i+j]
+			if !opts.CaseSensitive {
+				r = unicode.ToLower(r)
+			}
+			if r != q[j] {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		if i > 0 && isWordRune(runes[i-1]) {
+			continue
+		}
+		if i+qLen < n && isWordRune(runes[i+qLen]) {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		count++
+	}
+	return count, first
+}
+
+// findCase is find with case sensitivity but no whole-word constraint.
+func findCase(text string, q []rune) (count, first int) {
+	first = -1
+	qLen := len(q)
+	runes := []rune(text)
+	n := len(runes)
+	for i := 0; i+qLen <= n; i++ {
+		ok := true
+		for j := 0; j < qLen; j++ {
+			if runes[i+j] != q[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			if first < 0 {
+				first = i
+			}
+			count++
+			i += qLen - 1
+		}
+	}
+	return count, first
+}
+
+// findBytesOpt is findBytes with case sensitivity and whole-word matching.
+func findBytesOpt(text []byte, q []rune, opts Opts) (count, first int) {
+	return findOpt(string(text), q, opts)
+}
+
+// bestMultiSnippetAnchorOpt is bestMultiSnippetAnchor honouring the search
+// options.
+func bestMultiSnippetAnchorOpt(text string, runes [][]rune, terms []string, firstHits []int, opts Opts) (termIdx, runePos, bestDistinct int) {
+	termIdx = 0
+	for i, t := range terms {
+		if Worth(t) {
+			termIdx = i
+			break
+		}
+	}
+	runePos = firstHits[termIdx]
+	bestDistinct = 1
+	docRunes := []rune(text)
+	lineStart := 0
+	for lineStart <= len(docRunes) {
+		lineEnd := lineStart
+		for lineEnd < len(docRunes) && docRunes[lineEnd] != '\n' {
+			lineEnd++
+		}
+		line := docRunes[lineStart:lineEnd]
+		distinct := 0
+		earliestIdx := -1
+		earliestPos := len(line) + 1
+		for i, q := range runes {
+			if pos := findRunesFirstOpt(line, q, opts); pos >= 0 {
+				distinct++
+				if earliestIdx < 0 || pos < earliestPos || (pos == earliestPos && Worth(terms[i]) && !Worth(terms[earliestIdx])) {
+					earliestIdx = i
+					earliestPos = pos
+				}
+			}
+		}
+		if distinct > bestDistinct && earliestIdx >= 0 {
+			bestDistinct = distinct
+			termIdx = earliestIdx
+			runePos = lineStart + earliestPos
+			if bestDistinct == len(runes) {
+				break
+			}
+		}
+		lineStart = lineEnd + 1
+	}
+	return termIdx, runePos, bestDistinct
+}
+
+// findRunesFirstOpt is findRunesFirst honouring the search options.
+func findRunesFirstOpt(hay, needle []rune, opts Opts) int {
+	if len(needle) == 0 || len(needle) > len(hay) {
+		return -1
+	}
+	for i := 0; i <= len(hay)-len(needle); i++ {
+		ok := true
+		for j, r := range needle {
+			h := hay[i+j]
+			if !opts.CaseSensitive {
+				h = unicode.ToLower(h)
+			}
+			if h != r {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		if opts.WholeWord {
+			if i > 0 && isWordRune(hay[i-1]) {
+				continue
+			}
+			if i+len(needle) < len(hay) && isWordRune(hay[i+len(needle)]) {
+				continue
+			}
+		}
+		return i
+	}
+	return -1
+}
+
 // Search finds the query literally, case-insensitively, as the editor's find box
 // does, in every document. Hits come in the index's order, documents with
 // more matches first, at most limit of them.
@@ -970,6 +1226,18 @@ func (ix *Index) Icon(space, path string) string {
 		return e.icon
 	}
 	return ""
+}
+
+// ModTime is the document's modification time as last indexed, or the zero
+// time when it is not known.
+func (ix *Index) ModTime(space, path string) time.Time {
+	if ix == nil {
+		return time.Time{}
+	}
+	if e, ok := ix.entries[key{space, path}]; ok && e != nil {
+		return e.mod
+	}
+	return time.Time{}
 }
 
 // Paths visits indexed documents, including documents present only in the live overlay.
