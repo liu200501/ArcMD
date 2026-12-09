@@ -141,19 +141,26 @@ type Editor struct {
 	ready, focused, dragging, reveal               bool
 	selectionDrag                                  selectionDrag
 	pressedCodeID, contextCodeID                   string
-	preferredX                                     float32
-	vertical                                       bool
-	lastInput                                      time.Time
-	dragID                                         string
-	dropIndex                                      int
-	resizing                                       *columnHandle
-	resizeX                                        float32
-	menuOpen                                       bool
-	ctxMenuOpen                                    bool
-	selTurnOpen, selAlignOpen                      bool
-	menuID                                         string
-	menuSub                                        string
-	menuScroll                                     scrollPosition
+	// pendingTaskID is the task row a press landed on, toggled on release
+	// when the pointer never dragged a selection out of it.
+	pendingTaskID string
+	// lineNumbers shows a gutter of line numbers in the page margin, on the
+	// right when lineNumbersRight, as the appearance settings ask.
+	lineNumbers               bool
+	lineNumbersRight          bool
+	preferredX                float32
+	vertical                  bool
+	lastInput                 time.Time
+	dragID                    string
+	dropIndex                 int
+	resizing                  *columnHandle
+	resizeX                   float32
+	menuOpen                  bool
+	ctxMenuOpen               bool
+	selTurnOpen, selAlignOpen bool
+	menuID                    string
+	menuSub                   string
+	menuScroll                scrollPosition
 
 	tableSel                     tableSelection
 	cellFillOpen, cellFillOpened bool
@@ -890,6 +897,10 @@ type Options struct {
 	// Minimap draws a scaled overview of the document at the editor's right
 	// edge, with a thumb for the viewport, when there is room beside the page.
 	Minimap bool
+	// LineNumbers shows a line-number gutter in the page margin beside the
+	// text column, on the left or right (LineNumbersRight), when there is room.
+	LineNumbers      bool
+	LineNumbersRight bool
 	// Bookmarks are the top-level blocks bookmarked, by ID, with the label
 	// the reader gave each ("" for none). ToggleBookmark, when set, shows
 	// them: a mark beside each, which takes it away, and a section of the
@@ -1072,6 +1083,14 @@ func (e *Editor) ReplaceText(r *ui.TextInputRange, text string) {
 	}
 	if !e.skipNoteSectionCloser(r, text) && !e.pairInput(r, text) {
 		e.Buffer.ReplaceText(r, text)
+	}
+	// A system input method may insert "[]" itself, so the closer never passes
+	// through pairInput. Convert a bullet whose whole text is now a task
+	// prefix, so "- [ ]" still becomes a task however the brackets arrived.
+	if !e.ReadOnly && (text == "]" || text == " ") {
+		if b := e.Engine.LeafAt(e.Caret).Block; b != nil && b.Kind == "bullet" {
+			e.Engine.DeclareTaskPrefix()
+		}
 	}
 	if strings.HasSuffix(text, ")") {
 		e.compileTypedImage(e.Caret)
@@ -1970,6 +1989,7 @@ func (e *Editor) layout(o Options) {
 	e.probeImage = o.ProbeImage
 	e.loadRawImage = o.LoadRawImage
 	e.readingSize, e.readingLine, e.fontFamily = o.FontSize, o.LineHeight, o.FontFamily
+	e.lineNumbers, e.lineNumbersRight = o.LineNumbers, o.LineNumbersRight
 	e.pageZoom = clampPageZoom(o.Zoom)
 	z := e.zoomFactor()
 	defer func() { e.laidInline = e.inlineEditing }()
@@ -3076,6 +3096,7 @@ func (e *Editor) paint(p *ui.Painter, bounds ui.Rect, t *ui.Theme, caret bool) {
 	}
 	paintRowPass(false)
 	if !e.printing {
+		e.paintGutterNumbers(p, bounds, t)
 		e.paintCodeCardOverlays(p, bounds, t, plan, false)
 	}
 	if plan.active && !e.printing {
@@ -3625,13 +3646,25 @@ func (e *Editor) linkAt(at int) string {
 	}
 	return ""
 }
+
+// toggleTask toggles the task row under the point: a single click anywhere on
+// the row does it. A double click enters the text instead (input.go skips this
+// for the second click).
 func (e *Editor) toggleTask(at int, x float32) bool {
 	r := e.rowAt(at)
-	if r == nil || r.leaf.Block.Kind != "task" || x > r.x || x < r.x-max(float32(28), 28*e.zoomFactor()) {
+	if r == nil || r.leaf.Block == nil || r.leaf.Block.Kind != "task" || e.ReadOnly {
 		return false
 	}
-	wasChecked := r.leaf.Block.Checked
-	id := r.leaf.Block.ID
+	e.toggleTaskBlock(r.leaf.Block)
+	return true
+}
+
+// toggleTaskBlock checks or unchecks a task and plays its spring.
+func (e *Editor) toggleTaskBlock(b *document.Block) {
+	if b == nil || b.Kind != "task" {
+		return
+	}
+	wasChecked, id := b.Checked, b.ID
 	e.Engine.ToggleTask(id)
 	if !wasChecked && !e.reduceMotion {
 		if e.taskAnim == nil {
@@ -3640,6 +3673,34 @@ func (e *Editor) toggleTask(at int, x float32) bool {
 		e.taskAnim[id] = time.Time{}
 	} else if e.taskAnim != nil {
 		delete(e.taskAnim, id)
+	}
+}
+
+// armTaskToggle remembers the task row a press landed on. The release toggles
+// it when the pointer never moved, so dragging still selects the row's words
+// and a double click still edits them.
+func (e *Editor) armTaskToggle(at int) bool {
+	r := e.rowAt(at)
+	if r == nil || r.leaf.Block == nil || r.leaf.Block.Kind != "task" || e.ReadOnly {
+		return false
+	}
+	e.pendingTaskID = r.leaf.Block.ID
+	return true
+}
+
+// releaseTaskToggle toggles the row armed by the press when no selection was
+// dragged out of it.
+func (e *Editor) releaseTaskToggle() bool {
+	id := e.pendingTaskID
+	e.pendingTaskID = ""
+	if id == "" {
+		return false
+	}
+	if e.selectionDrag.moved || e.Anchor != e.Caret {
+		return false
+	}
+	if b := e.blockByID(id); b != nil && b.Kind == "task" {
+		e.toggleTaskBlock(b)
 	}
 	return true
 }
@@ -4017,6 +4078,49 @@ func (e *Editor) UnfoldAll() {
 	e.sync()
 }
 
+// ToggleAllCodeFolds folds every normal code block in the document when any is
+// still open, and unfolds them all when every one is already folded. It
+// reports whether any block changed.
+func (e *Editor) ToggleAllCodeFolds() bool {
+	if e.ReadOnly {
+		return false
+	}
+	var codes []*document.Block
+	var walk func([]*document.Block)
+	walk = func(blocks []*document.Block) {
+		for _, b := range blocks {
+			if isNormalCodeBlock(b) {
+				codes = append(codes, b)
+			}
+			walk(b.Children)
+		}
+	}
+	walk(e.Doc.Blocks)
+	if len(codes) == 0 {
+		return false
+	}
+	anyOpen := false
+	for _, b := range codes {
+		if !b.Folded {
+			anyOpen = true
+			break
+		}
+	}
+	// Any open block means fold them all; otherwise unfold them all.
+	for _, b := range codes {
+		if b.Folded == anyOpen {
+			continue
+		}
+		if b.Folded {
+			e.unfoldPending = true
+		}
+		e.Engine.ToggleFold(b.ID)
+	}
+	e.ready = false
+	e.sync()
+	return true
+}
+
 // columnWidth is the text column's width: the reader's, kept between 560
 // and 1200, or 820.
 func columnWidth(w float32) float32 {
@@ -4075,6 +4179,70 @@ func (e *Editor) paintKeycaps(p *ui.Painter, bounds ui.Rect, r row) {
 			p.Fill(ui.Rect{X: faceX, Y: faceY + 1.5, W: faceW, H: faceH}, e.page.CodeBorder, rad)
 			p.Fill(ui.Rect{X: faceX, Y: faceY, W: faceW, H: faceH}, e.page.Popover, rad)
 			p.Border(ui.Rect{X: faceX, Y: faceY, W: faceW, H: faceH}, e.page.CodeBorder, 1, rad)
+		}
+	}
+}
+
+// gutterRoom is the width the line-number gutter takes from the page margin,
+// 0 when it is off or the margin is too narrow to hold it beside the text.
+// Both sides draw in the left margin: the right setting hugs the text column,
+// the left setting sits past the "+" handles, which needs more room.
+func (e *Editor) gutterRoom() float32 {
+	if !e.lineNumbers || e.printing || e.noteSectionChild {
+		return 0
+	}
+	if e.lineNumbersRight {
+		if e.padding < 46 {
+			return 0
+		}
+		return 30
+	}
+	if e.padding < 62 {
+		return 0
+	}
+	return 30
+}
+
+// paintGutterNumbers draws a line number beside each visual line of the text
+// column, in the page margin on the side the settings chose. A wrapped
+// paragraph numbers each of its lines; blocks without text (images, tables,
+// rules) take no number, so the count follows what a reader calls lines.
+func (e *Editor) paintGutterNumbers(p *ui.Painter, bounds ui.Rect, t *ui.Theme) {
+	if e.gutterRoom() <= 0 {
+		return
+	}
+	num := 0
+	colLeft := bounds.X + e.padding
+	top := e.Scroll.Y()
+	bottom := top + e.viewport
+	for i := range e.visibleRows(40) {
+		r := *e.indexedRow(i)
+		if r.layout == nil || r.rect.Y+r.rect.H < top-40 || r.rect.Y > bottom+40 {
+			continue
+		}
+		if r.picture != nil && !e.captionVisible(r.leaf.Block) {
+			continue
+		}
+		_, dy := e.visualOffset(r)
+		for _, line := range r.layout.Lines() {
+			num++
+			ly := bounds.Y + r.y + dy + line.Rect.Y
+			if ly < top-20 || ly > bottom+20 {
+				continue
+			}
+			span := ui.Span{Text: strconv.Itoa(num), Style: s.Of(s.Font("system-ui"), s.FontSize(11))}
+			w, h := measureSpan(p, span)
+			var x float32
+			if e.lineNumbersRight {
+				// Right of the settings: the number hugs the text column's own
+				// left edge.
+				x = colLeft - 8 - w
+			} else {
+				// Left of the settings: the number sits left of the "+" and
+				// drag handles that hover beside each block.
+				x = colLeft - 30 - w
+			}
+			p.RichText(x, ly+(line.Rect.H-h)/2, 0, span)
 		}
 	}
 }

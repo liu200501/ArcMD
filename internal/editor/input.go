@@ -192,8 +192,12 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		if e.inlineClick(ev.X, ev.Y) {
 			return true
 		}
-		if e.toggleTask(at, ev.X) {
-			return true
+		// A task row toggles with a single click anywhere on it; a double click
+		// enters the text to edit it, as a paragraph's does. The press still
+		// starts a selection so a drag can pick the row's words; pointerup
+		// toggles only when nothing was selected.
+		if ev.Clicks < 2 {
+			e.armTaskToggle(at)
 		}
 		if e.clickNumberedMarker(ev.X, ev.Y) {
 			return true
@@ -266,6 +270,7 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		return true
 	case canvasinput.PointerUp:
 		if !e.dragging {
+			e.releaseTaskToggle()
 			return false
 		}
 		e.dragging = false
@@ -287,6 +292,7 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 				e.toggleFold(id)
 			}
 		}
+		e.releaseTaskToggle()
 		return true
 	case canvasinput.Command:
 		return e.command(ev.Text, read, write)

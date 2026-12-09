@@ -1726,6 +1726,9 @@ func (a *App) nodeMenu(m *editor.PopupMenu, sp *space.Space, n *vault.Node) {
 			})
 		}
 		m.Separator()
+		menuItem(m, iconSearch, i18n.T("在此文件夹内搜索")).OnClick(func() {
+			a.searchInFolder(sp, n.Path)
+		})
 		menuItem(m, iconFilePlus, i18n.T("新建文档")).OnClick(func() {
 			a.newDoc(n.Path)
 		})

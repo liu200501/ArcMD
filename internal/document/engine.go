@@ -35,6 +35,9 @@ type Engine struct {
 	hidden               map[string]string
 	toggleFolds          map[string]bool // View overrides for authored toggle defaults, keyed by block ID.
 	textChange           TextChange
+	// swallowSpace drops the space that follows a prefix completed by its
+	// closing bracket, as "- [ ]" has no separator left to type.
+	swallowSpace bool
 	// OnChange schedules observers after a content or selection change.
 	OnChange           func()
 	OnBeforeChange     func()
@@ -362,6 +365,12 @@ func (e *Engine) Replace(a, z int, text string) {
 	if e.ReadOnly {
 		return
 	}
+	if e.swallowSpace {
+		e.swallowSpace = false
+		if text == " " && a == z && e.Anchor == e.Caret {
+			return
+		}
+	}
 	if e.replaceText(a, z, text) {
 		return
 	}
@@ -620,6 +629,46 @@ func leadingHeadingPrefix(s string) (level, prefixBytes int, ok bool) {
 	return hashes, lead + hashes + 1, true
 }
 
+// DeclareTaskPrefix turns a bullet whose whole text is a task prefix into a
+// task block, and reports whether it did. Typing "- [ ]" reaches here with
+// the "]" closing an auto-pair, so the block converts then, not a space later.
+func (e *Engine) DeclareTaskPrefix() bool {
+	if e.ReadOnly || e.Anchor != e.Caret {
+		return false
+	}
+	leaf := e.LeafAt(e.Caret)
+	b := leaf.Block
+	if b == nil || b.Kind != "bullet" {
+		return false
+	}
+	before := e.TextRange(leaf.Start, e.Caret)
+	lead := strings.TrimLeft(before, " ")
+	if len(before)-len(lead) > 3 {
+		return false
+	}
+	kind, checked := "", false
+	switch lead {
+	case "[]", "[ ]":
+		kind = "task"
+	case "[x]", "[X]":
+		kind, checked = "task", true
+	}
+	if kind == "" {
+		return false
+	}
+	e.Edit(func() {
+		b.Kind, b.Checked = kind, checked
+		// The prefix is block syntax now; what followed it stays as text.
+		b.Runs = SliceRuns(b.Runs, Len(before), leaf.End-leaf.Start)
+		b.Comments = nil
+		e.Anchor, e.Caret = leaf.Start, leaf.Start
+	})
+	// A space typed right after the "]" was the separator that used to
+	// complete the prefix; the block already has it, so drop that one.
+	e.swallowSpace = true
+	return true
+}
+
 func (e *Engine) autoformat(inserted string) {
 	if e.Anchor != e.Caret {
 		return
@@ -641,6 +690,13 @@ func (e *Engine) autoformat(inserted string) {
 			return
 		}
 		prefixUnits = Len(inserted[:prefBytes])
+	} else if b.Kind == "bullet" && (inserted == "]" || inserted == "] ") {
+		// Typing the "]" of a task prefix completes it: "- [ ]" needs no
+		// trailing space, as Notion and Obsidian take it.
+		prefixUnits = e.Caret - leaf.Start
+		if prefixUnits <= 0 || prefixUnits > 11 {
+			return
+		}
 	} else {
 		return
 	}
@@ -660,9 +716,9 @@ func (e *Engine) autoformat(inserted string) {
 	switch b.Kind {
 	case "bullet":
 		switch prefix {
-		case "[] ", "[ ] ":
+		case "[] ", "[ ] ", "[]", "[ ]":
 			kind = "task"
-		case "[x] ", "[X] ":
+		case "[x] ", "[X] ", "[x]", "[X]":
 			kind, checked = "task", true
 		}
 	case "heading":

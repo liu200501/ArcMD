@@ -572,7 +572,7 @@ func (a *App) exportWhiteboardPDF(d *document, printing bool) {
 	}
 	dir := filepath.Dir(d.fullPath())
 	if printing {
-		dir = filepath.Join(os.TempDir(), i18n.T("ArcMD 打印"))
+		dir = filepath.Join(a.tempDir(), i18n.T("ArcMD 打印"))
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			a.notify("准备打印失败。%v", err)
 			return

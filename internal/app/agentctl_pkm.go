@@ -2439,7 +2439,7 @@ func (a *App) buildMarkdownPDFBytes(d *document) ([]byte, int, error) {
 		return nil, 0, errors.New("document content unavailable for PDF export")
 	}
 
-	tmp, err := os.CreateTemp("", ".arcmd-ctl-export-*.pdf")
+	tmp, err := os.CreateTemp(a.tempDir(), ".arcmd-ctl-export-*.pdf")
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2506,7 +2506,7 @@ func (a *App) buildWhiteboardPDFBytes(d *document) ([]byte, error) {
 	if d == nil || !d.isWhiteboard() || d.board == nil {
 		return nil, errors.New("whiteboard unavailable for PDF export")
 	}
-	tmp, err := os.CreateTemp("", ".arcmd-ctl-board-*.pdf")
+	tmp, err := os.CreateTemp(a.tempDir(), ".arcmd-ctl-board-*.pdf")
 	if err != nil {
 		return nil, err
 	}

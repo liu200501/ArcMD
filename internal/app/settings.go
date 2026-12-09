@@ -633,6 +633,24 @@ func settingsToggleRow(pal settingsLook, key, label, note string, on *bool, chan
 	})
 }
 
+// customFontRow lets the reader type any installed font family for the body
+// text; it wins over the preset above, and clearing it falls back to it.
+func (a *App) customFontRow(pal settingsLook) {
+	ui.Row().Key("font-custom").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2.5)).Children(func() {
+			ui.Text(i18n.T("自定义字体")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
+			ui.Text(i18n.T("填写系统里已安装的字体名，可写多个用逗号分隔；留空则使用上面的预设。")).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
+		})
+		inp := a.textInput(&a.prefs.FontCustom).Placeholder(i18n.T("例如 霞鹜文楷, LXGW WenKai")).Label(i18n.T("自定义字体"))
+		inp.Style(style.Width(220), style.FontSize(13))
+		inp.OnChange(func() {
+			a.prefs.FontCustom = prefs.CleanFontFamily(a.prefs.FontCustom)
+			a.savePrefs()
+			a.modelChanged()
+		})
+	})
+}
+
 // folderRow is a labeled folder row with a subtle button that opens it.
 func folderRow(pal settingsLook, key, label, dir string) {
 	ui.Row().Key(key).Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
@@ -727,6 +745,9 @@ func (a *App) settingsGeneral(pal settingsLook) {
 	modelView(a, a.defaultSpacesDir, func() { a.defaultSpacesRow(pal) })
 	settingsDivider(pal)
 	folderRow(pal, "config", i18n.T("配置文件夹（spaces.json、插件）"), a.cfg.ConfigDir)
+	if _, portable := portableRoot(); portable {
+		settingsCallout(pal, "portable-hint", iconFolder, i18n.T("便携模式：程序旁的 portable 文件让配置与空间都保存在程序所在文件夹，随程序一起移动。"))
+	}
 	settingsCallout(pal, "space-theme-hint", iconPalette, i18n.T("颜色、外观与图标按空间设置：在侧边栏的空间名称上右键，选择要修改的属性。"))
 
 	settingsSection(pal, i18n.T("写作"), "")
@@ -1036,6 +1057,20 @@ func (a *App) settingsAppearance(pal settingsLook) {
 	settingsToggleRow(pal, "minimap", i18n.T("文档小地图"),
 		i18n.T("在编辑器右侧显示整篇文档的缩略图与当前阅读位置；点击或拖动可快速跳转。"),
 		&a.prefs.Minimap, a.savePrefs)
+	settingsDivider(pal)
+	settingsToggleRow(pal, "line-numbers", i18n.T("显示正文行号"),
+		i18n.T("在正文列旁的页边显示行号；窗口太窄、页边放不下时自动隐藏。"),
+		&a.prefs.LineNumbers, func() { a.savePrefs(); a.modelChanged() })
+	settingsDivider(pal)
+	right := a.prefs.LineNumbersRight
+	settingsToggleRow(pal, "line-numbers-right", i18n.T("行号贴近正文列"),
+		i18n.T("开启时行号紧贴正文列左缘；关闭时行号在「+」手柄左侧。"), &right, func() {
+			a.prefs.LineNumbersRight = right
+			a.savePrefs()
+			a.modelChanged()
+		})
+	settingsDivider(pal)
+	a.customFontRow(pal)
 	settingsDivider(pal)
 
 	for idx, item := range []struct {

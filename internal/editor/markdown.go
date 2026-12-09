@@ -364,6 +364,11 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 					for _, child := range children {
 						if child.Kind == "task" && child.Indent == d {
 							child.Checked = it.Task == parser.Checked
+							// An empty task is written with a zero-width space so
+							// the marker survives a round trip; drop it here.
+							if child.Text() == "\u200b" {
+								child.Runs = nil
+							}
 						}
 					}
 					if node.Ordered && len(children) > 0 && children[0].Kind == "numbered" && children[0].Indent == d {
@@ -412,6 +417,9 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 					b.MapList = &placement
 				}
 				b.Kind, b.Language = "code", node.Language()
+				if lang, folded := splitFoldedCodeInfo(node.Info()); folded {
+					b.Language, b.Folded = lang, true
+				}
 				b.Runs = []document.Run{{Text: strings.TrimSuffix(parsed.Lines(index), "\n")}}
 			case parser.ThematicBreak:
 				b.Kind = "rule"
@@ -2998,6 +3006,27 @@ func buildChunkBuckets(orig parsedMarkdown) map[uint64][]int {
 	return buckets
 }
 
+// foldedCodeInfo marks a folded code block in its fence's info string, so the
+// fold survives a restart and moving the app to another folder.
+const foldedCodeInfo = "arcmd-folded"
+
+// splitFoldedCodeInfo takes that marker off an info string: the language left
+// and whether the block was folded. The language is the info string's first
+// word, as a fence's own reader takes it.
+func splitFoldedCodeInfo(info string) (lang string, folded bool) {
+	fields := strings.Fields(info)
+	for _, f := range fields {
+		if strings.EqualFold(f, foldedCodeInfo) {
+			folded = true
+			continue
+		}
+		if lang == "" {
+			lang = f
+		}
+	}
+	return lang, folded
+}
+
 // ExportMarkdown serializes a rich Document to standard Markdown, preserving
 // custom ArcMD features via GFM extensions, YAML frontmatter and semantic HTML,
 // while keeping unedited blocks from ImportSource intact with uniform line
@@ -3584,13 +3613,19 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 		if b.Checked {
 			check = "x"
 		}
+		body := inline
+		if strings.TrimSpace(body) == "" {
+			// An empty task needs a character after the marker, or reading the
+			// file back finds a plain bullet where the task was.
+			body = "\u200b"
+		}
 		if align != "" || b.Background != "" || (b.Indent > 0 && !hasParentList) {
-			item := "- [" + check + "] " + strings.ReplaceAll(inline, "\n", "\n  ")
+			item := "- [" + check + "] " + strings.ReplaceAll(body, "\n", "\n  ")
 			text = formatBlockWrapperOpen(align, b.Indent, b.Background) + "\n\n" + item + "\n\n</div>"
 			clear(listCols)
 		} else {
 			cont := strings.Repeat(" ", listCols[b.Indent])
-			text = pad + "- [" + check + "] " + strings.ReplaceAll(inline, "\n", "\n"+cont)
+			text = pad + "- [" + check + "] " + strings.ReplaceAll(body, "\n", "\n"+cont)
 			isList = true
 		}
 	case "quote":
@@ -3620,7 +3655,15 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 		for strings.Contains(b.Text(), fence) {
 			fence += "`"
 		}
-		text = fence + b.Language + "\n" + b.Text() + "\n" + fence
+		info := b.Language
+		if b.Folded && !isMermaidBlock(b) && !isWhiteboardBlock(b) {
+			// A folded code block stays folded across a restart and a moved
+			// copy of the app: the state belongs to the document, not to a
+			// session. Other editors read the word as prose in the info
+			// string, which CommonMark allows.
+			info = strings.TrimSpace(info + " " + foldedCodeInfo)
+		}
+		text = fence + info + "\n" + b.Text() + "\n" + fence
 	case "image":
 		text = exportImageMarkdown(b, b.Align)
 	case "rule":
@@ -5007,6 +5050,9 @@ func sameBlockSemantics(a, b *document.Block) bool {
 		return false
 	}
 	if a.Kind == "toggle" && a.Folded != b.Folded {
+		return false
+	}
+	if isNormalCodeBlock(a) && a.Folded != b.Folded {
 		return false
 	}
 	if !slices.Equal(a.Widths, b.Widths) {

@@ -17,6 +17,14 @@ import (
 func main() {
 	sysproxy.Install()
 	agent.UserAgent = "ArcMD/" + app.Version
+	// -portable runs beside other instances and keeps all data in the
+	// executable's own folder, as a portable copy on a removable drive would.
+	args := os.Args[1:]
+	args, portable := stripPortableFlag(args)
+	if portable {
+		os.Setenv("ARCMD_PORTABLE", "1")
+		os.Setenv("ARCMD_MULTI_INSTANCE", "1")
+	}
 	// ARCMD_HOME keeps a development run's settings and spaces in one
 	// folder, away from the user's own.
 	var cfg app.Config
@@ -29,8 +37,8 @@ func main() {
 			fatalStartup("", "config", err)
 		}
 	}
-	if len(os.Args) > 1 {
-		if code, handled := dispatchCLI(os.Args[1:], cfg, os.Stdin, os.Stdout, os.Stderr); handled {
+	if len(args) > 0 {
+		if code, handled := dispatchCLI(args, cfg, os.Stdin, os.Stdout, os.Stderr); handled {
 			os.Exit(code)
 		}
 	}
@@ -46,4 +54,19 @@ func main() {
 	if err := a.Run(); err != nil {
 		fatalStartup(cfg.ConfigDir, "run", err)
 	}
+}
+
+// stripPortableFlag removes a -portable / --portable argument and reports
+// whether it was there.
+func stripPortableFlag(args []string) ([]string, bool) {
+	out := args[:0]
+	found := false
+	for _, a := range args {
+		if a == "-portable" || a == "--portable" {
+			found = true
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, found
 }

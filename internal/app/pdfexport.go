@@ -73,7 +73,7 @@ func (a *App) startPDF(printing bool) {
 	}
 	dir := filepath.Dir(full)
 	if printing {
-		dir = filepath.Join(os.TempDir(), i18n.T("ArcMD 打印"))
+		dir = filepath.Join(a.tempDir(), i18n.T("ArcMD 打印"))
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			a.notify("准备打印失败。%v", err)
 			return

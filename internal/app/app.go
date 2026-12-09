@@ -62,8 +62,16 @@ type Config struct {
 }
 
 // DefaultConfig returns the user's usual places: the system's
-// configuration folder and ~/.arcmd/spaces.
+// configuration folder and ~/.arcmd/spaces. When a file named "portable"
+// sits beside the executable, both live in that folder instead, so the app
+// travels with its data on a removable drive.
 func DefaultConfig() (Config, error) {
+	if dir, ok := portableRoot(); ok {
+		return Config{
+			ConfigDir:    filepath.Join(dir, "config"),
+			DocumentsDir: filepath.Join(dir, "spaces"),
+		}, nil
+	}
 	cfg, err := os.UserConfigDir()
 	if err != nil {
 		return Config{}, err
@@ -77,6 +85,40 @@ func DefaultConfig() (Config, error) {
 		DocumentsDir:       filepath.Join(home, ".arcmd", "spaces"),
 		LegacyDocumentsDir: filepath.Join(home, "Documents", "ArcMD"),
 	}, nil
+}
+
+// portableRoot is the executable's folder when it holds a "portable" file,
+// the marker that asks for a portable install, or when -portable set
+// ARCMD_PORTABLE, which asks for the same without the marker file.
+func portableRoot() (string, bool) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", false
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	dir := filepath.Dir(exe)
+	if v := strings.TrimSpace(os.Getenv("ARCMD_PORTABLE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		return dir, true
+	}
+	info, err := os.Stat(filepath.Join(dir, "portable"))
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return dir, true
+}
+
+// tempDir is where ArcMD writes scratch files such as print previews. A
+// portable install keeps them in its own folder so nothing lands on the
+// system drive; otherwise it uses the system's temp directory.
+func (a *App) tempDir() string {
+	if dir, ok := portableRoot(); ok {
+		tmp := filepath.Join(dir, "tmp")
+		_ = os.MkdirAll(tmp, 0o700)
+		return tmp
+	}
+	return os.TempDir()
 }
 
 // place is a document of a space, a step of the navigation history.
@@ -205,6 +247,9 @@ type App struct {
 	home     spaceHomeState
 	// qa is the panel of questions about the space (qa.go).
 	qa qaState
+	// rightbar is the right-side panel of search, outline and backlinks
+	// (rightbar.go).
+	rightbar rightbarState
 	// pager is the strip of spaces the sidebar pages along (spaceswitch.go),
 	// and pageTrees the folders of the spaces it shows beside the active
 	// one; now and reduceMotion are this frame's clock and the system's
@@ -558,7 +603,25 @@ func (a *App) firstRun() error {
 // spaces.json or legacy space migration.
 func AcquireSingleInstance(cfg Config) bool {
 	mygo.App.SetPath(mygo.PathUserData, cfg.ConfigDir)
+	if multiInstanceAllowed() {
+		return true
+	}
 	return mygo.App.RequestSingleInstanceLock()
+}
+
+// multiInstanceAllowed reports whether this launch may run beside other
+// instances instead of handing its command line to the first one. A portable
+// install and ARCMD_MULTI_INSTANCE=1 both ask for it, so a portable copy can
+// run next to an installed one, or several copies side by side.
+func multiInstanceAllowed() bool {
+	if v := strings.TrimSpace(os.Getenv("ARCMD_MULTI_INSTANCE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		return true
+	}
+	if v := strings.TrimSpace(os.Getenv("ARCMD_PORTABLE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		return true
+	}
+	_, portable := portableRoot()
+	return portable
 }
 
 // Run opens the window and runs the app until it quits.
@@ -566,7 +629,7 @@ func (a *App) Run() error {
 	mygo.App.SetPath(mygo.PathUserData, a.cfg.ConfigDir)
 	// MyGo reopens crash.log in PathLogs when a packaged app starts.
 	mygo.App.SetPath(mygo.PathLogs, a.cfg.ConfigDir)
-	if !mygo.App.RequestSingleInstanceLock() {
+	if !multiInstanceAllowed() && !mygo.App.RequestSingleInstanceLock() {
 		return nil
 	}
 	a.styleCfg.portablePath = discoverPortableStylePathFor(a.cfg)
@@ -1555,6 +1618,15 @@ func (a *App) toggleSource() {
 		return
 	}
 	a.doc.toggleMode()
+	a.modelChanged()
+}
+
+// toggleReadingMode flips the open document between editing and read-only.
+func (a *App) toggleReadingMode() {
+	if a.doc == nil || a.doc.ed == nil || a.doc.loadErr != nil {
+		return
+	}
+	a.doc.ed.SetReadOnly(!a.doc.ed.ReadOnly)
 	a.modelChanged()
 }
 
