@@ -4183,24 +4183,33 @@ func (e *Editor) paintKeycaps(p *ui.Painter, bounds ui.Rect, r row) {
 	}
 }
 
-// gutterRoom is the width the line-number gutter takes from the page margin,
-// 0 when it is off or the margin is too narrow to hold it beside the text.
-// Both sides draw in the left margin: the right setting hugs the text column,
-// the left setting sits past the "+" handles, which needs more room.
+// gutterRoom is the width the line-number gutter reserves from the page
+// margin. It is 0 only when the numbers are off; the numbers must show
+// whatever the window width, so a narrow margin never suppresses them — it
+// only changes where they sit (see gutterInset).
 func (e *Editor) gutterRoom() float32 {
 	if !e.lineNumbers || e.printing || e.noteSectionChild {
 		return 0
 	}
-	if e.lineNumbersRight {
-		if e.padding < 46 {
-			return 0
-		}
-		return 30
-	}
-	if e.padding < 62 {
-		return 0
-	}
 	return 30
+}
+
+// gutterInset is how far left of the text column's left edge the numbers are
+// drawn. The right setting hugs the column (8 DIP of clearance); the left
+// setting sits past the "+" handles (30 DIP). When the page margin is too
+// narrow for that, the numbers are pulled back toward the column edge so they
+// still show, and as a last resort they ride just inside the column.
+func (e *Editor) gutterInset() float32 {
+	want := float32(8)
+	if !e.lineNumbersRight {
+		want = 30
+	}
+	// Keep at least a sliver of the margin free so the numbers do not run off
+	// the page's left edge.
+	if room := e.padding - 6; room < want {
+		want = max(0, room)
+	}
+	return want
 }
 
 // paintGutterNumbers draws a line number beside each visual line of the text
@@ -4226,21 +4235,22 @@ func (e *Editor) paintGutterNumbers(p *ui.Painter, bounds ui.Rect, t *ui.Theme) 
 		_, dy := e.visualOffset(r)
 		for _, line := range r.layout.Lines() {
 			num++
-			ly := bounds.Y + r.y + dy + line.Rect.Y
-			if ly < top-20 || ly > bottom+20 {
+			// r.y and line.Rect.Y are document coordinates; compare them with
+			// the scroll window, then shift to screen space only to draw.
+			docY := r.y + dy + line.Rect.Y
+			if docY < top-20 || docY > bottom+20 {
 				continue
 			}
+			ly := bounds.Y + docY
 			span := ui.Span{Text: strconv.Itoa(num), Style: s.Of(s.Font("system-ui"), s.FontSize(11))}
 			w, h := measureSpan(p, span)
-			var x float32
-			if e.lineNumbersRight {
-				// Right of the settings: the number hugs the text column's own
-				// left edge.
-				x = colLeft - 8 - w
-			} else {
-				// Left of the settings: the number sits left of the "+" and
-				// drag handles that hover beside each block.
-				x = colLeft - 30 - w
+			// Draw the number just left of the text column, pulled toward it as
+			// the margin narrows so it always shows.
+			x := colLeft - e.gutterInset() - w
+			if x < bounds.X {
+				// The margin is gone: keep the number inside the page's left
+				// edge rather than letting it fall off the view.
+				x = bounds.X + 2
 			}
 			p.RichText(x, ly+(line.Rect.H-h)/2, 0, span)
 		}

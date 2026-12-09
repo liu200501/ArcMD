@@ -184,7 +184,7 @@ func TestMoreMenuWithoutUsableDocument(t *testing.T) {
 // TestSettingsSnapshot renders the ⋯ menu and each settings tab, for review.
 func TestSettingsSnapshot(t *testing.T) {
 	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render the settings")
-	for _, name := range []string{"more-menu", "more-menu@dark", "more-menu@narrow", "export-menu", tabGeneral, "general@dark", tabAppearance, "appearance@dark", tabSpaces, "spaces-external", tabShortcuts, "shortcuts@dark", tabAbout, "about@dark", "about@narrow"} {
+	for _, name := range []string{"more-menu", "more-menu@dark", "more-menu@narrow", "export-menu", tabGeneral, "general@dark", tabAppearance, "appearance@dark", tabSidebar, "sidebar@dark", tabSpaces, "spaces-external", tabShortcuts, "shortcuts@dark", tabAbout, "about@dark", "about@narrow"} {
 		t.Run(name, func(t *testing.T) {
 			a, tt := newTestApp(t)
 			tt.Resize(1240, 760)

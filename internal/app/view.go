@@ -855,7 +855,11 @@ func (a *App) toolbar(compact bool, caption, cardWidth float32, bar ui.TitleBar)
 			a.contextMenu(slot, a.customToolbarContextMenu)
 		}
 		slot.Children(func() {
-			a.address(usable >= 520)
+			if a.prefs.TopBarMode == "tabs" {
+				a.tabStrip(usable)
+			} else {
+				a.address(usable >= 520)
+			}
 		})
 		ui.Box().Style(style.Width(6))
 		if a.updates.whatsNewOpen {
