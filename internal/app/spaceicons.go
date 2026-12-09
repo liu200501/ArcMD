@@ -373,24 +373,22 @@ func shortcode(name string) string {
 }
 
 // suggestEmoji lists the emoji for a :shortcode: being typed: GitHub's
-// common ones and the catalog's names, those starting with what is typed
-// before those holding it, at most eight.
+// common ones and the catalog's names that start with what is typed, at most
+// eight. A match must be a prefix: "+260422+io" between plus signs is prose,
+// not an emoji name, and contains many a catalog word.
 func suggestEmoji(typed string) []editor.EmojiItem {
 	typed = strings.ToLower(typed)
-	var first, then []editor.EmojiItem
+	if typed == "" {
+		return nil
+	}
+	var out []editor.EmojiItem
 	seen := map[string]bool{}
 	add := func(it editor.EmojiItem) {
-		if seen[it.Name] {
+		if seen[it.Name] || !strings.HasPrefix(it.Name, typed) {
 			return
 		}
-		switch {
-		case strings.HasPrefix(it.Name, typed):
-			seen[it.Name] = true
-			first = append(first, it)
-		case strings.Contains(it.Name, typed):
-			seen[it.Name] = true
-			then = append(then, it)
-		}
+		seen[it.Name] = true
+		out = append(out, it)
 	}
 	for _, it := range emojiAliases {
 		add(it)
@@ -398,6 +396,5 @@ func suggestEmoji(typed string) []editor.EmojiItem {
 	for _, e := range emojiAll {
 		add(editor.EmojiItem{Emoji: e.emoji, Name: shortcode(e.name)})
 	}
-	out := append(first, then...)
 	return out[:min(len(out), 8)]
 }

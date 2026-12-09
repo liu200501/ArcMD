@@ -469,6 +469,8 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 		OutlineDensity:        a.prefs.OutlineDensity,
 		OutlineRight:          a.prefs.OutlineOnRight(),
 		Minimap:               a.prefs.Minimap,
+		LineNumbers:           a.prefs.LineNumbers,
+		LineNumbersRight:      a.prefs.LineNumbersRight,
 		Bookmarks:             a.marksOf(d),
 		LoadWhiteboard:        func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(d, url) },
 		CreateWhiteboard:      func(scene *whiteboard.Scene) (string, error) { return a.createWhiteboardAssetFor(d, scene) },

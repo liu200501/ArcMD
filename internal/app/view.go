@@ -386,6 +386,14 @@ func (a *App) shortcuts() {
 		a.commandShortcut("sidebar", func() { a.toggleSidebar() })
 		a.commandShortcut("focus", func() { a.toggleFocus() })
 		a.commandShortcut("source", func() { a.toggleSource() })
+		a.commandShortcut("reading-mode", func() { a.toggleReadingMode() })
+		a.commandShortcut("rightbar", func() { a.toggleRightbar() })
+		a.commandShortcut("toggle-code-folds", func() {
+			if a.doc != nil && a.doc.ed != nil && a.doc.loadErr == nil {
+				a.doc.ed.ToggleAllCodeFolds()
+				a.modelChanged()
+			}
+		})
 		a.commandShortcut("back", func() { a.goHistory(-1) })
 		a.commandShortcut("forward", func() { a.goHistory(1) })
 		a.commandShortcut("prev-space", func() { a.stepSpace(-1) })
@@ -540,6 +548,17 @@ func (a *App) mainWithDock(dock func() float32) {
 	panel := func() float32 { return target() * progress.Get() }
 	ui.Watch(panel, func(w, _ float32) { a.qa.shown = w })
 	ui.Watch(func() bool { a.watchModel(); return a.qa.dragging || !progress.Settled() }, func(resizing, _ bool) { a.qa.resizing = resizing })
+	rbOpen := func() bool {
+		a.watchModel()
+		return a.rightbar.open && a.state.ActiveSpace() != nil && (!a.spaceForm.open || a.spaceForm.id != "")
+	}
+	rbProgress := ui.AnimateTo(func() float32 { return b2f(rbOpen()) }, ui.Animation{Duration: slide, Ease: ui.EaseOut})
+	rbTarget := func() float32 {
+		a.watchModel()
+		return a.rightbarTargetWidth(c.Size().Get().Width, dock(), panel())
+	}
+	rbPanel := func() float32 { return rbTarget() * rbProgress.Get() }
+	ui.Watch(rbPanel, func(w, _ float32) { a.rightbar.shown = w })
 	left := func() float32 {
 		if dock() > .5 {
 			return 0
@@ -547,7 +566,7 @@ func (a *App) mainWithDock(dock func() float32) {
 		return 8
 	}
 	right := func() float32 {
-		if panel() > .5 {
+		if panel() > .5 || rbPanel() > .5 {
 			return 0
 		}
 		return 8
@@ -559,7 +578,7 @@ func (a *App) mainWithDock(dock func() float32) {
 					a.splitView()
 					return
 				}
-				cardWidth := func() float32 { return c.Size().Get().Width - dock() - left() - right() - 2 - panel() }
+				cardWidth := func() float32 { return c.Size().Get().Width - dock() - left() - right() - 2 - panel() - rbPanel() }
 				ui.DynamicOn(func() toolbarState {
 					a.watchModel()
 					rel := ""
@@ -611,6 +630,11 @@ func (a *App) mainWithDock(dock func() float32) {
 					ui.DynamicOn(func() documentPresentation { return a.pagePresentation(a.doc) }, func(state documentPresentation) { a.documentContent(state.doc, ui.Untrack(cardWidth)) })
 				})
 			})
+		})
+		ui.DynamicOn(func() bool { a.watchModel(); return a.rightbar.open && a.state.ActiveSpace() != nil }, func(open bool) {
+			if open {
+				a.rightbarView(rbTarget, rbPanel)
+			}
 		})
 		ui.DynamicOn(func() *qaSession {
 			a.watchModel()
@@ -844,6 +868,13 @@ func (a *App) toolbar(compact bool, caption, cardWidth float32, bar ui.TitleBar)
 		}
 		ask.OnClick(func() {
 			a.toggleQA()
+		})
+		rb := iconButtonWithTheme(t, "rightbar-btn", iconSearch, i18n.T("右侧栏"), a.withKey(i18n.T("搜索、大纲与反向链接"), "rightbar"), a.state.ActiveSpace() == nil)
+		if a.rightbar.open {
+			rb.Style(style.Background(glass(t)))
+		}
+		rb.OnClick(func() {
+			a.toggleRightbar()
 		})
 		a.moreMenu()
 	})

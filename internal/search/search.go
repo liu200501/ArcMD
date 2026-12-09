@@ -972,6 +972,18 @@ func (ix *Index) Icon(space, path string) string {
 	return ""
 }
 
+// ModTime is the document's modification time as last indexed, or the zero
+// time when it is not known.
+func (ix *Index) ModTime(space, path string) time.Time {
+	if ix == nil {
+		return time.Time{}
+	}
+	if e, ok := ix.entries[key{space, path}]; ok && e != nil {
+		return e.mod
+	}
+	return time.Time{}
+}
+
 // Paths visits indexed documents, including documents present only in the live overlay.
 func (ix *Index) Paths(yield func(spaceID, rel string) bool) {
 	if ix == nil {
