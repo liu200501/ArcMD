@@ -2,6 +2,7 @@ package tex
 
 import (
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -68,6 +69,39 @@ func TestSymbolsAndScripts(t *testing.T) {
 		if want := op.Text == "E" || op.Text == "m" || op.Text == "c" || op.Text == "α" || op.Text == "n" || op.Text == "i"; op.Italic != want {
 			t.Errorf("%q italic %v", op.Text, op.Italic)
 		}
+	}
+}
+
+func TestPrimeShorthand(t *testing.T) {
+	for _, tc := range []struct{ shorthand, explicit string }{
+		{`P'`, `P^{\prime}`},
+		{`x', y'`, `x^{\prime}, y^{\prime}`},
+		{`f'''(x)`, `f^{\prime\prime\prime}(x)`},
+		{`x_i'`, `x_i^{\prime}`},
+		{`x'_i`, `x_i^{\prime}`},
+		{`x' '^2`, `x^{\prime\prime 2}`},
+		{`(x+y)'^{n+1}`, `(x+y)^{\prime n+1}`},
+		{`P' = K \begin{bmatrix}R & T\end{bmatrix} P_w`, `P^{\prime} = K \begin{bmatrix}R & T\end{bmatrix} P_w`},
+	} {
+		t.Run(tc.shorthand, func(t *testing.T) {
+			for _, render := range []func(string, float32, Measure) (Box, error){LayoutInline, Layout} {
+				got, err := render(tc.shorthand, 20, fixed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := render(tc.explicit, 20, fixed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("%q and %q differ in layout", tc.shorthand, tc.explicit)
+				}
+			}
+		})
+	}
+	b := layout(t, `\text{don't} \prime`)
+	if len(b.Ops) != 2 || b.Ops[0].Text != "don't" || b.Ops[1].Text != "′" || b.Ops[1].Y != b.Ops[0].Y {
+		t.Fatalf("literal text and a standalone prime should stay on the baseline: %+v", b.Ops)
 	}
 }
 
@@ -349,7 +383,7 @@ func TestBoxed(t *testing.T) {
 }
 
 func TestErrors(t *testing.T) {
-	for _, src := range []string{`\frac{a}`, `\boxed`, `\boxed{x`, `{a`, `a}`, `\left( x`, `\begin{matrix} a`, `x^`, `\sqrt[2`} {
+	for _, src := range []string{`\frac{a}`, `\boxed`, `\boxed{x`, `{a`, `a}`, `\left( x`, `\begin{matrix} a`, `x^`, `x'^`, `x^2'`, `\sqrt[2`} {
 		if _, err := Layout(src, 20, fixed); err == nil {
 			t.Errorf("%q laid out", src)
 		}
@@ -593,6 +627,55 @@ func TestStandaloneVertDelimiters(t *testing.T) {
 	}
 }
 
+func TestNamedSquareBrackets(t *testing.T) {
+	for _, tc := range []struct{ named, literal string }{
+		{`\lbrack -x\rbrack + y`, `[-x] + y`},
+		{`t \in \left\lbrack {2, {2.1}}\right\rbrack`, `t \in \left[ {2, {2.1}}\right]`},
+		{`\left\lbrack\frac{a}{b}\right\rbrack`, `\left[\frac{a}{b}\right]`},
+		{`\bigl\lbrack x\bigr\rbrack`, `\bigl[ x\bigr]`},
+	} {
+		t.Run(tc.named, func(t *testing.T) {
+			if !reflect.DeepEqual(layout(t, tc.named), layout(t, tc.literal)) {
+				t.Errorf("%s differs from %s", tc.named, tc.literal)
+			}
+		})
+	}
+}
+
+func TestExplicitMathSpaceAddsToAtomSpacing(t *testing.T) {
+	for _, tc := range []struct {
+		plain, spaced string
+		mu            int
+	}{
+		{"ab", `a\;b`, 5},
+		{"a=b", `a\;=b`, 5},
+		{"a+b", `a\;+\;b`, 10},
+		{"(-x)", `(\;-x)`, 5},
+		{"x+", `x+\;`, 5},
+		{"a=b", `a=\!b`, -3},
+	} {
+		t.Run(tc.spaced, func(t *testing.T) {
+			plain, spaced := layout(t, tc.plain), layout(t, tc.spaced)
+			if !reflect.DeepEqual(texts(plain), texts(spaced)) {
+				t.Fatalf("spacing changed the rendered glyphs: %v", texts(spaced))
+			}
+			want := float64(tc.mu) * 20 / 18
+			if diff := float64(spaced.W - plain.W); math.Abs(diff-want) > .001 {
+				t.Errorf("added width = %g, want %g", diff, want)
+			}
+		})
+	}
+	const src = `a\;=\;b\;=\;c`
+	plain := layout(t, "a=b=c")
+	wrapped, err := LayoutInlineWidth(src, 20, plain.W+10, fixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrapped.Ascent+wrapped.Descent <= plain.Ascent+plain.Descent {
+		t.Fatalf("explicit spaces should wrap the equation: %+v", wrapped)
+	}
+}
+
 func TestVerticalDelimitersUseMathGlyphs(t *testing.T) {
 	for _, tc := range []struct{ src, want string }{
 		{`|x|`, "∣x∣"},
@@ -768,5 +851,81 @@ func TestTagNestingDepthLimit(t *testing.T) {
 				t.Fatalf("expected nesting depth error, got %v", err)
 			}
 		})
+	}
+}
+
+func TestTextCommandEscapes(t *testing.T) {
+	repro := layout(t, `\mathrm{max\_num\_reqs} \times \mathrm{attn\_dp\_size}`)
+	for _, op := range repro.Ops {
+		if op.Error {
+			t.Fatalf("unexpected error op in issue #190 repro: %+v", op)
+		}
+	}
+	if got := texts(repro); strings.Join(got, "|") != "max_num_reqs|×|attn_dp_size" {
+		t.Fatalf("issue #190 repro ops = %q, want [max_num_reqs × attn_dp_size]", got)
+	}
+
+	for _, tc := range []struct {
+		src  string
+		want string
+	}{
+		{`\text{a\_b}`, "a_b"},
+		{`\textrm{a\_b}`, "a_b"},
+		{`\mathrm{a\_b}`, "a_b"},
+		{`\mathrm{a\;b}`, "a\u2004b"},
+		{`\text{a\;b}`, "a\u2004b"},
+		{`\text{a\\;b}`, `a\\;b`},
+		{`\operatorname{max\_val}`, "max_val"},
+		{`\textit{a\_b}`, "a_b"},
+		{`\mbox{a\_b}`, "a_b"},
+		{`\mathbf{a\_b}`, "a_b"},
+		{`\textbf{a\_b}`, "a_b"},
+		{`\mathit{a\_b}`, "a_b"},
+		{`\mathsf{a\_b}`, "a_b"},
+		{`\mathtt{a\_b}`, "a_b"},
+		{`\mathbb{R\_1}`, "ℝ_𝟙"},
+		{`\mathcal{M\_k}`, "ℳ_k"},
+		{`\mathcal\Foo`, `\Foo`},
+		{`\mathbb{R\_\Real1}`, `ℝ_\Real𝟙`},
+		{`\mathcal{\\F\\\Foo}`, `\\ℱ\\\Foo`},
+		{`\text{\{a\} \#1 \$2 50\% x\&y a\ b}`, "{a} #1 $2 50% x&y a b"},
+		{`\text{a\\_b}`, `a\\_b`},
+		{`\text{a\\\_b}`, `a\\_b`},
+		{`\text{a\\}`, `a\\`},
+		{`\text{a\foo}`, `a\foo`},
+		{`\mathrm\_`, "_"},
+		{`\mathrm\_x`, "_x"},
+		{`\text\%`, "%"},
+		{`\mathrm\foo`, `\foo`},
+		{`\mathrm\`, `\`},
+		{`a\_b`, "a_b"},
+		{`\text{a & b}`, "a & b"},
+		{`\text{cost 5$}`, "cost 5$"},
+	} {
+		b := layout(t, tc.src)
+		for _, op := range b.Ops {
+			if op.Error {
+				t.Fatalf("%s produced error op: %+v", tc.src, op)
+			}
+		}
+		if got := strings.Join(texts(b), ""); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.src, got, tc.want)
+		}
+	}
+
+	for _, cmd := range []string{`\textit{a\_b}`, `\mathit{a\_b}`} {
+		b := layout(t, cmd)
+		if len(b.Ops) != 1 || !b.Ops[0].Italic {
+			t.Fatalf("%s: expected single italic op, got %+v", cmd, b.Ops)
+		}
+	}
+
+	if _, err := Layout(`\text{a\}`, 20, fixed); err == nil || !strings.Contains(err.Error(), "unbalanced braces") {
+		t.Fatalf("expected unbalanced braces error, got %v", err)
+	}
+	for _, src := range []string{`\mathrm`, `{\mathrm}`, `\text ^2`, `\text _n`, `\begin{aligned}a+\text &b\end{aligned}`} {
+		if _, err := Layout(src, 20, fixed); err == nil || !strings.Contains(err.Error(), "missing argument") {
+			t.Errorf("%s: expected missing argument error, got %v", src, err)
+		}
 	}
 }

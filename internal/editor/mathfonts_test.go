@@ -62,6 +62,37 @@ func TestIntegralGlyphsUseEmbeddedFallback(t *testing.T) {
 	assertMathGlyphAdvances(t, tex.FaceDefault, "KaTeX_Size1-Regular", "∬∭∮")
 }
 
+func TestMathPrimeClearsItalicInk(t *testing.T) {
+	e := New("")
+	const size = 32
+	// Right ink edges in em from the embedded KaTeX italic and bold italic faces.
+	for _, tc := range []struct {
+		base     string
+		rightInk float32
+	}{
+		{"P", .751}, {`\boldsymbol{P}`, .847}, {"x", .522},
+	} {
+		primed, err := tex.LayoutInline(tc.base+`_i^{\prime}`, size, e.mathMeasurer())
+		if err != nil {
+			t.Fatal(err)
+		}
+		power, err := tex.LayoutInline(tc.base+`_i^2`, size, e.mathMeasurer())
+		if err != nil {
+			t.Fatal(err)
+		}
+		prime, exponent := primed.Ops[1], power.Ops[1]
+		if gap := prime.X - size*tc.rightInk; gap < size*.025 {
+			t.Errorf("%s: prime starts only %.2f DIP beyond the ink", tc.base, gap)
+		}
+		if prime.Size >= size || prime.Y >= 0 || prime.Italic || prime.Text != "′" {
+			t.Errorf("%s: expected a small upright superscript, got %+v", tc.base, prime)
+		}
+		if primed.Ops[2].X != power.Ops[2].X || (tc.base == "x") != (prime.X == exponent.X) {
+			t.Errorf("%s: only the prime on an overhanging base should move", tc.base)
+		}
+	}
+}
+
 func TestMathTextRunDecorationHeight(t *testing.T) {
 	e := New("")
 	layout := func(src string) tex.Box {

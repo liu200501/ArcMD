@@ -388,23 +388,24 @@ func (e *Editor) pasteSelection(read func() string) {
 			}
 		}
 	}
-	if kind != "code" && kind != "raw" && kind != "cell" && !e.Engine.CurrentStyle().Code && !e.Engine.CurrentStyle().Kbd {
-		if hasMD {
-			text = string(mdBytes)
-		}
+	style := e.Engine.CurrentStyle()
+	literalInline := kind == "cell" || style.Code || style.Kbd
+	canPasteMarkdown := !literalBlock(kind) && !literalInline
+	if hasMD && kind != "code" && kind != "raw" && !literalInline {
+		text = string(mdBytes)
 	}
 	// A complete display formula copied from a chat or Markdown document
 	// is math even when the clipboard also offers a styled HTML code block.
 	// A formula editor accepts the body alone; other literal contexts keep
 	// the text, including its delimiters.
-	if !inLiteral && kind != "cell" && !e.Engine.CurrentStyle().Code && !e.Engine.CurrentStyle().Kbd {
+	if !inLiteral && !literalInline {
 		if doc := pastedMath(text); doc != nil {
 			e.UnmarkText()
 			e.Engine.Paste(doc)
 			e.sync()
 			return
 		}
-	} else if kind == "math" && !e.Engine.CurrentStyle().Code {
+	} else if kind == "math" && !style.Code {
 		if doc := pastedMath(text); doc != nil && len(doc.Blocks) == 1 && doc.Blocks[0].Kind == "math" {
 			e.ReplaceText(nil, doc.Blocks[0].Text())
 			return
@@ -423,6 +424,9 @@ func (e *Editor) pasteSelection(read func() string) {
 				return
 			}
 			if rich(doc) {
+				if canPasteMarkdown {
+					doc = markdownFromClipboardCode(doc, text, hasMD)
+				}
 				e.UnmarkText()
 				e.Engine.Paste(doc)
 				e.sync()
@@ -438,7 +442,7 @@ func (e *Editor) pasteSelection(read func() string) {
 			}
 		}
 	}
-	if !literalBlock(kind) && kind != "cell" && !e.CurrentStyle().Code && !e.CurrentStyle().Kbd && len(text) < 8<<20 {
+	if canPasteMarkdown && len(text) < 8<<20 {
 		// Rows copied from a spreadsheet, as tab-separated lines.
 		if doc := tabTable(text); doc != nil {
 			e.UnmarkText()
@@ -465,6 +469,45 @@ func (e *Editor) pasteSelection(read func() string) {
 		text = e.autoFormatCodePaste(text)
 	}
 	e.Buffer.ReplaceText(nil, text)
+}
+
+// Some editors offer both Markdown and an HTML code block displaying its
+// source. With only plain text, promote a standalone Markdown image when
+// pasting into prose.
+func markdownFromClipboardCode(html *document.Document, source string, hasMarkdown bool) *document.Document {
+	if len(source) >= 8<<20 || len(html.Blocks) != 1 {
+		return html
+	}
+	b := html.Blocks[0]
+	switch b.Kind {
+	case "code":
+		lang := normalizeLexLang(b.Language)
+		if lang != langPlain && lang != langMarkdown {
+			return html
+		}
+	case "paragraph":
+		if !hasMarkdown || len(b.Runs) == 0 {
+			return html
+		}
+		for _, r := range b.Runs {
+			if !r.Style.Code || r.Style.Link != "" {
+				return html
+			}
+		}
+	default:
+		return html
+	}
+	if !hasMarkdown && !strings.HasPrefix(strings.TrimSpace(source), "![") {
+		return html
+	}
+	if trimNewline(normalizeLineBreaks(b.Text())) != trimNewline(normalizeLineBreaks(source)) {
+		return html
+	}
+	md := ImportMarkdown(source)
+	if hasMarkdown || len(md.Blocks) == 1 && md.Blocks[0].Kind == "image" {
+		return md
+	}
+	return html
 }
 
 func isSpreadsheetPlainText(text string) bool {

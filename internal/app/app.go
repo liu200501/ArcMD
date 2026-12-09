@@ -43,7 +43,7 @@ import (
 )
 
 // Version is ArcMD's version, which plugins' engines are checked against.
-const Version = "0.8.1"
+const Version = "0.8.3"
 
 // Config says where ArcMD keeps its files.
 type Config struct {
@@ -62,8 +62,16 @@ type Config struct {
 }
 
 // DefaultConfig returns the user's usual places: the system's
-// configuration folder and ~/.arcmd/spaces.
+// configuration folder and ~/.arcmd/spaces. When a file named "portable"
+// sits beside the executable, both live in that folder instead, so the app
+// travels with its data on a removable drive.
 func DefaultConfig() (Config, error) {
+	if dir, ok := portableRoot(); ok {
+		return Config{
+			ConfigDir:    filepath.Join(dir, "config"),
+			DocumentsDir: filepath.Join(dir, "spaces"),
+		}, nil
+	}
 	cfg, err := os.UserConfigDir()
 	if err != nil {
 		return Config{}, err
@@ -77,6 +85,40 @@ func DefaultConfig() (Config, error) {
 		DocumentsDir:       filepath.Join(home, ".arcmd", "spaces"),
 		LegacyDocumentsDir: filepath.Join(home, "Documents", "ArcMD"),
 	}, nil
+}
+
+// portableRoot is the executable's folder when it holds a "portable" file,
+// the marker that asks for a portable install, or when -portable set
+// ARCMD_PORTABLE, which asks for the same without the marker file.
+func portableRoot() (string, bool) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", false
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	dir := filepath.Dir(exe)
+	if v := strings.TrimSpace(os.Getenv("ARCMD_PORTABLE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		return dir, true
+	}
+	info, err := os.Stat(filepath.Join(dir, "portable"))
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return dir, true
+}
+
+// tempDir is where ArcMD writes scratch files such as print previews. A
+// portable install keeps them in its own folder so nothing lands on the
+// system drive; otherwise it uses the system's temp directory.
+func (a *App) tempDir() string {
+	if dir, ok := portableRoot(); ok {
+		tmp := filepath.Join(dir, "tmp")
+		_ = os.MkdirAll(tmp, 0o700)
+		return tmp
+	}
+	return os.TempDir()
 }
 
 // place is a document of a space, a step of the navigation history.
@@ -155,7 +197,6 @@ type App struct {
 	// overClosed the one the frame before; it shows no preview.
 	overClose, overClosed place
 	spaceScroll           uistate.ScrollPosition
-	spaceBarFor           string
 	// imgResolved caches where image URLs resolved, keyed by document and
 	// URL, so a missing picture does not walk the attachment folder every
 	// frame; dropped whenever files change.
@@ -177,6 +218,7 @@ type App struct {
 	sidebarHidden bool
 	peek          bool
 	peekLeave     time.Time
+	peekMenus     int // mounted root menus in the floating sidebar
 	// renaming is the path of the file or folder whose name is being
 	// edited in the sidebar, and newName the name typed.
 	renaming      string
@@ -205,6 +247,9 @@ type App struct {
 	home     spaceHomeState
 	// qa is the panel of questions about the space (qa.go).
 	qa qaState
+	// rightbar is the right-side panel of search, outline and backlinks
+	// (rightbar.go).
+	rightbar rightbarState
 	// pager is the strip of spaces the sidebar pages along (spaceswitch.go),
 	// and pageTrees the folders of the spaces it shows beside the active
 	// one; now and reduceMotion are this frame's clock and the system's
@@ -558,7 +603,25 @@ func (a *App) firstRun() error {
 // spaces.json or legacy space migration.
 func AcquireSingleInstance(cfg Config) bool {
 	mygo.App.SetPath(mygo.PathUserData, cfg.ConfigDir)
+	if multiInstanceAllowed() {
+		return true
+	}
 	return mygo.App.RequestSingleInstanceLock()
+}
+
+// multiInstanceAllowed reports whether this launch may run beside other
+// instances instead of handing its command line to the first one. A portable
+// install and ARCMD_MULTI_INSTANCE=1 both ask for it, so a portable copy can
+// run next to an installed one, or several copies side by side.
+func multiInstanceAllowed() bool {
+	if v := strings.TrimSpace(os.Getenv("ARCMD_MULTI_INSTANCE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		return true
+	}
+	if v := strings.TrimSpace(os.Getenv("ARCMD_PORTABLE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		return true
+	}
+	_, portable := portableRoot()
+	return portable
 }
 
 // Run opens the window and runs the app until it quits.
@@ -566,7 +629,7 @@ func (a *App) Run() error {
 	mygo.App.SetPath(mygo.PathUserData, a.cfg.ConfigDir)
 	// MyGo reopens crash.log in PathLogs when a packaged app starts.
 	mygo.App.SetPath(mygo.PathLogs, a.cfg.ConfigDir)
-	if !mygo.App.RequestSingleInstanceLock() {
+	if !multiInstanceAllowed() && !mygo.App.RequestSingleInstanceLock() {
 		return nil
 	}
 	a.styleCfg.portablePath = discoverPortableStylePathFor(a.cfg)
@@ -1221,16 +1284,19 @@ func (a *App) openFavorite(f space.Favorite) {
 // or in the window that already has it.
 func (a *App) openIn(sp *space.Space, rel string, shown ...func(*document)) {
 	if sp != nil && a.showIn(sp, rel, shown...) {
-		p := place{sp.ID, rel}
-		if a.at < len(a.history) && a.history[a.at] == p {
-			return
-		}
-		if len(a.history) > 0 && a.at < len(a.history) {
-			a.history = a.history[:a.at+1]
-		}
-		a.history = append(a.history, p)
-		a.at = len(a.history) - 1
+		a.recordVisit(place{sp.ID, rel})
 	}
+}
+
+func (a *App) recordVisit(p place) {
+	if a.at < len(a.history) && a.history[a.at] == p {
+		return
+	}
+	if len(a.history) > 0 && a.at < len(a.history) {
+		a.history = a.history[:a.at+1]
+	}
+	a.history = append(a.history, p)
+	a.at = len(a.history) - 1
 }
 
 // show shows the document at rel of the active space, saving the one
@@ -1309,25 +1375,8 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 		}
 		return false
 	}
-	if a.autosaveEnabled() {
-		if !a.flush() {
-			return false
-		}
-	} else {
-		paneIdx := -1
-		if a.paneNavigation && a.split != nil {
-			paneIdx = a.split.active
-		}
-		if !a.confirmLeaveDocs(a.leavingCurrentDoc(), func() {
-			if paneIdx >= 0 && a.split != nil && paneIdx < len(a.split.panes) {
-				a.focusPane(paneIdx, false)
-				a.navigateInPane(a.doc, func() { a.openIn(sp, rel, shown...) })
-				return
-			}
-			a.openIn(sp, rel, shown...)
-		}) {
-			return false
-		}
+	if !a.confirmNavigation(func() { a.openIn(sp, rel, shown...) }) {
+		return false
 	}
 	if a.split != nil && a.doc != nil && !a.paneNavigation {
 		a.suspendSplit()
@@ -1417,7 +1466,7 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 		} else if a.doc.isBook() {
 			a.doc.book.Focus()
 		} else if a.doc.isMDZ() {
-			a.doc.mdz.requestFocus = true
+			a.doc.mdz.focusPage()
 		} else if a.doc.isDatabase() {
 			a.doc.dbView.Focus()
 		} else {
@@ -1572,6 +1621,15 @@ func (a *App) toggleSource() {
 	a.modelChanged()
 }
 
+// toggleReadingMode flips the open document between editing and read-only.
+func (a *App) toggleReadingMode() {
+	if a.doc == nil || a.doc.ed == nil || a.doc.loadErr != nil {
+		return
+	}
+	a.doc.ed.SetReadOnly(!a.doc.ed.ReadOnly)
+	a.modelChanged()
+}
+
 // newDoc makes a document in the folder dir of the active space and
 // opens it.
 func (a *App) newDoc(dir string) {
@@ -1587,6 +1645,10 @@ func (a *App) newDocAt(dir string, index int) {
 	}
 	if sp.IsExternal() {
 		a.notify("请在普通空间中新建文档。")
+		return
+	}
+	// Resolve pending edits before allocating an untitled file or a sidebar slot.
+	if !a.confirmNavigation(func() { a.newDocAt(dir, index) }) {
 		return
 	}
 	var names []string
@@ -1623,12 +1685,15 @@ func (a *App) newDocAt(dir string, index int) {
 	}
 	a.clearPicks("")
 	a.refreshTree()
-	a.open(rel)
-	if d := a.doc; d != nil && d.rel == rel && d.loadErr == nil {
+	a.openIn(sp, rel, func(d *document) {
+		a.clearLibraryState()
+		if d.loadErr != nil {
+			return
+		}
 		d.ensureBodyParagraph()
 		d.ed.SetSelection(0, 0)
 		d.ed.Focus()
-	}
+	})
 }
 
 // untitled is a new document's file name until its title names it.
@@ -1771,6 +1836,7 @@ func (a *App) newFolder(dir string) {
 	}
 	a.clearPicks("")
 	a.refreshTree()
+	a.revealSidebar()
 	a.startRename(rel)
 }
 
@@ -2069,20 +2135,36 @@ func (a *App) switchSpace(id string) {
 	if !a.switchSpaceOnly(id) || a.doc != nil {
 		return
 	}
-	sp := a.state.ActiveSpace()
+	a.restoreSpaceSession(a.state.ActiveSpace())
+}
+
+func (a *App) restoreSpaceSession(sp *space.Space) {
+	session := a.session(sp.ID)
 	clearSessionDoc := func() {
-		if s := a.sessions[id]; s != nil && s.doc != nil {
-			old := s.doc
-			s.doc = nil
+		if session.doc != nil {
+			old := session.doc
+			session.doc = nil
 			a.retireClosedDocuments(old)
 		}
 	}
-	if session := a.session(id); session.splitShown && session.split != nil {
+	if session.splitShown && session.split != nil {
 		a.restoreSplit(session.split, session.split.active)
 		clearSessionDoc()
 		return
 	}
-	if d := a.session(id).doc; d != nil && d.space != sp && a.state.IsFavorite(d.space.ID, d.rel) {
+	// Reattach a draft before consulting the filesystem. Reopening by path
+	// would discard its only reference if a watcher hasn't seen a deletion yet.
+	if d := session.doc; d != nil && d.hasLiveEdits() {
+		a.doc, session.doc = d, nil
+		if !d.saving && d.dirty() {
+			a.checkDisk()
+		}
+		if d.space == sp {
+			a.recordVisit(place{sp.ID, d.rel})
+		}
+		return
+	}
+	if d := session.doc; d != nil && d.space != sp && a.state.IsFavorite(d.space.ID, d.rel) {
 		if a.showIn(d.space, d.rel) {
 			clearSessionDoc()
 			return

@@ -125,7 +125,7 @@ func TestToggleFoldsItsContent(t *testing.T) {
 		t.Fatal("a toggle always folds")
 	}
 	e.ToggleFold(toggle.ID)
-	hidden := e.Doc.HiddenBlocks()
+	hidden := e.HiddenBlocks()
 	if hidden[inner.ID] != toggle.ID || hidden[after.ID] != "" {
 		t.Fatal("a folded toggle hides what is indented under it", hidden)
 	}
@@ -134,7 +134,7 @@ func TestToggleFoldsItsContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	back, err := Decode(s)
-	if err != nil || !back.Blocks[0].Folded || back.Blocks[0].Kind != "toggle" {
+	if err != nil || back.Blocks[0].Folded || back.Blocks[0].Kind != "toggle" {
 		t.Fatal("round trip", err)
 	}
 	if _, err := Decode(strings.Replace(s, fmt.Sprintf(`"version": %d`, CurrentVersion), `"version": 7`, 1)); err == nil {
@@ -144,6 +144,80 @@ func TestToggleFoldsItsContent(t *testing.T) {
 	e.SetBlocksKind([]string{toggle.ID}, "paragraph", 0)
 	if e.Doc.Blocks[0].Folded {
 		t.Fatal("a paragraph is never folded")
+	}
+}
+
+func TestRevealNestedTogglesOnlyChangesView(t *testing.T) {
+	outer := NewBlock("toggle", "outer")
+	inner := NewBlock("toggle", "inner")
+	body := NewBlock("paragraph", "body")
+	inner.Indent, body.Indent = 1, 2
+	d := New()
+	d.Blocks = []*Block{outer, inner, body}
+	e := NewEngine(d)
+	e.OnBeforeChange = func() { t.Fatal("revealing a toggle signalled a document edit") }
+	if !e.Reveal(body.ID) || len(e.HiddenBlocks()) != 0 {
+		t.Fatal("reveal should open both ancestors")
+	}
+	if e.Version() != 0 || e.Revision() == 0 || e.CanUndo() || !SameDocument(e.Doc, d) {
+		t.Fatal("reveal changed the content or its history")
+	}
+	// Structural undo restores the author's defaults while preserving this
+	// editor's current disclosure state.
+	e.OnBeforeChange = nil
+	e.SetGoal(42)
+	e.Undo()
+	if len(e.HiddenBlocks()) != 0 || !SameDocument(e.Doc, d) {
+		t.Fatal("undo lost the disclosure state or the authored defaults")
+	}
+	other := NewEngine(e.Doc)
+	if other.HiddenBlocks()[body.ID] != outer.ID {
+		t.Fatal("another editor should start with the authored visibility")
+	}
+}
+
+func TestReplaceDocumentResetsToggleView(t *testing.T) {
+	body := NewBlock("paragraph", "body")
+	body.Indent = 1
+	e := makeToggleDoc(true, body)
+	id := e.Doc.Blocks[0].ID
+	e.ToggleFold(id)
+	if e.HiddenBlocks()[body.ID] != "" {
+		t.Fatal("body still hidden")
+	}
+	rev, ver := e.Revision(), e.Version()
+	e.ReplaceDocument(e.Doc)
+	if e.HiddenBlocks()[body.ID] != id || e.Revision() == rev || e.Version() != ver || e.CanUndo() {
+		t.Fatal("identical replacement should restore visibility as a view change")
+	}
+	e.ToggleFold(id)
+	next := e.Doc.Clone()
+	next.Blocks[0].Folded = false
+	e.ReplaceDocument(next)
+	e.Undo()
+	if e.HiddenBlocks()[body.ID] != id || !e.Doc.Blocks[0].Folded {
+		t.Fatal("undo should restore the preceding authored default")
+	}
+	e.Redo()
+	if e.HiddenBlocks()[body.ID] != "" || e.Doc.Blocks[0].Folded {
+		t.Fatal("redo should restore the replacement's authored default")
+	}
+}
+
+func TestConvertToggleFoldDefaults(t *testing.T) {
+	e := pageOf("summary")
+	block := e.Doc.Blocks[0]
+	e.SetKind("toggle", 0)
+	if !block.Folded || e.IsFolded(block) {
+		t.Fatal("a new toggle should open for editing and have a closed default")
+	}
+	e.SetBlocksKind([]string{block.ID}, "heading", 2)
+	if block.Folded || e.IsFolded(block) {
+		t.Fatal("converting a toggle should not fold the new heading")
+	}
+	e.Undo()
+	if b := e.Doc.Blocks[0]; !b.Folded || e.IsFolded(b) {
+		t.Fatal("undo should restore the toggle and its session visibility")
 	}
 }
 

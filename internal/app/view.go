@@ -370,13 +370,22 @@ func (a *App) shortcuts() {
 			}
 		})
 		a.commandShortcut("palette", func() { a.openPalette() })
-		a.commandShortcut("split-add", func() { a.addSplitPane() })
-		a.commandShortcut("split-close", func() {
+		// Library allows switching workspace modes, while a dialog over it
+		// must keep its keyboard focus and pending edits.
+		modeShortcut := func(id string, run func()) {
+			a.commandShortcut(id, func() {
+				if !a.modalBlocksLibraryEsc() {
+					run()
+				}
+			})
+		}
+		modeShortcut("split-add", a.addSplitPane)
+		modeShortcut("split-close", func() {
 			if a.split != nil {
 				a.closePane(a.split.active)
 			}
 		})
-		a.commandShortcut("split-next", func() { a.cyclePane() })
+		modeShortcut("split-next", a.cyclePane)
 		a.commandShortcut("new-doc", func() { a.newDoc(a.currentDir()) })
 		a.commandShortcut("new-board", func() { a.newWhiteboard(a.currentDir()) })
 		a.commandShortcut("new-database", func() { a.newDatabase(a.currentDir()) })
@@ -384,8 +393,16 @@ func (a *App) shortcuts() {
 		a.commandShortcut("daily", func() { a.openDaily() })
 		a.commandShortcut("replace-all", func() { a.openReplaceAll() })
 		a.commandShortcut("sidebar", func() { a.toggleSidebar() })
-		a.commandShortcut("focus", func() { a.toggleFocus() })
+		modeShortcut("focus", a.toggleFocus)
 		a.commandShortcut("source", func() { a.toggleSource() })
+		a.commandShortcut("reading-mode", func() { a.toggleReadingMode() })
+		a.commandShortcut("rightbar", func() { a.toggleRightbar() })
+		a.commandShortcut("toggle-code-folds", func() {
+			if a.doc != nil && a.doc.ed != nil && a.doc.loadErr == nil {
+				a.doc.ed.ToggleAllCodeFolds()
+				a.modelChanged()
+			}
+		})
 		a.commandShortcut("back", func() { a.goHistory(-1) })
 		a.commandShortcut("forward", func() { a.goHistory(1) })
 		a.commandShortcut("prev-space", func() { a.stepSpace(-1) })
@@ -435,7 +452,7 @@ func (a *App) shortcuts() {
 		for i, k := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
 			if i < splitLimit {
 				ui.Shortcut(ui.Ctrl|ui.Shift, k, func() {
-					if a.recording == "" && !a.tour.open {
+					if !a.modalBlocksLibraryEsc() {
 						a.focusPane(i, true)
 					}
 				})
@@ -472,7 +489,6 @@ func (a *App) peekSidebar() {
 	c := ui.Current()
 	edge := ui.NewSignal(false)
 	panelHover := ui.NewSignal(false)
-	menuActive := ui.NewSignal(false)
 	show := func() float32 {
 		a.watchModel()
 		over := edge.Get() || panelHover.Get()
@@ -481,7 +497,7 @@ func (a *App) peekSidebar() {
 		case a.palette.open || a.settingsOpen:
 			a.peek = false
 			a.peekLeave = time.Time{}
-		case over || menuActive.Get() || a.renaming != "":
+		case over || a.peekMenus > 0 || a.renaming != "":
 			a.peek = true
 			a.peekLeave = time.Time{}
 		case a.peek:
@@ -510,15 +526,9 @@ func (a *App) peekSidebar() {
 
 		panel.Style(style.X(func() float32 { return -(sidebarWidth + 24) * (1 - progress.Get()) })).Hidden(func() bool { return progress.Get() < 0.01 })
 		panel.OnHover(panelHover.Set)
-		// A drawn context menu takes the focus and returns it on dismissal.
-		// Keep its anchor on screen while the pointer is using the menu.
+		// A right-click returns focus to the sidebar when its menu closes.
 		panel.FocusRing(false).OnMenuPress(func(ui.Point) {
 			panel.Focus(ui.FocusOptions{PreventScroll: true})
-			menuActive.Set(true)
-		}).OnFocus(func(focused bool) {
-			if focused {
-				menuActive.Set(false)
-			}
 		})
 		a.observeModel(panel)
 		panel.Children(func() { ui.Show(func() bool { return progress.Get() >= .01 }, func() { a.sidebar(true) }) })
@@ -540,6 +550,17 @@ func (a *App) mainWithDock(dock func() float32) {
 	panel := func() float32 { return target() * progress.Get() }
 	ui.Watch(panel, func(w, _ float32) { a.qa.shown = w })
 	ui.Watch(func() bool { a.watchModel(); return a.qa.dragging || !progress.Settled() }, func(resizing, _ bool) { a.qa.resizing = resizing })
+	rbOpen := func() bool {
+		a.watchModel()
+		return a.rightbar.open && a.state.ActiveSpace() != nil && (!a.spaceForm.open || a.spaceForm.id != "")
+	}
+	rbProgress := ui.AnimateTo(func() float32 { return b2f(rbOpen()) }, ui.Animation{Duration: slide, Ease: ui.EaseOut})
+	rbTarget := func() float32 {
+		a.watchModel()
+		return a.rightbarTargetWidth(c.Size().Get().Width, dock(), panel())
+	}
+	rbPanel := func() float32 { return rbTarget() * rbProgress.Get() }
+	ui.Watch(rbPanel, func(w, _ float32) { a.rightbar.shown = w })
 	left := func() float32 {
 		if dock() > .5 {
 			return 0
@@ -547,7 +568,7 @@ func (a *App) mainWithDock(dock func() float32) {
 		return 8
 	}
 	right := func() float32 {
-		if panel() > .5 {
+		if panel() > .5 || rbPanel() > .5 {
 			return 0
 		}
 		return 8
@@ -559,7 +580,7 @@ func (a *App) mainWithDock(dock func() float32) {
 					a.splitView()
 					return
 				}
-				cardWidth := func() float32 { return c.Size().Get().Width - dock() - left() - right() - 2 - panel() }
+				cardWidth := func() float32 { return c.Size().Get().Width - dock() - left() - right() - 2 - panel() - rbPanel() }
 				ui.DynamicOn(func() toolbarState {
 					a.watchModel()
 					rel := ""
@@ -611,6 +632,11 @@ func (a *App) mainWithDock(dock func() float32) {
 					ui.DynamicOn(func() documentPresentation { return a.pagePresentation(a.doc) }, func(state documentPresentation) { a.documentContent(state.doc, ui.Untrack(cardWidth)) })
 				})
 			})
+		})
+		ui.DynamicOn(func() bool { a.watchModel(); return a.rightbar.open && a.state.ActiveSpace() != nil }, func(open bool) {
+			if open {
+				a.rightbarView(rbTarget, rbPanel)
+			}
 		})
 		ui.DynamicOn(func() *qaSession {
 			a.watchModel()
@@ -829,14 +855,18 @@ func (a *App) toolbar(compact bool, caption, cardWidth float32, bar ui.TitleBar)
 			a.contextMenu(slot, a.customToolbarContextMenu)
 		}
 		slot.Children(func() {
-			a.address(usable >= 520)
+			if a.prefs.TopBarMode == "tabs" {
+				a.tabStrip(usable)
+			} else {
+				a.address(usable >= 520)
+			}
 		})
 		ui.Box().Style(style.Width(6))
 		if a.updates.whatsNewOpen {
 			a.whatsNewCorner()
 		} else {
 			a.documentCornerWidth(a.doc, cardWidth)
-			a.gitToolbarButton()
+			modelView(a, a.cloudStatus, a.gitToolbarButton)
 		}
 		ask := iconButtonWithTheme(t, "ask", iconAsk, i18n.T("问答"), a.withKey(i18n.T("向当前空间提问"), "ask"), a.state.ActiveSpace() == nil)
 		if a.qa.open {
@@ -844,6 +874,13 @@ func (a *App) toolbar(compact bool, caption, cardWidth float32, bar ui.TitleBar)
 		}
 		ask.OnClick(func() {
 			a.toggleQA()
+		})
+		rb := iconButtonWithTheme(t, "rightbar-btn", iconSearch, i18n.T("右侧栏"), a.withKey(i18n.T("搜索、大纲与反向链接"), "rightbar"), a.state.ActiveSpace() == nil)
+		if a.rightbar.open {
+			rb.Style(style.Background(glass(t)))
+		}
+		rb.OnClick(func() {
+			a.toggleRightbar()
 		})
 		a.moreMenu()
 	})

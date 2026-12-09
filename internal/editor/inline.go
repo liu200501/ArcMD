@@ -801,11 +801,7 @@ func (e *Editor) paintInline(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 			dst := ui.Rect{X: ox, Y: oy + padY, W: o.rect.W, H: max(1, o.rect.H-2*padY)}
 			if bitmap := o.imageRes.BitmapFor(t.Dark); bitmap != nil {
 				if !e.printing && !e.reduceMotion && !e.windowInactive && dst.Y+dst.H > bounds.Y+e.Scroll.Y() && dst.Y < bounds.Y+e.Scroll.Y()+e.viewport {
-					frame, next := o.imageRes.frameAt(p.Now())
-					if next > 0 {
-						bitmap = frame
-						p.RepaintAfter(next)
-					}
+					bitmap = o.imageRes.playbackBitmap(p, bitmap)
 				}
 				p.Image(bitmap, dst, ui.Contain)
 			} else if svg := o.imageRes.SVGFor(t.Dark); svg != nil {
@@ -848,7 +844,7 @@ func (e *Editor) paintInline(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 				p.Fill(frame, fill, 5)
 				p.Border(frame, border, 1, 5)
 				if o.placeholder && len(o.box.Ops) == 0 {
-					fx := textlayout.ShapeText("fx", style.Of(style.Font(mathFont), style.FontSize(12), style.Italic(true)), 0)
+					fx := e.cachedTextLayout("fx", textlayout.Font{Family: mathFont, Size: 12, Italic: true})
 					fw, fh := fx.Size()
 					fx.Draw(p, ox+4+max(0, o.box.W*o.scale-fw)/2, oy+(o.rect.H-fh)/2, t.Accent.Alpha(0.7))
 				} else {
@@ -869,7 +865,7 @@ func (e *Editor) paintInline(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 	}
 	if r.leaf.Block.Kind == "footnote" {
 		n := e.notes[r.leaf.Block.NoteLabel]
-		label := textlayout.ShapeText(fmt.Sprintf("%d ↩", n.number), style.FontSize(12*e.zoomFactor()), 0)
+		label := e.cachedTextLayout(fmt.Sprintf("%d ↩", n.number), textlayout.Font{Size: 12 * e.zoomFactor()})
 		label.Draw(p, bounds.X+r.rect.X+dx, bounds.Y+r.y+dy, t.Accent)
 	}
 }

@@ -271,10 +271,16 @@ func (a *App) openSpaceHome() {
 	if sp == nil || sp.IsExternal() {
 		return
 	}
-	if a.updates.whatsNewOpen {
-		a.closeWhatsNew()
-	}
 	if a.doc == nil && a.split == nil {
+		if a.updates.whatsNewOpen {
+			a.closeWhatsNew()
+		}
+		a.finishSpaceEdit()
+		a.focus = false
+		a.clearLibraryState()
+		a.moreMenuOpen = false
+		a.peek = false
+		a.peekLeave = time.Time{}
 		return
 	}
 	if a.autosaveEnabled() {
@@ -284,6 +290,15 @@ func (a *App) openSpaceHome() {
 	} else if !a.confirmLeaveDocs(a.leavingCurrentDoc(), a.openSpaceHome) {
 		return
 	}
+	if a.updates.whatsNewOpen {
+		a.closeWhatsNew()
+	}
+	a.finishSpaceEdit()
+	a.focus = false
+	a.clearLibraryState()
+	a.moreMenuOpen = false
+	a.peek = false
+	a.peekLeave = time.Time{}
 	if a.split != nil {
 		a.suspendSplit()
 	}

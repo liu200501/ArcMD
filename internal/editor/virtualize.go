@@ -490,6 +490,7 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 	top := y
 	cols := len(b.Children[0].Children)
 	var widths []float32
+	var tStamp runsStamp
 	if len(b.Widths) == cols {
 		widths = make([]float32, cols)
 		sum := float32(0)
@@ -505,8 +506,15 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 			}
 			widths[i] = w * v / sum
 		}
+		if canDefer || e.shouldVirtualize() {
+			tStamp = tableStamp(b)
+		}
 	} else {
-		widths = distributeTableWidths(e.cachedTableNaturalWidths(b, padX), w)
+		cw := e.cachedTableNaturalWidths(b, padX)
+		widths = distributeTableWidths(cw, w)
+		if canDefer || e.shouldVirtualize() {
+			tStamp = cw.stamp
+		}
 	}
 	colEdges := []float32{x}
 	for _, cw := range widths {
@@ -514,11 +522,6 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 	}
 	covered := document.CoveredCells(b)
 	nrows := len(b.Children)
-
-	var tStamp runsStamp
-	if canDefer || e.shouldVirtualize() {
-		tStamp = tableStamp(b)
-	}
 	if canDefer {
 		estInner := e.estimateTableInnerHeight(b, w, widths, cols, tStamp)
 		estTotal := estInner + 44
@@ -671,6 +674,9 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		m.font.Size = baseH * z
 		m.font.LineHeight = []float32{36.4, 30.8, 28, 25.2, 26, 26}[level-1] / baseH
 		m.font.Weight = e.page.HeadingFontWeight()
+		if number := e.layoutInputs.headingNumbers[b.ID]; number != "" {
+			m.left = headingNumberInset(number, m.font.Size)
+		}
 		m.top = []float32{26, 22, 20, 18, 18, 16}[level-1] * z
 		m.bottom = []float32{10, 8, 8, 8, 8, 8}[level-1] * z
 		if len(e.Doc.Blocks) > 0 && e.Doc.Blocks[0].ID == b.ID {
@@ -1319,7 +1325,7 @@ func (e *Editor) materializeRows(targets []int, theme *ui.Theme) int {
 	if len(targets) == 0 || theme == nil {
 		return 0
 	}
-	anchor := e.resizeAnchor()
+	anchor := e.materializeAnchor()
 	if e.cache == nil {
 		e.cache = make(map[string]cachedShape)
 	}

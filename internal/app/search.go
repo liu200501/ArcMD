@@ -551,13 +551,17 @@ func extractFrontmatterSearchText(fm *database.FrontmatterDoc) string {
 		}
 		if len(rawLine) > 0 && rawLine[0] != ' ' && rawLine[0] != '\t' {
 			if k, v, ok := strings.Cut(trimmed, ":"); ok {
-				key := strings.TrimSpace(k)
+				key := database.UnquoteFrontmatterKey(k)
 				switch key {
 				case "icon", "cover", "coverY", "goal":
 					skipKey = true
-					continue
+				case model.HeadingNumberingKey:
+					_, skipKey = fm.Bool(key)
 				default:
 					skipKey = false
+				}
+				if skipKey {
+					continue
 				}
 				val := strings.Trim(strings.TrimSpace(v), `"'`)
 				if val != "" && val != "[]" && val != "null" && val != "~" {

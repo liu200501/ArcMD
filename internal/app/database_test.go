@@ -1759,3 +1759,89 @@ func TestDatabaseSidebarRecordOpenDoesNotExpandAndCollapseControls(t *testing.T)
 		t.Fatalf("expected closing pinned database to collapse views (%v) and data folder (%v)", sp.IsExpanded(dbRel), sp.IsExpanded(mdirRel))
 	}
 }
+
+func TestDatabaseSidePeekSwitchRecordDoesNotSpawnSecondDrawer(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.reduceMotion = false
+	tt.Resize(1240, 800)
+
+	_, dbRel := seedAppDatabase(t, a, "Tasks")
+	sp := a.state.ActiveSpace()
+	if err := vault.Write(root(a), "Tasks/first.md",
+		"---\nstatus: 未开始\n---\n\n# 第一条记录\n\n第一条正文。\n",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Write(root(a), "Tasks/second.md",
+		"---\nstatus: 进行中\n---\n\n# 第二条记录\n\n第二条正文。\n",
+	); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open(dbRel)
+	tt.Frame()
+
+	store := a.doc.dbView.Store
+	rec1 := store.RecordByPath("Tasks/first.md")
+	rec2 := store.RecordByPath("Tasks/second.md")
+	if rec1 == nil || rec2 == nil {
+		t.Fatalf("missing records: rec1=%v rec2=%v", rec1, rec2)
+	}
+
+	a.openRecordPeek(a.doc, store, sp, rec1, dbview.OpenSidePeek)
+	tt.Advance(400 * time.Millisecond)
+	tt.Frame()
+
+	newBtnBefore, ok := tt.Find("新建")
+	if !ok {
+		t.Fatalf("missing toolbar 新建 button: texts=%v", tt.Texts())
+	}
+	divBefore, ok := tt.Find("调整预览面板宽度")
+	if !ok {
+		t.Fatalf("missing side peek divider: texts=%v", tt.Texts())
+	}
+
+	// Switching to another record must keep the same drawer instance without spawning an exiting second drawer.
+	a.openRecordPeek(a.doc, store, sp, rec2, dbview.OpenSidePeek)
+	for _, step := range []time.Duration{0, 30 * time.Millisecond, 50 * time.Millisecond} {
+		if step > 0 {
+			tt.Advance(step)
+		}
+		tt.Frame()
+
+		newBtnAfter, ok := tt.Find("新建")
+		if !ok {
+			t.Fatalf("step %v: missing toolbar 新建 button", step)
+		}
+		if diff := newBtnAfter.X - newBtnBefore.X; diff < -1 || diff > 1 {
+			t.Fatalf("step %v: toolbar 新建 button shifted horizontally from %v to %v (ghost exiting drawer?)", step, newBtnBefore.X, newBtnAfter.X)
+		}
+		divAfter, ok := tt.Find("调整预览面板宽度")
+		if !ok {
+			t.Fatalf("step %v: missing side peek divider", step)
+		}
+		if diff := divAfter.X - divBefore.X; diff < -1 || diff > 1 {
+			t.Fatalf("step %v: divider shifted horizontally from %v to %v", step, divBefore.X, divAfter.X)
+		}
+		propCount := 0
+		for _, txt := range tt.Texts() {
+			if txt == "页面属性" {
+				propCount++
+			}
+		}
+		if propCount != 1 {
+			t.Fatalf("step %v: expected exactly 1 页面属性 header, got %d in %v", step, propCount, tt.Texts())
+		}
+	}
+	if a.dbPeek.doc == nil || !strings.Contains(a.dbPeek.doc.ed.Doc.PlainText(), "第二条正文。") {
+		t.Fatalf("expected switched peek body to show second record, got %v", a.dbPeek.doc)
+	}
+
+	// Closing the drawer runs cleanly without leaving peek UI behind.
+	a.closeRecordPeek()
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if a.dbPeek.open || tt.HasText("页面属性") {
+		t.Fatalf("expected peek drawer closed cleanly, open=%v texts=%v", a.dbPeek.open, tt.Texts())
+	}
+}

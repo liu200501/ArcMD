@@ -4,16 +4,47 @@ import (
 	"errors"
 	"fmt"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/uitest"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
 )
+
+func TestMouseWheelLeavesSettingsEdges(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.openSettings(tabGeneral)
+	settle(tt)
+
+	// Follow a row's position to measure scrolling in the settings body.
+	row := func() ui.Rect {
+		r, ok := tt.Find("新空间的默认位置")
+		if !ok {
+			t.Fatal("missing default location row")
+		}
+		return r
+	}
+	r := row()
+	at := ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}
+	for _, inward := range []float32{80, -80} {
+		tt.Scroll(at, 0, -inward*100)
+		before := row().Y
+		tt.Wheel(at, 0, inward, false, 0)
+		if after := row().Y; (before-after)*inward <= 0 {
+			t.Fatalf("wheel %v at edge: row moved from %v to %v on the first frame", inward, before, after)
+		}
+		tt.Advance(time.Second)
+		if got := before - row().Y; math.Abs(float64(got-inward)) > 1 {
+			t.Fatalf("wheel %v at edge scrolled the settings by %v", inward, got)
+		}
+	}
+}
 
 func TestMoreMenuAndSettings(t *testing.T) {
 	a, tt := newTestApp(t)
@@ -153,7 +184,7 @@ func TestMoreMenuWithoutUsableDocument(t *testing.T) {
 // TestSettingsSnapshot renders the ⋯ menu and each settings tab, for review.
 func TestSettingsSnapshot(t *testing.T) {
 	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render the settings")
-	for _, name := range []string{"more-menu", "more-menu@dark", "more-menu@narrow", "export-menu", tabGeneral, "general@dark", tabAppearance, "appearance@dark", tabSpaces, "spaces-external", tabShortcuts, "shortcuts@dark", tabAbout, "about@dark", "about@narrow"} {
+	for _, name := range []string{"more-menu", "more-menu@dark", "more-menu@narrow", "export-menu", tabGeneral, "general@dark", tabAppearance, "appearance@dark", tabSidebar, "sidebar@dark", tabSpaces, "spaces-external", tabShortcuts, "shortcuts@dark", tabAbout, "about@dark", "about@narrow"} {
 		t.Run(name, func(t *testing.T) {
 			a, tt := newTestApp(t)
 			tt.Resize(1240, 760)

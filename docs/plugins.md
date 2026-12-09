@@ -83,6 +83,7 @@ which ArcMD draws in its own style, and **answer** invocations with a `Response`
 - `markdown` — shown in a sheet for a command or panel (`pluginMarkdownView`);
 - `toast` — a short notification message;
 - `status` — an optional short status line surfaced on the plugin card.
+- For Cloud Sync's `sync-now`, `data.syncedSpaceIds` lists local space IDs whose file sync completed, including when another space or the shared index update failed. An empty array reports zero completed spaces. When an older plugin omits this field, a failed batch pull keeps all spaces whose individual result is unknown.
 
 This keeps every plugin consistent with the Arc/Zen look, accessible, and
 unable to spoof ArcMD's own UI. Streaming (an AI reply arriving token by
@@ -102,7 +103,7 @@ token) can be added as sequential updates rendered by `ui/markdown`.
   - `secrets.get` (requires `secrets`) — read scoped `plugin-<id>-<key>` credentials only;
   - `spaces.list`, `space.list_files`, `space.read_file` (require `space:read`) — list spaces, enumerate syncable files (skipping `.arcmd/history`, `.git`, `node_modules`), and read file bytes + SHA-256 metadata (including unsaved live editor buffers marked `dirty`);
   - `space.write_file`, `space.write_conflict`, `space.delete_file` (require `space:write`) — optimistic-concurrency writes (`expectedSha256`), non-destructive conflict copies, and safe deletes routed through ArcMD's `trashbin` + OS Trash (never `os.Remove`);
-  - `http.request` (requires `network`) — outbound HTTP client routed through ArcMD (`https://` enforced by default; `http://` only for loopback hosts or explicit `allowInsecureHttp`; cross-origin redirects strip `Authorization` and `Cookie`).
+  - `http.request` (requires `network`) — outbound HTTP client routed through ArcMD. Direct HTTP requests are allowed for loopback hosts. Other HTTP requests and redirects from HTTPS to HTTP require explicit `allowInsecureHttp`. Cross-origin redirects strip `Authorization` and `Cookie`.
 - **`process`** — (planned) an executable speaking JSON-RPC 2.0 over stdin/stdout,
   as language servers do, for plugins that need a native toolchain or a
   local model.

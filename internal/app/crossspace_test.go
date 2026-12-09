@@ -89,26 +89,92 @@ func TestMoveOpenDocumentFollows(t *testing.T) {
 	}
 }
 
+func dragRowToSpaceIcon(t *testing.T, a *App, tt *ui.Tester, rel string, dst *space.Space) ui.Point {
+	t.Helper()
+	a.modelChanged()
+	settle(tt)
+	icon, ok := tt.Find("切换到 " + dst.Name)
+	if !ok {
+		t.Fatalf("no space icon for %s", dst.Name)
+	}
+	at := icon.Center()
+	x, y := pressRow(t, a, tt, rel)
+	glide(tt, x, y, at.X, at.Y)
+	return at
+}
+
 func TestDragOntoSpaceIcon(t *testing.T) {
 	a, tt := newTestApp(t)
 	home := a.state.ActiveSpace()
 	work := a.state.Add("Work", t.TempDir())
-	a.modelChanged()
-	tt.Frame()
-	tt.Advance(time.Second)
-	icon, ok := tt.Find("切换到 Work")
-	if !ok {
-		t.Fatal("no Work icon")
-	}
-	x, y := pressRow(t, a, tt, "Journal/Ideas.md")
-	glide(tt, x, y, icon.X+icon.W/2, icon.Y+icon.H/2)
+	at := dragRowToSpaceIcon(t, a, tt, "Journal/Ideas.md", work)
 	if a.spaceSpring.id != work.ID {
 		t.Fatal("the icon does not take the drag")
 	}
-	tt.Release(ui.Point{X: icon.X + icon.W/2, Y: icon.Y + icon.H/2})
+	if g := a.dragGrab; !g.active || g.x+g.grabX != at.X || g.y+g.grabY != at.Y {
+		t.Errorf("drag card stopped at (%g, %g) before the space icon at %v", g.x+g.grabX, g.y+g.grabY, at)
+	}
+	// Pausing between the icons keeps the card under the pointer and
+	// cancels the pending switch. The destination can then be re-entered.
+	homeIcon, ok := tt.Find("切换到 " + home.Name)
+	if !ok {
+		t.Fatal("no source space icon")
+	}
+	gap := ui.Point{X: (homeIcon.Center().X + at.X) / 2, Y: at.Y}
+	tt.MoveTo(gap)
+	tt.Advance(spaceSpringDelay)
+	if g := a.dragGrab; g.x+g.grabX != gap.X || g.y+g.grabY != gap.Y || a.state.ActiveSpace() != home {
+		t.Fatal("the drag stopped or switched spaces between icons")
+	}
+	tt.MoveTo(at)
+	tt.Release(at)
 	tt.Frame()
 	if !exists(work, "Ideas.md") || exists(home, "Journal/Ideas.md") || a.state.ActiveSpace() != home {
 		t.Fatal("letting go on the icon did not move the document there")
+	}
+	if a.dragGrab.active || a.carried != nil || a.listDrop != nil {
+		t.Errorf("space icon drop left drag state behind: grab=%+v carried=%+v drop=%+v", a.dragGrab, a.carried, a.listDrop)
+	}
+}
+
+func TestCancelDragAfterSpaceSpring(t *testing.T) {
+	a, tt := newTestApp(t)
+	home := a.state.ActiveSpace()
+	work := a.state.Add("Work", t.TempDir())
+	dragRowToSpaceIcon(t, a, tt, "Journal/Ideas.md", work)
+	tt.Advance(spaceSpringDelay + time.Second)
+	if a.state.ActiveSpace() != work {
+		t.Fatal("space did not open while dragging")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(dragSettleDur + time.Second/60)
+	if a.carrying != nil || a.dragGrab.active || a.listDrop != nil {
+		t.Errorf("cancel left a drag active outside its source space: carrying=%+v grab=%+v drop=%+v", a.carrying, a.dragGrab, a.listDrop)
+	}
+	if !exists(home, "Journal/Ideas.md") || exists(work, "Ideas.md") {
+		t.Fatal("cancel moved the file")
+	}
+}
+
+func TestDropInSpaceWhileItSlidesIntoView(t *testing.T) {
+	a, tt := newTestApp(t)
+	home := a.state.ActiveSpace()
+	work := a.state.Add("Work", t.TempDir())
+	icon := dragRowToSpaceIcon(t, a, tt, "Journal/Ideas.md", work)
+	tt.Advance(spaceSpringDelay + 200*time.Millisecond)
+	if a.state.ActiveSpace() != work || !a.pager.moving() {
+		t.Fatal("expected Work to be sliding into view")
+	}
+	// The right side of Work's empty tree is already visible.
+	target := ui.Point{X: sidebarWidth - 30, Y: icon.Y - 100}
+	tt.MoveTo(target)
+	tt.Release(target)
+	tt.Advance(time.Second)
+	if !exists(work, "Ideas.md") || exists(home, "Journal/Ideas.md") {
+		t.Fatal("releasing over the visible destination during the slide lost the drop")
+	}
+	if a.dragGrab.active || a.dragSettle.active {
+		t.Fatalf("cross-space drag did not finish: grab=%+v settle=%+v", a.dragGrab, a.dragSettle)
 	}
 }
 
@@ -117,13 +183,7 @@ func TestDragHoldsOnSpaceIconThenDrops(t *testing.T) {
 	home := a.state.ActiveSpace()
 	work := a.state.Add("Work", t.TempDir())
 	os.MkdirAll(filepath.Join(work.Root, "Inbox"), 0o755)
-	a.modelChanged()
-	tt.Frame()
-	tt.Advance(time.Second)
-	icon, _ := tt.Find("切换到 Work")
-	x, y := pressRow(t, a, tt, "Journal/Ideas.md")
-	ix, iy := icon.X+icon.W/2, icon.Y+icon.H/2
-	glide(tt, x, y, ix, iy)
+	icon := dragRowToSpaceIcon(t, a, tt, "Journal/Ideas.md", work)
 	tt.Advance(spaceSpringDelay + 100*time.Millisecond)
 	tt.Frame()
 	if a.state.ActiveSpace() != work {
@@ -142,7 +202,7 @@ func TestDragHoldsOnSpaceIconThenDrops(t *testing.T) {
 	}
 	// Into the list first: its pinned placeholder opens and moves the rows.
 	inbox := row()
-	glide(tt, ix, iy, inbox.X+40, inbox.Y+inbox.H/2)
+	glide(tt, icon.X, icon.Y, inbox.X+40, inbox.Y+inbox.H/2)
 	tt.Advance(time.Second)
 	tt.Frame()
 	inbox = row()

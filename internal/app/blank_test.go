@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/templates"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
 )
@@ -55,6 +56,40 @@ func TestNewDocumentIsNamedByItsTitle(t *testing.T) {
 	settle(tt)
 	if a.doc.rel != "Mine.md" {
 		t.Errorf("file %q, want the name given by hand", a.doc.rel)
+	}
+}
+
+func TestNewDocumentFromLibraryWaitsForUnsavedDecision(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.prefs.NoAutosave = true
+	caretAtEnd(a, tt)
+	tt.Type(" pending edit")
+	old := a.doc
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyL)
+	settle(tt)
+	tt.Key(ui.Cmd, ui.KeyN)
+	settle(tt)
+	if !a.unsaved.open || !a.library.open {
+		t.Fatal("creating a document should ask before leaving Library")
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if !a.library.open || a.doc != old || !old.dirty() {
+		t.Fatal("canceling should keep Library and the pending edit")
+	}
+	if _, err := os.Stat(filepath.Join(root(a), untitled+".md")); !os.IsNotExist(err) {
+		t.Fatalf("canceling left a new document on disk: stat error %v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyN)
+	settle(tt)
+	if err := tt.Click("不保存"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if a.library.open || a.unsaved.open || a.doc == nil || a.doc.rel != untitled+".md" || !tt.Focused("文档") {
+		t.Fatal("confirming should create a single document and focus its editor")
 	}
 }
 
@@ -198,5 +233,76 @@ func TestTitleRenameUpdatesSidebarTreeInPlace(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("docs list missed the renamed document")
+	}
+}
+
+func TestCreateFileWithAutosaveOff(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target string
+		create func(*App)
+	}{
+		{"database", "Project.db.md", func(a *App) { a.newDatabaseNamed("", "Project") }},
+		{"named board", "Sketch" + vault.ExtWhiteboard, func(a *App) { a.newWhiteboardNamed("", "Sketch") }},
+		{"untitled board", untitledBoard + vault.ExtWhiteboard, func(a *App) { a.newWhiteboard("") }},
+		{"named document", "Plan.md", func(a *App) { a.newDocNamed("", "Plan") }},
+		{"template", "Welcome to ArcMD.md", func(a *App) { a.newFromTemplate("", templates.Template{Path: "Welcome.md"}) }},
+		{"daily", templates.DailyPath(today()), func(a *App) { a.openDaily() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, tt := newTestApp(t)
+			old := a.doc
+			original := old.diskText
+			target := filepath.Join(root(a), tc.target)
+			a.prefs.NoAutosave = true
+			caretAtEnd(a, tt)
+			tt.Type(" unsaved text")
+			tc.create(a)
+			settle(tt)
+			if !a.unsaved.open || a.doc != old || !old.dirty() {
+				t.Fatal("creation bypassed the unsaved prompt")
+			}
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatalf("created file before receiving a decision: %v", err)
+			}
+			if err := tt.Click("取消"); err != nil {
+				t.Fatal(err)
+			}
+			settle(tt)
+			if a.doc != old || !old.dirty() {
+				t.Fatal("canceling lost pending edits")
+			}
+			tc.create(a)
+			settle(tt)
+			if err := tt.Click("不保存"); err != nil {
+				t.Fatal(err)
+			}
+			settle(tt)
+			if a.doc == nil || a.doc.rel != tc.target || a.unsaved.open {
+				t.Fatalf("expected newly created %s to be open", tc.target)
+			}
+			if data, err := vault.Read(root(a), old.rel); err != nil || data != original {
+				t.Fatalf("original file changed: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestReopeningDailyWithAutosaveOffKeepsEdits(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.openDaily()
+	settle(tt)
+	a.prefs.NoAutosave = true
+	d := a.doc
+	original := d.diskText
+	caretAtEnd(a, tt)
+	tt.Type(" unfinished")
+	a.openDaily()
+	settle(tt)
+	if a.doc != d || a.unsaved.open || !d.dirty() {
+		t.Fatal("reopening today's note should keep the editor and its changes")
+	}
+	if data, err := vault.Read(root(a), d.rel); err != nil || data != original {
+		t.Fatalf("reopening today's note wrote pending edits: %q, %v", data, err)
 	}
 }

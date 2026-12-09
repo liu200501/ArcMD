@@ -1028,7 +1028,6 @@ func (a *App) databaseWorkspace(d *document, cardWidth float32) {
 	}
 	maxSide := max(float32(280), cardWidth-280)
 	minSide := min(maxSide, float32(300))
-	sideW := min(maxSide, max(minSide, a.dbPeek.panelWidth))
 
 	peekSpring := ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0.03}}
 
@@ -1037,28 +1036,26 @@ func (a *App) databaseWorkspace(d *document, cardWidth float32) {
 			dbview.View(d.dbView, opts)
 		})
 
-		ui.DynamicOn(func() string {
+		ui.DynamicOn(func() bool {
 			a.watchModel()
-			if a.dbPeek.open && a.dbPeek.dbDoc == d && a.dbPeek.mode == dbview.OpenSidePeek {
-				return a.dbPeek.recordID
-			}
-			return ""
-		}, func(id string) {
-			if id == "" {
+			return a.dbPeek.open && a.dbPeek.dbDoc == d && a.dbPeek.mode == dbview.OpenSidePeek && a.dbPeek.recordID != ""
+		}, func(open bool) {
+			if !open {
 				a.dbPeek.resizing = false
 				return
 			}
+			curW := min(maxSide, max(minSide, a.dbPeek.panelWidth))
 			div := ui.Box().Key("db-peek-divider").Style(style.Width(6), style.Height(style.Percent(100)), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorResizeEW)).Focusable().Role(ui.RoleSplitter).
 				Label(i18n.T("调整预览面板宽度")).Tooltip(i18n.T("调整预览面板宽度"))
-			size := ui.NewSignal(sideW)
+			size := ui.NewSignal(curW)
 			splitter(div, false, func(dx float32) {
-				sideW = min(maxSide, max(minSide, sideW-dx))
-				a.dbPeek.panelWidth = sideW
-				size.Set(sideW)
+				curW = min(maxSide, max(minSide, curW-dx))
+				a.dbPeek.panelWidth = curW
+				size.Set(curW)
 			}, func() {
-				sideW = min(maxSide, max(minSide, cardWidth*.44))
-				a.dbPeek.panelWidth = sideW
-				size.Set(sideW)
+				curW = min(maxSide, max(minSide, cardWidth*.44))
+				a.dbPeek.panelWidth = curW
+				size.Set(curW)
 			})
 			dt := documentTheme(a.paperDark)
 			drawer := ui.Themed(dt).Key("db-side-peek").Style(style.Width(size.Get), style.NoShrink(true), style.MinHeight(0), style.BorderColor(dt.Border), style.Shadow(style.BoxShadow{X: -6, Y: 0, Blur: 20, Spread: -4, Color: black.Alpha(0.08)}), style.Overflow(style.Clip), style.BorderWidth(0, 0, 0, 1))
@@ -1066,7 +1063,23 @@ func (a *App) databaseWorkspace(d *document, cardWidth float32) {
 				drawer.Style(style.Of(ui.Animate(&ui.Transition{Animation: peekSpring, Width: !a.dbPeek.resizing, ExitDuration: 150 * time.Millisecond, ExitEase: ui.EaseIn, Opacity: true, Pose: true}), style.Enter(style.X(24), style.Opacity(0.88)), style.Exit(style.X(24), style.Collapse(true), style.Opacity(0))))
 			}
 			drawer.Children(func() {
-				a.databasePeekContent(d, sideW)
+				type peekContentKey struct {
+					recordID string
+					doc      *document
+				}
+				var last peekContentKey
+				ui.DynamicOn(func() peekContentKey {
+					a.watchModel()
+					if a.dbPeek.open && a.dbPeek.dbDoc == d && a.dbPeek.mode == dbview.OpenSidePeek && a.dbPeek.recordID != "" {
+						last = peekContentKey{recordID: a.dbPeek.recordID, doc: a.dbPeek.doc}
+					}
+					return last
+				}, func(k peekContentKey) {
+					if k.recordID == "" {
+						return
+					}
+					a.databasePeekContent(d, size.Peek())
+				})
 			})
 		})
 	})
@@ -1086,7 +1099,7 @@ func (a *App) databasePeekModal() {
 
 	dt := documentTheme(a.paperDark)
 	modalSpring := ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.04}}
-	a.dialog("db-center-peek", a.closeRecordPeek, func(backdrop, panel ui.Element) {
+	a.dialog("db-center-peek", &a.dbPeek.open, a.closeRecordPeek, func(backdrop, panel ui.Element) {
 		styleModalBackdrop(backdrop, c.Theme(), a.look)
 		backdrop.Style(style.Padding(28, 32))
 		panel.Style(style.Width(760)).Style(style.MaxWidth(style.Percent(90)), style.Height(style.Percent(86))).Style(style.MinHeight(360)).
@@ -1632,6 +1645,7 @@ func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live b
 			})
 			if live && !sp.IsExternal() {
 				a.contextMenu(row, func(m *editor.PopupMenu) {
+					a.holdSidebarMenu()
 					menuItem(m, iconPencil, i18n.T("重命名视图…")).OnClick(func() {
 						a.dbViewRename = sidebarDBViewRename{
 							spaceID: sp.ID,
@@ -1654,18 +1668,24 @@ func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live b
 			}
 		}
 
-		if live && !sp.IsExternal() {
-			addRow := a.menuButton(func(m *editor.PopupMenu) {
-				for _, spec := range dbview.EnabledViewSpecs() {
-					vt := spec.Type
-					menuItem(m, dbview.ViewIcon(vt), spec.Label()).OnClick(func() {
-						a.addDatabaseViewInSidebar(sp, n.Path, vt)
-					})
-				}
-			})
-			addRow.Key("dbv-add:"+sp.ID+"/"+n.Path).Style(style.Height(28), style.Margin(0, 0, 0, indent), style.Padding(0, 8, 0, 10), style.Radius(8), style.Gap(6), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer)).
+		if !sp.IsExternal() {
+			var addRow ui.Element
+			if live {
+				addRow = a.menuButton(func(m *editor.PopupMenu) {
+					a.holdSidebarMenu()
+					for _, spec := range dbview.EnabledViewSpecs() {
+						vt := spec.Type
+						menuItem(m, dbview.ViewIcon(vt), spec.Label()).OnClick(func() {
+							a.addDatabaseViewInSidebar(sp, n.Path, vt)
+						})
+					}
+				})
+				addRow.Style(style.Cursor(style.CursorPointer)).Style(style.Hover(style.Background(hoverFill(t))))
+			} else {
+				addRow = ui.Row()
+			}
+			addRow.Key("dbv-add:"+sp.ID+"/"+n.Path).Style(style.Height(28), style.Margin(0, 0, 0, indent), style.Padding(0, 8, 0, 10), style.Radius(8), style.Gap(6), style.Align(style.Center), style.Justify(style.Start)).
 				Label(i18n.T("新建视图"))
-			addRow.Style(style.Hover(style.Background(hoverFill(t))))
 			addRow.Children(func() {
 				ui.Icon(iconPlus).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
 				ui.Text(i18n.T("新建视图")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))

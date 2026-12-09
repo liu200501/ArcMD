@@ -134,11 +134,14 @@ func (a *App) wakeModelAfter(d time.Duration) {
 	a.cancelMaintenance = c.After(d, func() { a.cancelMaintenance = nil; a.modelChanged() })
 }
 
-func (a *App) dialog(key string, dismiss func(), build func(ui.Element, ui.Element)) {
+func (a *App) dialog(key string, modelOpen *bool, dismiss func(), build func(ui.Element, ui.Element)) {
 	opened := ui.NewSignal(true)
 	ui.Watch(opened.Get, func(open, wasOpen bool) {
 		if wasOpen && !open {
 			dismiss()
+			if *modelOpen {
+				opened.Set(true) // Saving can fail while the dialog is being dismissed.
+			}
 			a.modelChanged()
 		}
 	})

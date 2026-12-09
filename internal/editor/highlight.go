@@ -1293,6 +1293,13 @@ var (
 	genericKeywords = wordSet("func function return if else for while range break continue switch case default type struct interface var const let import from package def class public private static fn pub impl enum use match async await try catch throw new select go defer")
 )
 
+func startsHTMLTag(text string) bool {
+	if len(text) < 2 || text[0] != '<' {
+		return false
+	}
+	return isIdentStart(text[1]) || text[1] == '/' || text[1] == '!'
+}
+
 func lexHTMLLine(line string, state lexState, pg Page) ([]ui.Span, lexState) {
 	var spans []ui.Span
 	emit := func(text string, color style.Color) {
@@ -1330,7 +1337,7 @@ func lexHTMLLine(line string, state lexState, pg Page) ([]ui.Span, lexState) {
 			emit(line[i:], pg.Tokens.Comment)
 			return spans, lexHTMLComment
 		}
-		if line[i] == '<' && i+1 < n && (isIdentStart(line[i+1]) || line[i+1] == '/' || line[i+1] == '!') {
+		if startsHTMLTag(line[i:]) {
 			bEnd := i + 1
 			isBang := line[bEnd] == '!'
 			if line[bEnd] == '/' || isBang {
@@ -1390,13 +1397,13 @@ func lexHTMLLine(line string, state lexState, pg Page) ([]ui.Span, lexState) {
 		nextHTMLToken:
 			continue
 		}
-		next := strings.IndexByte(line[i:], '<')
-		if next < 0 {
-			emit(line[i:], pg.CodeText)
-			break
+		// Keep literal less-than signs in the text run up to the next tag.
+		start := i
+		i++
+		for i < n && !startsHTMLTag(line[i:]) {
+			i++
 		}
-		emit(line[i:i+next], pg.CodeText)
-		i += next
+		emit(line[start:i], pg.CodeText)
 	}
 	return spans, state
 }

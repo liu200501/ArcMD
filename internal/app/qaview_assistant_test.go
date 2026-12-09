@@ -369,6 +369,10 @@ func TestAssistantPanelDragResizeClampResetAndPersist(t *testing.T) {
 	if a.prefs.AssistantWidth != qaMinWidth {
 		t.Fatalf("prefs.AssistantWidth after min clamp = %v, want %v", a.prefs.AssistantWidth, qaMinWidth)
 	}
+	narrowList, ok := tt.Find("助手对话")
+	if !ok || narrowList.X+narrowList.W > 1280 {
+		t.Fatalf("conversation extends beyond the window after releasing the splitter: %+v", narrowList)
+	}
 
 	// Drag left far past maximum -> clamps at min(qaMaxWidth, avail - qaMinDocWidth).
 	h, _ = tt.Find("调整助手宽度")
@@ -398,6 +402,10 @@ func TestAssistantPanelDragResizeClampResetAndPersist(t *testing.T) {
 		avail := max(float32(0), float32(winW)-dockTarget)
 		if a.qa.shown > avail || a.qa.shown <= 0 {
 			t.Fatalf("narrow window (w=%v) overflow: shown=%v avail=%v", winW, a.qa.shown, avail)
+		}
+		list, ok := tt.Find("助手对话")
+		if !ok || list.X+list.W > float32(winW) {
+			t.Fatalf("conversation extends beyond %d DIP window after resize: %+v", winW, list)
 		}
 	}
 

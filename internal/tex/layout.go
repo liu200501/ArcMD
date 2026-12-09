@@ -1,6 +1,9 @@
 package tex
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 type layouter struct {
 	m    Measure
@@ -101,10 +104,26 @@ func class(n *node) string {
 	return "ord"
 }
 
-// spacing is the space between atoms of classes a and b, in em.
-func spacing(a, b string) float32 {
+// Explicit space has width but is not a math atom. The surrounding atoms
+// still determine automatic spacing and whether a sign is unary.
+func adjacentAtomClass(classes []string, i, step int) string {
+	for j := i + step; j >= 0 && j < len(classes); j += step {
+		if classes[j] != "space" {
+			return classes[j]
+		}
+	}
+	return ""
+}
+
+// spacingBefore returns the automatic space before atom i, in em.
+func spacingBefore(classes []string, i int) float32 {
+	b := classes[i]
+	if b == "space" {
+		return 0
+	}
+	a := adjacentAtomClass(classes, i, -1)
 	switch {
-	case a == "" || a == "space" || b == "space" || a == "mod" || b == "mod":
+	case a == "" || a == "mod" || b == "mod":
 		return 0
 	case a == "rel" && b == "rel":
 		return 0
@@ -134,13 +153,8 @@ func atomClasses(nodes []*node) []string {
 		if c != "bin" {
 			continue
 		}
-		prev, next := "", ""
-		if i > 0 {
-			prev = classes[i-1]
-		}
-		if i+1 < len(classes) {
-			next = classes[i+1]
-		}
+		prev := adjacentAtomClass(classes, i, -1)
+		next := adjacentAtomClass(classes, i, 1)
 		if prev == "" || prev == "bin" || prev == "rel" || prev == "open" || prev == "punct" || prev == "op" || prev == "mod" ||
 			next == "" || next == "rel" || next == "close" || next == "punct" || next == "mod" {
 			classes[i] = "ord"
@@ -151,13 +165,12 @@ func atomClasses(nodes []*node) []string {
 
 func (l *layouter) placeAtoms(atoms []Box, classes []string, size float32) Box {
 	var out Box
-	x, prev := float32(0), ""
+	x := float32(0)
 	for i, b := range atoms {
-		x += spacing(prev, classes[i]) * size
+		x += spacingBefore(classes, i) * size
 		out.place(b, x, 0)
 		x += b.W
 		out.W = max(out.W, x)
-		prev = classes[i]
 	}
 	if len(atoms) == 0 {
 		// An empty list keeps the height of a line, as "{}" does.
@@ -206,7 +219,7 @@ func (l *layouter) listWrapped(nodes []*node, size, maxWidth float32, display bo
 			} else if classes[i] == "bin" {
 				lastBin = i
 			}
-			curX += spacing(classes[i-1], classes[i]) * size
+			curX += spacingBefore(classes[start:], i-start) * size
 		}
 		curX += atoms[i].W
 		if curX > maxWidth {
@@ -453,6 +466,33 @@ func (l *layouter) xarrow(n *node, size float32) Box {
 	return out
 }
 
+// primeCorrection leaves clearance beyond an italic letter's visible shoulder.
+// Its ink can extend well past its advance (P, for example).
+func (l *layouter) primeCorrection(base, sup Box, size float32) float32 {
+	if l.m.GlyphRight == nil || len(base.Ops) == 0 || len(sup.Ops) == 0 {
+		return 0
+	}
+	if first := sup.Ops[0]; first.Text != "′" || first.X != 0 || first.Y != 0 {
+		return 0
+	}
+	last := base.Ops[len(base.Ops)-1]
+	if !last.Italic || last.Y != 0 {
+		return 0
+	}
+	glyph, n := utf8.DecodeLastRuneInString(last.Text)
+	right, ok := l.m.GlyphRight(last.Face, glyph, last.Size, last.Italic, last.Bold)
+	if !ok {
+		return 0
+	}
+	if n < len(last.Text) {
+		// A multi-letter italic run includes the advance up to its last glyph.
+		runWidth, _, _ := l.m.Text(last.Face, last.Text, last.Size, last.Italic, last.Bold)
+		lastWidth, _, _ := l.m.Text(last.Face, last.Text[len(last.Text)-n:], last.Size, last.Italic, last.Bold)
+		right += runWidth - lastWidth
+	}
+	return last.X + right + size*.04 - base.W
+}
+
 // scripts sets a superscript and a subscript beside a base.
 func (l *layouter) scripts(base Box, sup, sub *Box, size, correction float32) Box {
 	out := Box{}
@@ -483,6 +523,7 @@ func (l *layouter) scripts(base Box, sup, sub *Box, size, correction float32) Bo
 	}
 	w := float32(0)
 	if sup != nil {
+		correction = max(correction, l.primeCorrection(base, *sup, size))
 		out.place(*sup, x+correction, -up)
 		w = max(w, sup.W+correction)
 	}

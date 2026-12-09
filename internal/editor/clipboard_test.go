@@ -296,6 +296,52 @@ func TestBodyContextMenuClipboardAndSelection(t *testing.T) {
 	}
 }
 
+func TestPasteCodeStyledMarkdown(t *testing.T) {
+	const image = "![](image.png)"
+	const formula = `数学公式 $t \in \left\lbrack {2, {2.1}}\right\rbrack$。`
+	const fenced = "```\n" + image + "\n```"
+	for _, tc := range []struct {
+		name, source, html string
+		markdown           bool
+		kind, text         string
+	}{
+		{"plain image", image, "<pre>" + image + "</pre>", false, "image", ""},
+		{"inline formula", formula, "<code>" + formula + "</code>", true, "paragraph", formula},
+		{"fenced example", fenced, "<pre>" + fenced + "</pre>", true, "code", image},
+		{"different HTML", image, "<pre>some code</pre>", true, "code", "some code"},
+		{"explicit language", image, "<pre><code class=\"language-js\">" + image + "</code></pre>", false, "code", image},
+		{"explicit language with Markdown", image, "<pre><code class=\"language-js\">" + image + "</code></pre>", true, "code", image},
+		{"surrounding code", image + " + x", "<pre>" + image + " + x</pre>", false, "code", image + " + x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, tt := newTester("")
+			focus(e, tt)
+			parts := []transfer.Representation{
+				transfer.Bytes(transfer.Text, []byte(tc.source)),
+				transfer.Bytes(transfer.HTML, []byte(tc.html)),
+			}
+			if tc.markdown {
+				parts = append(parts, transfer.Bytes(transfer.Markdown, []byte(tc.source)))
+			}
+			tt.SetClipboardData(transfer.New(transfer.NewItem(parts...)))
+			tt.Key(ui.Cmd, ui.KeyV)
+			b := e.Doc.Blocks[0]
+			if b.Kind != tc.kind || b.Text() != tc.text {
+				t.Fatalf("pasted %s %q, want %s %q", b.Kind, b.Text(), tc.kind, tc.text)
+			}
+			if b.Kind == "image" && b.URL != "image.png" {
+				t.Errorf("image URL = %q", b.URL)
+			}
+			if tc.source == formula {
+				objects := e.rows[0].layout.objects
+				if len(objects) != 1 || objects[0].box == nil || objects[0].hasErr {
+					t.Fatal("the pasted interval did not render as inline math")
+				}
+			}
+		})
+	}
+}
+
 func TestSpreadsheetPasteOverPNGAndImagePastePreserved(t *testing.T) {
 	fakePNG := []byte("\x89PNG\r\n\x1a\nfake")
 	newPasteTester := func(markdown string, onImage func([]byte)) (*Editor, *ui.Tester) {

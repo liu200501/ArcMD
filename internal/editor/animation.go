@@ -8,18 +8,18 @@ import (
 	"math"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/imagecodec"
 	"github.com/egoist/mygo/ui"
 )
 
-// GIF playback budgets: large or long animations adaptively downscale and/or
+// Animation playback budgets: large or long animations adaptively downscale and/or
 // sample frames (preserving total duration and compositing every intermediate
 // frame) so real-world screen recordings and memes keep animating within
 // bounded memory instead of silently freezing on frame 0.
 const (
-	gifMaxFrames = 300
-	gifMaxSide   = 800
-	gifMaxPixels = 32 << 20 // 32M pixels (~128 MiB RGBA upper bound across kept frames)
-	gifMaxCanvas = 64 << 20 // safety cap for single-frame decoded canvas
+	animationMaxFrames = 300
+	animationMaxSide   = 800
+	animationMaxPixels = 32 << 20 // 32M pixels (~128 MiB RGBA upper bound across kept frames)
 )
 
 func shrinkRGBA(src *image.RGBA, dw, dh int) *image.RGBA {
@@ -109,22 +109,22 @@ func gifCanvasSize(g *gif.GIF) (int, int) {
 	return w, h
 }
 
-func gifFitDimensions(w, h, keepCount int) (int, int) {
+func animationFitDimensions(w, h, keepCount int) (int, int) {
 	dw, dh := w, h
-	if dw > gifMaxSide || dh > gifMaxSide {
+	if dw > animationMaxSide || dh > animationMaxSide {
 		if dw >= dh {
-			dh = max(1, int(int64(dh)*gifMaxSide/int64(dw)))
-			dw = gifMaxSide
+			dh = max(1, int(int64(dh)*animationMaxSide/int64(dw)))
+			dw = animationMaxSide
 		} else {
-			dw = max(1, int(int64(dw)*gifMaxSide/int64(dh)))
-			dh = gifMaxSide
+			dw = max(1, int(int64(dw)*animationMaxSide/int64(dh)))
+			dh = animationMaxSide
 		}
 	}
-	if total := int64(dw) * int64(dh) * int64(keepCount); total > gifMaxPixels {
-		scale := math.Sqrt(float64(gifMaxPixels) / float64(total))
+	if total := int64(dw) * int64(dh) * int64(keepCount); total > animationMaxPixels {
+		scale := math.Sqrt(float64(animationMaxPixels) / float64(total))
 		dw = max(1, int(math.Floor(float64(dw)*scale)))
 		dh = max(1, int(math.Floor(float64(dh)*scale)))
-		for int64(dw)*int64(dh)*int64(keepCount) > gifMaxPixels && (dw > 1 || dh > 1) {
+		for int64(dw)*int64(dh)*int64(keepCount) > animationMaxPixels && (dw > 1 || dh > 1) {
 			if dw >= dh {
 				dw--
 			} else {
@@ -133,6 +133,86 @@ func gifFitDimensions(w, h, keepCount int) (int, int) {
 		}
 	}
 	return dw, dh
+}
+
+type animationSampler struct {
+	frames                []*ui.Bitmap
+	delays                []time.Duration
+	width, height         int
+	total, keep, lastSlot int
+}
+
+func newAnimationSampler(w, h, total int) animationSampler {
+	keep := min(total, animationMaxFrames)
+	width, height := animationFitDimensions(w, h, keep)
+	return animationSampler{
+		frames: make([]*ui.Bitmap, 0, keep),
+		delays: make([]time.Duration, 0, keep),
+		width:  width, height: height,
+		total: total, keep: keep, lastSlot: -1,
+	}
+}
+
+// add snapshots evenly spaced frames and accumulates skipped display time.
+func (s *animationSampler) add(i int, canvas *image.RGBA, delay time.Duration) {
+	// Include both endpoints so a finite animation holds its actual final frame.
+	slot := int(int64(i) * int64(s.keep-1) / int64(max(1, s.total-1)))
+	if slot == s.lastSlot {
+		s.delays[len(s.delays)-1] += delay
+		return
+	}
+	s.lastSlot = slot
+	s.frames = append(s.frames, ui.NewBitmap(shrinkRGBA(canvas, s.width, s.height)))
+	s.delays = append(s.delays, delay)
+}
+
+// DecodeAnimation loads composited frames for the document and book viewers.
+func DecodeAnimation(data []byte) (ImageResource, bool) {
+	if !imagecodec.IsAnimatedWebP(data) {
+		frames, delays, w, h, ok := DecodeGIFFrames(data)
+		if !ok {
+			return ImageResource{}, false
+		}
+		return ImageResource{Bitmap: frames[0], Frames: frames, Delays: delays, Width: w, Height: h}, true
+	}
+	d, n, err := imagecodec.OpenWebPAnimation(data)
+	if err != nil {
+		return ImageResource{}, false
+	}
+	w, h := d.Bounds.Dx(), d.Bounds.Dy()
+	sampler := newAnimationSampler(w, h, n)
+	for i := range n {
+		frame, delay, err := d.NextFrame()
+		if err != nil {
+			return ImageResource{}, false
+		}
+		if delay <= 10*time.Millisecond {
+			delay = 100 * time.Millisecond
+		}
+		sampler.add(i, frame, delay)
+	}
+	return ImageResource{
+		Bitmap: sampler.frames[0], Frames: sampler.frames, Delays: sampler.delays,
+		Width: w, Height: h, LoopCount: d.LoopCount, LoadedAt: time.Now(),
+	}, true
+}
+
+// DecodeThumbnail decodes a single displayed frame of a raster image, fitting
+// it to maxSide without retaining the rest of an animation.
+func DecodeThumbnail(data []byte, maxSide int) (*ui.Bitmap, error) {
+	if !imagecodec.IsAnimatedWebP(data) {
+		return ui.DecodeBitmapScaled(data, maxSide)
+	}
+	img, err := imagecodec.FirstWebPFrame(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	w, h := img.Bounds().Dx(), img.Bounds().Dy()
+	if side := max(w, h); maxSide > 0 && side > maxSide {
+		scale := func(n int) int { return max(1, int(int64(n)*int64(maxSide)/int64(side))) }
+		img = shrinkRGBA(img, scale(w), scale(h))
+	}
+	return ui.NewBitmap(img), nil
 }
 
 // DecodeGIFFrames composes the frames of an animated GIF as a viewer shows them,
@@ -151,18 +231,14 @@ func DecodeGIFFrames(data []byte) (frames []*ui.Bitmap, delays []time.Duration, 
 		return nil, nil, 0, 0, false
 	}
 	w, h := gifCanvasSize(g)
-	if w <= 0 || h <= 0 || int64(w)*int64(h) > gifMaxCanvas {
+	if w <= 0 || h <= 0 || int64(w)*int64(h) > imagecodec.MaxAnimationCanvasPixels {
 		return nil, nil, 0, 0, false
 	}
 	n := len(g.Image)
-	keepCount := min(n, gifMaxFrames)
-	dw, dh := gifFitDimensions(w, h, keepCount)
+	sampler := newAnimationSampler(w, h, n)
 
 	canvas := image.NewRGBA(image.Rect(0, 0, w, h))
 	var prevBuf *image.RGBA
-	frames = make([]*ui.Bitmap, 0, keepCount)
-	delays = make([]time.Duration, 0, keepCount)
-	lastSlot := -1
 
 	for i, frame := range g.Image {
 		if frame == nil {
@@ -185,15 +261,7 @@ func DecodeGIFFrames(data []byte) (frames []*ui.Bitmap, delays []time.Duration, 
 			delay = time.Duration(g.Delay[i]) * 10 * time.Millisecond
 		}
 
-		slot := int(int64(i) * int64(keepCount) / int64(n))
-		if slot > lastSlot {
-			lastSlot = slot
-			shot := shrinkRGBA(canvas, dw, dh)
-			frames = append(frames, ui.NewBitmap(shot))
-			delays = append(delays, delay)
-		} else if len(delays) > 0 {
-			delays[len(delays)-1] += delay
-		}
+		sampler.add(i, canvas, delay)
 
 		switch disposal {
 		case gif.DisposalBackground:
@@ -202,8 +270,8 @@ func DecodeGIFFrames(data []byte) (frames []*ui.Bitmap, delays []time.Duration, 
 			copy(canvas.Pix, prevBuf.Pix)
 		}
 	}
-	if len(frames) < 2 {
+	if len(sampler.frames) < 2 {
 		return nil, nil, 0, 0, false
 	}
-	return frames, delays, w, h, true
+	return sampler.frames, sampler.delays, w, h, true
 }

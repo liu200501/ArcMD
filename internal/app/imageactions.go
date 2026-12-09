@@ -22,6 +22,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/imagecodec"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -68,7 +69,7 @@ func (a *App) pickReplacementImage(d *document, id, expected string) {
 					bdoc.Close()
 				}
 			default:
-				_, err = ui.DecodeBitmap(data)
+				_, _, err = imagecodec.Decode(bytes.NewReader(data))
 			}
 		}
 		if err != nil {
@@ -155,7 +156,7 @@ func (a *App) pickReplacementInlineImage(d *document, at int, expected string) {
 		}
 		data, err := os.ReadFile(files[0])
 		if err == nil {
-			if _, decErr := ui.DecodeBitmap(data); decErr != nil {
+			if _, _, decErr := imagecodec.Decode(bytes.NewReader(data)); decErr != nil {
 				if looksLikeSVG(data) {
 					_, err = ui.ParseSVG(data)
 				} else {
@@ -338,7 +339,7 @@ func (a *App) encodeImageAsPNG(data []byte, fileName string) ([]byte, error) {
 		}
 		return out.Bytes(), nil
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, _, err := imagecodec.Decode(bytes.NewReader(data))
 	if err != nil {
 		bmp, bErr := ui.DecodeBitmap(data)
 		if bErr != nil {

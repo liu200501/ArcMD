@@ -19,6 +19,73 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestDetailsBrowsingPreservesMarkdownOnAutosaveAndReopen(t *testing.T) {
+	for _, tc := range []struct {
+		tag    string
+		folded bool
+	}{{"<details>", true}, {"<details open>", false}} {
+		t.Run(tc.tag, func(t *testing.T) {
+			a, tt := newTestApp(t)
+			const name = "FAQ.md"
+			source := tc.tag + "\n<summary>Question</summary>\n\nAnswer\n\n</details>\n"
+			writeElsewhere(t, a, name, source)
+			a.open(name)
+			ed := a.doc.ed
+			ed.Focus()
+			tt.Frame()
+
+			// A hidden answer has no row of its own for text input.
+			answerVisible := func() bool {
+				t.Helper()
+				leaf := a.doc.ed.Doc.Leaves()[1]
+				_, actual, ok := a.doc.ed.BoundsForRange(ui.TextInputRange{Start: leaf.Start, End: leaf.Start})
+				return ok && actual.Start == leaf.Start
+			}
+			if answerVisible() == tc.folded {
+				t.Fatal("initial answer visibility does not match the source")
+			}
+			surface, ok := tt.Find("文档")
+			if !ok {
+				t.Fatal("document surface is missing")
+			}
+			summary, _, ok := ed.BoundsForRange(ui.TextInputRange{Start: 0, End: 0})
+			if !ok {
+				t.Fatal("summary is missing")
+			}
+			// The triangle sits in the gutter between the column edge and the summary.
+			tt.ClickAt(ui.Point{X: surface.X + (ed.Padding()+summary.X)/2, Y: surface.Y + summary.Y + summary.H/2})
+			tt.Frame()
+			if answerVisible() != tc.folded {
+				t.Fatal("toggling the summary did not change answer visibility")
+			}
+			if a.doc.dirty() {
+				t.Error("browsing a disclosure marked the document dirty")
+			}
+			saveSettle(tt)
+			if got, err := vault.Read(root(a), name); err != nil || got != source {
+				t.Errorf("file after browsing = %q, %v; want %q", got, err, source)
+			}
+
+			summaryEnd := ed.Doc.Leaves()[0].End
+			ed.SetSelection(summaryEnd, summaryEnd)
+			tt.Type(" edited")
+			saveSettle(tt)
+			if answerVisible() != tc.folded {
+				t.Fatal("autosave reset the disclosure in the current view")
+			}
+			want := strings.Replace(source, "Question", "Question edited", 1)
+			if got, err := vault.Read(root(a), name); err != nil || got != want {
+				t.Errorf("file after editing the summary = %q, %v; want %q", got, err, want)
+			}
+			a.reload()
+			tt.Frame()
+			if answerVisible() == tc.folded {
+				t.Fatal("reopened disclosure lost its authored initial state")
+			}
+		})
+	}
+}
+
 func TestEditorIMEAutosaveAndModeHistory(t *testing.T) {
 	a, tt := newTestApp(t)
 	const source = "# Note\n\nKeep this exact.\n"

@@ -75,7 +75,7 @@ func (a *App) newDatabaseNamed(dir, title string) {
 		a.notify("请在普通空间中新建数据库。")
 		return
 	}
-	if !a.flush() {
+	if !a.confirmNavigation(func() { a.newDatabaseNamed(dir, title) }) {
 		return
 	}
 	baseTitle := strings.TrimSpace(title)
@@ -105,6 +105,7 @@ func (a *App) newDatabaseNamed(dir, title string) {
 	}
 	sp.SetExpanded(rel, true)
 	a.saveState()
+	a.clearLibraryState()
 	a.clearPicks("")
 	a.refreshTree()
 	a.refreshSearch()
@@ -119,8 +120,7 @@ func (a *App) newDatabaseNamed(dir, title string) {
 func (a *App) newWhiteboardNamed(dir, title string) {
 	title = strings.TrimSpace(title)
 	if title == "" {
-		a.newWhiteboard(dir)
-		return
+		title = untitledBoard
 	}
 	sp := a.state.ActiveSpace()
 	if sp == nil {
@@ -130,7 +130,7 @@ func (a *App) newWhiteboardNamed(dir, title string) {
 		a.notify("请在普通空间中新建白板。")
 		return
 	}
-	if !a.flush() {
+	if !a.confirmNavigation(func() { a.newWhiteboardNamed(dir, title) }) {
 		return
 	}
 	content, err := whiteboard.ExportEmbeddedSVG(whiteboard.NewScene(), whiteboardSVGPalette(pageStyle(false).Whiteboard))
@@ -147,6 +147,7 @@ func (a *App) newWhiteboardNamed(dir, title string) {
 		sp.SetExpanded(dir, true)
 		a.saveState()
 	}
+	a.clearLibraryState()
 	a.clearPicks("")
 	a.refreshTree()
 	a.open(rel)
@@ -372,7 +373,7 @@ func (a *App) newModalView() {
 	dt := documentTheme(a.paperDark)
 	const radius float32 = 22
 
-	a.dialog("new-modal", func() { m.open = false }, func(backdrop, panel ui.Element) {
+	a.dialog("new-modal", &m.open, func() { m.open = false }, func(backdrop, panel ui.Element) {
 		styleModalBackdrop(backdrop, c.Theme(), a.look)
 		backdrop.Style(s.Align(s.Center)).Style(s.Justify(s.Start)).
 			Style(s.Padding(topPad, 24, 24, 24))

@@ -263,6 +263,11 @@ func TestFormulaBookmarkInOutline(t *testing.T) {
 			assertFormula := func() {
 				t.Helper()
 				tt.Frame()
+				// Keyboard focus can show the bookmark's TeX source in a tooltip
+				// after a rename. Dismiss it to check the entry itself.
+				if _, shown := tt.AccessByRole(ui.RoleTooltip, ""); shown {
+					tt.Key(0, ui.KeyEscape)
+				}
 				if _, raw := tt.Find(bookmarkIntegral); raw {
 					t.Fatal("formula bookmark shows raw TeX instead of the rendered formula")
 				}

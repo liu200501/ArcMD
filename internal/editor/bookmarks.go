@@ -399,6 +399,7 @@ func (e *Editor) revealPending() {
 	if id == frontmatterFlashID {
 		if e.Scroll.Y() > 24 {
 			e.scrollGlide = scrollGlideState{}
+			e.outlineState.jump = outlineJump{}
 			e.Scroll.SetY(0)
 			e.updateAfter(0)
 		}
@@ -434,12 +435,14 @@ func (e *Editor) revealPending() {
 			vp := e.viewport
 			if vp <= 96 {
 				e.scrollGlide = scrollGlideState{}
+				e.outlineState.jump = outlineJump{}
 				e.Scroll.SetY(max(0, h.top-48))
 				e.updateAfter(0)
 			} else if bh <= vp-48 {
 				if h.top < e.Scroll.Y()+24 || bottom > e.Scroll.Y()+vp-24 {
 					pad := min(120, vp*0.24)
 					e.scrollGlide = scrollGlideState{}
+					e.outlineState.jump = outlineJump{}
 					e.Scroll.SetY(min(e.outlineState.scrollMax, max(0, h.top-pad)))
 					e.updateAfter(0)
 				}
@@ -447,6 +450,7 @@ func (e *Editor) revealPending() {
 				targetY := h.top + locateFrac*bh
 				if targetY < e.Scroll.Y()+32 || targetY > e.Scroll.Y()+vp-48 {
 					e.scrollGlide = scrollGlideState{}
+					e.outlineState.jump = outlineJump{}
 					e.Scroll.SetY(min(e.outlineState.scrollMax, max(0, targetY-vp*0.28)))
 					e.updateAfter(0)
 				}
@@ -459,6 +463,7 @@ func (e *Editor) revealPending() {
 		}
 		if quiet {
 			e.scrollGlide = scrollGlideState{}
+			e.outlineState.jump = outlineJump{}
 			e.Scroll.SetY(max(0, h.top-48))
 			e.updateAfter(0)
 			return

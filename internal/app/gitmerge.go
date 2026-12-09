@@ -944,7 +944,7 @@ func (a *App) spaceModalWithDismiss(key string, open *bool, dismiss func(), fn f
 
 	w, h := c.Size().Get().Width, c.Size().Get().Height
 	const radius float32 = 16
-	a.dialog(key, dismiss, func(backdrop, panel ui.Element) {
+	a.dialog(key, open, dismiss, func(backdrop, panel ui.Element) {
 		styleModalBackdrop(backdrop, base, look)
 		panel.Style(s.Padding(20)).Style(s.Gap(12)).Style(s.Radius(radius)).Style(s.MaxWidth(w - 40)).Style(s.MaxHeight(h - 40)).
 			Style(s.Background(s.Transparent)).
@@ -1024,29 +1024,75 @@ func (a *App) syncConflictBarFor(d *document) {
 	})
 }
 
+type cloudStatus struct {
+	enabled, busy          bool
+	busyLabel, status, err string
+	lastSyncAt             time.Time
+}
+
+func (a *App) cloudStatus() cloudStatus {
+	p := a.findInstalledPlugin(cloudSyncPluginID)
+	if p == nil || !p.Enabled {
+		return cloudStatus{}
+	}
+	st := a.pluginRunState(cloudSyncPluginID)
+	return cloudStatus{enabled: true, busy: st.busy, busyLabel: st.busyLabel, status: st.status, err: st.err, lastSyncAt: st.lastSyncAt}
+}
+
+func (st cloudStatus) message() string {
+	switch {
+	case st.busy && st.busyLabel != "":
+		return st.busyLabel
+	case st.busy:
+		return i18n.T("正在同步云端空间…")
+	case st.err != "":
+		return st.err
+	case st.status != "" && !st.lastSyncAt.IsZero():
+		return st.status + " · " + st.lastSyncAt.Format("15:04")
+	default:
+		return st.status
+	}
+}
+
 // gitToolbarButton renders a quiet Git Changes & Merge button in the top toolbar
 // with a conflict indicator dot when unresolved sync conflicts exist.
 func (a *App) gitToolbarButton() {
 	c := ui.Current()
-	p := a.findInstalledPlugin(cloudSyncPluginID)
+	st := a.cloudStatus()
 	conflicts := a.loadPersistedConflicts()
 	hasDocConflict := a.doc != nil && a.doc.conflict
-	if (p == nil || !p.Enabled) && len(conflicts) == 0 && !hasDocConflict {
+	if !st.enabled && len(conflicts) == 0 && !hasDocConflict {
 		return
 	}
 	t := c.Theme()
 	tip := i18n.T("变更与冲突 (Git 视图)")
-	if len(conflicts) > 0 {
+	switch {
+	case len(conflicts) > 0:
 		tip = fmt.Sprintf(i18n.T("变更与冲突 · %d 处待合并冲突"), len(conflicts))
+	case st.err != "" && !st.busy:
+		tip = fmt.Sprintf(i18n.T("变更与冲突 · 同步异常：%s"), st.err)
+	case st.message() != "":
+		tip = i18n.T("变更与冲突") + " · " + st.message()
 	}
 	btn := iconButton("git-changes", iconGitCompare, i18n.T("变更与冲突"), tip, false)
 	if a.gitChanges.open || a.mergeUI.open {
 		btn.Style(s.Background(glass(t)))
 	}
-	if len(conflicts) > 0 || hasDocConflict {
-		danger := s.Palette.Danger
+	switch {
+	case len(conflicts) > 0 || hasDocConflict:
+		danger := t.Danger
 		btn.DrawOver(func(pt *ui.Painter, r ui.Rect) {
 			pt.FillPath((&ui.Path{}).Circle(r.X+r.W-7, r.Y+7, 3.2), danger)
+		})
+	case st.err != "":
+		warn := t.Warning
+		btn.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			pt.FillPath((&ui.Path{}).Circle(r.X+r.W-7, r.Y+7, 3.2), warn)
+		})
+	case st.busy:
+		acc := t.Accent
+		btn.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			pt.FillPath((&ui.Path{}).Circle(r.X+r.W-7, r.Y+7, 3.2), acc)
 		})
 	}
 	btn.OnClick(func() {
@@ -1108,18 +1154,38 @@ func (a *App) gitChangesView() {
 					iconButton("refresh-git", iconRefresh, i18n.T("刷新变更"), i18n.T("刷新变更列表"), false).Style(s.Width(28), s.Height(28)).OnClick(func() {
 						a.refreshGitChanges()
 					})
-					if p := a.findInstalledPlugin(cloudSyncPluginID); p != nil && p.Enabled {
-						st := a.pluginRunState(cloudSyncPluginID)
-						a.button("git-sync-now", i18n.T("立即同步"), sbtnPrimary, st.busy).OnClick(func() {
-							a.runPluginCommand(p, "sync-now", nil, false)
-							a.refreshGitChanges()
+					modelView(a, a.cloudStatus, func() {
+						st := a.cloudStatus()
+						if !st.enabled {
+							return
+						}
+						label := i18n.T("立即同步")
+						if st.busy {
+							label = i18n.T("同步中…")
+						}
+						a.button("git-sync-now", label, sbtnPrimary, st.busy).OnClick(func() {
+							a.runPluginCommand(a.findInstalledPlugin(cloudSyncPluginID), "sync-now", nil, false)
 						})
-					}
+					})
 					iconButton("close-git", iconX, i18n.T("关闭"), i18n.T("关闭"), false).Style(s.Width(28), s.Height(28)).OnClick(func() {
 						gc.open = false
 					})
 				})
 
+				modelView(a, a.cloudStatus, func() {
+					st := a.cloudStatus()
+					msg := st.message()
+					if msg == "" {
+						return
+					}
+					color := t.TextMuted
+					if st.busy {
+						color = t.Accent
+					} else if st.err != "" {
+						color = t.Danger
+					}
+					ui.Text(msg).Style(s.FontSize(12), s.TextColor(color)).Selectable()
+				})
 				ui.Box().Style(s.Height(1), s.Background(dl.cardBorder))
 
 				if len(gc.items) == 0 {

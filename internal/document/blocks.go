@@ -11,7 +11,7 @@ func (e *Engine) topSet(ids []string) []int {
 	for _, id := range ids {
 		want[id] = true
 	}
-	hidden := e.Doc.HiddenBlocks()
+	hidden := e.HiddenBlocks()
 	var out []int
 	for i, b := range e.Doc.Blocks {
 		if want[b.ID] || want[hidden[b.ID]] {
@@ -154,7 +154,7 @@ func (e *Engine) SetBlocksKind(ids []string, kind string, level int) {
 			if kind == "code" && b.Kind == "callout" || kind == "callout" && b.Kind == "code" {
 				continue
 			}
-			b.Kind, b.Level = kind, level
+			e.setBlockKind(b, kind, level)
 			if kind != "heading" {
 				b.Level = 0
 			}

@@ -93,6 +93,47 @@ func TestPreviewCloses(t *testing.T) {
 	}
 }
 
+// A mode shortcut leaves even a folder search kept open by typing.
+func TestModeSwitchDismissesFolderPreview(t *testing.T) {
+	for _, dest := range []string{"focus", "library", "folded"} {
+		t.Run(dest, func(t *testing.T) {
+			a, tt := newTestApp(t)
+			a.state.Favorites = nil
+			a.state.ActiveSpace().SetExpanded("Journal", false)
+			a.sidebarChanged()
+			settle(tt)
+			caretAtEnd(a, tt)
+			hoverRow(t, a, tt, "Journal")
+			settle(tt)
+			tt.Type("idea")
+			tt.Frame()
+			if !a.preview.extended || !tt.Focused("搜索文件夹") {
+				t.Fatal("folder search did not take focus")
+			}
+
+			switch dest {
+			case "folded":
+				tt.Key(ui.Cmd, ui.KeyBackslash)
+			case "focus":
+				tt.Key(ui.Cmd|ui.Shift, ui.KeyF)
+			default:
+				tt.Key(ctrlCmd(), ui.KeyS)
+			}
+			settle(tt)
+			if a.preview.shown != nil {
+				t.Fatal("the previous sidebar's folder preview is still visible")
+			}
+			if dest == "focus" {
+				if !a.focus || !a.doc.ed.Focused() {
+					t.Fatal("the document did not receive focus")
+				}
+			} else if dest == "library" && (!a.library.open || !tt.Focused("空间")) {
+				t.Fatal("the library tab did not receive focus")
+			}
+		})
+	}
+}
+
 // Resting on a document shows its thumbnail.
 func TestDocPreview(t *testing.T) {
 	a, tt := newTestApp(t)

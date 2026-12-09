@@ -991,6 +991,27 @@ func TestRemoveBlockWhiteboardAndColumns(t *testing.T) {
 	}
 }
 
+func TestListNumbersAcrossMathIndentEdits(t *testing.T) {
+	first, next := NewBlock("numbered", "first"), NewBlock("numbered", "next")
+	first.Indent, next.Indent, first.Start = 2, 2, 7
+	e := blocks(first, NewBlock("math", "x"), next)
+	pos := e.Doc.Leaves()[1].End
+	e.SetSelection(pos, pos)
+	rng := rand.New(rand.NewSource(223))
+	for range 32 {
+		depth := rng.Intn(6)
+		e.Indent(depth - e.Doc.Blocks[1].Indent)
+		want := 1
+		if depth > first.Indent {
+			want = 8
+		}
+		prev, adjacent := PreviousListNumber(e.Doc.Blocks, 2)
+		if got := ListNumbers(e.Doc.Blocks)[2]; got != want || prev != 7 || adjacent != (want == 8) {
+			t.Fatalf("math at depth %d: next = %d, previous = %d, adjacent = %t", depth, got, prev, adjacent)
+		}
+	}
+}
+
 func TestOrderedListStartAndNumbering(t *testing.T) {
 	if CurrentVersion < 10 {
 		t.Fatalf("CurrentVersion = %d, want >= 10", CurrentVersion)

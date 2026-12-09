@@ -175,7 +175,7 @@ func TestDecodeGIFFramesAdaptiveScaleOverOldBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("1200x900x80 adaptively downscales within gifMaxPixels budget", func(t *testing.T) {
+	t.Run("1200x900x80 adaptively downscales within animationMaxPixels budget", func(t *testing.T) {
 		data := encodeTestAnimatedGIF(t, 1200, 900, 80, 5)
 		frames, delays, origW, origH, ok := DecodeGIFFrames(data)
 		if !ok {
@@ -188,11 +188,11 @@ func TestDecodeGIFFramesAdaptiveScaleOverOldBudget(t *testing.T) {
 			t.Fatalf("orig = %dx%d; want 1200x900", origW, origH)
 		}
 		fw, fh := frames[0].Size()
-		if fw <= 0 || fh <= 0 || fw > gifMaxSide || fh > gifMaxSide {
+		if fw <= 0 || fh <= 0 || fw > animationMaxSide || fh > animationMaxSide {
 			t.Fatalf("frame size = %dx%d out of bounds", fw, fh)
 		}
-		if total := int64(fw) * int64(fh) * int64(len(frames)); total > gifMaxPixels {
-			t.Fatalf("total pixels %d exceeds gifMaxPixels %d", total, gifMaxPixels)
+		if total := int64(fw) * int64(fh) * int64(len(frames)); total > animationMaxPixels {
+			t.Fatalf("total pixels %d exceeds animationMaxPixels %d", total, animationMaxPixels)
 		}
 	})
 }
@@ -243,8 +243,8 @@ func TestDecodeGIFFramesLongAnimationSamplingPreservesDurationAndCompositing(t *
 	if origW != 24 || origH != 16 {
 		t.Fatalf("orig = %dx%d; want 24x16", origW, origH)
 	}
-	if len(frames) != gifMaxFrames || len(delays) != gifMaxFrames {
-		t.Fatalf("sampled frames = %d; want %d", len(frames), gifMaxFrames)
+	if len(frames) != animationMaxFrames || len(delays) != animationMaxFrames {
+		t.Fatalf("sampled frames = %d; want %d", len(frames), animationMaxFrames)
 	}
 	var sum time.Duration
 	for _, d := range delays {

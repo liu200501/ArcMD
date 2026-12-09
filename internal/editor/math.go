@@ -130,7 +130,7 @@ func (e *Editor) measureMath(face tex.Face, text string, size float32, italic, b
 }
 
 func (e *Editor) mathMeasurer() tex.Measure {
-	return tex.Measure{Text: e.measureMath, Ink: mathGlyphInk}
+	return tex.Measure{Text: e.measureMath, Ink: mathGlyphInk, GlyphRight: mathGlyphRight}
 }
 
 // formula lays out the formula of a math block, kept while its TeX is

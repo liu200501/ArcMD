@@ -337,11 +337,11 @@ func Resolve(root, rel string) (string, error) {
 		return "", ErrOutside
 	}
 	full := filepath.Join(root, filepath.FromSlash(clean))
-	base, err := existingPath(root)
+	base, err := ExistingPath(root)
 	if err != nil {
 		return "", err
 	}
-	target, err := existingPath(full)
+	target, err := ExistingPath(full)
 	if err != nil {
 		return "", err
 	}
@@ -371,10 +371,10 @@ func sameRootAncestor(root, target string) bool {
 	}
 }
 
-// existingPath resolves the existing prefix of a path without requiring the
+// ExistingPath resolves the existing prefix of a path without requiring the
 // file or its new folders to exist. A dangling link is not a missing suffix:
 // failing closed there prevents creating files through an unchecked target.
-func existingPath(name string) (string, error) {
+func ExistingPath(name string) (string, error) {
 	name, err := filepath.Abs(name)
 	if err != nil {
 		return "", err

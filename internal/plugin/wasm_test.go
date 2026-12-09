@@ -8,16 +8,40 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type memSecrets map[string][]byte
+
+func TestPluginRedirectTransportPolicy(t *testing.T) {
+	https := &url.URL{Scheme: "https", Host: "example.test"}
+	local := &url.URL{Scheme: "http", Host: "localhost"}
+	remote := &url.URL{Scheme: "http", Host: "example.test"}
+	for _, tc := range []struct {
+		from, to      *url.URL
+		allowInsecure bool
+		wantOK        bool
+	}{
+		{https, local, false, false},
+		{https, remote, false, false},
+		{https, https, false, true},
+		{local, local, false, true},
+		{local, https, false, true},
+		{https, remote, true, true},
+	} {
+		if err := checkPluginHTTPRedirect(tc.from, tc.to, tc.allowInsecure); (err == nil) != tc.wantOK {
+			t.Errorf("%s -> %s, allowInsecure=%v: got %v", tc.from, tc.to, tc.allowInsecure, err)
+		}
+	}
+}
 
 func (m memSecrets) Get(key string) ([]byte, error) {
 	v, ok := m[key]
@@ -760,4 +784,180 @@ func buildSpamStdioWASM(fd int32, iterations int32) []byte {
 	sec(11, dsec.Bytes())
 
 	return mod.Bytes()
+}
+
+func TestWASMHostStateSetBatchAndHTTPBatchConcurrency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dataDir := t.TempDir()
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	barrierReady := make(chan struct{})
+	var readyOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur >= 2 {
+			readyOnce.Do(func() { close(barrierReady) })
+		}
+		select {
+		case <-barrierReady:
+		case <-r.Context().Done():
+		}
+		inFlight.Add(-1)
+		_, _ = w.Write([]byte("resp:" + r.URL.Path))
+	}))
+	defer srv.Close()
+
+	host, err := NewWASMHost(ctx, HostConfig{DataDir: dataDir, HTTPClient: srv.Client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+
+	inv := &invocationState{
+		installed: &Installed{
+			Manifest: &Manifest{
+				ID:          "dev.arcmd.batch",
+				Name:        "Batch",
+				Version:     "0.1.0",
+				Runtime:     RuntimeWASM,
+				Main:        "plugin.wasm",
+				Permissions: []Permission{PermNetwork},
+			},
+		},
+	}
+
+	// 1. state.set_batch writes multiple keys readable via state.get.
+	var stateFrames [][]byte
+	for _, kv := range [][2]string{{"k1.txt", "alpha"}, {"k2.txt", "beta"}, {"k3.txt", "gamma"}} {
+		f, err := EncodeFrame(StateBatchEntry{Key: kv[0]}, []byte(kv[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateFrames = append(stateFrames, f)
+	}
+	stateBatch, err := EncodeBatch(stateFrames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, _ := host.dispatch(ctx, inv, HostRequest{Op: "state.set_batch"}, stateBatch)
+	if !rep.OK {
+		t.Fatalf("state.set_batch failed: %+v", rep)
+	}
+	for _, kv := range [][2]string{{"k1.txt", "alpha"}, {"k2.txt", "beta"}, {"k3.txt", "gamma"}} {
+		gRep, gBody := host.dispatch(ctx, inv, HostRequest{Op: "state.get", Key: kv[0]}, nil)
+		if !gRep.OK || string(gBody) != kv[1] {
+			t.Fatalf("state.get(%q) = %+v %q, want %q", kv[0], gRep, gBody, kv[1])
+		}
+	}
+
+	changed, err := EncodeFrame(StateBatchEntry{Key: "k1.txt"}, []byte("changed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyKey, err := EncodeFrame(StateBatchEntry{}, []byte("invalid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range [][]byte{nil, emptyKey} {
+		batch, err := EncodeBatch([][]byte{changed, invalid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep, _ := host.dispatch(ctx, inv, HostRequest{Op: "state.set_batch"}, batch); rep.Code != CodeInvalidArgument {
+			t.Fatalf("invalid state.set_batch returned %+v", rep)
+		}
+		if rep, data := host.dispatch(ctx, inv, HostRequest{Op: "state.get", Key: "k1.txt"}, nil); !rep.OK || string(data) != "alpha" {
+			t.Fatalf("invalid state.set_batch changed existing state: %+v %q", rep, data)
+		}
+	}
+
+	// 2. http.batch executes requests concurrently and preserves exact order.
+	paths := []string{"/one", "/two", "/three", "/four"}
+	reqFrames := make([][]byte, len(paths))
+	for i, p := range paths {
+		f, err := EncodeFrame(HostRequest{Op: "http.request", Method: "GET", URL: srv.URL + p}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqFrames[i] = f
+	}
+	httpBatch, err := EncodeBatch(reqFrames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hRep, hBody := host.dispatch(ctx, inv, HostRequest{Op: "http.batch"}, httpBatch)
+	if !hRep.OK {
+		t.Fatalf("http.batch failed: %+v", hRep)
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent execution in http.batch, maxInFlight=%d", maxInFlight.Load())
+	}
+	replyFrames, err := DecodeBatch(hBody)
+	if err != nil || len(replyFrames) != len(paths) {
+		t.Fatalf("DecodeBatch failed: len=%d err=%v", len(replyFrames), err)
+	}
+	for i, rf := range replyFrames {
+		var sub HostReply
+		body, err := DecodeFrame(rf, &sub)
+		if err != nil || !sub.OK || sub.Status != 200 || string(body) != "resp:"+paths[i] {
+			t.Fatalf("reply[%d] = %+v %q err=%v", i, sub, body, err)
+		}
+	}
+	// All four bodies and response headers must fit inside the outer ABI frame.
+	framed, err := EncodeFrame(hRep, hBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep, _ := host.doHTTPBatch(ctx, httpBatch, len(framed)); !rep.OK {
+		t.Fatalf("exactly fitting batch was rejected: %+v", rep)
+	}
+	if rep, _ := host.doHTTPBatch(ctx, httpBatch, len(framed)-1); rep.Code != CodeNetworkError {
+		t.Fatalf("oversized framed batch returned %+v", rep)
+	}
+}
+
+func TestHTTPBatchStopsReadingWhenReplyExceedsLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", 1024))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	host := &WASMHost{cfg: HostConfig{HTTPClient: srv.Client}}
+	req, err := EncodeFrame(HostRequest{Op: "http.request", URL: srv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := EncodeBatch([][]byte{req, req})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, _ := host.doHTTPBatch(ctx, batch, 256)
+	if rep.Code != CodeNetworkError || rep.Error != errBatchReplyTooLarge.Error() {
+		t.Fatalf("streamed batch returned %+v", rep)
+	}
+}
+
+func TestBatchItemCountLimit(t *testing.T) {
+	items := make([][]byte, maxBatchItems)
+	blob, err := EncodeBatch(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DecodeBatch(blob); err != nil || len(got) != len(items) {
+		t.Fatalf("decode at count limit: len=%d err=%v", len(got), err)
+	}
+	if _, err := EncodeBatch(append(items, nil)); err == nil {
+		t.Fatal("encoded more items than the decoder supports")
+	}
 }

@@ -15,6 +15,8 @@ import (
 	"github.com/egoist/mygo/ui/markdown/parser"
 )
 
+const qaTableCellPad = float32(8)
+
 // Lobe's chat variant: 14px / 1.72, .02em tracking, 600 strong text,
 // compact heading scale and a 4px quotation rule. Colors use ArcMD tokens.
 func (a *App) qaAnswerBlock(spaceID string, s *qaSession, turn *qaTurn, b *qaBlock) {
@@ -23,7 +25,7 @@ func (a *App) qaAnswerBlock(spaceID string, s *qaSession, turn *qaTurn, b *qaBlo
 
 	index := 0
 	text := func(key string, runs []qaRun, ink style.Color, fontSize float32) ui.Element {
-		return a.qaMarkdownText(key, spaceID, s, turn, runs, b.fade, &index, ink, fontSize)
+		return a.qaMarkdownText(key, spaceID, s, turn, runs, b.fade, &index, ink, fontSize, nil)
 	}
 	switch b.kind {
 	case qaRule:
@@ -55,8 +57,10 @@ func (a *App) qaAnswerBlock(spaceID string, s *qaSession, turn *qaTurn, b *qaBlo
 		}
 		row.Children(func() {
 			for i, cell := range b.cells {
-				ui.Box().Key(i).Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(8)).Children(func() {
-					e := text("cell", cell.runs, style.Palette.Text, 14)
+				box := ui.Box().Key(i).Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(qaTableCellPad), style.Overflow(style.Clip))
+				box.Children(func() {
+					cellWidth := func() float32 { return max(0, box.Size().Get().Width-2*qaTableCellPad) }
+					e := a.qaMarkdownText("cell", spaceID, s, turn, cell.runs, b.fade, &index, style.Palette.Text, 14, cellWidth)
 					switch cell.align {
 					case parser.AlignCenter:
 						e.Style(style.TextAlign(style.Center))
@@ -71,7 +75,7 @@ func (a *App) qaAnswerBlock(spaceID string, s *qaSession, turn *qaTurn, b *qaBlo
 	}
 }
 
-func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, runs []qaRun, fade *qaFade, index *int, ink style.Color, fontSize float32) ui.Element {
+func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, runs []qaRun, fade *qaFade, index *int, ink style.Color, fontSize float32, maxChipWidth func() float32) ui.Element {
 	c := ui.Current()
 	t := c.Theme()
 	cols := qaCitationColors(t)
@@ -102,26 +106,34 @@ func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, ru
 
 				first := run.cites[0]
 				firstTitle := vault.Title(first.Path)
-				if len(nums) > 0 {
-					if ref, ok := turn.view.byNum[nums[0]]; ok && ref.title != "" {
-						firstTitle = ref.title
-					}
+				firstNum := turn.view.numbers[citeKey(first)]
+				if ref, ok := turn.view.byNum[firstNum]; ok && ref.title != "" {
+					firstTitle = ref.title
 				}
-				chipLabel := qaChipLabel(firstTitle)
 				extra := ""
 				if len(run.cites) > 1 {
 					extra = fmt.Sprintf("+%d", len(run.cites)-1)
 				}
 				leftPad := float32(0)
 				if runePos > 0 {
-					ui.RichText(func() { ui.Text("\u00a0") }).Key(fmt.Sprintf("sp-%d", i))
+					sep := "\u00a0"
+					if maxChipWidth != nil {
+						sep = " "
+					}
+					ui.RichText(func() { ui.Text(sep) }).Key(fmt.Sprintf("sp-%d", i))
 					runePos++
 				}
 				rightPad := float32(2)
-				objW := qaChipWidth(turn, chipLabel, extra, leftPad, rightPad)
+				fit := ui.NewMemo(func() qaChipLayout {
+					limit := float32(-1)
+					if maxChipWidth != nil {
+						limit = maxChipWidth()
+					}
+					return qaFitChip(turn, firstTitle, extra, firstNum, leftPad, rightPad, limit)
+				})
 				shift := max(0, (fontSize-14)*0.3)
 
-				chip := ui.Box().Key(i).Style(style.Width(objW), style.Height(qaChipObjHeight), style.BaselineShift(shift-qaChipObjDescent)).
+				chip := ui.Box().Key(i).Style(style.Width(func() float32 { return fit.Get().width }), style.Height(qaChipObjHeight), style.BaselineShift(shift-qaChipObjDescent)).
 					Style(style.Cursor(style.CursorPointer)).Focusable().FocusRing(false).Role(ui.RoleButton).
 					Label(fmt.Sprintf(i18n.T("来源：%s"), strings.Join(titles, ", ")))
 
@@ -148,7 +160,7 @@ func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, ru
 					}
 				})
 				glyph, isEmoji := qaMonogramGlyph(firstTitle)
-				ui.Effect(func() { a.watchModel(); now.Get(); chip.Repaint() })
+				ui.Effect(func() { a.watchModel(); now.Get(); fit.Get(); chip.Repaint() })
 				chip.Draw(func(p *ui.Painter, r ui.Rect) {
 					bg, fg := cols.chipFill, cols.chipInk
 					if s.isChipLit(turn, run.partID, nums) {
@@ -157,7 +169,14 @@ func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, ru
 						bg = cols.chipHoverFill
 					}
 					alpha := fade.alpha(p.Now(), start)
-					paintQAChipObject(p, qaDrawnChip{leftPad: leftPad, rightPad: rightPad, monogram: glyph, isEmoji: isEmoji, label: chipLabel, extra: extra, bg: bg.Alpha(alpha), ink: fg.Alpha(alpha), monoBg: cols.monoFill.Alpha(alpha), monoInk: cols.monoInk.Alpha(alpha), focusRing: chip.Focused() && chip.FocusVisible()}, r)
+					layout := fit.Peek()
+					paintQAChipObject(p, qaDrawnChip{
+						leftPad: leftPad, rightPad: rightPad, compact: layout.compact,
+						monogram: glyph, isEmoji: isEmoji, label: layout.label, extra: layout.extra,
+						bg: bg.Alpha(alpha), ink: fg.Alpha(alpha),
+						monoBg: cols.monoFill.Alpha(alpha), monoInk: cols.monoInk.Alpha(alpha),
+						focusRing: chip.Focused() && chip.FocusVisible(),
+					}, r)
 				})
 				runePos++
 

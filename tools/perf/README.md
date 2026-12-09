@@ -94,10 +94,10 @@ Quiet.md's `window.draw` constructs a scene and `window.present` submits it.
 MyGo’s retained `ui.Tester` dispatches input and produces a frame in each call
 to `Type`, `Key`, or `Scroll`.
 
-`go run ./tools/perf overlay <directory>` copies MyGo v1.0.0-beta.4 and writes a
-temporary modfile and build overlay. The overlay adds a timing adapter that
-dispatches one input event and runs one tester frame at the virtual clock
-time. Snapshots use `Tester.Image` outside the timers.
+`go run ./tools/perf overlay <directory>` copies the MyGo revision pinned in
+`go.mod` and writes a temporary modfile and build overlay. The overlay adds a
+timing adapter that dispatches one input event and runs one tester frame at the
+virtual clock time. Snapshots use `Tester.Image` outside the timers.
 
 Both frame timers exclude event dispatch (reported separately), GPU presentation,
 display latency, and initial loading. Neither measures key-to-photon latency.

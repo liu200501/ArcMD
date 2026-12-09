@@ -46,7 +46,7 @@ func (a *App) sees(d dragged) { a.carrying = &d }
 // spaceIconDrag makes the space bar's icon b of the space s take rows:
 // it reports whether one is over it, opens s after it rests there, and
 // moves it to the end of s's root when let go.
-func (a *App) spaceIconDrag(b ui.Element, sp *space.Space, on bool) *ui.Signal[bool] {
+func (a *App) spaceIconDrag(b ui.Element, sp *space.Space, isActive func() bool) *ui.Signal[bool] {
 	over := ui.NewSignal(false)
 	if sp.IsExternal() {
 		return over
@@ -63,9 +63,10 @@ func (a *App) spaceIconDrag(b ui.Element, sp *space.Space, on bool) *ui.Signal[b
 		}
 	}
 	ui.OnCleanup(stop)
+	a.trackDragCard(b)
 	b.OnDragOver[dragged](func(d dragged, inside bool) {
 		over.Set(inside && d.space != sp.ID)
-		if !inside || on {
+		if !inside || isActive() {
 			stop()
 			return
 		}

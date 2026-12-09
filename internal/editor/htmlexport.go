@@ -270,7 +270,7 @@ func exportHTML(doc *document.Document, theme *HTMLTheme) string {
 							break
 						}
 						firstAtDepth = false
-						hasChildren := i+1 < len(bs) && isHTMLList(bs[i+1]) && bs[i+1].Indent > depth
+						hasChildren := i+1 < len(bs) && bs[i+1].ListNesting() > depth
 						if hasChildren && item.Background != "" {
 							out.WriteString("<li><div" + blockBgAttrString(item.Background, theme) + ">")
 						} else {
@@ -288,8 +288,13 @@ func exportHTML(doc *document.Document, theme *HTMLTheme) string {
 							out.WriteString("</div>")
 						}
 						i++
-						for i < len(bs) && isHTMLList(bs[i]) && bs[i].Indent > depth {
-							list(bs[i].Indent)
+						for i < len(bs) && bs[i].ListNesting() > depth {
+							if isList(bs[i].Kind) {
+								list(bs[i].Indent)
+							} else {
+								out.WriteString(blocks(bs[i : i+1]))
+								i++
+							}
 						}
 						out.WriteString("</li>")
 					}
@@ -469,10 +474,6 @@ func exportHTML(doc *document.Document, theme *HTMLTheme) string {
 		return out.String()
 	}
 	return "<html><body><!--StartFragment-->" + blocks(doc.Blocks) + "<!--EndFragment--></body></html>"
-}
-
-func isHTMLList(b *document.Block) bool {
-	return b.Kind == "bullet" || b.Kind == "numbered" || b.Kind == "task"
 }
 
 // htmlLexerPage gives every token kind a color of its own so htmlCode can

@@ -349,6 +349,18 @@ func (s *State) Focus() {
 	s.focusPending = true
 }
 
+// RequestFocus schedules focus for the next View mount, e.g. when a mode switch
+// (such as entering or leaving focus mode) remounts the database subtree.
+func (s *State) RequestFocus() {
+	s.focusPending = true
+}
+
+// ClearPendingFocus cancels a deferred focus request, e.g. when another mode
+// such as the Library takes focus before the next mount runs.
+func (s *State) ClearPendingFocus() {
+	s.focusPending = false
+}
+
 // Version returns the store's revision so autosave can track database changes.
 func (s *State) Version() uint64 {
 	if s == nil || s.Store == nil {

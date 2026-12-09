@@ -54,8 +54,8 @@ const (
 )
 
 type mathInkBounds struct {
-	top, bottom fixed.Int26_6
-	state       mathInkState
+	top, bottom, right fixed.Int26_6
+	state              mathInkState
 }
 
 // mathInkSet caches unscaled bounds for each style's embedded font cascade.
@@ -111,7 +111,7 @@ func (s *mathInkSet) loadGlyph(r rune) mathInkBounds {
 			if segments, err := face.LoadGlyph(&s.buf, glyph, fixed.I(mathInkEm), nil); err == nil {
 				ink.state = mathInkPresent
 				if box := segments.Bounds(); !box.Empty() {
-					ink.top, ink.bottom = box.Min.Y, box.Max.Y
+					ink.top, ink.bottom, ink.right = box.Min.Y, box.Max.Y, box.Max.X
 				}
 			}
 			break
@@ -128,9 +128,9 @@ func (s *mathInkSet) loadGlyph(r rune) mathInkBounds {
 	return ink
 }
 
-func mathGlyphInk(face tex.Face, text string, size float32, italic, bold bool) (top, bottom float32, ok bool) {
-	if text == "" || loadMathFonts() != nil {
-		return 0, 0, false
+func mathFontInkSet(face tex.Face, italic, bold bool) *mathInkSet {
+	if loadMathFonts() != nil {
+		return nil
 	}
 	index := 0
 	if bold {
@@ -142,24 +142,46 @@ func mathGlyphInk(face tex.Face, text string, size float32, italic, bold bool) (
 	if face == tex.FaceAMS {
 		index = 4
 	}
-	set := &mathInkSets()[index]
+	return &mathInkSets()[index]
+}
+
+// glyph returns cached bounds or a cached miss, with the set locked.
+func (s *mathInkSet) glyph(r rune) mathInkBounds {
+	var ink mathInkBounds
+	if r < utf8.RuneSelf {
+		ink = s.ascii[r]
+	} else {
+		ink = s.other[r]
+	}
+	if ink.state == mathInkUnchecked {
+		return s.loadGlyph(r)
+	}
+	return ink
+}
+
+func mathGlyphRight(face tex.Face, glyph rune, size float32, italic, bold bool) (float32, bool) {
+	set := mathFontInkSet(face, italic, bold)
+	if set == nil {
+		return 0, false
+	}
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	ink := set.glyph(glyph)
+	return float32(ink.right) * (size / (64 * mathInkEm)), ink.state == mathInkPresent
+}
+
+func mathGlyphInk(face tex.Face, text string, size float32, italic, bold bool) (top, bottom float32, ok bool) {
+	set := mathFontInkSet(face, italic, bold)
+	if set == nil || text == "" {
+		return 0, 0, false
+	}
 	set.mu.Lock()
 	defer set.mu.Unlock()
 	var run mathInkBounds
 	for _, r := range text {
-		var ink mathInkBounds
-		if r < utf8.RuneSelf {
-			ink = set.ascii[r]
-		} else {
-			ink = set.other[r]
-		}
+		ink := set.glyph(r)
 		if ink.state != mathInkPresent {
-			if ink.state == mathInkUnchecked {
-				ink = set.loadGlyph(r)
-			}
-			if ink.state != mathInkPresent {
-				return 0, 0, false
-			}
+			return 0, 0, false
 		}
 		if ink.top == ink.bottom {
 			continue

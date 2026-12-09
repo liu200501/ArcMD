@@ -173,12 +173,19 @@ func (a *App) dropInLibrary(d cardDragged, dst *space.Space, dir string) {
 func (a *App) openLibrary(page libraryPage) {
 	defer a.modelChanged()
 	a.finishSpaceEdit()
+	a.focus = false
+	a.qa.focusInput = false
+	a.clearPendingDocumentFocus()
+	a.moreMenuOpen = false
+	a.peek = false
+	a.peekLeave = time.Time{}
+	a.home.closeOverlays()
 	l := &a.library
 	if !l.open {
 		l.frames = 0
 	}
 	l.open, l.page = true, page
-	a.spaceForm = spaceForm{}
+	a.spaceForm = spaceForm{knob: -1}
 	a.renaming = ""
 	a.palette.open = false
 	a.loadLibrary()
@@ -206,17 +213,30 @@ func (a *App) loadLibrary() {
 	}
 }
 
+// clearLibraryState resets the library overlay state without altering focus,
+// used when another exclusive surface (focus mode, Space Desk, sidebar, etc.)
+// takes over.
+func (a *App) clearLibraryState() {
+	if a.library.open || a.library.frames != 0 || a.library.move != nil {
+		a.library.open, a.library.frames, a.library.move, a.library.spring = false, 0, nil, cardSpring{}
+	}
+}
+
 // closeLibrary gives the sidebar back its spaces.
 func (a *App) closeLibrary() {
 	defer a.modelChanged()
-	if a.library.open {
-		a.library.open, a.library.frames, a.library.move, a.library.spring = false, 0, nil, cardSpring{}
+	if !a.library.open {
+		return
+	}
+	a.clearLibraryState()
+	if !a.focus && !a.modalBlocksSidebarKeys() {
+		a.focusActiveDocument(false)
 	}
 }
 
 // toggleLibrary opens the library on the page last shown, or closes it.
 func (a *App) toggleLibrary() {
-	if a.library.open {
+	if !a.focus && a.library.open {
 		a.closeLibrary()
 		return
 	}
@@ -225,7 +245,7 @@ func (a *App) toggleLibrary() {
 
 // toggleOverview opens the library on its spaces, or closes it there.
 func (a *App) toggleOverview() {
-	if a.library.open && a.library.page == libSpaces {
+	if !a.focus && a.library.open && a.library.page == libSpaces {
 		a.closeLibrary()
 		return
 	}
@@ -265,7 +285,7 @@ func (a *App) libraryView(width float32) {
 	l := &a.library
 	row := ui.Row().Key("library").Style(style.Width(func() float32 { a.watchModel(); return a.libraryWidth(ui.Current().Size().Get().Width) }), style.Grow(1), style.Align(style.Stretch))
 	ui.Shortcut(0, ui.KeyEscape, func() {
-		if a.palette.open || a.settingsOpen || a.pluginModalOpen() {
+		if a.modalBlocksLibraryEsc() {
 			return
 		}
 		if m := l.move; m != nil && !m.settling {
@@ -444,6 +464,23 @@ func (a *App) librarySpaces() {
 			plus := ui.Box().Key("library-new-space").Style(style.Width(libraryPlus), style.Height(libraryPlus)).Style(style.NoShrink(true), style.AlignSelf(style.Center), style.Margin(0, 0, 0, libraryPlusGap-libraryCardGap), style.Radius(libraryPlus/2), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Background(style.Palette.Accent)).Focusable().Role(ui.RoleButton).Label(i18n.T("新建空间")).Tooltip(i18n.T("新建空间"))
 			plus.Style(style.Hover(style.Background(t.Accent.Mix(white, 0.15))))
 			plus.Children(func() { ui.Icon(iconPlus).Style(style.FontSize(16), style.TextColor(white)) })
+			a.contextMenu(plus, func(m *editor.PopupMenu) {
+				menuItem(m, iconPlus, i18n.T("新建空白空间…")).OnClick(func() {
+					a.closeLibrary()
+					a.newSpaceForm()
+				})
+				menuItem(m, iconFolderOpen, i18n.T("打开已有文件夹作为空间…")).OnClick(func() {
+					a.closeLibrary()
+					a.openFolderAsSpace()
+				})
+				if a.canPullCloudSpaces() {
+					m.Separator()
+					menuItem(m, iconCloud, i18n.T("从云端拉取空间…")).OnClick(func() {
+						a.closeLibrary()
+						a.openCloudSyncPull()
+					})
+				}
+			})
 			plus.OnClick(func() {
 				a.closeLibrary()
 				a.newSpaceForm()
@@ -581,7 +618,6 @@ func (a *App) spaceCard(s *space.Space) ui.Element {
 				menuItem(m, iconFilePlus, i18n.T("新建文档")).Disabled(s.IsExternal()).OnClick(func() {
 					a.switchSpace(s.ID)
 					if a.state.ActiveSpace() == s {
-						a.closeLibrary()
 						a.newDoc("")
 					}
 				})
@@ -932,15 +968,21 @@ func dayLabel(t, now time.Time) string {
 // libraryFootButton is the library's button at the sidebar's foot: Arc's
 // Library glyph, as Cra draws it (LibraryGlyph), a quiet square like the
 // toolbar's buttons.
-func (a *App) libraryFootButton(t *ui.Theme) ui.Element {
+func (a *App) libraryFootButton(themeOf func() *ui.Theme) ui.Element {
 	b := ui.Box().Key("library").Style(style.Width(30), style.Height(30)).Style(style.NoShrink(true), style.Radius(8), style.Cursor(style.CursorPointer)).Focusable().
 		Role(ui.RoleButton).Label(i18n.T("资料库")).Tooltip(a.withKey(i18n.T("资料库"), "library")).Checked(a.library.open)
-	b.Style(style.Hover(style.Background(hoverFill(t))))
-	if a.library.open {
-		b.Style(style.Background(hoverFill(t)))
-	}
-	dark := t.Dark
-	b.Draw(func(p *ui.Painter, r ui.Rect) { libraryGlyph(p, r, dark) })
+	ui.Watch(func() bool { a.watchModel(); return a.library.open }, func(open, _ bool) {
+		b.Checked(open)
+	})
+	over := hoverState(b)
+	b.Style(style.Background(func() style.Color {
+		a.watchModel()
+		if a.library.open || over.Get() {
+			return hoverFill(themeOf())
+		}
+		return style.Transparent
+	}))
+	b.Draw(func(p *ui.Painter, r ui.Rect) { libraryGlyph(p, r, themeOf().Dark) })
 	return b
 }
 

@@ -49,7 +49,6 @@ type mdzState struct {
 	whiteboards    map[string]*whiteboard.Scene
 	pdfs           map[string]*pdfdoc.Document
 	books          map[string]*bookdoc.Document
-	requestFocus   bool
 	pendingOutline bool
 
 	previewReady   bool
@@ -140,6 +139,12 @@ func (m *mdzState) activeEditor() *editor.Editor {
 	ed.ReadOnly = true
 	m.putEditor(m.currentPage, ed)
 	return ed
+}
+
+func (m *mdzState) focusPage() {
+	if ed := m.activeEditor(); ed != nil {
+		ed.Focus()
+	}
 }
 
 func (m *mdzState) touchEditor(pagePath string) {
@@ -257,7 +262,7 @@ func (m *mdzState) ensurePreview() {
 	m.previewTitle = m.archive.Title()
 	if cov := m.archive.CoverPath(); cov != "" {
 		if data, err := m.archive.ReadFile(cov); err == nil {
-			if bmp, decErr := ui.DecodeBitmapScaled(data, 480); decErr == nil {
+			if bmp, decErr := editor.DecodeThumbnail(data, 480); decErr == nil {
 				m.previewCover = bmp
 			}
 		}
@@ -791,10 +796,6 @@ func (a *App) mdzView(d *document, width float32, focus bool) {
 	ed := m.activeEditor()
 	if ed == nil {
 		return
-	}
-	if m.requestFocus {
-		ed.Focus()
-		m.requestFocus = false
 	}
 	showRail := len(m.pages) > 1 && m.sidebarOpen && !focus && width >= 540
 	editorW := width

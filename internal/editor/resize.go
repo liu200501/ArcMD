@@ -102,6 +102,34 @@ func (e *Editor) resizeAnchor() resizeAnchor {
 	return resizeAnchor{}
 }
 
+func (e *Editor) materializeAnchor() resizeAnchor {
+	if e.Scroll.Y() <= 0 {
+		return resizeAnchor{}
+	}
+	y := e.Scroll.Y()
+	vp := e.viewport
+	if vp <= 0 {
+		vp = 900
+	}
+	var fallback resizeAnchor
+	for i := range e.rowSpace.between(y+0.01, max(y+1, y+vp)) {
+		r := e.indexedRow(i)
+		if r.rect.Y+r.rect.H <= y {
+			continue
+		}
+		if fallback.id == "" {
+			fallback = resizeAnchor{r.leaf.Block.ID, y - r.rect.Y}
+		}
+		if r.layout != nil {
+			return resizeAnchor{r.leaf.Block.ID, y - r.rect.Y}
+		}
+	}
+	if fallback.id != "" {
+		return fallback
+	}
+	return e.resizeAnchor()
+}
+
 func (e *Editor) restoreResizeAnchor(anchor resizeAnchor) {
 	if anchor.id == "" {
 		return
@@ -116,12 +144,18 @@ func (e *Editor) restoreResizeAnchor(anchor resizeAnchor) {
 			// The container is already laid out. Correct it now so the next
 			// wheel delta adds to the anchor before the next frame.
 			scroller.ScrollTo(e.Scroll.X(), nextY)
+			e.Scroll.paintY = nextY
+			if e.scrollGlide.active {
+				e.scrollGlide.to = max(0, e.scrollGlide.to+dy)
+				e.scrollGlide.lastY = max(0, e.scrollGlide.lastY+dy)
+				e.scrollGlide.pending = max(0, e.scrollGlide.pending+dy)
+			}
 		} else {
 			e.Scroll.SetY(nextY)
-		}
-		if e.scrollGlide.active {
-			e.scrollGlide.to = max(0, e.scrollGlide.to+dy)
-			e.scrollGlide.lastY = max(0, e.scrollGlide.lastY+dy)
+			if e.scrollGlide.active {
+				e.scrollGlide.to = max(0, e.scrollGlide.to+dy)
+				e.scrollGlide.pending = nextY
+			}
 		}
 		if e.outlineState.jump.id != "" {
 			e.outlineState.jump.from = max(0, e.outlineState.jump.from+dy)

@@ -160,6 +160,12 @@ func (a *App) previewView() {
 func (a *App) updatePreview(c *ui.Context) {
 	p := &a.preview
 	now := c.Now()
+	if a.focus || a.library.open || (a.folded() && !a.peek) {
+		// The space sidebar that owns the preview is gone. Discard any
+		// pending hover and let the new surface keep keyboard focus.
+		p.hover, p.pointer = nil, place{}
+		a.dismissPreview()
+	}
 	hover := p.hover
 	pointer := p.pointer
 	if a.listDragging || a.carrying != nil || a.dragSettle.active || a.listDrop != nil || a.favDrop != nil || a.renaming != "" || a.spaceForm.open || len(a.picks) > 0 || c.Modifiers()&(ui.Cmd|ui.Shift) != 0 {
@@ -751,7 +757,7 @@ func (a *App) pickPreview(rel string) {
 		} else if a.doc.isBook() {
 			a.doc.book.Focus()
 		} else if a.doc.isMDZ() {
-			a.doc.mdz.requestFocus = true
+			a.doc.mdz.focusPage()
 		} else if a.doc.isWhiteboard() {
 			a.doc.board.Focus()
 		} else if a.doc.isDatabase() {

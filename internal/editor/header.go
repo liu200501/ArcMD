@@ -145,11 +145,7 @@ func (e *Editor) paintHeader(p *ui.Painter, bounds ui.Rect) {
 		case h.coverImage != nil:
 			bitmap := h.coverImage
 			if !e.printing && !e.reduceMotion && !e.windowInactive && r.Y+r.H > bounds.Y+e.Scroll.Y() && r.Y < bounds.Y+e.Scroll.Y()+e.viewport {
-				frame, next := h.coverRes.frameAt(p.Now())
-				if next > 0 {
-					bitmap = frame
-					p.RepaintAfter(next)
-				}
+				bitmap = h.coverRes.playbackBitmap(p, bitmap)
 			}
 			place := coverPlace(bitmap, r, e.coverY())
 			p.Clip(r, 0, func() { p.Image(bitmap, place, ui.Cover) })

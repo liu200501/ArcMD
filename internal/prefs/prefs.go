@@ -87,7 +87,10 @@ type Prefs struct {
 	// Page the text column's width, one of Pages ("" the standard 820);
 	// SidebarDensity the sidebar file tree row density, one of SidebarDensities
 	// ("" the standard 32 DIP row height).
-	Font            string  `json:"font,omitempty"`
+	Font string `json:"font,omitempty"`
+	// FontCustom is a user-typed font family list that takes precedence over
+	// Font when set, so any installed typeface can be the body text's.
+	FontCustom      string  `json:"fontCustom,omitempty"`
 	Page            string  `json:"page,omitempty"`
 	PaperPreset     string  `json:"paperPreset,omitempty"`
 	SidebarDensity  string  `json:"sidebarDensity,omitempty"`
@@ -111,7 +114,24 @@ type Prefs struct {
 	OutlineClosed bool `json:"outlineClosed,omitempty"`
 	// Minimap shows a scaled overview of the document at the editor's right
 	// edge, with a viewport thumb for navigation.
-	Minimap            bool `json:"minimap,omitempty"`
+	Minimap bool `json:"minimap,omitempty"`
+	// LineNumbers shows a line-number gutter in the page margin beside the
+	// text column, on the right when LineNumbersRight.
+	LineNumbers      bool `json:"lineNumbers,omitempty"`
+	LineNumbersRight bool `json:"lineNumbersRight,omitempty"`
+	// TopBarMode selects what the toolbar strip above the document shows:
+	// "address" (the document path pill, default) or "tabs" (an Obsidian-style
+	// tab strip of the open documents).
+	TopBarMode string `json:"topBarMode,omitempty"`
+	// TabsFileNameOnly shows only the file name on each tab, hiding its folder.
+	TabsFileNameOnly bool `json:"tabsFileNameOnly,omitempty"`
+	// TabsEqualWidth makes every tab the same width; when false, tabs size to
+	// their names. Pinned tabs always size to their names.
+	TabsEqualWidth bool `json:"tabsEqualWidth,omitempty"`
+	// TabsPinnable lets a tab be pinned, keeping it first and sized to its name.
+	TabsPinnable bool `json:"tabsPinnable,omitempty"`
+	// TabsTruncateName hides the characters after the tenth in a tab's name.
+	TabsTruncateName   bool `json:"tabsTruncateName,omitempty"`
 	MindMapBothSides   bool `json:"mindMapBothSides,omitempty"`
 	MindMapOpen        bool `json:"mindMapOpen,omitempty"`
 	SourceSplitSwapped bool `json:"sourceSplitSwapped,omitempty"`
@@ -291,6 +311,9 @@ var (
 	OutlineDensities = []string{"compact", "", "comfortable"}
 	OutlinePositions = []string{"", "right"}
 	LineEndings      = []string{"", "lf", "crlf"}
+	// TopBarModes are what the strip above the document shows: the address
+	// pill ("" default) or an Obsidian-style tab strip.
+	TopBarModes = []string{"", "tabs"}
 )
 
 // ValidToolbarItems are the quick-action IDs supported in the customizable
@@ -324,8 +347,37 @@ var fontFamilies = map[string]string{
 	"mono":  "monospace",
 }
 
-// BodyFamily is the family list body text is set in, "" for the system's.
-func (p *Prefs) BodyFamily() string { return fontFamilies[p.Font] }
+// BodyFamily is the family list body text is set in, "" for the system's. A
+// custom family list the user typed wins over the preset.
+func (p *Prefs) BodyFamily() string {
+	if p == nil {
+		return ""
+	}
+	if custom := CleanFontFamily(p.FontCustom); custom != "" {
+		return custom
+	}
+	return fontFamilies[p.Font]
+}
+
+// CleanFontFamily keeps a user-typed font family list safe for a CSS family
+// value: it drops quotes, semicolons and control characters that could break
+// out of the declaration, and trims the result.
+func CleanFontFamily(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\'' || r == ';' || r == '{' || r == '}' || r == '<' || r == '>' || r == '\\':
+			continue
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // Column is the width of the text column: 680 narrow, 1040 wide, 0 for
 // the standard 820 (FullWidth takes precedence when Page is "full").
@@ -426,6 +478,9 @@ func (p *Prefs) normalize() {
 	}
 	if _, ok := fontFamilies[p.Font]; !ok {
 		p.Font = ""
+	}
+	if p.FontCustom != "" {
+		p.FontCustom = CleanFontFamily(p.FontCustom)
 	}
 	if p.Page != "narrow" && p.Page != "wide" && p.Page != "full" {
 		p.Page = ""

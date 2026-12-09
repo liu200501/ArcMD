@@ -1,6 +1,7 @@
 package app
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -8,6 +9,38 @@ import (
 
 	"github.com/egoist/mygo/ui"
 )
+
+func TestSearchSkipsHeadingNumberingMetadata(t *testing.T) {
+	for _, tc := range []struct{ entry, userValue string }{
+		{"arcmd-heading-numbering: true", ""},
+		{`"arcmd-heading-numbering": true # sections`, ""},
+		{"'arcmd-heading-numbering': 'FALSE'", ""},
+		{"arcmd-heading-numbering: legacy-field-value", "legacy-field-value"},
+	} {
+		t.Run(tc.entry, func(t *testing.T) {
+			body := "---\n" + tc.entry + "\nproject: ArcMD\npublished: true\n---\n\n# Chapters\n"
+			regular, err := extractText("Chapters.md", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "Chapters.md")
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			streamed, err := extractLargeMarkdownFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for method, text := range map[string]string{"regular": regular.Text, "streamed": streamed.Text} {
+				if strings.Count(text, "true") != 1 || strings.Contains(text, "FALSE") ||
+					!strings.Contains(text, "Chapters") || !strings.Contains(text, "ArcMD") ||
+					(tc.userValue != "" && !strings.Contains(text, tc.userValue)) {
+					t.Errorf("%s extracted %q", method, text)
+				}
+			}
+		})
+	}
+}
 
 // typeQuery opens the command bar and types q into it.
 func typeQuery(a *App, tt *ui.Tester, q string) {

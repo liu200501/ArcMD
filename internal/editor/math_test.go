@@ -725,3 +725,30 @@ func TestTableInlineFormulasAutoSizeAndExpandWithWindow(t *testing.T) {
 		t.Fatalf("widening window did not expand wide formula table: narrow=%v wide=%v", dNarrow.rect.W, dWide.rect.W)
 	}
 }
+
+func TestInlineMathEscapedUnderscoreRoundTripAndLayout(t *testing.T) {
+	source := `$\mathrm{max\_num\_reqs} \times \mathrm{attn\_dp\_size}$`
+	e, _ := newTester(source)
+	if len(e.rows) == 0 || e.rows[0].layout == nil || len(e.rows[0].layout.objects) != 1 {
+		t.Fatalf("expected 1 inline math object, rows=%d", len(e.rows))
+	}
+	obj := e.rows[0].layout.objects[0]
+	if obj.box == nil {
+		t.Fatal("expected inline math formula box")
+	}
+	var got []string
+	for _, op := range obj.box.Ops {
+		if op.Error {
+			t.Fatalf("unexpected formula error op: %+v", op)
+		}
+		if op.Kind == "text" {
+			got = append(got, op.Text)
+		}
+	}
+	if strings.Join(got, "|") != "max_num_reqs|×|attn_dp_size" {
+		t.Fatalf("rendered inline math text ops = %q, want [max_num_reqs × attn_dp_size]", got)
+	}
+	if exported := strings.TrimSpace(ExportMarkdown(e.Doc)); exported != source {
+		t.Fatalf("Markdown round-trip mismatch: got %q, want %q", exported, source)
+	}
+}

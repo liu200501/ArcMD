@@ -5,6 +5,7 @@ import (
 	"image"
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -874,6 +875,7 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 						scroll.Focus(ui.FocusOptions{PreventScroll: true})
 					}
 				})
+				var lastCanvasW, lastCanvasH float32
 				ui.Effect(func() {
 					v.observe()
 					size := stageSize.Get()
@@ -881,91 +883,91 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 					if availW <= 0 || availH <= 0 {
 						return
 					}
-					prevW := v.lastViewW
-					hasResizeAnchor := false
-					resizeFrac := float32(0)
-					if prevW > 0 && math.Abs(float64(availW-prevW)) > 1.5 && v.pendingJumpPage < 0 && v.CurrentPage >= 0 && v.CurrentPage < len(v.slots) {
-						oldSlot := v.slots[v.CurrentPage]
-						if v.CurrentPage > 0 || v.Scroll.Y() > 4 {
-							hasResizeAnchor = true
-							resizeFrac = min(max((v.Scroll.Y()-oldSlot.rect.Y)/max(1, oldSlot.rect.H), -0.08), 0.95)
+					if v.pendingJumpPage >= 0 {
+						_ = v.Scroll.MaxY()
+					}
+					ui.Untrack(func() int {
+						prevW := v.lastViewW
+						hasResizeAnchor := false
+						resizeFrac := float32(0)
+						if prevW > 0 && math.Abs(float64(availW-prevW)) > 1.5 && v.pendingJumpPage < 0 && v.CurrentPage >= 0 && v.CurrentPage < len(v.slots) {
+							oldSlot := v.slots[v.CurrentPage]
+							if v.CurrentPage > 0 || v.Scroll.Y() > 4 {
+								hasResizeAnchor = true
+								resizeFrac = min(max((v.Scroll.Y()-oldSlot.rect.Y)/max(1, oldSlot.rect.H), -0.08), 0.95)
+							}
 						}
-					}
-					v.lastViewW, v.lastViewH = availW, availH
-					v.computeSlots(availW, availH, opts.Compact)
-					if hasResizeAnchor && v.CurrentPage < len(v.slots) {
-						newSlot := v.slots[v.CurrentPage]
-						v.Scroll.SetY(max(0, newSlot.rect.Y+resizeFrac*newSlot.rect.H))
-						v.suppressSyncTil = c.Now().Add(150 * time.Millisecond)
-					}
+						v.lastViewW, v.lastViewH = availW, availH
+						v.computeSlots(availW, availH, opts.Compact)
+						if hasResizeAnchor && v.CurrentPage < len(v.slots) {
+							newSlot := v.slots[v.CurrentPage]
+							v.Scroll.SetY(max(0, newSlot.rect.Y+resizeFrac*newSlot.rect.H))
+							v.suppressSyncTil = c.Now().Add(150 * time.Millisecond)
+						}
 
-					// Apply pending page jump once layout geometry and scroll bounds are ready.
-					if v.pendingJumpPage >= 0 && v.pendingJumpPage < len(v.slots) {
-						if (v.pendingJumpPage == 0 && v.pendingJumpFrac == 0) || v.Scroll.MaxY() > 0 || v.totalContent <= availH+4 {
-							v.CurrentPage = v.pendingJumpPage
-							targetSlot := v.slots[v.pendingJumpPage]
-							targetY := max(0, targetSlot.rect.Y-pdfOuterPad) + v.pendingJumpFrac*targetSlot.rect.H
-							if v.Scroll.MaxY() > 0 {
-								targetY = min(targetY, v.Scroll.MaxY())
-							}
-							v.suppressSyncTil = c.Now().Add(320 * time.Millisecond)
-							if v.pendingInstant || c.Preferences().ReduceMotion {
-								v.Scroll.SetY(targetY)
-							} else {
-								v.Scroll.ScrollTo(v.Scroll.X(), targetY, ui.Animation{Duration: 240 * time.Millisecond})
-							}
-							v.pendingJumpPage = -1
-							v.pendingJumpFrac = 0
-							v.pendingInstant = false
-						}
-					}
-
-					if v.RequestFocus {
-						scroll.Focus(ui.FocusOptions{PreventScroll: true})
-						v.RequestFocus = false
-					}
-					// Sync CurrentPage after TrackScroll has stepped any ScrollTo glide for this frame.
-					if v.pendingJumpPage < 0 && !v.Scroll.Scrolling() && c.Now().After(v.suppressSyncTil) && len(v.slots) > 0 {
-						keepCur := false
-						if v.CurrentPage >= 0 && v.CurrentPage < len(v.slots) {
-							curRect := v.slots[v.CurrentPage].rect
-							visTop, visBot := v.Scroll.Y(), v.Scroll.Y()+availH
-							overlap := min(curRect.Y+curRect.H, visBot) - max(curRect.Y, visTop)
-							if overlap >= min(curRect.H*0.65, availH*0.45) {
-								keepCur = true
-							}
-						}
-						if !keepCur {
-							focalY := v.Scroll.Y() + max(availH*0.36, 48)
-							best := v.CurrentPage
-							for _, sl := range v.slots {
-								if focalY >= sl.rect.Y && focalY <= sl.rect.Y+sl.rect.H+pdfPageGap {
-									best = sl.page
-									break
+						// Apply pending page jump once layout geometry and scroll bounds are ready.
+						if v.pendingJumpPage >= 0 && v.pendingJumpPage < len(v.slots) {
+							if (v.pendingJumpPage == 0 && v.pendingJumpFrac == 0) || v.Scroll.MaxY() > 0 || v.totalContent <= availH+4 {
+								v.CurrentPage = v.pendingJumpPage
+								targetSlot := v.slots[v.pendingJumpPage]
+								targetY := max(0, targetSlot.rect.Y-pdfOuterPad) + v.pendingJumpFrac*targetSlot.rect.H
+								if v.Scroll.MaxY() > 0 {
+									targetY = min(targetY, v.Scroll.MaxY())
 								}
-								if sl.rect.Y <= focalY {
-									best = sl.page
+								v.suppressSyncTil = c.Now().Add(320 * time.Millisecond)
+								if v.pendingInstant || c.Preferences().ReduceMotion {
+									v.Scroll.SetY(targetY)
+								} else {
+									v.Scroll.ScrollTo(v.Scroll.X(), targetY, ui.Animation{Duration: 240 * time.Millisecond})
 								}
-							}
-							if v.CurrentPage != best {
-								v.CurrentPage = best
-								v.changed()
+								v.pendingJumpPage = -1
+								v.pendingJumpFrac = 0
+								v.pendingInstant = false
 							}
 						}
-					}
 
-					//Compute max content width for horizontal scroll when zoomed in > 100%.
-					maxContentW := availW
-					for _, sl := range v.slots {
-						if right := sl.rect.X + sl.rect.W + pdfOuterPad; right > maxContentW {
-							maxContentW = right
+						if v.RequestFocus {
+							scroll.Focus(ui.FocusOptions{PreventScroll: true})
+							v.RequestFocus = false
 						}
-					}
 
-					canvas.Style(s.Width(maxContentW), s.Height(max(availH, v.totalContent)))
-					canvas.Repaint()
+						//Compute max content width for horizontal scroll when zoomed in > 100%.
+						maxContentW := availW
+						for _, sl := range v.slots {
+							if right := sl.rect.X + sl.rect.W + pdfOuterPad; right > maxContentW {
+								maxContentW = right
+							}
+						}
+
+						canvasH := max(availH, v.totalContent)
+						if maxContentW != lastCanvasW || canvasH != lastCanvasH {
+							lastCanvasW, lastCanvasH = maxContentW, canvasH
+							canvas.Style(s.Width(maxContentW), s.Height(canvasH))
+						}
+						canvas.Repaint()
+						return 0
+					})
 				})
-				canvas.Draw(func(p *ui.Painter, bounds ui.Rect) { v.paintPages(p, bounds, v.lastViewH, t, pg, invalidate) })
+				ui.Watch(func() int {
+					y := v.Scroll.Y()
+					if v.Scroll.Scrolling() || v.pendingJumpPage >= 0 || len(v.slots) == 0 || v.lastViewH <= 0 {
+						return -1
+					}
+					if c.Now().Before(v.suppressSyncTil) {
+						return -1
+					}
+					return v.pageAtScroll(y, v.lastViewH)
+				}, func(best, _ int) {
+					if best >= 0 && v.CurrentPage != best {
+						v.CurrentPage = best
+						v.changed()
+					}
+				})
+				canvas.Draw(func(p *ui.Painter, bounds ui.Rect) {
+					_ = p.Visible()
+					paintY := max(0, scroll.LayoutBounds().Y-canvas.LayoutBounds().Y)
+					v.paintPages(p, bounds, paintY, v.lastViewH, t, pg, invalidate)
+				})
 			})
 			handleCanvasInput := canvasinput.Handler(func(ev canvasinput.Event) bool {
 				return v.handleViewportInput(ev, v.lastViewH, opts)
@@ -996,11 +998,45 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 	return root
 }
 
-func (v *PDFViewer) paintPages(p *ui.Painter, bounds ui.Rect, viewH float32, t *ui.Theme, pg Page, invalidate func()) {
+func (v *PDFViewer) pageAtScroll(y, availH float32) int {
+	if len(v.slots) == 0 {
+		return v.CurrentPage
+	}
+	if v.CurrentPage >= 0 && v.CurrentPage < len(v.slots) {
+		curRect := v.slots[v.CurrentPage].rect
+		visTop, visBot := y, y+availH
+		overlap := min(curRect.Y+curRect.H, visBot) - max(curRect.Y, visTop)
+		if overlap >= min(curRect.H*0.65, availH*0.45) {
+			return v.CurrentPage
+		}
+	}
+	focalY := y + max(availH*0.36, 48)
+	idx := sort.Search(len(v.slots), func(i int) bool {
+		return v.slots[i].rect.Y > focalY
+	})
+	start := max(0, idx-4)
+	end := min(len(v.slots), idx+2)
+	best := v.CurrentPage
+	if start > 0 {
+		best = v.slots[start-1].page
+	}
+	for i := start; i < end; i++ {
+		sl := v.slots[i]
+		if focalY >= sl.rect.Y && focalY <= sl.rect.Y+sl.rect.H+pdfPageGap {
+			return sl.page
+		}
+		if sl.rect.Y <= focalY {
+			best = sl.page
+		}
+	}
+	return best
+}
+
+func (v *PDFViewer) paintPages(p *ui.Painter, bounds ui.Rect, scrollY, viewH float32, t *ui.Theme, pg Page, invalidate func()) {
 	dpi := max(p.Scale(), 1.0)
 	overscan := max(viewH*0.85, 360)
-	visTop := v.Scroll.Y() - overscan
-	visBot := v.Scroll.Y() + max(viewH, 480) + overscan
+	visTop := scrollY - overscan
+	visBot := scrollY + max(viewH, 480) + overscan
 
 	paperFill := s.RGB(255, 255, 255)
 	paperBorder := s.RGBA(0, 0, 0, 0.08)

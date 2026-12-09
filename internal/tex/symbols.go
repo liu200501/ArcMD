@@ -55,10 +55,10 @@ func init() {
 	} {
 		symbols[name] = symbol{"rel", s, false}
 	}
-	for name, s := range map[string]string{"{": "{", "lbrace": "{", "langle": "⟨", "lfloor": "⌊", "lceil": "⌈", "lvert": "∣", "lVert": "∥"} {
+	for name, s := range map[string]string{"{": "{", "lbrace": "{", "lbrack": "[", "langle": "⟨", "lfloor": "⌊", "lceil": "⌈", "lvert": "∣", "lVert": "∥"} {
 		symbols[name] = symbol{"open", s, false}
 	}
-	for name, s := range map[string]string{"}": "}", "rbrace": "}", "rangle": "⟩", "rfloor": "⌋", "rceil": "⌉", "rvert": "∣", "rVert": "∥"} {
+	for name, s := range map[string]string{"}": "}", "rbrace": "}", "rbrack": "]", "rangle": "⟩", "rfloor": "⌋", "rceil": "⌉", "rvert": "∣", "rVert": "∥"} {
 		symbols[name] = symbol{"close", s, false}
 	}
 }
@@ -94,6 +94,25 @@ var limitFunctions = map[string]bool{
 var spaces = map[string]float32{
 	",": 3.0 / 18, ":": 4.0 / 18, ">": 4.0 / 18, ";": 5.0 / 18, "!": -3.0 / 18, " ": 0.33, "quad": 1, "qquad": 2,
 	"enspace": 0.5, "thinspace": 3.0 / 18,
+}
+
+// mathSpaceText approximates a TeX space in a text run that can only hold
+// Unicode characters. Math layout uses the width in em directly.
+func mathSpaceText(em float32) string {
+	switch {
+	case em <= 0:
+		return ""
+	case em < 0.20:
+		return "\u2009"
+	case em < 0.26:
+		return "\u2005"
+	case em < 0.75:
+		return "\u2004"
+	case em < 1.50:
+		return "\u2003"
+	default:
+		return "\u2003\u2003"
+	}
 }
 
 // accents are drawn over their base: the character, or "line" and "arrow"

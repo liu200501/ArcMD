@@ -37,14 +37,8 @@ type bookChapterEntry struct {
 }
 
 type bookBitmapEntry struct {
-	bmp      *ui.Bitmap
-	frames   []*ui.Bitmap
-	delays   []time.Duration
-	width    int
-	height   int
-	loadedAt time.Time
+	resource ImageResource
 	released bool
-	failed   bool
 }
 
 // HTMLWebView is an optional sandboxed native web view supplied by the host
@@ -512,7 +506,7 @@ func (v *BookViewer) CoverBitmap() *ui.Bitmap {
 	if !ok || len(data) == 0 {
 		return nil
 	}
-	bmp, err := ui.DecodeBitmapScaled(data, 420)
+	bmp, err := DecodeThumbnail(data, 420)
 	if err != nil {
 		return nil
 	}
@@ -603,14 +597,14 @@ func (v *BookViewer) releaseUploadedPixels() {
 	defer v.imgMu.Unlock()
 	needLater := false
 	for k, ent := range v.imgCache {
-		if ent.released || ent.bmp == nil || len(ent.frames) > 0 || ent.loadedAt.IsZero() {
+		if ent.released || ent.resource.Bitmap == nil || len(ent.resource.Frames) > 0 || ent.resource.LoadedAt.IsZero() {
 			continue
 		}
-		if wait := 250*time.Millisecond - now.Sub(ent.loadedAt); wait > 0 {
+		if wait := 250*time.Millisecond - now.Sub(ent.resource.LoadedAt); wait > 0 {
 			needLater = true
 			continue
 		}
-		ent.bmp.ReleasePixels()
+		ent.resource.Bitmap.ReleasePixels()
 		ent.released = true
 		v.imgCache[k] = ent
 	}
@@ -636,48 +630,29 @@ func (v *BookViewer) loadBookImage(chIdx int, src string, extLoader func(string)
 	if ent, exists := v.imgCache[key]; exists {
 		v.touchImageLocked(key)
 		v.imgMu.Unlock()
-		if ent.failed || ent.bmp == nil {
-			return ImageResource{Problem: ImageUnsupported, Local: true}
-		}
-		return ImageResource{
-			Bitmap:   ent.bmp,
-			Frames:   ent.frames,
-			Delays:   ent.delays,
-			Width:    ent.width,
-			Height:   ent.height,
-			LoadedAt: ent.loadedAt,
-			Local:    true,
-		}
+		return ent.resource
 	}
 	v.imgMu.Unlock()
 
-	var ent bookBitmapEntry
-	if frames, delays, gw, gh, gifOK := DecodeGIFFrames(data); gifOK {
-		ent = bookBitmapEntry{
-			bmp:      frames[0],
-			frames:   frames,
-			delays:   delays,
-			width:    gw,
-			height:   gh,
-			loadedAt: time.Now(),
+	res, animated := DecodeAnimation(data)
+	if !animated {
+		if bmp, err := ui.DecodeBitmap(data); err == nil {
+			res.Bitmap = bmp
+			res.Width, res.Height = bmp.Size()
+		} else {
+			res.Problem = ImageUnsupported
 		}
-	} else if bmp, err := ui.DecodeBitmap(data); err != nil || bmp == nil {
-		ent = bookBitmapEntry{failed: true}
-	} else {
-		w, h := bmp.Size()
-		ent = bookBitmapEntry{
-			bmp:      bmp,
-			width:    w,
-			height:   h,
-			loadedAt: time.Now(),
-		}
+	}
+	res.Local = true
+	if res.Bitmap != nil {
+		res.LoadedAt = time.Now()
 	}
 
 	v.imgMu.Lock()
 	if v.imgCache == nil {
 		v.imgCache = make(map[string]bookBitmapEntry, maxBookBitmaps)
 	}
-	v.imgCache[key] = ent
+	v.imgCache[key] = bookBitmapEntry{resource: res}
 	v.touchImageLocked(key)
 	for len(v.imgCache) > maxBookBitmaps && len(v.imgLRU) > 0 {
 		old := v.imgLRU[0]
@@ -686,18 +661,7 @@ func (v *BookViewer) loadBookImage(chIdx int, src string, extLoader func(string)
 	}
 	v.imgMu.Unlock()
 
-	if ent.failed {
-		return ImageResource{Problem: ImageUnsupported, Local: true}
-	}
-	return ImageResource{
-		Bitmap:   ent.bmp,
-		Frames:   ent.frames,
-		Delays:   ent.delays,
-		Width:    ent.width,
-		Height:   ent.height,
-		LoadedAt: ent.loadedAt,
-		Local:    true,
-	}
+	return res
 }
 
 func (v *BookViewer) touchImageLocked(key string) {

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
+	"github.com/Ciao1019/ArcMD/internal/imagecodec"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -262,7 +264,7 @@ func (a *App) fetchRemoteImageBytesWithScheme(client *http.Client, rawURL string
 	if len(data) > maxRemoteImageBytes {
 		return nil, errors.New("remote image exceeds size limit")
 	}
-	if bmp, err := ui.DecodeBitmap(data); err != nil {
+	if img, _, err := imagecodec.Decode(bytes.NewReader(data)); err != nil {
 		if !looksLikeSVG(data) {
 			return nil, err
 		}
@@ -273,7 +275,7 @@ func (a *App) fetchRemoteImageBytesWithScheme(client *http.Client, rawURL string
 		if !editor.SVGImageResource(svg, false).HasValidSVG() {
 			return nil, errors.New("invalid SVG dimensions")
 		}
-	} else if w, h := bmp.Size(); w <= 0 || h <= 0 {
+	} else if img.Bounds().Empty() {
 		return nil, errors.New("invalid bitmap dimensions")
 	}
 	return data, nil

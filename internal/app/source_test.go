@@ -562,6 +562,55 @@ func TestSourceModeSplitPreviewLiveSyncAndSwap(t *testing.T) {
 	tt.Frame()
 }
 
+func TestSourceSplitPreservesAuthoredDetailsOpen(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Resize(1240, 820)
+	const name = "Details.md"
+	const closed = "<details>\n<summary>More</summary>\n\nBody\n\n</details>\n"
+	open := strings.Replace(closed, "<details>", "<details open>", 1)
+	if err := vault.Write(root(a), name, closed); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open(name)
+	a.toggleSource()
+	tt.Frame()
+	if err := tt.Click("分栏预览"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	for _, next := range []string{open, closed} {
+		before := a.doc.preview
+		ed := a.doc.sourcePreviewEd
+		ed.SetSelection(0, 0)
+		ed.ToggleFoldAtCaret()
+		tt.Frame()
+		if a.doc.dirty() || a.doc.preview != before {
+			t.Fatalf("toggling the preview changed the source: got %q, want %q", a.doc.preview, before)
+		}
+		if err := tt.Click("Markdown 源码编辑器"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.SetClipboard(next)
+		tt.Key(ui.Cmd, ui.KeyV)
+		tt.Frame()
+		tt.Advance(sourcePreviewDebounce + time.Millisecond)
+		tt.Frame()
+		b := ed.Doc.Blocks[0]
+		if b.Kind != "toggle" || ed.IsFolded(b) != (next == closed) {
+			t.Fatalf("source edit did not update the preview: kind=%s folded=%v for %q", b.Kind, ed.IsFolded(b), next)
+		}
+		tt.Advance(autosaveDelay + time.Millisecond)
+		tt.Frame()
+		got, err := vault.Read(root(a), name)
+		if err != nil || got != next {
+			t.Fatalf("autosaved source = %q, %v; want %q", got, err, next)
+		}
+	}
+}
+
 func TestSourceModeSplitSnapshot(t *testing.T) {
 	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render source split snapshots")
 	sample := strings.Join([]string{
@@ -1191,5 +1240,38 @@ func TestSourceModeSplitBidirectionalLocateAndClickFlash(t *testing.T) {
 	afterArrowLine, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret)
 	if afterArrowLine <= wantBudgetLine {
 		t.Fatalf("arrow Down in rendered pane did not advance source caret past line %d: got %d", wantBudgetLine, afterArrowLine)
+	}
+}
+
+func TestCachedSourceCaretLineHitsAndInvalidates(t *testing.T) {
+	d := &document{
+		preview:       "line 1\nline 2\nline 3\nline 4",
+		sourceVersion: 1,
+		sourceCaret:   7,
+	}
+	if got := d.cachedSourceCaretLine(); got != 2 {
+		t.Fatalf("initial cachedSourceCaretLine = %d, want 2", got)
+	}
+	if !d.sourceCaretLineOK || d.sourceCaretLineVer != 1 || d.sourceCaretLinePos != 7 || d.sourceCaretLine != 2 {
+		t.Fatalf("cache fields not populated: ok=%v ver=%d pos=%d line=%d", d.sourceCaretLineOK, d.sourceCaretLineVer, d.sourceCaretLinePos, d.sourceCaretLine)
+	}
+
+	// Mutating preview without bumping sourceVersion or moving sourceCaret proves cache hit returns stored value.
+	d.preview = "a\nb\nc\nd\ne\nf"
+	if got := d.cachedSourceCaretLine(); got != 2 {
+		t.Fatalf("cache hit returned %d, want 2", got)
+	}
+
+	// Moving sourceCaret invalidates and recomputes.
+	d.sourceCaret = 4
+	if got := d.cachedSourceCaretLine(); got != 3 || d.sourceCaretLinePos != 4 {
+		t.Fatalf("after caret move got=%d pos=%d, want line 3 pos 4", got, d.sourceCaretLinePos)
+	}
+
+	// Bumping sourceVersion invalidates and recomputes at the same rune offset.
+	d.preview = "single line without breaks"
+	d.sourceVersion++
+	if got := d.cachedSourceCaretLine(); got != 1 || d.sourceCaretLineVer != 2 {
+		t.Fatalf("after sourceVersion bump got=%d ver=%d, want line 1 ver 2", got, d.sourceCaretLineVer)
 	}
 }

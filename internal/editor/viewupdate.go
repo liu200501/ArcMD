@@ -14,6 +14,7 @@ type editorMount struct {
 	surface      ui.Element
 	revision     *ui.Signal[uint64]
 	next         *ui.FrameLoop
+	glide        *ui.FrameLoop
 	due          time.Time
 	cancel       func()
 }
@@ -51,6 +52,10 @@ func (e *Editor) bindView() *editorMount {
 	m := &editorMount{revision: ui.NewSignal(uint64(0))}
 	m.next = ui.OnFrame(func(ui.Frame) bool { m.revision.Set(m.revision.Peek() + 1); return false })
 	m.next.Stop()
+	m.glide = ui.OnFrame(func(ui.Frame) bool { return e.stepScrollAnimations() })
+	if !e.scrollGlide.active && e.outlineState.jump.id == "" {
+		m.glide.Stop()
+	}
 	if e.mounts == nil {
 		e.mounts = make(map[*editorMount]bool)
 	}
@@ -82,6 +87,26 @@ func (e *Editor) invalidate() {
 	for m := range e.mounts {
 		m.next.Start()
 	}
+}
+
+func (e *Editor) startScrollLoop() {
+	if len(e.mounts) == 0 {
+		if m := e.mount; m != nil && m.glide != nil {
+			m.glide.Start()
+		}
+		return
+	}
+	for m := range e.mounts {
+		if m.glide != nil {
+			m.glide.Start()
+		}
+	}
+}
+
+func (e *Editor) stepScrollAnimations() bool {
+	e.stepJump()
+	e.stepScrollGlide()
+	return e.scrollGlide.active || e.outlineState.jump.id != ""
 }
 
 func (e *Editor) repaintSurfaces() {

@@ -25,6 +25,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/docx"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/imagecodec"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/tex"
 	"github.com/Ciao1019/ArcMD/internal/vault"
@@ -34,7 +35,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
-	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -849,7 +849,7 @@ func decodeRawDOCXCoverImage(full string) image.Image {
 	if !ok {
 		return nil
 	}
-	if img, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+	if img, _, err := imagecodec.Decode(bytes.NewReader(data)); err == nil {
 		if orient := jpegOrientation(data); orient >= 2 {
 			return applyEXIFOrientation(img, orient)
 		}
@@ -1087,7 +1087,7 @@ func decodeDOCXMediaBytes(data []byte, th *ui.Theme) (*docx.RenderedMedia, error
 	}
 
 	// 5. WebP / BMP / TIFF / other Go-decodable raster formats -> PNG.
-	if img, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+	if img, _, err := imagecodec.Decode(bytes.NewReader(data)); err == nil {
 		return encodeRasterImageToDOCXPNG(img)
 	}
 

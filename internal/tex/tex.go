@@ -16,11 +16,13 @@ import (
 	"unicode/utf8"
 )
 
-// Measure supplies advance and line metrics, plus optional vertical ink bounds.
+// Measure supplies advance and line metrics, plus optional ink bounds.
 // Ink may report equal bounds with ok=true for text with no visible ink.
 type Measure struct {
 	Text func(face Face, text string, size float32, italic, bold bool) (w, ascent, descent float32)
 	Ink  func(face Face, text string, size float32, italic, bold bool) (top, bottom float32, ok bool)
+	// GlyphRight measures a glyph's right ink edge from its baseline origin.
+	GlyphRight func(face Face, glyph rune, size float32, italic, bold bool) (right float32, ok bool)
 }
 
 // Face selects a specific family instead of the default math font cascade.
@@ -340,9 +342,8 @@ func (p *parser) list() ([]*node, string, error) {
 		case '&':
 			p.pos++
 			return out, "&", nil
-		case '^', '_':
-			p.pos++
-			script, err := p.argument()
+		case '^', '_', '\'':
+			script, err := p.script()
 			if err != nil {
 				return nil, "", err
 			}
@@ -350,10 +351,13 @@ func (p *parser) list() ([]*node, string, error) {
 				out = append(out, &node{kind: "ord"})
 			}
 			last := out[len(out)-1]
-			if c == '^' {
-				last.sup, last.hasSup = script, true
-			} else {
+			if c == '_' {
 				last.sub, last.hasSub = script, true
+			} else {
+				if last.hasSup {
+					return nil, "", errors.New("tex: double superscript")
+				}
+				last.sup, last.hasSup = script, true
 			}
 			continue
 		case '\\':
@@ -402,6 +406,27 @@ func (p *parser) list() ([]*node, string, error) {
 	}
 }
 
+// script reads a postfix script. TeX groups successive primes and any
+// immediately following ^ argument in a single superscript.
+func (p *parser) script() ([]*node, error) {
+	if p.peek() != '\'' {
+		p.pos++
+		return p.argument()
+	}
+	var primes []*node
+	for p.peek() == '\'' {
+		p.pos++
+		primes = append(primes, charNode('\''))
+		p.skipSpace()
+	}
+	if p.peek() == '^' {
+		p.pos++
+		tail, err := p.argument()
+		return append(primes, tail...), err
+	}
+	return primes, nil
+}
+
 // argument reads a command's argument: a group or one atom.
 func (p *parser) argument() ([]*node, error) {
 	p.skipSpace()
@@ -438,17 +463,18 @@ func (p *parser) argument() ([]*node, error) {
 	return []*node{charNode(r)}, nil
 }
 
-// rawArgument reads a group's text as written, for \text and the names of
-// environments.
+// rawArgument reads a group's text as written, for environment names,
+// array specs, and as the underlying scanner for textRawArgument.
 func (p *parser) rawArgument() (string, error) {
 	p.skipSpace()
 	if p.peek() != '{' {
 		if p.pos >= len(p.src) {
 			return "", errors.New("tex: missing argument")
 		}
-		r, n := utf8.DecodeRuneInString(p.src[p.pos:])
+		start := p.pos
+		_, n := utf8.DecodeRuneInString(p.src[start:])
 		p.pos += n
-		return string(r), nil
+		return p.src[start:p.pos], nil
 	}
 	depth, start := 0, p.pos+1
 	for i := p.pos; i < len(p.src); i++ {
@@ -468,6 +494,59 @@ func (p *parser) rawArgument() (string, error) {
 	return "", errors.New("tex: unbalanced braces")
 }
 
+// textRawArgument reads a group or a single TeX token, keeping its source bytes.
+func (p *parser) textRawArgument() (string, error) {
+	p.skipSpace()
+	switch p.peek() {
+	case '}', '^', '_', '&':
+		return "", errors.New("tex: missing argument")
+	case '\\':
+		start := p.pos
+		p.command()
+		return p.src[start:p.pos], nil
+	}
+	return p.rawArgument()
+}
+
+func isLiteralTextEscape(cmd string) bool {
+	return len(cmd) == 1 && strings.IndexByte("{}#$%&_ ", cmd[0]) >= 0
+}
+
+// formatTextArgument decodes literal symbols and spacing commands and maps
+// ordinary letters and digits to the requested alphabet. Other control
+// sequences and unmapped source bytes are copied verbatim.
+func formatTextArgument(raw string, alphabet map[rune]rune) string {
+	if alphabet == nil && strings.IndexByte(raw, '\\') < 0 {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	scan := parser{src: raw}
+	for scan.pos < len(raw) {
+		start := scan.pos
+		if scan.peek() == '\\' {
+			cmd := scan.command()
+			if isLiteralTextEscape(cmd) {
+				b.WriteString(cmd)
+				continue
+			}
+			if width, ok := spaces[cmd]; ok {
+				b.WriteString(mathSpaceText(width))
+				continue
+			}
+		} else {
+			r, n := utf8.DecodeRuneInString(raw[start:])
+			scan.pos += n
+			if mapped, ok := alphabet[r]; ok {
+				b.WriteRune(mapped)
+				continue
+			}
+		}
+		b.WriteString(raw[start:scan.pos])
+	}
+	return b.String()
+}
+
 // delimiter reads the delimiter after \left, \right or \big: a character,
 // a command naming one, or "." for none.
 func (p *parser) delimiter() (string, error) {
@@ -477,8 +556,9 @@ func (p *parser) delimiter() (string, error) {
 	}
 	if p.peek() == '\\' {
 		name := p.command()
-		if d, ok := delimiters[name]; ok {
-			return d, nil
+		s := symbols[name]
+		if s.kind == "open" || s.kind == "close" || name == "vert" || name == "Vert" || name == "|" {
+			return s.text, nil
 		}
 		return "", fmt.Errorf("tex: unknown delimiter \\%s", name)
 	}
@@ -488,12 +568,6 @@ func (p *parser) delimiter() (string, error) {
 		return "", nil
 	}
 	return mathChar(r), nil
-}
-
-var delimiters = map[string]string{
-	"{": "{", "}": "}", "|": "∥", "langle": "⟨", "rangle": "⟩", "lfloor": "⌊", "rfloor": "⌋",
-	"lceil": "⌈", "rceil": "⌉", "vert": "∣", "Vert": "∥", "lbrace": "{", "rbrace": "}",
-	"lvert": "∣", "rvert": "∣", "lVert": "∥", "rVert": "∥",
 }
 
 func mathChar(r rune) string {
@@ -636,21 +710,23 @@ func (p *parser) commandNode(name string) (*node, error) {
 	case "emptyset", "varnothing":
 		return &node{kind: "ord", text: "∅", face: FaceAMS}, nil
 	case "text", "textrm", "mathrm", "operatorname", "textit", "mbox", "mathbf", "textbf", "mathit", "mathsf", "mathtt", "mathcal", "mathbb":
-		raw, err := p.rawArgument()
+		raw, err := p.textRawArgument()
 		if err != nil {
 			return nil, err
 		}
-		n := &node{kind: "text", text: raw}
+		n := &node{kind: "text"}
+		var alphabet map[rune]rune
 		switch name {
 		case "operatorname":
 			n.kind = "func"
 		case "mathit", "textit":
 			n.italic = true
 		case "mathbb":
-			n.text = mapRunes(raw, blackboard)
+			alphabet = blackboard
 		case "mathcal":
-			n.text = mapRunes(raw, calligraphic)
+			alphabet = calligraphic
 		}
+		n.text = formatTextArgument(raw, alphabet)
 		return n, nil
 	case "left":
 		if err := p.enter(); err != nil {
@@ -873,15 +949,6 @@ func linesToRows(lines []parsedLine) ([][][]*node, []float32) {
 	return rows, gaps
 }
 
-func mapRunes(s string, table map[rune]rune) string {
-	return strings.Map(func(r rune) rune {
-		if m, ok := table[r]; ok {
-			return m
-		}
-		return r
-	}, s)
-}
-
 // tagNode parses \tag{...} or \tag*{...} in upright text mode (supporting
 // spaces, escaped punctuation, text styling commands, and embedded $...$ math).
 func (p *parser) tagNode() (*node, error) {
@@ -1009,11 +1076,10 @@ func (p *parser) textGroup() ([]*node, error) {
 
 func (p *parser) textEscape() ([]*node, error) {
 	cmd := p.command()
-	switch cmd {
-	case "{", "}", "#", "%", "&", "_", "$":
+	if isLiteralTextEscape(cmd) {
 		return []*node{{kind: "text", text: cmd}}, nil
-	case " ":
-		return []*node{{kind: "text", text: " "}}, nil
+	}
+	switch cmd {
 	case "textbf", "mathbf":
 		sub, err := p.textArgument()
 		if err != nil {

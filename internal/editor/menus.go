@@ -1343,21 +1343,26 @@ func (e *Editor) selectionBar(surface ui.Element) {
 		// which would put it over the sidebar.
 		x = max(8, min(max(bounds.X+(first.X+last.X)/2-width/2, bounds.X+e.padding-12), windowW-width-12))
 	}
-	// Above the selection's first line while that stays in view, else below
-	// its last; a selection taller than the view keeps the bar at the
-	// view's top edge rather than off it, over the text it marks.
-	top, bottom := bounds.Y+e.Scroll.Y(), bounds.Y+e.Scroll.Y()+e.viewport
-	y := bounds.Y + first.Y - height - 5
-	if y < top+4 {
-		y = bounds.Y + last.Y + last.H + 5
-		if y+height > bottom-4 {
-			y = top + 8
+	selectionTop := func() float32 {
+		sb := e.surfaceBounds(surface)
+		sy := min(max(0, e.Scroll.Y()), e.outlineState.scrollMax)
+		// Above the selection's first line while that stays in view, else below
+		// its last; a selection taller than the view keeps the bar at the
+		// view's top edge rather than off it, over the text it marks.
+		top, bottom := sb.Y+sy, sb.Y+sy+e.viewport
+		y := sb.Y + first.Y - height - 5
+		if y < top+4 {
+			y = sb.Y + last.Y + last.H + 5
+			if y+height > bottom-4 {
+				y = top + 8
+			}
 		}
+		return y
 	}
 	leaf := e.Engine.LeafAt(e.Caret)
 	style := e.Engine.CurrentStyle()
 	themedOverlay(func() {
-		bar := ui.Row().Key("selection-bar").Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(x), mygostyle.Top(y), mygostyle.Height(height), mygostyle.Padding(0, 8, 0, 8), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center))
+		bar := ui.Row().Key("selection-bar").Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(x), mygostyle.Top(selectionTop), mygostyle.Height(height), mygostyle.Padding(0, 8, 0, 8), mygostyle.Gap(8), mygostyle.Align(mygostyle.Center))
 
 		e.popover(bar).Children(func() {
 			drop := func(key, tip string, icon *ui.SVG, open *bool, build func(m *PopupMenu)) {
@@ -1439,6 +1444,7 @@ func (e *Editor) selectionBar(surface ui.Element) {
 			})
 		})
 		if e.annotatePanel {
+			y := selectionTop()
 			// Below the bar, or above it when the window ends first.
 			py := y + height + 4
 			if py+annotationPanelHeight > windowH-8 && y-annotationPanelHeight-4 > 8 {

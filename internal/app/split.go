@@ -105,15 +105,21 @@ func (a *App) focusPane(index int, keyboard bool) {
 	if s == nil || index < 0 || index >= len(s.panes) {
 		return
 	}
+	remount := a.focus
+	if keyboard {
+		a.focus = false
+		a.clearLibraryState()
+	}
 	a.syncSplit()
 	if a.doc != nil && s.active != index {
+		a.doc.clearPendingFocus()
 		a.doc.ed.UnmarkText()
 	}
 	s.active = index
 	p := s.panes[index]
 	a.doc, a.history, a.at = p.doc, p.history, p.at
 	if keyboard && a.doc != nil {
-		a.doc.ed.Focus()
+		a.focusActiveDocument(remount)
 	}
 }
 
@@ -138,28 +144,56 @@ func (a *App) cyclePane() {
 	}
 }
 
-func (a *App) beginSplit() bool {
-	if a.split != nil {
-		return true
+// replacingSplitDocs returns unpinned editors that would lose their group
+// when installing a new split. The group can be suspended behind a single doc.
+func (a *App) replacingSplitDocs(keep []*document) []*document {
+	var leaving []*document
+	add := func(d *document) {
+		if d != nil && !inPins(d.space, d.rel) && !slices.Contains(keep, d) && !slices.Contains(leaving, d) {
+			leaving = append(leaving, d)
+		}
 	}
-	if a.doc == nil || (a.autosaveEnabled() && !a.flush()) {
+	add(a.doc)
+	if s := a.session(a.state.ActiveSpace().ID).split; s != nil {
+		for _, p := range s.panes {
+			add(p.doc)
+		}
+	}
+	return leaving
+}
+
+func (a *App) beginSplit(target *document, retry func()) bool {
+	if a.split != nil && len(a.split.panes) >= splitLimit {
+		a.notify("最多同时打开四个分屏。")
 		return false
+	}
+	var leaving []*document
+	if a.split == nil {
+		if a.doc == nil {
+			return false
+		}
+		leaving = a.replacingSplitDocs([]*document{a.doc, target})
+	}
+	if !a.confirmLeaveDocs(leaving, retry) {
+		return false
+	}
+	if a.split != nil {
+		a.focus = false
+		return true
 	}
 	s := &splitGroup{panes: []*splitPane{{doc: a.doc, history: slices.Clone(a.history), at: a.at, factor: 1, shownFactor: 1, shownReady: true}}}
 	a.split = s
 	a.session(a.state.ActiveSpace().ID).split = s
+	a.retireClosedDocuments(leaving...)
 	a.focus = false
 	return true
 }
 
 func (a *App) addSplitPane() {
-	if !a.beginSplit() {
+	if !a.beginSplit(nil, a.addSplitPane) {
 		return
 	}
-	if len(a.split.panes) >= splitLimit {
-		a.notify("最多同时打开四个分屏。")
-		return
-	}
+	a.clearLibraryState()
 	a.syncSplit()
 	index := a.split.active + 1
 	a.split.panes = slices.Insert(a.split.panes, index, &splitPane{shownFactor: 0.16, shownReady: true})
@@ -210,15 +244,11 @@ func (a *App) openSplit(sp *space.Space, rel string, leading bool, vertical bool
 		a.notify("打开 %s 失败。%v", vault.Title(rel), err)
 		return
 	}
-	if !a.flush() || !a.beginSplit() {
+	d := a.residentDocument(sp.ID, rel)
+	if !a.beginSplit(d, func() { a.openSplit(sp, rel, leading, vertical) }) {
 		return
 	}
 	s := a.split
-	if len(s.panes) >= splitLimit {
-		a.notify("最多同时打开四个分屏。")
-		return
-	}
-	d := a.residentDocument(sp.ID, rel)
 	if d == nil {
 		d = a.openDoc(sp, rel, text, false)
 		a.restoreReadingPosition(d)
@@ -254,6 +284,9 @@ func (a *App) closePane(index int) {
 	if !a.confirmLeaveDocs(leaving, func() { a.closePane(index) }) {
 		return
 	}
+	a.clearPendingDocumentFocus()
+	a.focus = false
+	a.clearLibraryState()
 	a.rememberReadingPosition(closed)
 	s.panes = slices.Delete(s.panes, index, index+1)
 	if index < s.active {
@@ -269,9 +302,8 @@ func (a *App) closePane(index int) {
 	} else {
 		a.equalSplit()
 	}
-	if a.doc != nil {
-		a.doc.ed.Focus()
-	}
+	// Removing a pane rebuilds the split layout, or mounts the single-document view.
+	a.focusActiveDocument(true)
 	a.retireClosedDocuments(closed)
 }
 

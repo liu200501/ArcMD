@@ -168,10 +168,11 @@ func (e *Engine) CellAt(cellID string) (table *Block, row, col int, ok bool) {
 	return nil, 0, 0, false
 }
 
-// InvalidateIndex marks the cached leaf index stale so the next query rebuilds
-// it, including after callers mutate Doc directly outside Engine methods.
+// InvalidateIndex invalidates the leaf and visibility indexes after callers
+// mutate Doc directly outside Engine methods.
 func (e *Engine) InvalidateIndex() {
 	e.indexDoc = nil
+	e.hiddenDoc = nil
 }
 
 // TextLength is the flattened document's UTF-16 length, including separators.

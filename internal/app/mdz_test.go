@@ -368,6 +368,26 @@ func TestOpenAmbiguousAndErrorMDZ(t *testing.T) {
 	}
 }
 
+func TestMDZLibraryKeyboardFocus(t *testing.T) {
+	a, tt := newTestApp(t)
+	if err := os.WriteFile(filepath.Join(root(a), "Handbook.mdz"), buildTestProjectMDZ(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.open("Handbook.mdz")
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyF)
+	settle(tt)
+	tt.Key(ctrlCmd(), ui.KeyS)
+	settle(tt)
+	if !a.library.open || tt.Focused("文档") {
+		t.Fatal("the archive reader retained the keyboard in Library")
+	}
+	tt.Key(ctrlCmd(), ui.KeyS)
+	settle(tt)
+	if a.library.open || !tt.Focused("文档") {
+		t.Fatal("closing Library did not return the keyboard to the current archive page")
+	}
+}
+
 func TestUnpackMDZAsEditableDocument(t *testing.T) {
 	a, tt := newTestApp(t)
 	sp := a.state.ActiveSpace()

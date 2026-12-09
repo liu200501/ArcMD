@@ -125,7 +125,13 @@ func arrangeNodes(sp *space.Space, dir string, nodes []*vault.Node) {
 			return strings.Compare(strings.ToLower(x.Title()), strings.ToLower(y.Title()))
 		})
 	case "modified":
-		slices.SortStableFunc(nodes, func(x, y *vault.Node) int { return y.Modified.Compare(x.Modified) })
+		// Folders first, then documents, each newest-first — same grouping as "name".
+		slices.SortStableFunc(nodes, func(x, y *vault.Node) int {
+			if x.Dir != y.Dir {
+				return b2i(y.Dir) - b2i(x.Dir)
+			}
+			return y.Modified.Compare(x.Modified)
+		})
 	default:
 		names := make([]string, len(nodes))
 		byName := make(map[string]*vault.Node, len(nodes))
@@ -485,26 +491,45 @@ func (a *App) showsAny(sp *space.Space, nodes []*vault.Node) bool {
 	return false
 }
 
-// listDrag reads a drag over the list's element e, whose rows of the frame
-// before are rows: where it would land, the folder it springs open, and
-// what letting go does. It returns the item currently dragged over e.
-func (a *App) listDrag(e ui.Element) {
-	e.OnDragMove[sidebarDrag](func(d sidebarDrag, at ui.Point) {
+// trackDragCard follows value-drag coordinates. Ordinary pointer-move
+// callbacks stop once MyGo captures the drag.
+func (a *App) trackDragCard(e ui.Element) {
+	e.OnDragMove[dragged](func(_ dragged, at ui.Point) {
 		if g := &a.dragGrab; g.active {
 			g.x, g.y = at.X-g.grabX, at.Y-g.grabY
+			a.modelChanged()
 		}
+	})
+}
+
+// listDrag tracks the insertion slot and spring-loaded folders under a drag.
+func (a *App) listDrag(e ui.Element) {
+	var lastDrop *listDrop
+	var lastPoint ui.Point
+	a.trackDragCard(e)
+	e.OnDragMove[sidebarDrag](func(d sidebarDrag, at ui.Point) {
 		a.listOver = a.updateListDrag(nil, d, at, a.rows)
+		lastDrop, lastPoint = a.listDrop, at
 		a.modelChanged()
 	})
 	e.OnDragOver[sidebarDrag](func(_ sidebarDrag, over bool) {
 		if !over {
-			a.listOver = nil
+			a.listOver, a.listDrop = nil, nil
 			a.listDragging = false
 			a.springOpen = springOpen{}
 			a.modelChanged()
 		}
 	})
-	e.OnDrop[sidebarDrag](func(d sidebarDrag, at ui.Point) { a.listOver = a.updateListDrag(d, nil, at, a.rows); a.modelChanged() })
+	e.OnDrop[sidebarDrag](func(d sidebarDrag, at ui.Point) {
+		// MyGo sends leave before drop. Commit the slot shown under the
+		// pointer if it was released there, even after the rows made room.
+		if at == lastPoint {
+			a.listDrop = lastDrop
+		}
+		lastDrop = nil
+		a.listOver = a.updateListDrag(d, nil, at, a.rows)
+		a.modelChanged()
+	})
 }
 
 func (a *App) updateListDrag(dropped, over sidebarDrag, at ui.Point, rows []rowFrame) sidebarDrag {
@@ -806,8 +831,11 @@ func (a *App) pinIn(sp *space.Space, rel string, index int) {
 // dragged, and glides it smoothly into its target slot on release.
 func (a *App) dragOverlayView() {
 	c := ui.Current()
-	if a.carrying == nil && a.dragGrab.consumed {
+	// A release away from a resting destination row has no landing glide.
+	canLand := a.dragGrab.space == a.state.Active && !a.pager.moving()
+	if a.carrying == nil && (a.dragGrab.consumed || a.dragGrab.active && !canLand) {
 		a.dragGrab = dragGrab{}
+		a.modelChanged()
 	}
 	now := c.Now()
 	switch {
@@ -821,15 +849,16 @@ func (a *App) dragOverlayView() {
 				a.wakeModelAfter(time.Second / 60)
 			}
 		}
-		into := a.listDrop != nil && a.listDrop.kind == dropInto
+		revealTarget := a.spaceSpring.id != "" || a.listDrop != nil && a.listDrop.kind == dropInto
 		ui.Overlay(func() {
-			a.floatingDragCard(g.x, g.y, g.cardW, lift, into, g.dir, g.openFolder, g.holdsOpen, g.dim, g.rel, g.title, max(1, g.count), true)
+			a.floatingDragCard(g.x, g.y, g.cardW, lift, revealTarget, g.dir, g.openFolder, g.holdsOpen, g.dim, g.rel, g.title, max(1, g.count), true)
 		})
 	case a.dragSettle.active:
 		s := &a.dragSettle
 		elapsed := now.Sub(s.started)
 		if a.reduceMotion || !s.hasTarget || elapsed >= dragSettleDur {
 			a.dragSettle = dragSettle{}
+			a.modelChanged()
 			return
 		}
 		a.wakeModelAfter(time.Second / 60)
@@ -847,7 +876,7 @@ func (a *App) dragOverlayView() {
 // floatingDragCard draws a lifted row card at (x, y) above the window; when
 // count > 1, stacked companion cards peek behind it and a count pill shows
 // how many items move together.
-func (a *App) floatingDragCard(x, y, w, lift float32, intoFolder, dir, openFolder, holdsOpen, dim bool, rel, title string, count int, label bool) {
+func (a *App) floatingDragCard(x, y, w, lift float32, revealTarget, dir, openFolder, holdsOpen, dim bool, rel, title string, count int, label bool) {
 	c := ui.Current()
 	t := c.Theme()
 	look := dragCardColors(t, a.look)
@@ -858,7 +887,7 @@ func (a *App) floatingDragCard(x, y, w, lift float32, intoFolder, dir, openFolde
 	}
 	card := ui.Row().Key("drag-card").Style(style.Position(style.Absolute), style.Left(x), style.Top(y), style.PaddingStart(10), style.PaddingEnd(8), style.Gap(gap), style.Align(style.Center), style.Background(style.Transparent)).Style(style.Width(max(48, w)), style.Height(rh)).
 		IgnoreInput(true)
-	if intoFolder {
+	if revealTarget {
 		card.Style(ui.LiveOpacity(0.68))
 	}
 	if label {

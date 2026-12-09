@@ -14,7 +14,7 @@ import (
 
 const (
 	cacheMagic          = "ARCMSCH\x01"
-	cacheVersion uint32 = 3
+	cacheVersion uint32 = 4
 	cacheHeadLen        = len(cacheMagic) + 4 + 8 + 4 // magic(8) + ver(4) + gen(8) + count(4)
 	cacheMinRec         = 4*4 + 4 + 4 + 4 + 20 + 4    // 4 strs + linksCount + tagsCount + codeSpansCount + size/mod + textLen
 )

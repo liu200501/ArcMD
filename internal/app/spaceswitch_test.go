@@ -363,3 +363,42 @@ func TestGrainKeepsStrengthWhilePaging(t *testing.T) {
 		}
 	}
 }
+
+func TestSpaceKeysWhileDocumentFocused(t *testing.T) {
+	a, tt := switchApp(t)
+	if a.doc == nil || a.doc.ed == nil {
+		a.newDoc("")
+		tt.Frame()
+	}
+	doc := a.doc
+	doc.ed.Focus()
+	tt.Frame()
+	if !doc.ed.Focused() {
+		t.Fatal("expected editor surface to have focus")
+	}
+	tt.Type("hello world")
+	tt.Frame()
+	doc.ed.SetSelection(5, 5)
+
+	caretBefore := doc.ed.Caret
+	steps := []struct {
+		mods ui.Modifiers
+		key  ui.Key
+		want string
+	}{
+		{ui.Cmd | ui.Alt, ui.KeyRight, "Work"},
+		{ui.Cmd | ui.Alt, ui.KeyRight, "Travel"},
+		{ui.Cmd | ui.Alt, ui.KeyLeft, "Work"},
+		{ui.Cmd | ui.Alt, ui.KeyLeft, "Personal"},
+	}
+	for i, s := range steps {
+		tt.Key(s.mods, s.key)
+		tt.Frame()
+		if got := active(a); got != s.want {
+			t.Fatalf("step %d (%+v): active space = %s, want %s", i, s, got, s.want)
+		}
+	}
+	if doc.ed.Caret != caretBefore {
+		t.Fatalf("space switch shortcut moved document caret from %d to %d", caretBefore, doc.ed.Caret)
+	}
+}

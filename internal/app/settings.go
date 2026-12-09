@@ -52,6 +52,7 @@ const aboutSerifFont = "Georgia, Songti SC, STSong, Noto Serif CJK SC, Source Ha
 const (
 	tabGeneral    = "general"
 	tabAppearance = "appearance"
+	tabSidebar    = "sidebar"
 	tabSpaces     = "spaces"
 	tabShortcuts  = "shortcuts"
 	tabAI         = "ai"
@@ -86,6 +87,8 @@ func settingsTabTitle(tab string) string {
 	switch tab {
 	case tabAppearance:
 		return i18n.T("外观")
+	case tabSidebar:
+		return i18n.T("边栏设置")
 	case tabSpaces:
 		return i18n.T("空间")
 	case tabShortcuts:
@@ -135,6 +138,7 @@ func (a *App) settingsView() {
 			items: []navItem{
 				{tabGeneral, i18n.T("通用"), "settings"},
 				{tabAppearance, i18n.T("外观"), "type"},
+				{tabSidebar, i18n.T("边栏设置"), "layout"},
 				{tabShortcuts, i18n.T("快捷键"), "keyboard"},
 			},
 		},
@@ -153,7 +157,7 @@ func (a *App) settingsView() {
 		},
 	}
 
-	a.dialog("settings", func() { a.settingsOpen = false }, func(backdrop, panel ui.Element) {
+	a.dialog("settings", &a.settingsOpen, func() { a.settingsOpen = false }, func(backdrop, panel ui.Element) {
 		styleModalBackdrop(backdrop, t, a.look)
 
 		panel.Style(style.Width(modalW), style.Height(modalH), style.Radius(modalRadius), style.Background(pal.shellBg), style.Shadow(style.BoxShadow{Y: 24, Blur: 64, Spread: -12, Color: pal.shadow}), style.Overflow(style.Clip)).
@@ -333,6 +337,8 @@ func (a *App) settingsView() {
 												dark    bool
 											}
 											modelView(a, func() appearance { return appearance{a.optionsRevision, a.styleCfg.active, a.paperDark} }, func() { a.settingsAppearance(pal) })
+										case tabSidebar:
+											a.settingsSidebar(pal)
 										case tabSpaces:
 											modelView(a, a.settingsSpacesKey, func() { a.settingsSpaces(pal) })
 										case tabShortcuts:
@@ -633,6 +639,24 @@ func settingsToggleRow(pal settingsLook, key, label, note string, on *bool, chan
 	})
 }
 
+// customFontRow lets the reader type any installed font family for the body
+// text; it wins over the preset above, and clearing it falls back to it.
+func (a *App) customFontRow(pal settingsLook) {
+	ui.Row().Key("font-custom").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2.5)).Children(func() {
+			ui.Text(i18n.T("自定义字体")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
+			ui.Text(i18n.T("填写系统里已安装的字体名，可写多个用逗号分隔；留空则使用上面的预设。")).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
+		})
+		inp := a.textInput(&a.prefs.FontCustom).Placeholder(i18n.T("例如 霞鹜文楷, LXGW WenKai")).Label(i18n.T("自定义字体"))
+		inp.Style(style.Width(220), style.FontSize(13))
+		inp.OnChange(func() {
+			a.prefs.FontCustom = prefs.CleanFontFamily(a.prefs.FontCustom)
+			a.savePrefs()
+			a.modelChanged()
+		})
+	})
+}
+
 // folderRow is a labeled folder row with a subtle button that opens it.
 func folderRow(pal settingsLook, key, label, dir string) {
 	ui.Row().Key(key).Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
@@ -727,6 +751,9 @@ func (a *App) settingsGeneral(pal settingsLook) {
 	modelView(a, a.defaultSpacesDir, func() { a.defaultSpacesRow(pal) })
 	settingsDivider(pal)
 	folderRow(pal, "config", i18n.T("配置文件夹（spaces.json、插件）"), a.cfg.ConfigDir)
+	if _, portable := portableRoot(); portable {
+		settingsCallout(pal, "portable-hint", iconFolder, i18n.T("便携模式：程序旁的 portable 文件让配置与空间都保存在程序所在文件夹，随程序一起移动。"))
+	}
 	settingsCallout(pal, "space-theme-hint", iconPalette, i18n.T("颜色、外观与图标按空间设置：在侧边栏的空间名称上右键，选择要修改的属性。"))
 
 	settingsSection(pal, i18n.T("写作"), "")
@@ -906,6 +933,62 @@ func (a *App) compactHeightRow(pal settingsLook, key, label, note string, preset
 	})
 }
 
+// settingsSidebar holds the top-bar mode and the tab-strip options: what the
+// strip above the document shows, and how its tabs look.
+func (a *App) settingsSidebar(pal settingsLook) {
+	settingsSection(pal, i18n.T("顶栏"), i18n.T("选择顶栏显示地址栏还是标签栏。"))
+	modeLabel := i18n.T("地址栏")
+	if a.prefs.TopBarMode == "tabs" {
+		modeLabel = i18n.T("标签栏")
+	}
+	ui.Row().Key("topbar-mode").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+		ui.Text(i18n.T("顶栏模式")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text), style.Grow(1))
+		a.settingsMenuBtn(pal, "topbar-mode-btn", modeLabel, func(m *editor.PopupMenu) {
+			for _, opt := range []struct{ id, label string }{
+				{"", i18n.T("地址栏")},
+				{"tabs", i18n.T("标签栏")},
+			} {
+				id := opt.id
+				menuChoiceItem(m, opt.label, a.prefs.TopBarMode == id).OnClick(func() {
+					a.prefs.TopBarMode = id
+					a.savePrefs()
+				})
+			}
+		})
+	})
+
+	settingsDivider(pal)
+	settingsSection(pal, i18n.T("标签栏"), i18n.T("仅在顶栏为标签栏时生效。"))
+
+	settingsToggleRow(pal, "tabs-filename-only", i18n.T("只显示文件名"),
+		i18n.T("标签上只显示文件名，隐藏所在文件夹。"),
+		&a.prefs.TabsFileNameOnly, a.savePrefs)
+	settingsDivider(pal)
+
+	// 等宽并排 / 并排显示：等宽时每个标签等分宽度；并排时按文件名宽度。
+	equal := 1
+	if !a.prefs.TabsEqualWidth {
+		equal = 0
+	}
+	ui.Row().Key("tabs-width").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+		ui.Text(i18n.T("标签宽度")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text), style.Grow(1))
+		settingsSegmented(pal, "tabs-width-seg", i18n.T("标签宽度"), &equal, i18n.T("并排显示"), i18n.T("等宽并排")).OnChange(func() {
+			a.prefs.TabsEqualWidth = equal == 1
+			a.savePrefs()
+		})
+	})
+	settingsDivider(pal)
+
+	settingsToggleRow(pal, "tabs-pinnable", i18n.T("支持固定标签页"),
+		i18n.T("右键标签可固定或取消固定；固定的标签排在最前，宽度固定为其文件名长度。"),
+		&a.prefs.TabsPinnable, a.savePrefs)
+	settingsDivider(pal)
+
+	settingsToggleRow(pal, "tabs-truncate", i18n.T("文件名超过 10 个字符时隐藏后面"),
+		i18n.T("标签名超过 10 个字符时，只显示前 10 个字符并以省略号结尾。"),
+		&a.prefs.TabsTruncateName, a.savePrefs)
+}
+
 // settingsAppearance leads with a framed live paper preview and Vektora-style
 // miniature paper preset cards, followed by clean hairline typography controls.
 func (a *App) settingsAppearance(pal settingsLook) {
@@ -1036,6 +1119,20 @@ func (a *App) settingsAppearance(pal settingsLook) {
 	settingsToggleRow(pal, "minimap", i18n.T("文档小地图"),
 		i18n.T("在编辑器右侧显示整篇文档的缩略图与当前阅读位置；点击或拖动可快速跳转。"),
 		&a.prefs.Minimap, a.savePrefs)
+	settingsDivider(pal)
+	settingsToggleRow(pal, "line-numbers", i18n.T("显示正文行号"),
+		i18n.T("在正文列旁的页边显示行号；窗口太窄、页边放不下时自动隐藏。"),
+		&a.prefs.LineNumbers, func() { a.savePrefs(); a.modelChanged() })
+	settingsDivider(pal)
+	right := a.prefs.LineNumbersRight
+	settingsToggleRow(pal, "line-numbers-right", i18n.T("行号贴近正文列"),
+		i18n.T("开启时行号紧贴正文列左缘；关闭时行号在「+」手柄左侧。"), &right, func() {
+			a.prefs.LineNumbersRight = right
+			a.savePrefs()
+			a.modelChanged()
+		})
+	settingsDivider(pal)
+	a.customFontRow(pal)
 	settingsDivider(pal)
 
 	for idx, item := range []struct {

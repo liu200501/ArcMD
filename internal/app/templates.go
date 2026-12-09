@@ -57,7 +57,7 @@ func readTemplate(sp *space.Space, t templates.Template) (*model.Document, error
 // file is untitled until its title names it, as a new document's is.
 func (a *App) newFromTemplate(dir string, t templates.Template) {
 	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || !a.flush() {
+	if sp == nil || sp.IsExternal() || !a.confirmNavigation(func() { a.newFromTemplate(dir, t) }) {
 		return
 	}
 	tmpl, err := readTemplate(sp, t)
@@ -133,23 +133,29 @@ func (a *App) openTemplatesFolder() {
 // space's 日记 template when it has one — the first time.
 func (a *App) openDaily() {
 	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || !a.flush() {
+	if sp == nil || sp.IsExternal() {
 		return
 	}
-	rel, _, err := a.ensureDailyNote(sp, today(), "")
+	now := today()
+	if _, exists := a.dailyNotePath(sp, now); !exists && !a.confirmNavigation(a.openDaily) {
+		return
+	}
+	rel, _, err := a.ensureDailyNote(sp, now, "")
 	if err != nil {
 		a.notify("打开今日笔记失败。%v", err)
 		return
 	}
-	sp.SetExpanded(templates.Folder(), true)
-	a.refreshTree()
-	a.open(rel)
-	if d := a.doc; d != nil && d.rel == rel && d.loadErr == nil {
-		d.ensureBodyParagraph()
-		end := d.ed.Len()
-		d.ed.SetSelection(end, end)
-		d.ed.Focus()
-	}
+	a.openIn(sp, rel, func(d *document) {
+		sp.SetExpanded(templates.Folder(), true)
+		a.clearLibraryState()
+		a.refreshTree()
+		if d.loadErr == nil {
+			d.ensureBodyParagraph()
+			end := d.ed.Len()
+			d.ed.SetSelection(end, end)
+			d.ed.Focus()
+		}
+	})
 }
 
 // ensureDailyNote resolves the same canonical journal for the editor and the desk.

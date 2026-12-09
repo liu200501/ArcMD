@@ -14,6 +14,7 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/dbview"
+	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/history"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
@@ -1355,6 +1356,8 @@ func buildDBProperty(existing []database.Property, in dbPropertyInput, seq int) 
 	key := strings.TrimSpace(in.Key)
 	if key == "" {
 		key = sanitizePropKey(name, seq, existing)
+	} else if key == model.HeadingNumberingKey {
+		return database.Property{}, fmt.Errorf("database property key %q is reserved for heading numbering", key)
 	}
 	prop := database.Property{
 		ID:          id,
@@ -1459,7 +1462,7 @@ func normalizeSelectOptions(pType database.PropertyType, opts []database.SelectO
 }
 
 func sanitizePropKey(name string, seq int, existing []database.Property) string {
-	used := map[string]bool{"icon": true, "cover": true, "covery": true, "goal": true}
+	used := map[string]bool{"icon": true, "cover": true, "covery": true, "goal": true, model.HeadingNumberingKey: true}
 	for _, p := range existing {
 		used[strings.ToLower(p.Key)] = true
 	}

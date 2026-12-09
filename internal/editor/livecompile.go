@@ -242,6 +242,14 @@ func (e *Editor) trySmartEllipsis(l document.Leaf, lineBefore string) bool {
 	return true
 }
 
+// isInlineCodeBoundary reports whether the byte just before an opening
+// backtick may sit there: a space, a tab, or an opening bracket, where inline
+// code plausibly begins rather than continuing a word or a symbol run. A
+// multi-byte rune (CJK, punctuation) is not a boundary.
+func isInlineCodeBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '(' || b == '[' || b == '{'
+}
+
 func (e *Editor) tryLiveInlineMarkdown(l document.Leaf, raw string, lineStartByte, caretByte int, ch string) bool {
 	if idx := strings.LastIndex(raw[:caretByte], "\u2028"); idx >= 0 && idx+len("\u2028") > lineStartByte {
 		lineStartByte = idx + len("\u2028")
@@ -327,8 +335,14 @@ func (e *Editor) tryLiveInlineMarkdown(l document.Leaf, raw string, lineStartByt
 		switch ch {
 		case "`":
 			if !strings.HasSuffix(line, "`") && !strings.HasPrefix(after, "`") {
-				if c := findInlineCloser(after, "`"); c > 0 && !strings.Contains(after[:c], "`") {
-					delim, mark, openStartByte, closeOff, forward = "`", "code", caretByte, c, true
+				// A backtick glued to a word, a "+" or a CJK character (as in
+				// "+260422+io") is prose or an input-method artifact, not the
+				// start of inline code, so do not open a code span there.
+				atBoundary := caretByte == lineStartByte || isInlineCodeBoundary(raw[caretByte-1])
+				if atBoundary {
+					if c := findInlineCloser(after, "`"); c > 0 && !strings.Contains(after[:c], "`") {
+						delim, mark, openStartByte, closeOff, forward = "`", "code", caretByte, c, true
+					}
 				}
 			}
 		case "*":

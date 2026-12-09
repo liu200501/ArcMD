@@ -1,6 +1,6 @@
 # Dependencies and attribution
 
-Prism uses `github.com/egoist/mygo` v1.0.0-beta.4 for native windows, UI primitives,
+ArcMD uses the `github.com/egoist/mygo` revision pinned in `go.mod` for native windows, UI primitives,
 text shaping and system input transport. Its module cache stays untouched.
 The Markdown editor is implemented in `internal/editor` and has no vendored
 editor component or TeX engine.

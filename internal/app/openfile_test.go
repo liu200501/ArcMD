@@ -19,15 +19,19 @@ func TestSystemOpenUsesDeepestSpace(t *testing.T) {
 }
 
 func TestSystemOpenExternalMarkdownPreservesSource(t *testing.T) {
-	a, _ := newTestApp(t)
+	a, tt := newTestApp(t)
 	dir := t.TempDir()
 	file := filepath.Join(dir, "External.md")
-	text := "# External\n\nUntouched Markdown.\n"
+	text := "```html\na<0\n```\n"
 	if err := os.WriteFile(file, []byte(text), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if !a.openSystemFile(file) || a.doc.rel != "External.md" {
 		t.Fatal("open")
+	}
+	tt.Frame()
+	if got := a.doc.ed.Text(); got != "a<0" {
+		t.Fatalf("opened code block text = %q, want %q", got, "a<0")
 	}
 	count := len(a.state.Spaces)
 	if !a.openSystemFile(file) || len(a.state.Spaces) != count {

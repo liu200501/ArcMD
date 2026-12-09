@@ -1185,9 +1185,6 @@ func TestClearAndHideExternalClearsFixedIDState(t *testing.T) {
 func TestClearAndHideExternalRestoresSplit(t *testing.T) {
 	a, _ := newTestApp(t)
 	personal := a.state.ActiveSpace()
-	if !a.beginSplit() {
-		t.Fatal("begin split")
-	}
 	a.addSplitPane()
 	a.palette.open = false
 	a.palette.pane = nil

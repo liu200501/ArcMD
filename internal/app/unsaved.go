@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/egoist/mygo"
@@ -103,6 +104,20 @@ func (a *App) confirmLeaveDocs(docs []*document, proceed func()) bool {
 		proceed: proceed,
 	}
 	return false
+}
+
+// confirmNavigation keeps a link in its original pane if a save decision
+// postpones opening or creating its destination.
+func (a *App) confirmNavigation(proceed func()) bool {
+	if a.paneNavigation && a.split != nil {
+		pane := a.split.panes[a.split.active]
+		return a.confirmLeaveDocs(a.leavingCurrentDoc(), func() {
+			if a.split != nil && slices.Contains(a.split.panes, pane) {
+				a.navigateInPane(pane.doc, proceed)
+			}
+		})
+	}
+	return a.confirmLeaveDocs(a.leavingCurrentDoc(), proceed)
 }
 
 // leavingCurrentDoc returns the currently shown document if navigating away in

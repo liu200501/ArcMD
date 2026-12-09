@@ -127,6 +127,17 @@ func (l *TextLayout) Size() (float32, float32) {
 	return n.Width, n.Height
 }
 
+// FirstLinePosition returns the first line's left edge and baseline
+// without allocating a slice for the other lines.
+func (l *TextLayout) FirstLinePosition() (x, baseline float32) {
+	lines := native(l).Lines
+	if len(lines) == 0 {
+		return 0, 0
+	}
+	first := lines[0]
+	return first.X, first.Baseline
+}
+
 func (l *TextLayout) Lines() []TextLine {
 	lines := native(l).Lines
 	out := make([]TextLine, len(lines))

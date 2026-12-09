@@ -235,12 +235,9 @@ func (e *Editor) imageCanvas(w, h float32, updates *ui.Signal[uint64]) {
 			}
 		}
 		if bitmap := v.bitmapFor(c.Theme().Dark); bitmap != nil {
-			if awake && !reduceMotion && len(v.frames) >= 2 && len(v.delays) == len(v.frames) {
-				frame, next := (ImageResource{Bitmap: v.bitmap, Frames: v.frames, Delays: v.delays}).frameAt(p.Now())
-				if next > 0 {
-					bitmap = frame
-					p.RepaintAfter(next)
-				}
+			if awake && !reduceMotion {
+				res := ImageResource{Bitmap: bitmap, Frames: v.frames, Delays: v.delays, LoopCount: v.loopCount, LoadedAt: v.openedAt}
+				bitmap = res.playbackBitmap(p, bitmap)
 			}
 			p.Image(bitmap, dst, ui.Contain)
 		} else if svg := v.svgFor(c.Theme().Dark); svg != nil {

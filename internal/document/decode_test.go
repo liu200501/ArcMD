@@ -5,6 +5,34 @@ import (
 	"testing"
 )
 
+func TestHeadingNumberingFormatMigration(t *testing.T) {
+	const blocks = `"blocks":[{"id":"h","kind":"heading","level":2,"runs":[{"text":"Section"}]}]`
+	for _, numbered := range []bool{false, true} {
+		field := ""
+		if numbered {
+			field = `"headingNumbering":true,`
+		}
+		doc, err := Decode(`{"format":"arcmd","version":11,` + field + blocks + `}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Version != CurrentVersion || doc.HeadingNumbering != numbered {
+			t.Fatalf("v11 migration: version=%d numbering=%v", doc.Version, doc.HeadingNumbering)
+		}
+		encoded, err := doc.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := Decode(encoded)
+		if err != nil || !SameDocument(doc, again) {
+			t.Fatalf("migrated document failed to round-trip: %s, %v", encoded, err)
+		}
+	}
+	if _, err := Decode(`{"format":"arcmd","version":10,"headingNumbering":true,` + blocks + `}`); err == nil {
+		t.Fatal("accepted heading numbering in a document that predates it")
+	}
+}
+
 func TestDecodeRejectsMalformedTableCells(t *testing.T) {
 	for version := 1; version <= CurrentVersion; version++ {
 		for _, cells := range []string{

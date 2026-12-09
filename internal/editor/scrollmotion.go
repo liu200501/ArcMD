@@ -36,7 +36,11 @@ func (e *Editor) scrollVirtualPage(ev canvasinput.Event) bool {
 	}
 	y := e.Scroll.Y()
 	base := y
-	if s.active && s.wheel && (s.to-y)*ev.DY > 0 {
+	refY := y
+	if s.active && s.wheel {
+		refY = s.pending
+	}
+	if s.active && s.wheel && (s.to-refY)*ev.DY > 0 {
 		base = s.to
 	}
 	target := min(max(0, base+ev.DY), e.Scroll.MaxY())
@@ -71,15 +75,13 @@ func (e *Editor) glideScrollTo(wantY float32, tau float64) {
 		next := e.Scroll.Y() + (wantY-e.Scroll.Y())*0.28
 		e.Scroll.SetY(next)
 		s.pending = next
+		s.lastY = e.Scroll.Y()
 		s.at = c.Now()
-	} else {
-		s.pending = e.Scroll.Y()
 	}
 	s.to = wantY
-	s.lastY = e.Scroll.Y()
 	s.tau = tau
 	s.active = true
-	e.updateAfter(0)
+	e.startScrollLoop()
 }
 
 func (e *Editor) stepScrollGlide() {
@@ -101,7 +103,6 @@ func (e *Editor) stepScrollGlide() {
 	now := c.Now()
 	dt := now.Sub(s.at).Seconds()
 	if dt <= 0 {
-		e.updateAfter(0)
 		return
 	}
 	if dt > 0.25 {
@@ -113,16 +114,19 @@ func (e *Editor) stepScrollGlide() {
 		tau = 0.045
 	}
 	alpha := 1 - float32(math.Exp(-dt/tau))
-	next := curY + (s.to-curY)*alpha
+	baseY := curY
+	if math.Abs(float64(curY-s.lastY)) <= 0.75 && math.Abs(float64(s.pending-curY)) > 0.75 {
+		baseY = s.pending
+	}
+	next := baseY + (s.to-baseY)*alpha
 	e.Scroll.SetY(next)
 	s.pending = next
-	if math.Abs(float64(s.to-e.Scroll.Y())) < 0.5 {
+	if math.Abs(float64(s.to-next)) < 0.5 {
 		e.Scroll.SetY(s.to)
 		s.pending = s.to
-		s.lastY = e.Scroll.Y()
+		s.lastY = curY
 		s.active = false
 		return
 	}
-	s.lastY = e.Scroll.Y()
-	e.updateAfter(0)
+	s.lastY = curY
 }

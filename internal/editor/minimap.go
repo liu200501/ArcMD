@@ -364,10 +364,22 @@ func (e *Editor) minimapView(pane ui.Element, theme *ui.Theme, rightInset float3
 			strip.Repaint()
 		}
 	})
-	ui.Effect(func() {
-		e.mount.revision.Get()
-		pane.Size().Get()
-		e.Scroll.Track().Y()
+	type minimapWatchKey struct {
+		rev         uint64
+		size        ui.Size
+		thumbHalfPx int
+	}
+	ui.Watch(func() minimapWatchKey {
+		rev := e.mount.revision.Get()
+		size := pane.Size().Get()
+		_ = e.Scroll.Track().Y()
+		_, thumb := e.minimapGeometry()
+		return minimapWatchKey{
+			rev:         rev,
+			size:        size,
+			thumbHalfPx: int(math.Round(float64(thumb.Y) * 2)),
+		}
+	}, func(_, _ minimapWatchKey) {
 		strip.Repaint()
 	})
 	strip.Draw(func(p *ui.Painter, r ui.Rect) {

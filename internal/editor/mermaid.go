@@ -62,14 +62,14 @@ func (e *Editor) activeMermaid() string {
 	return ""
 }
 
-// exitMermaid exits an open Mermaid block on Tab into the block below, or adds
-// a fresh paragraph at the end of the parent list.
-func (e *Editor) exitMermaid() bool {
-	if e.ReadOnly || e.Anchor != e.Caret {
+// Tab leaves a collapsed diagram preview. Its open source uses the usual
+// code-block indentation commands.
+func (e *Editor) tabFromMermaidPreview() bool {
+	if e.sourcePreview.id == "" || e.ReadOnly || e.Anchor != e.Caret {
 		return false
 	}
 	leaf := e.Engine.LeafAt(e.Caret)
-	if !isMermaidBlock(leaf.Block) || leaf.Parent == nil {
+	if leaf.Block.ID != e.sourcePreview.id || !isMermaidBlock(leaf.Block) || leaf.Parent == nil {
 		return false
 	}
 	if leaf.Index+1 < len(*leaf.Parent) {
@@ -369,7 +369,7 @@ func (e *Editor) paintMermaidDecoration(p *ui.Painter, bounds ui.Rect, d decorat
 		e.paintLanguage(p, lb, d, t)
 
 		if !e.printing && well.W >= 240 {
-			hint := textlayout.ShapeText("↵↵ · ⇥", style.Of(style.Font("system-ui"), style.FontSize(11), style.FontWeight(500)), 0)
+			hint := textlayout.ShapeText("↵↵", style.Of(style.Font("system-ui"), style.FontSize(11), style.FontWeight(500)), 0)
 			hw, hh := hint.Size()
 			pill := ui.Rect{X: well.X + well.W - hw - 92, Y: well.Y + 6, W: hw + 10, H: max(18, hh+4)}
 			p.Fill(pill, t.Accent.Alpha(0.10), 4)

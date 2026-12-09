@@ -63,7 +63,7 @@ func (e *Editor) ExportOutlines(tops []float32, paperH, paperMargin float32, pdf
 	out := make([]pdf.OutlineItem, 0, len(e.outline))
 	for i := 0; i < len(e.outline); i++ {
 		it := *e.indexedOutline(i)
-		title := strings.TrimSpace(it.text)
+		title := strings.TrimSpace(e.outlineHeadingLabel(it))
 		if title == "" {
 			continue
 		}
@@ -455,7 +455,7 @@ func (e *Editor) exportVectorRows(
 				continue
 			}
 		}
-		e.exportVectorMarker(vp, t, pg, r, sx, sy, sc, px, py)
+		e.exportVectorMarker(vp, t, pg, r, top, bottom, sx, sy, sc, px, py)
 
 		if r.leaf.Block.Kind == "math" {
 			if r.mathError != nil {
@@ -626,10 +626,28 @@ func (e *Editor) exportVectorImage(
 
 func (e *Editor) exportVectorMarker(
 	vp *pdf.VectorPage, t *ui.Theme, pg Page, r row,
+	top, bottom float32,
 	sx, sy, sc float64,
 	px, py func(float32) float64,
 ) {
 	kind := r.leaf.Block.Kind
+	if kind == "heading" {
+		number := e.layoutInputs.headingNumbers[r.leaf.Block.ID]
+		if number == "" || r.layout == nil {
+			return
+		}
+		x, baseline := headingNumberPosition(r, number)
+		// A wrapped heading can span several PDF pages. Emit its selectable
+		// number only on the page containing the first line.
+		if baseline < top || baseline >= bottom {
+			return
+		}
+		font := headingNumberFont(r.size)
+		w, _ := e.markerLayout(number, font).Size()
+		vp.DrawText(number, px(x), py(baseline), float64(w)*sx, float64(font.Size)*sy,
+			pdf.TextStyle{Family: pdf.FontMono}, pdfRGBA(pg.Marker))
+		return
+	}
 	if kind != "bullet" && kind != "numbered" && kind != "task" {
 		return
 	}

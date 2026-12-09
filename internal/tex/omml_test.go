@@ -385,6 +385,14 @@ func TestFractionsBinomialsAndRoots(t *testing.T) {
 	mustOMML(t, `\sqrt{x}^2 + x^{} + x_{} + {}_1^2 X + ^3`, false)
 }
 
+func TestPrimeShorthandOMML(t *testing.T) {
+	got, _ := mustOMML(t, `P_i''`, false)
+	want, _ := mustOMML(t, `P_i^{\prime\prime}`, false)
+	if got != want {
+		t.Fatalf("expected two primes and a subscript on P, got %s", got)
+	}
+}
+
 func TestNaryOperatorsAndOperandConsumption(t *testing.T) {
 	// 1. Display \sum_{i=1}^n x_i = S: undOvr, consumes x_i into <m:e>, leaves = S outside <m:nary>.
 	sumDisp, sumDOM := mustOMML(t, `\sum_{i=1}^n x_i = S`, true)
@@ -776,5 +784,49 @@ func TestOMMLStackedAnnotationsSubstackModuloAndArrows(t *testing.T) {
 	normOMML, _ := mustOMML(t, `\left\| x \right\|`, false)
 	if !strings.Contains(normOMML, `<m:begChr m:val="‖"/><m:endChr m:val="‖"/>`) {
 		t.Fatalf("expected OMML double-bar delimiter ‖: %s", normOMML)
+	}
+}
+
+func TestOMMLTextCommandEscapes(t *testing.T) {
+	omml, dom := mustOMML(t, `\mathrm{max\_num\_reqs} \times \mathrm{attn\_dp\_size}`, false)
+	if got := dom.allText(); got != "max_num_reqs×attn_dp_size" {
+		t.Fatalf("issue #190 OMML text = %q, want %q\nomml: %s", got, "max_num_reqs×attn_dp_size", omml)
+	}
+	if strings.Contains(omml, `\`) {
+		t.Fatalf("unexpected literal backslash in OMML: %s", omml)
+	}
+
+	opOMML, opDOM := mustOMML(t, `\operatorname{max\_val}(x)`, false)
+	if got := opDOM.allText(); got != "max_val(x)" {
+		t.Fatalf("operatorname OMML text = %q, want %q\nomml: %s", got, "max_val(x)", opOMML)
+	}
+
+	escOMML, escDOM := mustOMML(t, `\text{50\% \& \$10 \{a\}}`, false)
+	if got := escDOM.allText(); got != "50% & $10 {a}" {
+		t.Fatalf("text escape OMML text = %q, want %q\nomml: %s", got, "50% & $10 {a}", escOMML)
+	}
+	if !strings.Contains(escOMML, "&amp;") {
+		t.Fatalf("expected XML-escaped ampersand in OMML: %s", escOMML)
+	}
+}
+
+func TestOMMLTextArgumentInvalidUTF8(t *testing.T) {
+	for _, cmd := range []struct{ name, letter string }{
+		{"text", "R"},
+		{"mathcal", "ℛ"},
+		{"mathbb", "ℝ"},
+	} {
+		prefix := `\` + cmd.name
+		for _, tc := range []struct{ name, src, want string }{
+			{"braced", prefix + "{R\\_\xff\xfe:\uFFFD}", cmd.letter + "_:\uFFFD"},
+			{"unbraced", prefix + "\xff+" + prefix + "\uFFFD+" + prefix + `\_`, "+\uFFFD+_"},
+		} {
+			t.Run(cmd.name+"/"+tc.name, func(t *testing.T) {
+				_, dom := mustOMML(t, tc.src, false)
+				if got := dom.allText(); got != tc.want {
+					t.Fatalf("%q OMML text = %q, want %q", tc.src, got, tc.want)
+				}
+			})
+		}
 	}
 }

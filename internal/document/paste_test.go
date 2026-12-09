@@ -151,7 +151,7 @@ func TestPasteInsideToggleKeepsIndentAndFolds(t *testing.T) {
 		}
 
 		e.ToggleFold(e.Doc.Blocks[0].ID)
-		hidden := e.Doc.HiddenBlocks()
+		hidden := e.HiddenBlocks()
 		for i := 1; i <= 8; i++ {
 			if hidden[e.Doc.Blocks[i].ID] != e.Doc.Blocks[0].ID {
 				t.Fatalf("block %d (%s) not hidden when toggle folds: %v", i, e.Doc.Blocks[i].Kind, hidden)
@@ -219,7 +219,7 @@ func TestPasteOnToggleHeaderExpandsAndKeepsToggle(t *testing.T) {
 		frag.Blocks = []*Block{NewBlock("paragraph", "L1"), NewBlock("paragraph", "L2")}
 		e.Paste(frag)
 
-		if e.Doc.Blocks[0].Kind != "toggle" || e.Doc.Blocks[0].Folded {
+		if e.Doc.Blocks[0].Kind != "toggle" || e.IsFolded(e.Doc.Blocks[0]) || !e.Doc.Blocks[0].Folded {
 			t.Fatalf("toggle header lost or still folded: %+v", e.Doc.Blocks[0])
 		}
 		if len(e.Doc.Blocks) != 4 || e.Doc.Blocks[1].Indent != 1 || e.Doc.Blocks[2].Indent != 1 || e.Doc.Blocks[3].Indent != 0 {
@@ -235,7 +235,7 @@ func TestPasteOnToggleHeaderExpandsAndKeepsToggle(t *testing.T) {
 		frag.Blocks = []*Block{NewBlock("paragraph", "A"), NewBlock("paragraph", "B")}
 		e.Paste(frag)
 
-		if e.Doc.Blocks[0].Kind != "toggle" || e.Doc.Blocks[0].Text() != "折叠" || e.Doc.Blocks[0].Folded {
+		if e.Doc.Blocks[0].Kind != "toggle" || e.Doc.Blocks[0].Text() != "折叠" || e.IsFolded(e.Doc.Blocks[0]) || !e.Doc.Blocks[0].Folded {
 			t.Fatalf("toggle header unexpected: %+v", e.Doc.Blocks[0])
 		}
 		if e.Doc.Blocks[1].Text() != "A" || e.Doc.Blocks[1].Indent != 1 ||
@@ -245,7 +245,7 @@ func TestPasteOnToggleHeaderExpandsAndKeepsToggle(t *testing.T) {
 			t.Fatalf("unexpected layout: %v", texts(e))
 		}
 		e.ToggleFold(e.Doc.Blocks[0].ID)
-		hidden := e.Doc.HiddenBlocks()
+		hidden := e.HiddenBlocks()
 		if hidden[e.Doc.Blocks[1].ID] == "" || hidden[e.Doc.Blocks[2].ID] == "" || hidden[e.Doc.Blocks[3].ID] == "" || hidden[e.Doc.Blocks[4].ID] != "" {
 			t.Fatalf("unexpected hidden map: %v", hidden)
 		}
@@ -256,7 +256,7 @@ func TestPasteOnToggleHeaderExpandsAndKeepsToggle(t *testing.T) {
 		end := Len("折叠标题")
 		e.Replace(end, end, "\n第一行\n第二行")
 
-		if e.Doc.Blocks[0].Kind != "toggle" || e.Doc.Blocks[0].Text() != "折叠标题" || e.Doc.Blocks[0].Folded {
+		if e.Doc.Blocks[0].Kind != "toggle" || e.Doc.Blocks[0].Text() != "折叠标题" || e.IsFolded(e.Doc.Blocks[0]) || !e.Doc.Blocks[0].Folded {
 			t.Fatalf("toggle header unexpected: %+v", e.Doc.Blocks[0])
 		}
 		if len(e.Doc.Blocks) != 4 || e.Doc.Blocks[1].Indent != 1 || e.Doc.Blocks[2].Indent != 1 || e.Doc.Blocks[3].Indent != 0 {
@@ -274,7 +274,7 @@ func TestHeadingInsideToggleFoldDoesNotHideOutside(t *testing.T) {
 	e := makeToggleDoc(false, h, pIn)
 
 	e.ToggleFold(h.ID)
-	hidden := e.Doc.HiddenBlocks()
+	hidden := e.HiddenBlocks()
 	if hidden[pIn.ID] != h.ID {
 		t.Fatalf("inner paragraph should be hidden by inner heading: %v", hidden)
 	}
@@ -284,7 +284,7 @@ func TestHeadingInsideToggleFoldDoesNotHideOutside(t *testing.T) {
 	}
 
 	e.ToggleFold(e.Doc.Blocks[0].ID)
-	hidden = e.Doc.HiddenBlocks()
+	hidden = e.HiddenBlocks()
 	if hidden[h.ID] != e.Doc.Blocks[0].ID || hidden[pIn.ID] != e.Doc.Blocks[0].ID || hidden[outside.ID] != "" {
 		t.Fatalf("outer toggle fold mismatch: %v", hidden)
 	}

@@ -69,6 +69,34 @@ func TestSplitIndependentEditing(t *testing.T) {
 	}
 }
 
+func TestSplitShortcutsLeaveLibrary(t *testing.T) {
+	a, tt := splitTestApp(t)
+	left, right := a.split.panes[0].doc, a.doc
+	tt.Key(ctrlCmd(), ui.KeyS)
+	settle(tt)
+	tt.Key(ui.Ctrl|ui.Shift, ui.KeyTab)
+	settle(tt)
+	if a.library.open || a.doc != left {
+		t.Fatal("cycling panes from Library should show the next document")
+	}
+	tt.Type("cycled")
+	if !strings.Contains(left.ed.Text(), "cycled") {
+		t.Fatal("the selected pane did not receive typing")
+	}
+
+	tt.Key(ctrlCmd(), ui.KeyS)
+	settle(tt)
+	tt.Key(ui.Ctrl|ui.Shift, ui.KeyMinus)
+	settle(tt)
+	if a.library.open || a.split != nil || a.doc != right {
+		t.Fatal("closing a pane from Library should show the remaining document")
+	}
+	tt.Type("remaining")
+	if !strings.Contains(right.ed.Text(), "remaining") {
+		t.Fatal("the remaining document did not receive typing")
+	}
+}
+
 func TestSplitPickerAndControls(t *testing.T) {
 	a, tt := newTestApp(t)
 	first := a.doc
@@ -378,10 +406,15 @@ func TestSplitFourPanesAndSeparation(t *testing.T) {
 	if len(a.split.panes) != splitLimit {
 		t.Fatal("four panes")
 	}
-	a.addSplitPane()
-	if len(a.split.panes) != splitLimit || a.palette.open {
-		t.Fatal("pane limit")
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyF)
+	settle(tt)
+	tt.Key(ui.Ctrl|ui.Shift, ui.KeyEqual)
+	settle(tt)
+	if len(a.split.panes) != splitLimit || a.palette.open || !a.focus {
+		t.Fatal("the pane limit should preserve the current mode")
 	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyF)
+	settle(tt)
 	separated := a.doc
 	a.separateSplit()
 	settle(tt)
@@ -605,5 +638,101 @@ func TestSplitDeferredForInactiveSpacesOnStartup(t *testing.T) {
 	}
 	if reopened.split == nil || len(reopened.split.panes) != 2 || reopened.split.panes[0].doc == nil || reopened.split.panes[0].doc.rel != "LeftRenamed.arcmd" {
 		t.Fatalf("deferred split failed to restore on switchSpace: %+v", reopened.split)
+	}
+}
+
+func TestSplitKeepsUnsavedResidentEdits(t *testing.T) {
+	a, tt := splitTestApp(t)
+	a.prefs.NoAutosave = true
+	d := a.doc
+	original := d.diskText
+	a.focusPane(1, true)
+	settle(tt)
+	tt.Type(" unsaved")
+	if !d.dirty() {
+		t.Fatal("expected an edit in the right pane")
+	}
+	sp := d.space
+	a.openSplit(sp, "Third.arcmd", false, false)
+	a.openSplit(sp, "Welcome.md", false, false)
+	a.openSplit(sp, "Journal/Ideas.md", false, false)
+	settle(tt)
+	if a.unsaved.open || !d.dirty() || a.doc.rel != "Welcome.md" || len(a.split.panes) != splitLimit {
+		t.Fatal("adding panes or hitting their limit should keep the resident draft")
+	}
+
+	// Replacing a group must preserve edits to documents included in the new
+	// group, and prompt when a later replacement would actually drop them.
+	a.openPickedInSplit(sp, []string{"Left.arcmd", d.rel})
+	if a.unsaved.open || !d.dirty() || a.split.panes[1].doc != d {
+		t.Fatal("replacing a group lost edits in a retained pane")
+	}
+	a.open("Third.arcmd")
+	if a.split != nil || a.unsaved.open {
+		t.Fatal("expected the group to be suspended, with edits retained")
+	}
+	a.openSplit(sp, "Welcome.md", false, false)
+	settle(tt)
+	if !a.unsaved.open || len(a.unsaved.docs) != 1 || a.unsaved.docs[0] != d {
+		t.Fatal("replacing a suspended group should prompt for its retired draft")
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if a.split != nil || !d.dirty() || a.doc.rel != "Third.arcmd" {
+		t.Fatal("canceling should preserve the current document and suspended draft")
+	}
+	if data, err := vault.Read(root(a), d.rel); err != nil || data != original {
+		t.Fatalf("a split operation silently saved the draft: %q, %v", data, err)
+	}
+}
+
+func TestSplitFocusShortcutsLeaveModalInputActive(t *testing.T) {
+	a, tt := splitTestApp(t)
+	d, s := a.doc, a.split
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyR)
+	settle(tt)
+	if err := tt.Focus("替换为"); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []struct {
+		mods ui.Modifiers
+		key  ui.Key
+	}{
+		{ui.Cmd | ui.Shift, ui.KeyF},
+		{ui.Ctrl | ui.Shift, ui.Key1},
+		{ui.Ctrl | ui.Shift, ui.KeyTab},
+		{ui.Ctrl | ui.Shift, ui.KeyMinus},
+		{ui.Ctrl | ui.Shift, ui.KeyEqual},
+	} {
+		tt.Key(key.mods, key.key)
+		settle(tt)
+		if !a.replace.open || !tt.Focused("替换为") || a.doc != d || a.split != s || a.focus || len(s.panes) != 2 || a.palette.open {
+			t.Fatalf("key %v interrupted the replace dialog", key.key)
+		}
+	}
+	tt.Type("modal text")
+	if a.replace.with != "modal text" || d.dirty() {
+		t.Fatal("typing should only change the modal input")
+	}
+}
+
+func TestRapidSplitFocusChanges(t *testing.T) {
+	a, tt := splitTestApp(t)
+	left, right := a.split.panes[0].doc, a.split.panes[1].doc
+	a.focusPane(1, true)
+	a.focusPane(0, true)
+	settle(tt)
+	tt.Type("left only")
+	if a.doc != left || !strings.Contains(left.ed.Text(), "left only") || strings.Contains(right.ed.Text(), "left only") {
+		t.Fatal("queued focus from a previous pane captured the keystrokes")
+	}
+	// A document can queue focus independently of pane selection.
+	right.ed.Focus()
+	a.openLibrary(libSpaces)
+	settle(tt)
+	if !tt.Focused("空间") || right.ed.Focused() {
+		t.Fatal("queued focus from an inactive pane should not override Library")
 	}
 }

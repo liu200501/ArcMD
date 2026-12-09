@@ -63,16 +63,19 @@ func TestSlashToggleAndClickFolds(t *testing.T) {
 			f = b
 		}
 	}
-	if !f.always {
-		t.Fatal("a toggle's triangle always shows")
+	if !f.always || f.folded {
+		t.Fatal("a new toggle should show its expanded triangle for editing")
 	}
 	tt.ClickAt(ui.Point{X: bounds.X + f.rect.X + 8, Y: bounds.Y + f.rect.Y + 8})
-	if !e.Doc.Blocks[1].Folded || e.Doc.HiddenBlocks()[e.Doc.Blocks[2].ID] == "" {
+	if !e.IsFolded(e.Doc.Blocks[1]) || e.HiddenBlocks()[e.Doc.Blocks[2].ID] == "" {
 		t.Fatal("clicking the triangle folds it")
 	}
 	tt.ClickAt(ui.Point{X: bounds.X + f.rect.X + 8, Y: bounds.Y + f.rect.Y + 8})
-	if e.Doc.Blocks[1].Folded {
+	if e.IsFolded(e.Doc.Blocks[1]) {
 		t.Fatal("clicking again opens it")
+	}
+	if md := ExportMarkdown(e.Doc); !strings.Contains(md, "<details>") {
+		t.Fatalf("new toggle should reopen collapsed after saving:\n%s", md)
 	}
 }
 
@@ -133,8 +136,8 @@ func TestReadOnlyToggleClickExpandsAndCollapses(t *testing.T) {
 
 	toggle := e.Doc.Blocks[1]
 	child := e.Doc.Blocks[2]
-	if toggle.Kind != "toggle" || !toggle.Folded || e.Doc.HiddenBlocks()[child.ID] == "" {
-		t.Fatalf("expected collapsed toggle initially, kind=%q folded=%v hidden=%v", toggle.Kind, toggle.Folded, e.Doc.HiddenBlocks())
+	if toggle.Kind != "toggle" || !toggle.Folded || e.HiddenBlocks()[child.ID] == "" {
+		t.Fatalf("expected collapsed toggle initially, kind=%q folded=%v hidden=%v", toggle.Kind, toggle.Folded, e.HiddenBlocks())
 	}
 
 	bounds, _ := tt.Find("文档")
@@ -151,12 +154,12 @@ func TestReadOnlyToggleClickExpandsAndCollapses(t *testing.T) {
 	// 1. Clicking the triangle expands and collapses in read-only mode.
 	tt.ClickAt(ui.Point{X: bounds.X + f.rect.X + f.rect.W/2, Y: bounds.Y + f.rect.Y + f.rect.H/2})
 	tt.Frame()
-	if e.Doc.Blocks[1].Folded || e.Doc.HiddenBlocks()[child.ID] != "" {
+	if e.IsFolded(e.Doc.Blocks[1]) || e.HiddenBlocks()[child.ID] != "" {
 		t.Fatal("clicking triangle in read-only mode should expand toggle")
 	}
 	tt.ClickAt(ui.Point{X: bounds.X + f.rect.X + f.rect.W/2, Y: bounds.Y + f.rect.Y + f.rect.H/2})
 	tt.Frame()
-	if !e.Doc.Blocks[1].Folded || e.Doc.HiddenBlocks()[child.ID] == "" {
+	if !e.IsFolded(e.Doc.Blocks[1]) || e.HiddenBlocks()[child.ID] == "" {
 		t.Fatal("clicking triangle again in read-only mode should collapse toggle")
 	}
 
@@ -172,7 +175,7 @@ func TestReadOnlyToggleClickExpandsAndCollapses(t *testing.T) {
 	}
 	tt.ClickAt(ui.Point{X: summaryRect.X + 6, Y: summaryRect.Y + summaryRect.H/2})
 	tt.Frame()
-	if e.Doc.Blocks[1].Folded || e.Doc.HiddenBlocks()[child.ID] != "" {
+	if e.IsFolded(e.Doc.Blocks[1]) || e.HiddenBlocks()[child.ID] != "" {
 		t.Fatal("clicking summary text in read-only mode should expand toggle")
 	}
 	childLeaf, ok := e.Engine.LeafByID(child.ID)
@@ -182,7 +185,7 @@ func TestReadOnlyToggleClickExpandsAndCollapses(t *testing.T) {
 	tt.Advance(600 * time.Millisecond)
 	tt.ClickAt(ui.Point{X: summaryRect.X + 6, Y: summaryRect.Y + summaryRect.H/2})
 	tt.Frame()
-	if !e.Doc.Blocks[1].Folded || e.Doc.HiddenBlocks()[child.ID] == "" {
+	if !e.IsFolded(e.Doc.Blocks[1]) || e.HiddenBlocks()[child.ID] == "" {
 		t.Fatal("clicking summary text again in read-only mode should collapse toggle")
 	}
 	if e.Text() != beforeText || !e.ReadOnly {
@@ -219,7 +222,7 @@ func TestPasteIntoToggleEndToEnd(t *testing.T) {
 			t.Fatalf("outside block modified: %+v", e.Doc.Blocks[4])
 		}
 		e.Engine.ToggleFold(e.Doc.Blocks[0].ID)
-		hidden := e.Doc.HiddenBlocks()
+		hidden := e.HiddenBlocks()
 		for i := 1; i <= 3; i++ {
 			if hidden[e.Doc.Blocks[i].ID] != e.Doc.Blocks[0].ID {
 				t.Fatalf("block %d not hidden when folded", i)
@@ -310,7 +313,7 @@ func TestPasteIntoToggleEndToEnd(t *testing.T) {
 		tt.SetClipboard("第一行\n第二行")
 		tt.Key(ui.Cmd, ui.KeyV)
 
-		if e.Doc.Blocks[0].Kind != "toggle" || e.Doc.Blocks[0].Folded || e.Doc.Blocks[0].Text() != "折叠标题第一行" {
+		if e.Doc.Blocks[0].Kind != "toggle" || e.IsFolded(e.Doc.Blocks[0]) || e.Doc.Blocks[0].Text() != "折叠标题第一行" {
 			t.Fatalf("toggle header broken: %+v", e.Doc.Blocks[0])
 		}
 		if len(e.Doc.Blocks) != 3 || e.Doc.Blocks[1].Text() != "第二行" || e.Doc.Blocks[1].Indent != 1 || e.Doc.Blocks[2].Indent != 0 {
@@ -323,7 +326,7 @@ func TestPasteIntoToggleEndToEnd(t *testing.T) {
 		e2.SetSelection(4, 4)
 		tt2.SetClipboard("- 第一项\n- 第二项")
 		tt2.Key(ui.Cmd, ui.KeyV)
-		if e2.Doc.Blocks[0].Kind != "toggle" || e2.Doc.Blocks[0].Folded || e2.Doc.Blocks[0].Text() != "折叠标题" {
+		if e2.Doc.Blocks[0].Kind != "toggle" || e2.IsFolded(e2.Doc.Blocks[0]) || e2.Doc.Blocks[0].Text() != "折叠标题" {
 			t.Fatalf("toggle header broken on rich paste: %+v", e2.Doc.Blocks[0])
 		}
 		if len(e2.Doc.Blocks) != 4 || e2.Doc.Blocks[1].Indent != 1 || e2.Doc.Blocks[2].Indent != 1 || e2.Doc.Blocks[3].Indent != 0 {
@@ -341,8 +344,8 @@ func TestPasteIntoToggleEndToEnd(t *testing.T) {
 			t.Fatal("missing fold button")
 		}
 		tt2.ClickAt(ui.Point{X: bounds.X + f.rect.X + f.rect.W/2, Y: bounds.Y + f.rect.Y + f.rect.H/2})
-		if !e2.Doc.Blocks[0].Folded || e2.Doc.HiddenBlocks()[e2.Doc.Blocks[1].ID] == "" || e2.Doc.HiddenBlocks()[e2.Doc.Blocks[2].ID] == "" {
-			t.Fatalf("toggle triangle failed to collapse pasted children: %v", e2.Doc.HiddenBlocks())
+		if !e2.IsFolded(e2.Doc.Blocks[0]) || e2.HiddenBlocks()[e2.Doc.Blocks[1].ID] == "" || e2.HiddenBlocks()[e2.Doc.Blocks[2].ID] == "" {
+			t.Fatalf("toggle triangle failed to collapse pasted children: %v", e2.HiddenBlocks())
 		}
 	})
 }

@@ -141,6 +141,30 @@ func equalLayout(a, b any) bool {
 	return equal(reflect.ValueOf(a), reflect.ValueOf(b))
 }
 
+func TestOutlineRefreshesWhenRestoringIncrementallyEditedHeading(t *testing.T) {
+	e := New("# Title\n\n## Section\n\nBody")
+	original := e.Doc.Clone()
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		View(e, Options{Width: c.Size().Get().Width, Theme: c.Theme(), Outline: true, SetOutline: func(bool) {}})
+	}, 1300, 650)
+	tt.Frame()
+	focus(e, tt)
+	section := e.Doc.Leaves()[1]
+	e.SetSelection(section.End, section.End)
+	tt.Type(" A")
+	if _, ok := tt.Find("跳到 Section A"); !ok {
+		t.Fatal("the outline did not show the edited heading")
+	}
+	version := e.outlineState.version
+	e.ReplaceDocument(original)
+	e.invalidate()
+	tt.Frame()
+	if _, ok := tt.Find("跳到 Section"); !ok || e.outlineState.version == version {
+		t.Fatal("restoring the document left the edited heading in the outline")
+	}
+}
+
 func TestIncrementalHeadingAndMergedTableExtents(t *testing.T) {
 	e, tt := newTester("# Title\n\n## Section\n\nbody\n\n| A | B | C |\n|---|---|---|\n| a | b | c |\n| d | e | f |\n\n## After\n\nend")
 	for _, b := range e.Doc.Blocks {

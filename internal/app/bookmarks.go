@@ -39,10 +39,6 @@ type docMarks struct {
 	excerptGen uint64
 }
 
-// bookmarkKeys are the commands of bookmarks, which the page leaves to the
-// window.
-var bookmarkKeys = []string{"bookmark", "bookmarks", "prev-bookmark", "next-bookmark"}
-
 // topBlock is the top-level block of the document with the ID, or nil.
 func topBlock(d *document, id string) *model.Block {
 	for _, b := range d.ed.Doc.Blocks {
@@ -220,8 +216,8 @@ func (a *App) firstKey(id string) string {
 	return i18n.T("命令栏「添加书签」")
 }
 
-// reservedKeys are the keys of the bookmark commands, which the page must
-// not take for itself.
+// reservedKeys are the app-level shortcut keys that the page must leave to the
+// window.
 func (a *App) reservedKeys() []editor.Combo {
 	a.ensureKeyCache()
 	return a.cachedReserved

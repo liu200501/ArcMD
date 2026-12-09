@@ -20,7 +20,7 @@ cmd/arcmd ──▶ internal/app ──▶ internal/space       spaces and space
     ├──▶ internal/clipper      browser Web Clipper Native Messaging framing, host manifests & image validation
     ├──▶ internal/sysproxy     system proxy auto-detection for HTTP transports
     ▼
-github.com/egoist/mygo v1.0.0-beta.4 (mygo, ui)
+github.com/egoist/mygo (mygo, ui)
 ```
 
 The domain packages never import MyGo, so they test without a window and serve
@@ -101,7 +101,7 @@ panes. Editor undo history remains in memory only.
 
 The primary file is a standard `.md` Markdown document, edited and autosaved
 directly in place. Rich ArcMD attributes that exceed basic CommonMark—page
-icons, covers and word goals (YAML frontmatter), text colors, highlights and
+icons, covers, word goals and heading numbering (YAML frontmatter), text colors, highlights and
 hand-drawn annotations (`<mark>` / `<span>` with CSS fallbacks and `data-*`
 attributes), `<kbd>` keycaps, inline and block HTML comments, callouts with
 custom emoji (`> [!NOTE]` alerts), disclosures
@@ -110,7 +110,7 @@ spans and cell backgrounds) and multi-column layouts (`<div class="arcmd-columns
 round-trip losslessly through `internal/editor/markdown.go` while degrading
 cleanly in other Markdown readers. Unmodified top-level blocks retain their
 original author Markdown bytes via `ImportSource` chunk matching. Legacy
-`.arcmd` JSON files (format `"arcmd"`, version `9` with v1–v9 migration and
+`.arcmd` JSON files (format `"arcmd"`, version `12` with v1–v11 migration and
 stable block IDs) remain supported in place for backwards compatibility.
 `internal/document` contains
 the model, validation, cloning, structural editing and one shared undo history.
@@ -282,8 +282,9 @@ documents are rescanned and rewritten in the background with a kept history
 snapshot of the previous content — while reading alone already resolves them,
 so opening a document never writes it. missing pictures keep their negative
 resolution in a cache cleared on file events, so a broken reference does not
-walk the folder every frame. Animated GIFs play in view, falling back to their
-first frame for print, export, thumbnails, and reduced motion.
+walk the folder every frame. GIF and animated WebP play in view. The renderer
+samples long animations within a shared frame budget. Thumbnails, print and
+reduced motion use the first composited frame.
 
 `editor/images.go` owns image layout, recovery cards, focus targets and the
 image preview. Figures follow Textus: natural size, centered in the column,

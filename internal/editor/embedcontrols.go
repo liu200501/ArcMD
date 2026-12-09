@@ -34,43 +34,51 @@ func (e *Editor) embedBounds(r *row, kind string) ui.Rect {
 }
 
 func (e *Editor) mountEmbeddedControls(o Options, m *editorMount) {
+	scrollBucket := ui.NewMemo(func() int {
+		step := max(float32(250), e.viewport*0.5)
+		return int(e.Scroll.Y() / step)
+	})
 	visible := func() []embedControl {
 		m.revision.Get()
-		var items []embedControl
 		if e.printing || !e.hasMediaEmbeds {
+			return nil
+		}
+		_ = scrollBucket.Get()
+		return ui.Untrack(func() []embedControl {
+			var items []embedControl
+			overscan := max(float32(250), e.viewport*0.5)
+			for i := range e.visibleRows(overscan) {
+				r := e.indexedRow(i)
+				b := r.leaf.Block
+				item := embedControl{block: b, index: i, start: r.leaf.Start, end: r.leaf.End, url: b.URL, readOnly: e.ReadOnly}
+				switch {
+				case (r.boardEmbed || isWhiteboardBlock(b)) && r.boardRect.W > 0:
+					item.kind = "board"
+					item.modal = e.boardModalID == b.ID
+					item.inline = !e.ReadOnly && r.boardEditing && e.boardEditing == b.ID && !item.modal
+					item.failed = r.boardError != nil
+				case r.pdfEmbed && r.pdfRect.W > 0:
+					item.kind = "pdf"
+					item.modal = e.pdfModalID == b.ID
+					item.inline = e.pdfBrowsing == b.ID && !item.modal
+					item.pdf = r.pdfDoc
+					item.failed = r.pdfError != nil
+				case r.bookEmbed && r.bookRect.W > 0:
+					item.kind = "book"
+					item.modal = e.bookModalID == b.ID
+					item.inline = e.bookBrowsing == b.ID && !item.modal
+					item.book = r.bookDoc
+					item.failed = r.bookError != nil
+				default:
+					continue
+				}
+				if !item.inline {
+					item.restBox = e.embedBounds(r, item.kind)
+				}
+				items = append(items, item)
+			}
 			return items
-		}
-		for i := range e.visibleRows(1) {
-			r := e.indexedRow(i)
-			b := r.leaf.Block
-			item := embedControl{block: b, index: i, start: r.leaf.Start, end: r.leaf.End, url: b.URL, readOnly: e.ReadOnly}
-			switch {
-			case (r.boardEmbed || isWhiteboardBlock(b)) && r.boardRect.W > 0:
-				item.kind = "board"
-				item.modal = e.boardModalID == b.ID
-				item.inline = !e.ReadOnly && r.boardEditing && e.boardEditing == b.ID && !item.modal
-				item.failed = r.boardError != nil
-			case r.pdfEmbed && r.pdfRect.W > 0:
-				item.kind = "pdf"
-				item.modal = e.pdfModalID == b.ID
-				item.inline = e.pdfBrowsing == b.ID && !item.modal
-				item.pdf = r.pdfDoc
-				item.failed = r.pdfError != nil
-			case r.bookEmbed && r.bookRect.W > 0:
-				item.kind = "book"
-				item.modal = e.bookModalID == b.ID
-				item.inline = e.bookBrowsing == b.ID && !item.modal
-				item.book = r.bookDoc
-				item.failed = r.bookError != nil
-			default:
-				continue
-			}
-			if !item.inline {
-				item.restBox = e.embedBounds(r, item.kind)
-			}
-			items = append(items, item)
-		}
-		return items
+		})
 	}
 	ui.For(visible, func(item embedControl) string { return item.block.ID }, func(item embedControl) {
 		r := *e.indexedRow(item.index)

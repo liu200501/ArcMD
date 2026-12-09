@@ -476,27 +476,20 @@ func (e *Editor) paintCodeCardDecoration(p *ui.Painter, bounds ui.Rect, d decora
 			if b := e.blockByID(d.id); b != nil && prevRect.H >= 10*z {
 				maxRunes := max(16, int((card.W-36*z)/max(1, 7.6*z)))
 				line, empty := codeFirstPreviewLine(b.Text(), maxRunes)
-				var span ui.Span
+				var tl *textlayout.TextLayout
+				var ink s.Color
 				if empty {
-					span = ui.Span{
-						Text: i18n.T("空代码块"),
-						Style: s.Of(s.Font("system-ui"),
-							s.FontSize(12.5*z),
-							s.TextColor(scaleColorAlpha(pg.Placeholder, previewAlpha))),
-					}
+					tl = e.cachedTextLayout(i18n.T("空代码块"), textlayout.Font{Family: "system-ui", Size: 12.5 * z})
+					ink = scaleColorAlpha(pg.Placeholder, previewAlpha)
 				} else {
-					span = ui.Span{
-						Text: line,
-						Style: s.Of(s.Font("monospace"),
-							s.FontSize(12.5*z),
-							s.TextColor(scaleColorAlpha(cc.HeaderMuted, previewAlpha))),
-					}
+					tl = e.cachedTextLayout(line, textlayout.Font{Family: "monospace", Size: 12.5 * z})
+					ink = scaleColorAlpha(cc.HeaderMuted, previewAlpha)
 				}
-				_, th := measureSpan(p, span)
+				_, th := tl.Size()
 				py := card.Y + headerH + (codeFoldedPreviewH(z)-th)/2
 				availW := max(16, card.W-32*z)
 				p.Clip(ui.Rect{X: card.X + 16*z, Y: card.Y + headerH, W: availW, H: prevRect.H}, 0, func() {
-					p.RichText(card.X+16*z, py, 0, span)
+					tl.Draw(p, card.X+16*z, py, ink)
 				})
 			}
 		}
@@ -580,8 +573,8 @@ func (e *Editor) paintCodeHeaderLeft(p *ui.Painter, bounds ui.Rect, d decoration
 		}
 	}
 	label := CodeLanguageLabel(d.label)
-	span := ui.Span{Text: label, Style: s.Of(s.Font("system-ui"), s.FontSize(12*z), s.FontWeight(500), s.TextColor(cc.HeaderInk))}
-	tw, th := measureSpan(p, span)
+	tl := e.cachedTextLayout(label, textlayout.Font{Family: "system-ui", Size: 12 * z, Weight: 500})
+	tw, th := tl.Size()
 	showChev := !e.printing && !e.ReadOnly
 	chevS := 12 * z
 	gap := 4 * z
@@ -590,7 +583,10 @@ func (e *Editor) paintCodeHeaderLeft(p *ui.Painter, bounds ui.Rect, d decoration
 		contentW += gap + chevS
 	}
 	startX := lb.X + max(6*z, (lb.W-contentW)/2)
-	p.RichText(startX, lb.Y+(lb.H-th)/2, max(1, lb.W-12*z), span)
+	clipW := max(1, lb.W-12*z)
+	p.Clip(ui.Rect{X: startX, Y: lb.Y, W: clipW, H: lb.H}, 0, func() {
+		tl.Draw(p, startX, lb.Y+(lb.H-th)/2, cc.HeaderInk)
+	})
 	if showChev {
 		chevInk := cc.HeaderMuted
 		if langHot {
@@ -648,9 +644,9 @@ func (e *Editor) paintCodeCardOverlay(p *ui.Painter, bounds ui.Rect, d decoratio
 		}
 		p.Fill(br, scaleColorAlpha(fill, badgeAlpha), br.H/2)
 		label := fmt.Sprintf(i18n.T("%d 行"), max(1, d.codeLineCount))
-		span := ui.Span{Text: label, Style: s.Of(s.Font("system-ui"), s.FontSize(11*z), s.FontWeight(500), s.FontFeatures("tnum"), s.TextColor(scaleColorAlpha(ink, badgeAlpha)))}
-		tw, th := measureSpan(p, span)
-		p.RichText(br.X+(br.W-tw)/2, br.Y+(br.H-th)/2, 0, span)
+		tl := e.cachedTextLayout(label, textlayout.Font{Family: "system-ui", Features: "tnum", Size: 11 * z, Weight: 500})
+		tw, th := tl.Size()
+		tl.Draw(p, br.X+(br.W-tw)/2, br.Y+(br.H-th)/2, scaleColorAlpha(ink, badgeAlpha))
 	}
 
 	// Unfolded header height-toggle pill (when code exceeds codeMaxHeight).
@@ -751,10 +747,10 @@ func (e *Editor) paintCodeCardOverlay(p *ui.Painter, bounds ui.Rect, d decoratio
 func (e *Editor) paintCodeHeaderActionContent(p *ui.Painter, r ui.Rect, icon *ui.SVG, label string, ink s.Color, z float32) {
 	iconS := 12.5 * z
 	gap := 4 * z
-	span := ui.Span{Text: label, Style: s.Of(s.Font("system-ui"), s.FontSize(11.5*z), s.FontWeight(500), s.TextColor(ink))}
-	tw, th := measureSpan(p, span)
+	tl := e.cachedTextLayout(label, textlayout.Font{Family: "system-ui", Size: 11.5 * z, Weight: 500})
+	tw, th := tl.Size()
 	totalW := iconS + gap + tw
 	sx := r.X + (r.W-totalW)/2
 	p.Icon(icon, ui.Rect{X: sx, Y: r.Y + (r.H-iconS)/2, W: iconS, H: iconS}, ink)
-	p.RichText(sx+iconS+gap, r.Y+(r.H-th)/2, 0, span)
+	tl.Draw(p, sx+iconS+gap, r.Y+(r.H-th)/2, ink)
 }

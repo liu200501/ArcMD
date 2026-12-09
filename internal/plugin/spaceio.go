@@ -20,11 +20,17 @@ import (
 
 // SpaceSnapshot captures one syncable Space's identity and root folder for an invocation.
 type SpaceSnapshot struct {
-	ID             string
-	Name           string
-	Root           string
-	AttachmentsDir string
-	AssetsDirName  string
+	ID              string
+	Name            string
+	Root            string
+	Icon            string
+	Symbol          string
+	Color           string
+	Theme           *SpaceThemeInfo
+	AttachmentsDir  string
+	PerDocAssets    bool
+	DocSubdirAssets bool
+	AssetsDirName   string
 }
 
 // TrashFunc moves a file at rel inside space root to ArcMD's trashbin and system trash.
@@ -168,7 +174,18 @@ func NewFolderSpaces(spaces []SpaceSnapshot, dirty map[SpaceFileKey]bool, trashF
 			continue
 		}
 		byID[sp.ID] = sp
-		order = append(order, SpaceInfo{ID: sp.ID, Name: sp.Name, AttachmentsDir: sp.AttachmentsDir})
+		order = append(order, SpaceInfo{
+			ID:              sp.ID,
+			Name:            sp.Name,
+			Icon:            sp.Icon,
+			Symbol:          sp.Symbol,
+			Color:           sp.Color,
+			Theme:           sp.Theme,
+			AttachmentsDir:  sp.AttachmentsDir,
+			PerDocAssets:    sp.PerDocAssets,
+			DocSubdirAssets: sp.DocSubdirAssets,
+			AssetsDirName:   sp.AssetsDirName,
+		})
 	}
 	dirtyCopy := make(map[SpaceFileKey]bool, len(dirty))
 	for k, v := range dirty {

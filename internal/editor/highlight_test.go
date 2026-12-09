@@ -128,10 +128,13 @@ func TestPerLanguageSyntaxHighlightingAndNoLimit(t *testing.T) {
 	}
 
 	// HTML: tag Type, attribute Decorator, value String, comment Comment.
-	htmlSrc := "<!-- header -->\n<div class=\"ray-card\" data-open='true'>Hello</div>"
+	htmlSrc := "a<0<!-- header -->\n<<div class=\"ray-card\" data-open='true'>1 < 2</div><"
 	htmlSpans := CodeSpansFor("html", htmlSrc, pg)
 	if concat(htmlSpans) != htmlSrc {
 		t.Fatal("html spans altered text")
+	}
+	if !hasSpan(htmlSpans, "a<0", pg.CodeText) || !hasSpan(htmlSpans, "1 < 2", pg.CodeText) || !hasSpan(htmlSpans, "<!-- header -->", pg.Tokens.Comment) {
+		t.Fatalf("html text or comment incorrectly highlighted: %+v", htmlSpans)
 	}
 	if !hasSpan(htmlSpans, "div", pg.Tokens.Type) || !hasSpan(htmlSpans, "class", pg.Tokens.Decorator) || !hasSpan(htmlSpans, "\"ray-card\"", pg.Tokens.String) {
 		t.Fatalf("html spans incorrect: %+v", htmlSpans)

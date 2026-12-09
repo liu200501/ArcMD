@@ -553,7 +553,7 @@ func (a *App) splitDropTargetFor(target ui.Element, index int) {
 
 }
 
-func (a *App) splitSidebarRow(sp *space.Space) {
+func (a *App) splitSidebarRow(sp *space.Space, live bool) {
 	c := ui.Current()
 	t := spaceTheme(a.baseTheme(c), a.columnLook(sp))
 	s := a.session(sp.ID).split
@@ -563,7 +563,7 @@ func (a *App) splitSidebarRow(sp *space.Space) {
 	row := ui.Row().Key("split-row").Style(style.Height(a.sidebarRowHeight()), style.Padding(4), style.Gap(4), style.Radius(a.sidebarRowRadius()), style.Margin(2, 0, 4, 0))
 	if a.split == s {
 		row.Style(style.Background(glass(t)))
-	} else {
+	} else if live {
 		row.Style(style.Hover(style.Background(hoverFill(t))))
 	}
 	row.Children(func() {
@@ -575,7 +575,10 @@ func (a *App) splitSidebarRow(sp *space.Space) {
 			if p.doc != nil {
 				name = p.doc.title()
 			}
-			cell := ui.Row().Key(fmt.Sprintf("pane:%p", p)).Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(0, 4, 0, 4), style.Gap(4), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).Label(fmt.Sprintf(i18n.T("打开分屏 %d：%s"), i+1, name)).Tooltip(name)
+			cell := ui.Row().Key(fmt.Sprintf("pane:%p", p)).Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(0, 4, 0, 4), style.Gap(4), style.Radius(6), style.Align(style.Center)).Focusable().Role(ui.RoleButton).Label(fmt.Sprintf(i18n.T("打开分屏 %d：%s"), i+1, name)).Tooltip(name)
+			if live {
+				cell.Style(style.Cursor(style.CursorPointer))
+			}
 			if a.split == s && s.active == i {
 				cell.Style(style.Background(hoverFill(t)))
 			}
@@ -587,14 +590,20 @@ func (a *App) splitSidebarRow(sp *space.Space) {
 				}
 				ui.Text(name).Style(style.FontSize(12), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
 			})
-			a.contextMenu(cell, func(m *editor.PopupMenu) {
-				if a.split == s {
-					a.splitMenu(m, i)
-				} else {
-					menuItem(m, iconColumns2, i18n.T("打开分屏组")).OnClick(func() { a.restoreSplit(s, i) })
-				}
-			})
+			if live {
+				a.contextMenu(cell, func(m *editor.PopupMenu) {
+					a.holdSidebarMenu()
+					if a.split == s {
+						a.splitMenu(m, i)
+					} else {
+						menuItem(m, iconColumns2, i18n.T("打开分屏组")).OnClick(func() { a.restoreSplit(s, i) })
+					}
+				})
+			}
 			cell.OnClick(func() {
+				if !live {
+					return
+				}
 				if a.split == s {
 					a.focusPane(i, true)
 				} else {

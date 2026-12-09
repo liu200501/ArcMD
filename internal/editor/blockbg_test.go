@@ -42,6 +42,7 @@ func TestBlockBackgroundMarkdownRoundTrip(t *testing.T) {
 	quote.Background = "purple"
 
 	toggle := document.NewBlock("toggle", "折叠块标题")
+	toggle.Folded = false
 	toggle.Background = "light-orange"
 	toggleChild := document.NewBlock("paragraph", "折叠体内子块不受背景影响")
 	toggleChild.Indent = 1
@@ -263,6 +264,7 @@ func TestBlockBackgroundHTMLClipboardAndVectorPDF(t *testing.T) {
 	liChild := document.NewBlock("bullet", "未着色子列表项")
 	liChild.Indent = 1
 	tg := document.NewBlock("toggle", "折叠项")
+	tg.Folded = false
 	tg.Background = "orange"
 	tgChild := document.NewBlock("paragraph", "折叠体内子段落")
 	tgChild.Indent = 1

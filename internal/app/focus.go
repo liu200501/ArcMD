@@ -49,7 +49,35 @@ func (a *App) folded() bool {
 }
 
 func (a *App) toggleSidebar() {
+	defer a.modelChanged()
 	a.finishSpaceEdit()
+	a.moreMenuOpen = false
+	a.peek = false
+	a.peekLeave = time.Time{}
+	if a.focus {
+		a.focus = false
+		a.clearLibraryState()
+		a.sidebarHidden = false
+		if a.narrow {
+			a.narrowShown = true
+		}
+		if !a.modalBlocksSidebarKeys() {
+			a.focusActiveDocument(true)
+		}
+		return
+	}
+	if a.library.open {
+		a.clearLibraryState()
+		if a.narrow {
+			a.narrowShown = false
+		} else {
+			a.sidebarHidden = true
+		}
+		if !a.modalBlocksSidebarKeys() {
+			a.focusActiveDocument(false)
+		}
+		return
+	}
 	if a.narrow {
 		if a.folded() {
 			a.sidebarHidden, a.narrowShown = false, true
@@ -59,8 +87,100 @@ func (a *App) toggleSidebar() {
 	} else {
 		a.sidebarHidden = !a.sidebarHidden
 	}
-	a.peek = false
-	a.peekLeave = time.Time{}
+}
+
+// focusActiveDocument returns keyboard focus to whichever document surface is
+// active. When its host is about to remount, defer database focus to the new root.
+func (a *App) focusActiveDocument(remounting bool) {
+	if a.modalOwnsKeyboard() {
+		return
+	}
+	if a.updates.whatsNewOpen && a.updates.whatsNewEd != nil {
+		a.updates.whatsNewEd.Focus()
+		return
+	}
+	d := a.doc
+	if d == nil || d.loadErr != nil {
+		return
+	}
+	switch {
+	case d.isWhiteboard():
+		if d.board != nil {
+			d.board.Focus()
+		}
+	case d.isPDF():
+		if d.pdf != nil {
+			d.pdf.Focus()
+		}
+	case d.isBook():
+		if d.book != nil {
+			d.book.Focus()
+		}
+	case d.isMDZ():
+		d.mdz.focusPage()
+	case d.isDatabase():
+		if d.dbView != nil {
+			if remounting {
+				d.dbView.RequestFocus()
+			} else {
+				d.dbView.Focus()
+			}
+		}
+	case d.source:
+		if d.sourceSplit && d.sourcePreviewEd != nil && d.sourceActiveSide == sourceSidePreview {
+			d.sourcePreviewEd.Focus()
+		} else {
+			d.sourceFocusPending = true
+		}
+	default:
+		if d.ed != nil {
+			d.ed.Focus()
+		}
+	}
+}
+
+// clearPendingDocumentFocus cancels deferred document focus flags so a rapid
+// switch into Library does not let the document steal focus on the next frame.
+func (a *App) clearPendingDocumentFocus() {
+	if a.updates.whatsNewEd != nil {
+		a.updates.whatsNewEd.RequestFocus = false
+	}
+	a.doc.clearPendingFocus()
+	if s := a.split; s != nil {
+		for _, pane := range s.panes {
+			pane.doc.clearPendingFocus()
+		}
+	}
+}
+
+func (d *document) clearPendingFocus() {
+	if d == nil {
+		return
+	}
+	if d.ed != nil {
+		d.ed.RequestFocus = false
+	}
+	if d.sourcePreviewEd != nil {
+		d.sourcePreviewEd.RequestFocus = false
+	}
+	d.sourceFocusPending = false
+	if d.board != nil {
+		d.board.RequestFocus = false
+	}
+	if d.pdf != nil {
+		d.pdf.RequestFocus = false
+	}
+	if d.book != nil {
+		d.book.RequestFocus = false
+	}
+	if d.mdz != nil {
+		if ed := d.mdz.editors[d.mdz.currentPage]; ed != nil {
+			ed.RequestFocus = false
+		}
+	}
+	if d.dbView != nil {
+		d.dbView.ClearPendingFocus()
+	}
 }
 
 // toggleFocus enters or leaves focus mode, as Zen's: the document alone,
@@ -69,26 +189,17 @@ func (a *App) toggleFocus() {
 	defer a.modelChanged()
 	a.finishSpaceEdit()
 	a.moreMenuOpen = false
-	a.focus = !a.focus
-	if a.updates.whatsNewOpen && a.updates.whatsNewEd != nil {
-		a.updates.whatsNewEd.Focus()
-	} else if a.doc != nil {
-		if a.doc.isWhiteboard() {
-			a.doc.board.Focus()
-		} else if a.doc.isPDF() {
-			a.doc.pdf.Focus()
-		} else if a.doc.isBook() {
-			a.doc.book.Focus()
-		} else if a.doc.isMDZ() {
-			a.doc.mdz.requestFocus = true
-		} else if a.doc.isDatabase() {
-			a.doc.dbView.Focus()
-		} else if a.doc.source {
-			a.doc.sourceFocusPending = true
-		} else {
-			a.doc.ed.Focus()
-		}
+	a.peek = false
+	a.peekLeave = time.Time{}
+	a.home.closeOverlays()
+	if !a.focus {
+		a.qa.focusInput = false
+		a.clearLibraryState()
+		a.focus = true
+	} else {
+		a.focus = false
 	}
+	a.focusActiveDocument(true)
 }
 
 // toggleTypewriter keeps the line being written in the middle of the page,
@@ -469,6 +580,8 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 		OutlineDensity:        a.prefs.OutlineDensity,
 		OutlineRight:          a.prefs.OutlineOnRight(),
 		Minimap:               a.prefs.Minimap,
+		LineNumbers:           a.prefs.LineNumbers,
+		LineNumbersRight:      a.prefs.LineNumbersRight,
 		Bookmarks:             a.marksOf(d),
 		LoadWhiteboard:        func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(d, url) },
 		CreateWhiteboard:      func(scene *whiteboard.Scene) (string, error) { return a.createWhiteboardAssetFor(d, scene) },

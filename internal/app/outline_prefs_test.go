@@ -1,6 +1,7 @@
 package app
 
 import (
+	"image"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -10,6 +11,66 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
 )
+
+func TestOutlineStaysVisibleWhileTyping(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		block    int
+		bookmark bool
+		rowLabel string
+	}{
+		{"paragraph", 2, false, ""},
+		{"bookmarked paragraph", 2, true, "跳到书签 "},
+		{"heading", 1, false, "跳到 "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, tt := newTestApp(t)
+			if err := vault.Write(root(a), "Notes.md", "# Notes\n\n## First\n\nBody\n\n## Second"); err != nil {
+				t.Fatal(err)
+			}
+			a.refreshTree()
+			a.open("Notes.md")
+			focusDocument(a, tt)
+			caretOn(a, a.doc.ed.Doc.Blocks[tc.block].ID)
+			if tc.bookmark {
+				tt.Key(ui.Cmd, ui.KeyD)
+			}
+			settle(tt)
+
+			row, ok := tt.Find("跳到 Second")
+			if !ok {
+				t.Fatal("missing unchanged outline row")
+			}
+			before := tt.Image()
+			bounds := image.Rect(int(row.X), int(row.Y), int(row.X+row.W), int(row.Y+row.H))
+			original := a.doc.ed.Doc.Blocks[tc.block].Text()
+			typed := ""
+			for _, ch := range []string{"x", "y"} {
+				tt.Type(ch)
+				// Type paints the first frame after the edit. A panel fading
+				// back in can still have every row in the accessibility tree.
+				frame := tt.Image()
+				for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+					for x := bounds.Min.X; x < bounds.Max.X; x++ {
+						if frame.RGBAAt(x, y) != before.RGBAAt(x, y) {
+							t.Fatalf("unchanged outline row flickered after typing %q at pixel (%d, %d)", ch, x, y)
+						}
+					}
+				}
+				typed += ch
+				want := typed + original
+				if got := a.doc.ed.Doc.Blocks[tc.block].Text(); got != want {
+					t.Fatalf("edited block = %q, want %q", got, want)
+				}
+				if tc.rowLabel != "" {
+					if _, ok := tt.Find(tc.rowLabel + want); !ok {
+						t.Fatalf("outline missing updated entry %q", want)
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestOutlineAppearanceSettingsAndPalette(t *testing.T) {
 	a, tt := newTestApp(t)

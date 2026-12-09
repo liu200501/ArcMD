@@ -203,17 +203,14 @@ func (a *App) qaPanel(targetW, shown func() float32) {
 		}
 		bar := c.TitleBar().Get()
 		caption := func() float32 { a.watchModel(); return a.captionWidth() }
-		width := targetW()
-		if width <= 0 {
-			width = qaWidth
-		}
 
 		ui.Column().Key("qa").Style(style.Width(func() float32 {
 			a.watchModel()
 			if caption() > 0 || a.qa.dragging {
 				return shown()
 			}
-			return max(width, targetW())
+			// Lay out at the current target while the dock slides open or closed.
+			return targetW()
 		}), style.Grow(1), style.MinHeight(0), style.Padding(0, 8, 8, 6)).Children(func() {
 			s := a.qaSession(sp.ID)
 			header := ui.Row().Key("qa-head").Style(style.Height(max(bar.Height, 46)), style.PaddingStart(6), style.PaddingEnd(func() float32 { return c.TitleBar().Get().Right + min(shown(), caption()) }), style.Gap(6), style.Align(style.Center)).DragWindow()
@@ -440,15 +437,17 @@ func (a *App) qaBody(spaceID, name string, s *qaSession) {
 				return fmt.Sprintf(i18n.T("让助手处理「%s」…"), name)
 			})
 			in.Style(style.Grow(1), style.MinWidth(0), style.Height(36), style.Radius(10), style.Padding(0, 12, 0, 12), style.Background(field(t))).Label(i18n.T("问题"))
-			if a.qa.focusInput && !a.qa.historyOpen {
+			// The composer stays mounted while Library is open. Consume each
+			// focus request here, including ones superseded by another surface.
+			ui.Watch(a.watchModel, func(_, _ uint64) {
+				if !a.qa.focusInput {
+					return
+				}
 				a.qa.focusInput = false
-				in.AutoFocus()
-				c.After(0, func() {
-					if !a.qa.historyOpen && a.qa.open {
-						in.Focus()
-					}
-				})
-			}
+				if a.qa.open && !a.qa.historyOpen && !a.focus && !a.modalBlocksSidebarKeys() {
+					in.Focus()
+				}
+			})
 			in.OnSubmit(func() {
 				a.askQA()
 			})

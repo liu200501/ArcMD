@@ -131,9 +131,7 @@ func (a *App) revealSidebar() {
 	a.sidebarHidden = false
 	a.narrowShown = true
 	a.focus = false
-	if a.library.open {
-		a.library.open, a.library.frames = false, 0
-	}
+	a.clearLibraryState()
 	a.peek = false
 }
 
@@ -221,50 +219,87 @@ func (a *App) regularSpaceCount() int {
 
 // removeSpace takes a space out of ArcMD; its folder stays on disk.
 func (a *App) removeSpace(id string) {
-	if id == space.ExternalID || a.regularSpaceCount() < 2 {
+	sp := a.state.Get(id)
+	if sp == nil || sp.IsExternal() || a.regularSpaceCount() < 2 {
 		return
 	}
 	var spaceDocs []*document
 	for _, d := range a.residentDocuments() {
-		if d.space.ID == id {
+		if d.space.ID == id || a.spaceSessionContains(id, d) {
 			spaceDocs = append(spaceDocs, d)
 		}
 	}
 	if !a.confirmLeaveDocs(spaceDocs, func() { a.removeSpace(id) }) {
 		return
 	}
-	if a.state.ActiveSpace() != nil && a.state.ActiveSpace().ID == id {
+	hadCloudBinding, _ := a.forgetCloudSyncSpace(id)
+	a.detachSpace(sp)
+	if a.cfg.ConfigDir != "" {
+		_ = os.RemoveAll(filepath.Join(a.cfg.ConfigDir, "history", id))
+	}
+	if hadCloudBinding {
+		a.notify("已移除本地空间「%s」，云端备份仍保留，可在云同步设置中重新拉取。", sp.Name)
+	}
+}
+
+// A space can display another space's favorite or its documents in a split.
+func (a *App) spaceSessionContains(id string, d *document) bool {
+	if d == nil {
+		return false
+	}
+	if a.state.Active == id && a.doc == d {
+		return true
+	}
+	session := a.sessions[id]
+	if session == nil {
+		return false
+	}
+	if session.doc == d {
+		return true
+	}
+	if session.split != nil {
+		for _, pane := range session.split.panes {
+			if pane.doc == d {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// detachSpace removes a confirmed space and restores the fallback view if it
+// was active. Callers handle cloud bindings and decide whether to keep history.
+func (a *App) detachSpace(sp *space.Space) {
+	wasActive := a.state.Active == sp.ID
+	restoreView := wasActive || a.doc != nil && a.doc.space.ID == sp.ID
+	docs := a.residentDocuments()
+	if wasActive {
 		a.suspendSplit()
+		a.doc = nil
 	}
-	if sp := a.state.Get(id); sp != nil {
-		a.releasePDFHandles(sp, "")
-	}
-	for _, d := range a.residentDocuments() {
-		if d.space.ID == id {
+	a.releasePDFHandles(sp, "")
+	for _, d := range docs {
+		if d.space.ID == sp.ID {
 			a.replaceReferences(d, nil)
 		}
 	}
-	if a.state.Remove(id) == nil {
-		if a.cfg.ConfigDir != "" {
-			_ = os.RemoveAll(filepath.Join(a.cfg.ConfigDir, "history", id))
-		}
-		a.invalidateConflictsCache()
-		a.forgetCopiedSpace(id)
-		a.forgetSpaceReadingPositions(id)
-		delete(a.sessions, id)
-		a.saveState()
-		if a.settingsOpen && a.settingsTab == tabSpaces {
-			a.refreshSettingsSpacesCache()
-		}
-		a.refreshTree()
-		if sp := a.state.ActiveSpace(); sp != nil {
-			a.ensureSplitRestored(sp)
-			if session := a.session(sp.ID); a.doc == nil && session.splitShown && session.split != nil {
-				a.restoreSplit(session.split, session.split.active)
-			} else if sp.LastOpen != "" {
-				a.open(sp.LastOpen)
-			}
-		}
+	if a.state.Remove(sp.ID) != nil {
+		return
+	}
+	a.invalidateConflictsCache()
+	a.forgetCopiedSpace(sp.ID)
+	a.forgetSpaceReadingPositions(sp.ID)
+	delete(a.sessions, sp.ID)
+	delete(a.pageTrees, sp.ID)
+	a.retireClosedDocuments(docs...)
+	a.saveState()
+	if a.settingsOpen && a.settingsTab == tabSpaces {
+		a.refreshSettingsSpacesCache()
+	}
+	a.refreshTree()
+	if active := a.state.ActiveSpace(); active != nil && restoreView {
+		a.ensureSplitRestored(active)
+		a.restoreSpaceSession(active)
 	}
 }
 

@@ -353,3 +353,49 @@ func TestInlinePDFBrowseClickExpandModalDoesNotPanic(t *testing.T) {
 		t.Fatalf("expected modal 完成 to return to inline browsing, modal=%q browsing=%q", e.pdfModalID, e.pdfBrowsing)
 	}
 }
+
+func TestPDFScrollSyncsCurrentPageWithoutCanvasRelayout(t *testing.T) {
+	_, pdfDoc := buildTestPDF(t)
+	v := NewPDFViewer(pdfDoc, nil)
+	defer v.Close()
+
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		PDFView(v, PDFOptions{
+			Theme: c.Theme(),
+			Title: "spec.pdf",
+		})
+	}, 1040, 720)
+	tt.SetLocale("zh-Hans")
+	v.Focus()
+	tt.Frame()
+
+	if v.CurrentPage != 0 || len(v.slots) != 3 {
+		t.Fatalf("expected initial page 0 with 3 slots, got page=%d slots=%d", v.CurrentPage, len(v.slots))
+	}
+
+	revBefore := v.revision.Peek()
+	slot1Before := v.slots[1].rect
+
+	// Scrolling within page 0 must not trigger v.changed()/relayout.
+	tt.Scroll(ui.Point{X: 520, Y: 360}, 0, 80)
+	tt.Frame()
+	if v.CurrentPage != 0 {
+		t.Fatalf("expected page 0 after small intra-page scroll, got %d", v.CurrentPage)
+	}
+	if got := v.revision.Peek(); got != revBefore {
+		t.Fatalf("same-page scroll bumped PDF revision from %d to %d", revBefore, got)
+	}
+	if v.slots[1].rect != slot1Before {
+		t.Fatalf("same-page scroll altered page 2 slot layout: %+v != %+v", v.slots[1].rect, slot1Before)
+	}
+
+	// Scrolling to page 2 updates CurrentPage via ui.Watch + pageAtScroll.
+	delta := v.slots[1].rect.Y - v.Scroll.Y() + 120
+	tt.Scroll(ui.Point{X: 520, Y: 360}, 0, delta)
+	tt.Advance(350 * time.Millisecond)
+	tt.Frame()
+	if v.CurrentPage != 1 || !tt.HasText("2 / 3") {
+		t.Fatalf("expected CurrentPage 1 ('2 / 3') after scrolling to page 2, got %d texts=%v", v.CurrentPage, tt.Texts())
+	}
+}

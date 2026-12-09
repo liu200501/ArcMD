@@ -192,8 +192,12 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		if e.inlineClick(ev.X, ev.Y) {
 			return true
 		}
-		if e.toggleTask(at, ev.X) {
-			return true
+		// A task row toggles with a single click anywhere on it; a double click
+		// enters the text to edit it, as a paragraph's does. The press still
+		// starts a selection so a drag can pick the row's words; pointerup
+		// toggles only when nothing was selected.
+		if ev.Clicks < 2 {
+			e.armTaskToggle(at)
 		}
 		if e.clickNumberedMarker(ev.X, ev.Y) {
 			return true
@@ -266,6 +270,7 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		return true
 	case canvasinput.PointerUp:
 		if !e.dragging {
+			e.releaseTaskToggle()
 			return false
 		}
 		e.dragging = false
@@ -287,6 +292,7 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 				e.toggleFold(id)
 			}
 		}
+		e.releaseTaskToggle()
 		return true
 	case canvasinput.Command:
 		return e.command(ev.Text, read, write)
@@ -422,6 +428,14 @@ func (e *Editor) command(command string, read func() string, write func(string))
 	return true
 }
 
+func validNavMods(mods ui.Modifiers) bool {
+	m := mods &^ ui.Shift
+	if runtime.GOOS != "darwin" {
+		return m == 0 || m == ui.Ctrl
+	}
+	return m == 0 || m == ui.Alt || m == ui.Cmd
+}
+
 func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string)) bool {
 	mods, key := ev.Mods, ev.Key
 	e.readOnlySpace = false
@@ -444,6 +458,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		// key puts the selection away.
 		switch key {
 		case ui.KeyBackspace, ui.KeyDelete:
+			if !validNavMods(mods) {
+				return false
+			}
 			e.deleteTableLine()
 			return true
 		case ui.KeyEscape:
@@ -577,6 +594,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 	position := e.Caret
 	switch key {
 	case ui.KeyLeft, ui.KeyRight:
+		if !validNavMods(mods) {
+			return false
+		}
 		direction := -1
 		if key == ui.KeyRight {
 			direction = 1
@@ -621,6 +641,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		}
 		e.vertical = false
 	case ui.KeyUp, ui.KeyDown, ui.KeyPageUp, ui.KeyPageDown:
+		if !validNavMods(mods) {
+			return false
+		}
 		if line {
 			position = 0
 			if key == ui.KeyDown {
@@ -646,6 +669,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 			e.vertical = true
 		}
 	case ui.KeyHome, ui.KeyEnd:
+		if m := mods &^ ui.Shift; m != 0 && m != ui.Ctrl {
+			return false
+		}
 		a, z := e.lineRange(position)
 		if mods&ui.Ctrl != 0 {
 			a, z = 0, e.Len()
@@ -656,6 +682,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		}
 		e.vertical = false
 	case ui.KeyBackspace, ui.KeyDelete:
+		if !validNavMods(mods) {
+			return false
+		}
 		direction := -1
 		if key == ui.KeyDelete {
 			direction = 1
@@ -667,6 +696,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		e.reveal, e.vertical = true, false
 		return true
 	case ui.KeyEnter:
+		if mods&^ui.Shift != 0 {
+			return false
+		}
 		if mods == 0 && !e.ReadOnly && e.sourcePreview.id != "" {
 			e.sourcePreview, e.reveal = sourcePreview{}, true
 			return true
@@ -692,7 +724,7 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		return true
 	case ui.KeyTab:
 		if !shift && mods == 0 && e.Anchor == e.Caret && !e.ReadOnly {
-			if e.exitInlineMath() || e.tabOutPair() || e.exitDisplayMath() || e.exitMermaid() {
+			if e.exitInlineMath() || e.tabOutPair() || e.exitDisplayMath() || e.tabFromMermaidPreview() {
 				e.vertical = false
 				return true
 			}

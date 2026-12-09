@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Ciao1019/ArcMD/internal/agent"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
@@ -31,6 +30,7 @@ const (
 	qaPreviewCardGuess  = float32(140)
 	qaChipMaxRunes      = 12
 	qaChipMonoSize      = float32(16)
+	qaChipCompactPadX   = float32(6)
 	qaChipObjHeight     = float32(15.5)
 	qaChipObjDescent    = float32(4.5)
 )
@@ -379,23 +379,20 @@ func runsContainClaimSource(runs []qaRun, claimID, sourceNum int, numbers map[st
 	return false
 }
 
-// qaChipLabel shortens a document title for an inline chip so long note titles
-// never force ugly line breaks or overflow narrow panels.
-func qaChipLabel(title string) string {
+func qaChipName(title string) string {
 	name := strings.TrimSpace(docName(title))
 	if name == "" {
-		name = strings.TrimSpace(title)
+		return strings.TrimSpace(title)
 	}
-	if utf8.RuneCountInString(name) <= qaChipMaxRunes {
-		return name
-	}
-	rs := []rune(name)
-	return strings.TrimSpace(string(rs[:qaChipMaxRunes-1])) + "…"
+	return name
 }
+
+var qaChipTextStyle = style.Of(style.FontSize(11), style.FontWeight(500))
 
 func measureSpan(span ui.Span) (float32, float32) {
 	return textlayout.ShapeText(span.Text, span.Style, 0).Size()
 }
+
 func qaChipTextWidth(turn *qaTurn, s string) float32 {
 	if s == "" {
 		return 0
@@ -405,7 +402,7 @@ func qaChipTextWidth(turn *qaTurn, s string) float32 {
 			return w
 		}
 	}
-	w, _ := measureSpan(ui.Span{Text: s, Style: style.Of(style.FontSize(11), style.FontWeight(500))})
+	w, _ := textlayout.ShapeText(s, qaChipTextStyle, 0).Size()
 	w = float32(math.Ceil(float64(w)))
 	if turn != nil {
 		if turn.view.chipWidths == nil {
@@ -420,6 +417,7 @@ type qaDrawnChip struct {
 	at        int
 	leftPad   float32
 	rightPad  float32
+	compact   bool
 	monogram  string
 	isEmoji   bool
 	label     string
@@ -430,13 +428,69 @@ type qaDrawnChip struct {
 	focusRing bool
 }
 
-func qaChipWidth(turn *qaTurn, label, extra string, leftPad, rightPad float32) float32 {
-	// leftPad + 2px left inset + 16px monogram + 4px gap + label + (4px gap + extra) + 6px right inset + rightPad
-	w := leftPad + 2 + qaChipMonoSize + 4 + qaChipTextWidth(turn, label) + 6 + rightPad
+type qaChipLayout struct {
+	label   string
+	extra   string
+	compact bool
+	width   float32
+}
+
+func qaChipWidth(measure func(string) float32, label, extra string, leftPad, rightPad float32, compact bool) float32 {
+	w := leftPad + rightPad + measure(label)
+	if compact {
+		w += 2 * qaChipCompactPadX
+	} else {
+		w += 2 + qaChipMonoSize + 4 + 6
+	}
 	if extra != "" {
-		w += 4 + qaChipTextWidth(turn, extra)
+		w += 4 + measure(extra)
 	}
 	return w
+}
+
+func qaFitChip(turn *qaTurn, title, extra string, num int, leftPad, rightPad, maxWidth float32) qaChipLayout {
+	return qaFitChipWith(func(s string) float32 {
+		return qaChipTextWidth(turn, s)
+	}, title, extra, num, leftPad, rightPad, maxWidth)
+}
+
+func qaFitChipWith(measure func(string) float32, title, extra string, num int, leftPad, rightPad, maxWidth float32) qaChipLayout {
+	name := qaChipName(title)
+	rs := []rune(name)
+	if len(rs) <= qaChipMaxRunes {
+		w := qaChipWidth(measure, name, extra, leftPad, rightPad, false)
+		if maxWidth < 0 || w <= maxWidth {
+			return qaChipLayout{label: name, extra: extra, width: w}
+		}
+	}
+
+	// Keep a rune for the ellipsis. Ask the text engine where each earlier
+	// grapheme starts so a shorter label never shows only part of a character.
+	prefix := rs[:min(len(rs), qaChipMaxRunes)]
+	layout := ui.ShapeText(string(prefix), qaChipTextStyle, 0)
+	for end := layout.PreviousBoundary(len(prefix)); end > 0; end = layout.PreviousBoundary(end) {
+		label := strings.TrimSpace(string(prefix[:end])) + "…"
+		if w := qaChipWidth(measure, label, extra, leftPad, rightPad, false); maxWidth < 0 || w <= maxWidth {
+			return qaChipLayout{label: label, extra: extra, width: w}
+		}
+	}
+
+	numLabel := docInitial(title)
+	if num > 0 {
+		numLabel = strconv.Itoa(num)
+	}
+	if extra != "" {
+		if cw := qaChipWidth(measure, numLabel, extra, leftPad, rightPad, true); maxWidth < 0 || cw <= maxWidth {
+			return qaChipLayout{label: numLabel, extra: extra, compact: true, width: cw}
+		}
+	}
+	// MyGo only treats spans with ObjectWidth > 0 as inline objects (0 renders U+FFFC),
+	// so keep a positive floor when clamping an ultra-narrow cell.
+	cw := qaChipWidth(measure, numLabel, "", leftPad, rightPad, true)
+	if maxWidth >= 0 {
+		cw = max(1, min(cw, maxWidth))
+	}
+	return qaChipLayout{label: numLabel, compact: true, width: cw}
 }
 
 func paintQAChipObject(p *ui.Painter, ch qaDrawnChip, r ui.Rect) {
@@ -455,34 +509,38 @@ func paintQAChipObject(p *ui.Painter, ch qaDrawnChip, r ui.Rect) {
 		p.FocusRing(pill, rad)
 	}
 
-	mono := ui.Rect{
-		X: pill.X + 2,
-		Y: pill.Y + (pill.H-qaChipMonoSize)/2,
-		W: qaChipMonoSize,
-		H: qaChipMonoSize,
-	}
-	if ch.isEmoji {
-		sp := ui.Span{Text: ch.monogram, Style: style.Of(style.FontSize(10.5), style.TextColor(ch.ink))}
-		mw, mh := measureSpan(sp)
-		p.RichText(mono.X+(mono.W-mw)/2, mono.Y+(mono.H-mh)/2, 0, sp)
+	label := textlayout.ShapeText(ch.label, qaChipTextStyle, 0)
+	lw, lh := label.Size()
+	x := pill.X + qaChipCompactPadX
+	if ch.compact {
+		if ch.extra == "" {
+			x = pill.X + (pill.W-lw)/2
+		}
 	} else {
-		p.Fill(mono, ch.monoBg, qaChipMonoSize/2)
-		sp := ui.Span{Text: ch.monogram, Style: style.Of(style.FontSize(9.5), style.FontWeight(600), style.TextColor(ch.monoInk))}
-		mw, mh := measureSpan(sp)
-		p.RichText(mono.X+(mono.W-mw)/2, mono.Y+(mono.H-mh)/2, 0, sp)
+		mono := ui.Rect{X: pill.X + 2, Y: pill.Y + (pill.H-qaChipMonoSize)/2, W: qaChipMonoSize, H: qaChipMonoSize}
+		font, ink := style.FontSize(10.5), ch.ink
+		if !ch.isEmoji {
+			p.Fill(mono, ch.monoBg, qaChipMonoSize/2)
+			font, ink = style.Of(style.FontSize(9.5), style.FontWeight(600)), ch.monoInk
+		}
+		glyph := textlayout.ShapeText(ch.monogram, font, 0)
+		mw, mh := glyph.Size()
+		glyph.Draw(p, mono.X+(mono.W-mw)/2, mono.Y+(mono.H-mh)/2, ink)
+		x = mono.X + mono.W + 4
 	}
 
-	x := mono.X + mono.W + 4
-	lbl := ui.Span{Text: ch.label, Style: style.Of(style.FontSize(11), style.FontWeight(500), style.TextColor(ch.ink))}
-	lw, lh := measureSpan(lbl)
-	p.RichText(x, pill.Y+(pill.H-lh)/2, 0, lbl)
-	x += float32(math.Ceil(float64(lw)))
-
-	if ch.extra != "" {
-		x += 4
-		ext := ui.Span{Text: ch.extra, Style: style.Of(style.FontSize(11), style.FontWeight(500), style.TextColor(scaleAlpha(ch.ink, 0.60)))}
-		_, eh := measureSpan(ext)
-		p.RichText(x, pill.Y+(pill.H-eh)/2, 0, ext)
+	draw := func() {
+		label.Draw(p, x, pill.Y+(pill.H-lh)/2, ch.ink)
+		if ch.extra != "" {
+			extra := textlayout.ShapeText(ch.extra, qaChipTextStyle, 0)
+			_, eh := extra.Size()
+			extra.Draw(p, x+float32(math.Ceil(float64(lw)))+4, pill.Y+(pill.H-eh)/2, scaleAlpha(ch.ink, 0.60))
+		}
+	}
+	if ch.compact && ch.extra == "" && pill.W < 2*qaChipCompactPadX+float32(math.Ceil(float64(lw))) {
+		p.Clip(pill, rad, draw)
+	} else {
+		draw()
 	}
 }
 

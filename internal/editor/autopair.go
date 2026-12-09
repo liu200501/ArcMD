@@ -84,9 +84,12 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 		return false
 	}
 	inMath := e.inInlineMathAt(target.Start)
-	// An IME owns its preedit range. Pair only the final committed character,
-	// never the provisional candidate or an arbitrary replacement range.
-	if e.mark == nil && r == nil && target.Start == target.End {
+	// An IME owns its preedit range. Pair the final committed character, never
+	// the provisional candidate: a committed single rune at a collapsed caret
+	// (mark included, as a Chinese IME commits "[" and "]") closes a pair too,
+	// so "- [ ]" typed through an IME still becomes a task.
+	committed := r == nil && target.Start == target.End && document.Len(text) == 1
+	if committed && (e.mark == nil || *e.mark == target) {
 		for i := len(e.pairs) - 1; i >= 0; i-- {
 			p := e.pairs[i]
 			clLen := document.Len(p.close)
@@ -99,6 +102,14 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 				e.smartBack = smartRollback{}
 				if text == "$" {
 					e.tryCompileDisplayMathParagraph()
+				}
+				// "- [ ]": the "]" closes the pair and completes the task
+				// prefix in one keystroke. The prefix is block syntax, so the
+				// block converts now and its text loses the prefix, as typing
+				// a space after "- [ ]" would have done.
+				if text == "]" && e.Engine.DeclareTaskPrefix() {
+					e.sync()
+					e.pairRevision = e.Revision()
 				}
 				return true
 			}
@@ -141,8 +152,19 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 			return true
 		}
 		e.shiftPairs(target, document.Len(text))
+		pairs := slices.Clone(e.pairs)
+		if text == " " && r == nil && e.mark == nil && e.taskPrefixAt(l, target.Start) {
+			// The space completes a "- [ ]" prefix: the engine's autoformat
+			// must see it, or the block never becomes a task.
+			e.Engine.Replace(target.Start, target.End, text)
+			e.sync()
+			e.pairRevision = e.Revision()
+			e.dropStrandedPairCloser(pairs, target.Start, target.End)
+			return true
+		}
 		e.Buffer.ReplaceText(r, text)
 		e.pairRevision = e.Revision()
+		e.dropStrandedPairCloser(pairs, target.Start, target.End)
 		return true
 	}
 	open, close := pair[0], pair[1]
@@ -223,6 +245,56 @@ func (e *Editor) shiftPairs(r ui.TextInputRange, inserted int) {
 	}
 	clear(e.pairs[len(kept):])
 	e.pairs = kept
+}
+
+// taskPrefixAt reports whether the text before pos in the leaf is a task
+// prefix waiting for the space that completes it, as "- []" and "- [ ]".
+func (e *Editor) taskPrefixAt(l document.Leaf, pos int) bool {
+	if pos <= l.Start {
+		return false
+	}
+	before := e.slice(l.Start, pos)
+	lead := strings.TrimLeft(before, " ")
+	if len(before)-len(lead) > 3 {
+		return false
+	}
+	switch lead {
+	case "[]", "[ ]":
+		return true
+	}
+	return false
+}
+
+// dropStrandedPairCloser removes the closer of a pair whose opening bracket
+// a block autoformat turned into the block's own prefix. Typing "-", " ", "[",
+// " ", "]" makes the middle space compile "[] " into a task, and the pair's
+// "]" would otherwise survive as "- [ ]]". pairs are those standing before
+// the text at [a, z) went in.
+func (e *Editor) dropStrandedPairCloser(pairs []autoPair, a, z int) {
+	if len(pairs) == 0 {
+		return
+	}
+	for _, p := range pairs {
+		closers := ""
+		if p.start >= a && p.end <= z {
+			closers = p.close
+		} else if p.start >= z && p.end <= z+1 {
+			closers = p.close
+		}
+		if closers == "" {
+			continue
+		}
+		from := e.Caret
+		if e.slice(from, from+document.Len(closers)) != closers {
+			from = a
+			if e.slice(from, from+document.Len(closers)) != closers {
+				continue
+			}
+		}
+		e.pairs = nil
+		e.Buffer.ReplaceText(&ui.TextInputRange{Start: from, End: from + document.Len(closers)}, "")
+		return
+	}
 }
 
 func (e *Editor) deletePair() bool {

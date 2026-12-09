@@ -43,17 +43,23 @@ func IsMissingFile(path string, err error) bool {
 // with additional hard links, it falls back to writing in place so that the
 // links remain connected to the same underlying file.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	return writeAtomic(path, data, perm, false)
+	return writeAtomic(path, data, perm, false, true)
+}
+
+// WriteFileAtomicNoSync writes atomically via temp file and rename without fsync,
+// suitable for rebuildable cache/snapshot files written in bulk.
+func WriteFileAtomicNoSync(path string, data []byte, perm os.FileMode) error {
+	return writeAtomic(path, data, perm, false, false)
 }
 
 // CreateFileAtomic publishes a complete file only if its destination is free.
 // Linking the temporary file prevents concurrent imports from overwriting one
 // another after a filename availability check.
 func CreateFileAtomic(path string, data []byte, perm os.FileMode) error {
-	return writeAtomic(path, data, perm, true)
+	return writeAtomic(path, data, perm, true, true)
 }
 
-func writeAtomic(path string, data []byte, perm os.FileMode, exclusive bool) error {
+func writeAtomic(path string, data []byte, perm os.FileMode, exclusive, syncFile bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -78,9 +84,11 @@ func writeAtomic(path string, data []byte, perm os.FileMode, exclusive bool) err
 		f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if syncFile {
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return err

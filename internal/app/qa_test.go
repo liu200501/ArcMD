@@ -108,6 +108,34 @@ func TestQAPanelOpensAndAsksToSetUp(t *testing.T) {
 	}
 }
 
+func TestQALibraryShortcutFocus(t *testing.T) {
+	a, tt := libraryApp(t)
+	tt.Key(ui.Cmd, ui.KeyJ)
+	tt.Key(ctrlCmd(), ui.KeyS)
+	settle(tt)
+	if !tt.Focused("空间") {
+		t.Fatal("the assistant took focus after the overview shortcut")
+	}
+	tt.Key(ui.Cmd, ui.KeyJ)
+	settle(tt)
+	tt.Type("继续提问")
+	if !tt.Focused("问题") || a.qa.input != "继续提问" {
+		t.Fatalf("the open composer did not receive typing after leaving the overview: %q", a.qa.input)
+	}
+}
+
+func TestFocusShortcutCancelsOpeningQAFocus(t *testing.T) {
+	_, tt := libraryApp(t)
+	tt.Key(ui.Cmd, ui.KeyJ)
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyF)
+	settle(tt)
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyF)
+	settle(tt)
+	if !tt.Focused("文档") {
+		t.Fatal("the pending assistant request took focus after returning to the document")
+	}
+}
+
 func TestQAAnswersWithCitationsThatOpenTheBlock(t *testing.T) {
 	model := &scripted{steps: []func(agent.Request) agent.Message{
 		call(agent.ToolGrep, `{"pattern":"延期"}`),

@@ -115,6 +115,31 @@ func TestListReorder(t *testing.T) {
 	}
 }
 
+func TestReorderedFolderShowsTitleAfterLanding(t *testing.T) {
+	a, tt := newTestApp(t)
+	sp := a.state.ActiveSpace()
+	a.state.Favorites = nil
+	const folder = "📚 Archive"
+	if err := os.Mkdir(filepath.Join(sp.Root, folder), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	settle(tt)
+
+	dragTo(a, tt, folder, "Welcome.md", 0.8, nil)
+	if got := rootNames(a); !slices.Equal(got, []string{"Journal", "Welcome.md", folder}) {
+		t.Fatalf("folder did not move after Welcome: %v", got)
+	}
+	tt.Advance(dragSettleDur + time.Second/60)
+	tt.Frame()
+	// The row's accessible label includes the emoji. Only the visible
+	// title uses the short name after the floating card has gone.
+	title, ok := tt.Find("Archive")
+	if !ok || a.dragSettle.active || !rowRect(a, folder).Contains(title.Center()) {
+		t.Fatalf("landed row does not show the folder title: %v", title)
+	}
+}
+
 // Over the middle of a folder the folder takes the row, saying so; a closed
 // folder held over opens.
 func TestListIntoFolder(t *testing.T) {

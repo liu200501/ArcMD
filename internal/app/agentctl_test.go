@@ -657,6 +657,32 @@ func TestAgentControlStopAgentIPCUnblocksInFlightInvokeImmediately(t *testing.T)
 	}
 }
 
+func TestAgentControlDatabaseHeadingNumberingPropertyKey(t *testing.T) {
+	const name = "arcmd-heading-numbering"
+	prop, err := buildDBProperty(nil, dbPropertyInput{Name: name, Type: "checkbox"}, 1)
+	if err != nil || prop.Name != name || prop.Key != name+"_2" {
+		t.Fatalf("generated property = %+v, err = %v", prop, err)
+	}
+	if _, err := buildDBProperty(nil, dbPropertyInput{Name: "Enabled", Key: name}, 1); err == nil || !strings.Contains(err.Error(), name) {
+		t.Fatalf("explicit reserved key error = %v", err)
+	}
+	// Existing schemas may already store record fields under this key.
+	prop.Key = name
+	schema := []database.Property{prop}
+	source := "---\narcmd-heading-numbering: true\n---\n\n# Record\n"
+	rec := database.ExtractRecordFromMarkdown(schema, "Record.md", source, time.Time{}, time.Time{})
+	if !rec.ValueFor(prop).Equal(database.BoolValue(true)) {
+		t.Fatalf("legacy checkbox read = %+v", rec.ValueFor(prop))
+	}
+	rec.Props[prop.ID] = database.BoolValue(false)
+	updated := database.ApplyFrontmatter(source, func(fm *database.FrontmatterDoc) {
+		database.WritePropsToFrontmatter(schema, fm, rec.Props)
+	})
+	if updated != strings.Replace(source, "true", "false", 1) {
+		t.Fatalf("legacy checkbox write = %q", updated)
+	}
+}
+
 func TestAgentControlDatabaseUpdateViewPreservesConfigAndCreateOverwriteGuard(t *testing.T) {
 	cfg := testControlConfig(t)
 	spOut, _ := mustControl(t, cfg, "space.create", map[string]any{

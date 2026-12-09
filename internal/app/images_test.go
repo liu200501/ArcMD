@@ -104,6 +104,50 @@ func TestSystemOpenLoadsParentImages(t *testing.T) {
 	}
 }
 
+func TestPasteMarkdownImageWithoutAlt(t *testing.T) {
+	a, tt := newTestApp(t)
+	dir := t.TempDir()
+	if err := vault.Write(dir, "image.png", string(encodeTestPNG(t, 32, 18))); err != nil {
+		t.Fatal(err)
+	}
+	note := filepath.Join(dir, "Note.md")
+	if err := os.WriteFile(note, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !a.openSystemFile(note) {
+		t.Fatal("could not open the external note")
+	}
+	focusDocument(a, tt)
+	const source = "![](image.png)"
+	tt.SetClipboardData(transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.Text, []byte(source)),
+		transfer.Bytes(transfer.Markdown, []byte(source)),
+		transfer.Bytes(transfer.HTML, []byte("<pre><code>"+source+"</code></pre>")),
+	)))
+	tt.Key(ui.Cmd, ui.KeyV)
+	if !a.flush() {
+		t.Fatal("could not save the pasted image")
+	}
+	saved, err := os.ReadFile(note)
+	if err != nil || strings.TrimSuffix(string(saved), "\n") != source {
+		t.Fatalf("saved Markdown = %q, error = %v", saved, err)
+	}
+	reopened := openDocument(a.doc.space, a.doc.rel, string(saved), false)
+	for _, d := range []*document{a.doc, reopened} {
+		b := d.ed.Doc.Blocks[0]
+		if b.Kind != "image" || b.Text() != "" || b.URL != "image.png" {
+			t.Fatalf("expected an uncaptioned image: %+v", b)
+		}
+		img := d.loadImage(b.URL)
+		if img == nil {
+			t.Fatal("could not load the image beside the document")
+		}
+		if w, h := img.Size(); w != 32 || h != 18 {
+			t.Fatalf("image dimensions = %dx%d, want 32x18", w, h)
+		}
+	}
+}
+
 func TestImageLoaderRejectsUnsupportedReferences(t *testing.T) {
 	a, _, _, _ := parentImagesApp(t)
 	for _, url := range []string{"", "https://example.com/image.png", "file:///tmp/image.png", "/tmp/image.png", "//server/image.png", "C:/image.png", "%2Ftmp/image.png", "C%3A/image.png", "..%5Cimages%5Cimage.png", "bad%zz.png", "../images/missing.png"} {

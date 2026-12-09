@@ -101,6 +101,8 @@ type Command struct {
 	Primary bool `json:"primary,omitempty"`
 	// InSettings surfaces this command as a button in the plugin's settings modal.
 	InSettings bool `json:"inSettings,omitempty"`
+	// Hidden keeps an internal command out of the command palette and overflow menu.
+	Hidden bool `json:"hidden,omitempty"`
 }
 
 // Panel is a sidebar panel whose content the plugin returns as Markdown.

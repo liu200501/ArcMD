@@ -122,35 +122,74 @@ func TestMermaidContextMenuKeepsSourceState(t *testing.T) {
 	}
 }
 
-func TestMermaidTabAndDoubleEnterExit(t *testing.T) {
+func TestMermaidSourceTabIndent(t *testing.T) {
+	const header = "flowchart TD\n"
+	const edges = "A --> B\nB --> C"
+	e, tt := newTester("```mermaid\n" + header + edges + "\n```\n\nAfter")
+	focus(e, tt)
+	checkSource := func(want string) {
+		t.Helper()
+		if got := e.Doc.Blocks[0].Text(); got != want {
+			t.Fatalf("Mermaid source = %q, want %q", got, want)
+		}
+		if e.rows[0].mermaidHidden || e.LeafAt(e.Caret).Block != e.Doc.Blocks[0] {
+			t.Fatal("indentation moved the caret out of the Mermaid source")
+		}
+	}
+
+	start := e.rows[0].leaf.Start + document.Len(header)
+	e.SetSelection(start, start)
+	tt.Frame()
+	tt.Key(0, ui.KeyTab)
+	checkSource(header + "\t" + edges)
+	if e.Anchor != start+1 || e.Caret != start+1 {
+		t.Fatalf("selection after Tab = (%d, %d), want caret at %d", e.Anchor, e.Caret, start+1)
+	}
+	tt.Key(ui.Shift, ui.KeyTab)
+	checkSource(header + edges)
+
+	e.SetSelection(start, e.rows[0].leaf.End)
+	tt.Frame()
+	tt.Key(0, ui.KeyTab)
+	checkSource(header + "\tA --> B\n\tB --> C")
+	tt.Key(ui.Shift, ui.KeyTab)
+	checkSource(header + edges)
+}
+
+func TestMermaidPreviewTab(t *testing.T) {
+	e, tt := newTester(flowMermaidMD + "\n\nAfter")
+	b, _ := tt.Find("文档")
+	r := e.rows[0]
+	tt.ClickAt(ui.Point{X: b.X + r.rect.X + r.rect.W/2, Y: b.Y + r.rect.Y + r.mermaidTop + 12})
+	if !e.sourcePreview.selected || !e.rows[0].mermaidHidden {
+		t.Fatal("expected a selected diagram preview")
+	}
+	rev := e.Revision()
+	tt.Key(0, ui.KeyTab)
+	if e.Caret != e.rows[1].leaf.Start || e.Revision() != rev || !e.rows[0].mermaidHidden {
+		t.Fatal("Tab on the preview should move to the next paragraph without editing the diagram")
+	}
+}
+
+func TestMermaidDoubleEnterExit(t *testing.T) {
 	e, tt := newTester("Intro\n\n" + seqMermaidMD)
 	focus(e, tt)
 	r := e.rows[1]
-	e.SetSelection(r.leaf.Start, r.leaf.Start)
+	e.SetSelection(r.leaf.End, r.leaf.End)
 	tt.Frame()
 	if e.mermaidEditing != r.leaf.Block.ID {
 		t.Fatalf("expected mermaidEditing=%q, got %q", r.leaf.Block.ID, e.mermaidEditing)
 	}
 
-	// Tab exits to a new paragraph below and collapses the sequence diagram.
-	tt.Key(0, ui.KeyTab)
-	tt.Frame()
-	if e.mermaidEditing != "" || !e.rows[1].mermaidHidden {
-		t.Fatalf("Tab did not exit & collapse mermaid block: editing=%q hidden=%v", e.mermaidEditing, e.rows[1].mermaidHidden)
-	}
-	if len(e.Doc.Blocks) != 3 || e.Doc.Blocks[2].Kind != "paragraph" {
-		t.Fatalf("Tab did not create/focus paragraph below: blocks=%+v", e.Doc.Blocks)
-	}
-
-	// Re-enter at end and exit via double Enter (Enter to trailing blank line, Enter again).
-	e.SetSelection(e.rows[1].leaf.End, e.rows[1].leaf.End)
-	tt.Frame()
 	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
 	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
 	if e.mermaidEditing != "" || !e.rows[1].mermaidHidden {
 		t.Fatalf("double Enter did not exit & collapse mermaid block: editing=%q hidden=%v", e.mermaidEditing, e.rows[1].mermaidHidden)
+	}
+	if len(e.Doc.Blocks) != 3 || e.Doc.Blocks[2].Kind != "paragraph" || e.Caret != e.rows[2].leaf.Start {
+		t.Fatal("double Enter should focus a new paragraph below the diagram")
 	}
 }
 

@@ -800,6 +800,12 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 	gutterW := float32(digits)*8.5 + 22
 	body := ui.Row().Key("source-body").Style(s.Grow(1), s.MinHeight(0), s.Align(s.Stretch), s.Overflow(s.Clip))
 	size := body.Size()
+	type gutterNumKey struct {
+		line   int
+		size   float32
+		weight int
+	}
+	gutterNumCache := make(map[gutterNumKey]*textlayout.TextLayout, 64)
 	body.Children(func() {
 		// Synchronized line-number gutter painted directly from d.sourceLines & d.previewScroll.
 		gutter := ui.Box().Key("source-gutter").Style(s.Width(gutterW), s.NoShrink(true), s.BorderColor(s.Palette.Border.Alpha(0.45)), s.Overflow(s.Clip), s.BorderWidth(0, 1, 0, 0))
@@ -820,7 +826,7 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 			mutedColor := s.Palette.TextMuted.Alpha(0.6)
 			activeColor := s.Palette.Text
 			flashK, flashing := d.sourceFlash.progress(p.Now())
-			currentLine, _ := lineColAtRune(d.preview, d.sourceCaret)
+			currentLine := d.cachedSourceCaretLine()
 			for i := first; i <= last; i++ {
 				y := b.Y + padTop + lines.Top(i) - scrollY
 				if y+lineH < b.Y || y > b.Y+b.H {
@@ -836,7 +842,15 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 					col = s.Palette.Accent.Alpha(0.55 + 0.45*flashK)
 				}
 
-				tl := textlayout.ShapeText(strconv.Itoa(i+1), fnt.Style(), 0)
+				key := gutterNumKey{line: i + 1, size: fnt.Size, weight: fnt.Weight}
+				tl, ok := gutterNumCache[key]
+				if !ok {
+					if len(gutterNumCache) >= 512 {
+						clear(gutterNumCache)
+					}
+					tl = textlayout.ShapeText(strconv.Itoa(i+1), fnt.Style(), 0)
+					gutterNumCache[key] = tl
+				}
 				tw, _ := tl.Size()
 				x := b.X + b.W - 11 - float32(math.Ceil(float64(tw)))
 				tl.Draw(p, x, y+yOffset, col)

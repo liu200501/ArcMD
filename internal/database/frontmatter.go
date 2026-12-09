@@ -86,6 +86,16 @@ func (f *FrontmatterDoc) Get(key string) (FMValue, bool) {
 	return FMValue{}, false
 }
 
+// Bool reads a boolean setting, accepting quoted true and false as well.
+func (f *FrontmatterDoc) Bool(key string) (bool, bool) {
+	value, ok := f.Get(key)
+	if !ok || value.Kind != FMScalar {
+		return value.Bool, ok && value.Kind == FMBool
+	}
+	enabled := strings.EqualFold(value.Scalar, "true")
+	return enabled, enabled || strings.EqualFold(value.Scalar, "false")
+}
+
 // Set updates an existing top-level key in place or appends a new entry.
 func (f *FrontmatterDoc) Set(key string, val FMValue) {
 	if f == nil || strings.TrimSpace(key) == "" {
@@ -124,6 +134,28 @@ func (f *FrontmatterDoc) Delete(key string) {
 			return
 		}
 	}
+}
+
+// DeleteKeepingComments removes every entry with the given key, leaving
+// its trailing comment in the mapping as a standalone comment.
+func (f *FrontmatterDoc) DeleteKeepingComments(key string) {
+	if f == nil || key == "" {
+		return
+	}
+	kept := f.entries[:0]
+	for _, entry := range f.entries {
+		if entry.key != key {
+			kept = append(kept, entry)
+			continue
+		}
+		f.dirty = true
+		_, value, _ := strings.Cut(entry.rawLines[0], ":")
+		if _, comment := splitYAMLComment(value); comment != "" {
+			kept = append(kept, fmEntry{rawLines: []string{comment}, opaque: true})
+		}
+	}
+	clear(f.entries[len(kept):])
+	f.entries = kept
 }
 
 // Format returns the inner YAML text without enclosing "---" fences, using "\n".
@@ -262,7 +294,7 @@ func parseFrontmatterLines(lines []string) []fmEntry {
 		}
 
 		rawKey, afterColon, hasColon := strings.Cut(line, ":")
-		key := unquoteYAMLKey(strings.TrimSpace(rawKey))
+		key := UnquoteFrontmatterKey(rawKey)
 		if !hasColon || key == "" || (afterColon != "" && afterColon[0] != ' ' && afterColon[0] != '\t') {
 			out = append(out, fmEntry{rawLines: []string{line}, opaque: true})
 			i++
@@ -548,7 +580,9 @@ func isQuotedScalar(s string) bool {
 	return len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\''))
 }
 
-func unquoteYAMLKey(s string) string {
+// UnquoteFrontmatterKey decodes a top-level key as it appears before the colon.
+func UnquoteFrontmatterKey(raw string) string {
+	s := strings.TrimSpace(raw)
 	if isQuotedScalar(s) {
 		return parseYAMLTypedScalar(s).Scalar
 	}

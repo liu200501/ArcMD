@@ -74,6 +74,24 @@ func TestMathSnapshot(t *testing.T) {
 	}
 }
 
+func TestMathPrimeSnapshot(t *testing.T) {
+	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render prime superscripts")
+	a, tt := newTestApp(t)
+	const md = "# 撇号上标\n\n" +
+		"- 简写撇号：`P'` → $P'$、$x', y'$\n" +
+		"- 显式上标：`P^{\\prime}` → $P^{\\prime}$、$x^{\\prime}, y^{\\prime}$\n" +
+		"- 对照普通上标：`P^2` → $P^2$\n\n" +
+		"$$\nP' = K \\begin{bmatrix}R & T\\end{bmatrix} P_w\n$$\n\n" +
+		"$$\nP^{\\prime} = K \\begin{bmatrix}R & T\\end{bmatrix} P_w\n$$\n"
+	if err := vault.Write(root(a), "Primes.md", md); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("Primes.md")
+	tt.Frame()
+	savePNG(t, filepath.Join(dir, "math-primes.png"), tt)
+}
+
 func TestInlineMathSourceSnapshot(t *testing.T) {
 	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render the inline TeX source field")
 	a, tt := newTestApp(t)
@@ -139,6 +157,13 @@ func TestMermaidSourceSnapshot(t *testing.T) {
 		tt.MoveTo(ui.Point{X: bounds.X + 4, Y: y})
 		tt.Advance(350 * time.Millisecond)
 		savePNG(t, filepath.Join(dir, "mermaid-source-open.png"), tt)
+		tt.Key(0, ui.KeyHome)
+		tt.Key(0, ui.KeyTab)
+		if !strings.Contains(leaf.Block.Text(), "\n\t") {
+			t.Fatalf("Tab did not indent the diagram source: %q", leaf.Block.Text())
+		}
+		tt.Advance(350 * time.Millisecond)
+		savePNG(t, filepath.Join(dir, "mermaid-source-indented.png"), tt)
 		return
 	}
 	t.Fatal("missing Mermaid block")

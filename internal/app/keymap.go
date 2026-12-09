@@ -53,6 +53,9 @@ var bindings = []binding{
 	{id: "focus", label: "专注模式", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyF)}},
 	{id: "settings", label: "设置", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyComma)}},
 	{id: "source", label: "富文本 ⇄ Markdown 源码", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyM)}},
+	{id: "reading-mode", label: "编辑中 ⇄ 只读"},
+	{id: "rightbar", label: "右侧栏（搜索 / 大纲 / 反向链接）"},
+	{id: "toggle-code-folds", label: "折叠 / 展开所有代码块", defaults: []editor.Combo{combo(ui.Cmd|ui.Alt, ui.KeyK)}},
 	{id: "back", label: "后退", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyBracketLeft)}},
 	{id: "forward", label: "前进", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyBracketRight)}},
 	{id: "reload", label: "从磁盘重新载入", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyR)}},
@@ -76,7 +79,7 @@ var bindings = []binding{
 	{id: "bookmarks", label: "书签列表", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyD)}},
 	{id: "prev-bookmark", label: "上一个书签", defaults: []editor.Combo{combo(ctrlCmd(), ui.KeyUp)}},
 	{id: "next-bookmark", label: "下一个书签", defaults: []editor.Combo{combo(ctrlCmd(), ui.KeyDown)}},
-	{id: "ask", label: "问答", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyJ)}},
+	{id: "ask", label: "向当前空间提问（问答）", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyJ)}},
 	{id: "history", label: "版本历史", defaults: []editor.Combo{combo(ui.Cmd|ui.Alt, ui.KeyY)}},
 	{id: "export-pdf", label: "导出 PDF", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyE)}},
 	{id: "bold", label: "粗体", editor: true},
@@ -225,20 +228,11 @@ func (a *App) ensureKeyCache() {
 		}
 	}
 	var res []editor.Combo
-	for _, id := range bookmarkKeys {
-		res = append(res, a.combos(id)...)
-	}
-	res = append(res, a.combos("ask")...)
-	res = append(res, a.combos("mindmap")...)
-	if a.prefs != nil {
-		for _, b := range bindings {
-			if b.editor {
-				continue
-			}
-			if _, ok := a.prefs.Keys[b.id]; ok {
-				res = append(res, a.combos(b.id)...)
-			}
+	for _, b := range bindings {
+		if b.editor {
+			continue
 		}
+		res = append(res, a.combos(b.id)...)
 	}
 	a.cachedEditorBindings = eb
 	a.cachedReserved = res

@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -86,5 +87,55 @@ func TestPaletteRecentCommandsAndConfirm(t *testing.T) {
 	a.runPaletteAction(act)
 	if ran != 1 {
 		t.Fatal("the second runs it")
+	}
+}
+
+// Modified sort keeps folders above documents, matching name sort's grouping (#228).
+func TestFolderSortModifiedFoldersFirst(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Frame()
+	sp := a.state.ActiveSpace()
+	dir := filepath.Join(root(a), "Journal")
+	base := time.Now().Add(-time.Hour)
+	// Newer file, older folder, newest folder — folders must still lead.
+	olderFolder := filepath.Join(dir, "OldFolder")
+	newerFolder := filepath.Join(dir, "NewFolder")
+	if err := os.Mkdir(olderFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(newerFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(olderFolder, base.Add(-30*time.Minute), base.Add(-30*time.Minute))
+	os.Chtimes(newerFolder, base.Add(40*time.Minute), base.Add(40*time.Minute))
+	for i, name := range []string{"fresh.md", "stale.md"} {
+		path := filepath.Join(dir, name)
+		os.WriteFile(path, []byte("# x\n"), 0o644)
+		at := base.Add(time.Duration(10+i*5) * time.Minute)
+		os.Chtimes(path, at, at)
+	}
+	idea := filepath.Join(dir, "Ideas.md")
+	os.Chtimes(idea, base.Add(-time.Hour), base.Add(-time.Hour))
+	a.setSort(sp, "Journal", "modified")
+	a.refreshTree()
+	settle(tt)
+	var names []string
+	for _, n := range a.childrenOf("Journal") {
+		names = append(names, n.Name)
+	}
+	// Folders first (NewFolder newer than OldFolder), then files newest-first.
+	want := []string{"NewFolder", "OldFolder", "stale.md", "fresh.md", "Ideas.md"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("modified folders-first: got %v want %v", names, want)
+	}
+	// Name sort still folders first, then by title.
+	a.setSort(sp, "Journal", "name")
+	var byName []string
+	for _, n := range a.childrenOf("Journal") {
+		byName = append(byName, n.Name)
+	}
+	wantName := []string{"NewFolder", "OldFolder", "fresh.md", "Ideas.md", "stale.md"}
+	if !slices.Equal(byName, wantName) {
+		t.Fatalf("name folders-first: got %v want %v", byName, wantName)
 	}
 }

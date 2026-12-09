@@ -15,9 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/imagecodec"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
-	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -505,7 +505,7 @@ func detectImageFormat(data []byte, hintExt string) (normData []byte, ext string
 		return data, ext, pxW, pxH, true
 	}
 	// Transcode WebP / BMP / TIFF into lossless PNG so Word/Pages/WPS/LibreOffice render natively.
-	if img, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+	if img, _, err := imagecodec.Decode(bytes.NewReader(data)); err == nil {
 		var out bytes.Buffer
 		if err := png.Encode(&out, img); err == nil {
 			b := img.Bounds()

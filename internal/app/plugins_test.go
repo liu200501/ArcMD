@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1074,6 +1075,40 @@ func TestPluginSnapshot(t *testing.T) {
 		tt.Frame()
 		_ = tt.Click("WebDAV")
 	})
+	render("plugin-settings-remote-spaces", false, func(a *App, tt *ui.Tester) {
+		wireCloudSyncMock(t, a)
+		a.openPlugins()
+		settle(tt)
+		_ = tt.Click("安装 云端同步")
+		tt.Frame()
+		_ = tt.Click("下载并安装")
+		tt.Frame()
+		_ = tt.Click("WebDAV")
+		tt.Frame()
+		a.pluginsUI.settings.remoteSpacesLoaded = true
+		a.pluginsUI.settings.remoteSpaces = []remoteSpaceItem{
+			{
+				Folder:  "Work",
+				Name:    "工作",
+				Icon:    "💼",
+				Color:   "#4F86F7",
+				Theme:   &plugin.SpaceThemeInfo{Colors: []string{"#4F86F7"}, Intensity: 0.75, Appearance: "dark"},
+				HasMeta: true,
+			},
+			{
+				Folder:  "Reading",
+				Name:    "读书笔记",
+				Icon:    "📚",
+				Color:   "#34E895",
+				Theme:   &plugin.SpaceThemeInfo{Colors: []string{"#34E895"}, Intensity: 0.7, Appearance: "light"},
+				HasMeta: true,
+			},
+		}
+		tt.Frame()
+		for range 6 {
+			tt.Scroll(ui.Point{X: 620, Y: 380}, 0, 180)
+		}
+	})
 	render("plugin-history-sheet", false, func(a *App, tt *ui.Tester) {
 		wireCloudSyncMock(t, a)
 		a.openPlugins()
@@ -1255,5 +1290,588 @@ func TestCloudSyncQueuesPostMergeWhileBusy(t *testing.T) {
 	mock.mu.Unlock()
 	if len(gotCalls) != 2 || gotCalls[0] != "auto" || gotCalls[1] != "post-merge" {
 		t.Fatalf("expected queued post-merge sync to run after auto sync, got %v", gotCalls)
+	}
+}
+
+type multiDeviceMockInstance struct {
+	dav           *appDAVServer
+	srv           *httptest.Server
+	app           *App
+	p             *plugin.Installed
+	remoteSpaces  []remoteSpaceItem
+	syncedRecords [][]string
+	failListErr   error
+	failSyncErr   error
+}
+
+func (m *multiDeviceMockInstance) Close() error { return nil }
+
+func (m *multiDeviceMockInstance) Invoke(ctx context.Context, req plugin.Request) (*plugin.Response, error) {
+	switch req.Command {
+	case "test-connection":
+		return &plugin.Response{
+			Status: "WebDAV 连接成功。",
+			Toast:  "WebDAV 连接成功。",
+			Data:   map[string]any{"remoteSpaces": m.remoteSpaces},
+		}, nil
+	case "list-remote-spaces":
+		if m.failListErr != nil {
+			return nil, m.failListErr
+		}
+		return &plugin.Response{
+			Data: map[string]any{"remoteSpaces": m.remoteSpaces},
+		}, nil
+	case "sync-now":
+		if m.failSyncErr != nil {
+			return nil, m.failSyncErr
+		}
+		onlyIDs := stringSliceValue(req.Args["spaceIds"])
+		m.syncedRecords = append(m.syncedRecords, onlyIDs)
+		cfg, err := m.app.pluginsUI.cfg.Load(m.p.Manifest)
+		if err != nil {
+			return nil, err
+		}
+		svc := plugin.SpaceServiceFromContext(ctx)
+		if svc == nil {
+			return nil, errors.New("missing space service")
+		}
+		bindings := pluginSpaceBindingsMap(cfg)
+		selected := stringSliceValue(cfg["spaces"])
+		onlySet := map[string]bool{}
+		for _, id := range onlyIDs {
+			onlySet[id] = true
+		}
+		downloaded := 0
+		for _, sp := range svc.ListSpaces() {
+			if !slices.Contains(selected, sp.ID) {
+				continue
+			}
+			if len(onlySet) > 0 && !onlySet[sp.ID] {
+				continue
+			}
+			folder := sanitizeCloudFolderName(sp.Name)
+			if b, ok := bindings[sp.ID]; ok && b.RemoteFolder != "" {
+				folder = b.RemoteFolder
+			}
+			prefix := "/dav/ArcMD/" + folder + "/"
+			m.dav.mu.Lock()
+			var keys []string
+			for k := range m.dav.files {
+				if strings.HasPrefix(k, prefix) {
+					keys = append(keys, k)
+				}
+			}
+			m.dav.mu.Unlock()
+			for _, k := range keys {
+				rel := strings.TrimPrefix(k, prefix)
+				m.dav.mu.Lock()
+				obj := m.dav.files[k]
+				m.dav.mu.Unlock()
+				if _, _, rerr := svc.ReadFile(sp.ID, rel); rerr == nil {
+					continue
+				}
+				if _, werr := svc.WriteFile(sp.ID, rel, obj.data, "", obj.modTime.UnixNano()); werr != nil {
+					return nil, werr
+				}
+				downloaded++
+			}
+		}
+		return &plugin.Response{
+			Status: fmt.Sprintf("云端同步完成：下载 %d", downloaded),
+			Toast:  fmt.Sprintf("云端同步完成：下载 %d", downloaded),
+		}, nil
+	default:
+		return nil, fmt.Errorf("unknown command %q", req.Command)
+	}
+}
+
+func TestCloudSyncMultiDeviceDiscoverPullAndBind(t *testing.T) {
+	dav, srv := newAppDAVServer(t, "alice", "app-pass")
+	now := time.Now().UTC()
+	dav.mu.Lock()
+	dav.files["/dav/ArcMD/Work/Roadmap.md"] = appDAVObj{data: []byte("# Q4 Roadmap\n"), etag: "r1", modTime: now}
+	dav.files["/dav/ArcMD/Legacy/Old.md"] = appDAVObj{data: []byte("# Legacy Note\n"), etag: "l1", modTime: now}
+	dav.files["/dav/ArcMD/Personal/SyncedFromA.md"] = appDAVObj{data: []byte("# From Device A\n"), etag: "p1", modTime: now}
+	dav.mu.Unlock()
+
+	const manifestWithDiscovery = `{
+  "id": "dev.arcmd.cloud-sync",
+  "name": "云端同步",
+  "version": "0.2.0",
+  "runtime": "wasm",
+  "main": "plugin.wasm",
+  "permissions": ["space:read", "space:write", "network", "secrets", "ui:panel"],
+  "contributes": {
+    "commands": [
+      {"id": "sync-now", "title": "云端同步：立即同步", "primary": true, "inSettings": true},
+      {"id": "test-connection", "title": "云端同步：测试连接", "inSettings": true},
+      {"id": "list-remote-spaces", "title": "云端同步：列出远端空间", "hidden": true}
+    ],
+    "settings": [
+      {"id": "provider", "title": "同步方式", "group": "连接设置", "type": "segmented", "default": "s3", "options": [{"value": "s3", "label": "S3 对象存储"}, {"value": "webdav", "label": "WebDAV"}]},
+      {"id": "webdavURL", "title": "服务器地址", "group": "连接设置", "type": "string", "when": {"field": "provider", "equals": "webdav"}},
+      {"id": "webdavUsername", "title": "用户名", "group": "连接设置", "type": "string", "when": {"field": "provider", "equals": "webdav"}},
+      {"id": "webdavPassword", "title": "密码 / 应用密码", "group": "连接设置", "type": "secret", "when": {"field": "provider", "equals": "webdav"}},
+      {"id": "spaces", "title": "选择要同步的空间", "group": "同步空间", "type": "spaces"}
+    ]
+  }
+}`
+
+	a, tt := newTestApp(t)
+	regSrv := newMockPluginRegistry(t, "", manifestWithDiscovery)
+	a.pluginsUI.registryURL = regSrv.URL + "/index.json"
+	a.pluginsUI.httpClient = regSrv.Client()
+	a.pluginsUI.sync = true
+
+	mock := &multiDeviceMockInstance{
+		dav: dav,
+		srv: srv,
+		app: a,
+		remoteSpaces: []remoteSpaceItem{
+			{
+				Folder:        "Work",
+				RemoteID:      "rem-work-1",
+				Name:          "Work",
+				Icon:          "💼",
+				Color:         "#4F86F7",
+				Theme:         &plugin.SpaceThemeInfo{Colors: []string{"#4F86F7"}, Intensity: 0.75, Appearance: "dark"},
+				AssetsDirName: "media",
+				HasMeta:       true,
+			},
+			{
+				Folder:  "Legacy",
+				Name:    "Legacy",
+				HasMeta: false,
+			},
+			{
+				Folder:  "Personal",
+				Name:    "Personal",
+				HasMeta: false,
+			},
+		},
+	}
+	a.pluginsUI.startInstance = func(p *plugin.Installed) (plugin.Instance, error) {
+		mock.p = p
+		return mock, nil
+	}
+
+	a.openPlugins()
+	settle(tt)
+	if err := tt.Click("安装 云端同步"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("下载并安装"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// Hidden list-remote-spaces command must not pollute command palette.
+	for _, act := range a.actions() {
+		if strings.Contains(act.title, "列出远端空间") {
+			t.Fatalf("hidden command leaked into command palette: %+v", act)
+		}
+	}
+
+	if err := tt.Click("WebDAV"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	*a.pluginsUI.settings.strBufs["webdavURL"] = srv.URL + "/dav/"
+	*a.pluginsUI.settings.strBufs["webdavUsername"] = "alice"
+	*a.pluginsUI.settings.secretBufs["webdavPassword"] = "app-pass"
+	a.savePluginSettings()
+	a.savePendingPluginSecrets()
+	tt.Frame()
+
+	// Test connection brings back remote spaces list in UI.
+	if err := tt.Click("测试连接"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("仅在云端的空间") || !tt.HasText("Work") || !tt.HasText("Legacy") || !tt.HasText("全部拉取") {
+		t.Fatalf("remote spaces UI missing: %q", tt.Texts())
+	}
+
+	// Scroll down inside plugin settings modal so remote spaces section is visible to Click.
+	for range 6 {
+		tt.Scroll(ui.Point{X: 600, Y: 380}, 0, 180)
+	}
+	tt.Frame()
+
+	// Pull "Work" locally via UI button: creates local space without Welcome.md, preserves icon/theme/assetsDirName, binds & syncs only Work.
+	if err := tt.Click("拉取 Work"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	var workSpace *space.Space
+	for _, sp := range a.state.Spaces {
+		if sp.Name == "Work" {
+			workSpace = sp
+			break
+		}
+	}
+	if workSpace == nil {
+		t.Fatalf("pulled Work space not created; spaces=%+v", a.state.Spaces)
+	}
+	if workSpace.Icon != "💼" || workSpace.Theme == nil || len(workSpace.Theme.Colors) == 0 || workSpace.Theme.Colors[0] != "#4F86F7" || workSpace.AssetsDirName != "media" {
+		t.Fatalf("pulled Work space metadata not restored: %+v", workSpace)
+	}
+	if _, err := os.Stat(filepath.Join(workSpace.Root, "Welcome.md")); !os.IsNotExist(err) {
+		t.Fatalf("pulled space should not generate starter Welcome.md")
+	}
+	gotRoadmap, err := os.ReadFile(filepath.Join(workSpace.Root, "Roadmap.md"))
+	if err != nil || string(gotRoadmap) != "# Q4 Roadmap\n" {
+		t.Fatalf("pulled Roadmap.md mismatch: err=%v data=%q", err, gotRoadmap)
+	}
+	if len(mock.syncedRecords) != 1 || len(mock.syncedRecords[0]) != 1 || mock.syncedRecords[0][0] != workSpace.ID {
+		t.Fatalf("expected filtered sync for Work only, got %v", mock.syncedRecords)
+	}
+	if !tt.HasText("云端目录：Work") {
+		t.Fatalf("binding badge missing on pulled space: %q", tt.Texts())
+	}
+
+	// Pull "Legacy" to a custom folder via pickDir hook.
+	customDir := filepath.Join(t.TempDir(), "custom-legacy")
+	a.pluginsUI.pickDir = func(done func(string)) { done(customDir) }
+	a.pickFolderAndPullRemoteSpace(mock.remoteSpaces[1])
+	tt.Frame()
+	legacySp := a.findSpaceByRoot(customDir)
+	if legacySp == nil {
+		t.Fatalf("custom folder space not created at %s", customDir)
+	}
+	if gotOld, err := os.ReadFile(filepath.Join(customDir, "Old.md")); err != nil || string(gotOld) != "# Legacy Note\n" {
+		t.Fatalf("custom folder Legacy Old.md missing: err=%v data=%q", err, gotOld)
+	}
+
+	// Bind existing local Personal space to remote Personal and sync.
+	personalSp := a.state.Spaces[0]
+	a.bindAndSyncRemoteSpace(personalSp.ID, mock.remoteSpaces[2])
+	tt.Frame()
+	if gotSynced, err := os.ReadFile(filepath.Join(personalSp.Root, "SyncedFromA.md")); err != nil || string(gotSynced) != "# From Device A\n" {
+		t.Fatalf("bound Personal space missing SyncedFromA.md: err=%v data=%q", err, gotSynced)
+	}
+	if !tt.HasText("所有云端空间都已关联到本地。") {
+		t.Fatalf("expected all remote spaces linked hint, got %q", tt.Texts())
+	}
+
+	// Removing Work space locally cleans up cloud-sync binding so Work reappears as unpulled.
+	a.removeSpace(workSpace.ID)
+	tt.Frame()
+	for range 6 {
+		tt.Scroll(ui.Point{X: 600, Y: 380}, 0, 180)
+	}
+	tt.Frame()
+	if !tt.HasText("拉取 Work") {
+		t.Fatalf("expected Work to reappear as pullable after local removal, got %q", tt.Texts())
+	}
+
+	// Fetching remote spaces is decoupled from st.busy so background sync does not block it.
+	a.pluginRunState(cloudSyncPluginID).busy = true
+	a.pluginsUI.settings.remoteSpaces = nil
+	a.pluginsUI.settings.remoteSpacesLoaded = false
+	a.fetchCloudSyncRemoteSpaces(true)
+	if !a.pluginsUI.settings.remoteSpacesLoaded || len(a.pluginsUI.settings.remoteSpaces) != 3 {
+		t.Fatalf("remote space refresh was blocked by st.busy: loaded=%v len=%d", a.pluginsUI.settings.remoteSpacesLoaded, len(a.pluginsUI.settings.remoteSpaces))
+	}
+	a.pluginRunState(cloudSyncPluginID).busy = false
+}
+
+func TestCloudSyncUXImprovements(t *testing.T) {
+	dav, srv := newAppDAVServer(t, "alice", "app-pass")
+	now := time.Now().UTC()
+	dav.mu.Lock()
+	dav.files["/dav/ArcMD/Design/Guide.md"] = appDAVObj{data: []byte("# Design Guide\n"), etag: "d1", modTime: now}
+	dav.files["/dav/ArcMD/StarterTarget/FromCloud.md"] = appDAVObj{data: []byte("# Cloud Doc\n"), etag: "s1", modTime: now}
+	dav.files["/dav/ArcMD/ExistingTarget/RemoteDoc.md"] = appDAVObj{data: []byte("# Remote Doc\n"), etag: "e1", modTime: now}
+	dav.mu.Unlock()
+
+	const manifest = `{
+  "id": "dev.arcmd.cloud-sync",
+  "name": "云端同步",
+  "version": "0.2.0",
+  "runtime": "wasm",
+  "main": "plugin.wasm",
+  "permissions": ["space:read", "space:write", "network", "secrets", "ui:panel"],
+  "contributes": {
+    "commands": [
+      {"id": "sync-now", "title": "云端同步：立即同步", "primary": true, "inSettings": true},
+      {"id": "test-connection", "title": "云端同步：测试连接", "inSettings": true},
+      {"id": "list-remote-spaces", "title": "云端同步：列出远端空间", "hidden": true}
+    ],
+    "settings": [
+      {"id": "provider", "title": "同步方式", "group": "连接设置", "type": "segmented", "default": "s3", "options": [{"value": "s3", "label": "S3 对象存储"}, {"value": "webdav", "label": "WebDAV"}]},
+      {"id": "webdavURL", "title": "服务器地址", "group": "连接设置", "type": "string", "when": {"field": "provider", "equals": "webdav"}},
+      {"id": "webdavUsername", "title": "用户名", "group": "连接设置", "type": "string", "when": {"field": "provider", "equals": "webdav"}},
+      {"id": "webdavPassword", "title": "密码 / 应用密码", "group": "连接设置", "type": "secret", "when": {"field": "provider", "equals": "webdav"}},
+      {"id": "spaces", "title": "选择要同步的空间", "group": "同步空间", "type": "spaces"}
+    ]
+  }
+}`
+
+	a, tt := newTestApp(t)
+	a.trashFile = os.Remove
+	regSrv := newMockPluginRegistry(t, "", manifest)
+	a.pluginsUI.registryURL = regSrv.URL + "/index.json"
+	a.pluginsUI.httpClient = regSrv.Client()
+	a.pluginsUI.sync = true
+
+	mock := &multiDeviceMockInstance{
+		dav: dav,
+		srv: srv,
+		app: a,
+		remoteSpaces: []remoteSpaceItem{
+			{
+				Folder:    "Design",
+				RemoteID:  "rem-design",
+				Name:      "Design",
+				Icon:      "🎨",
+				Theme:     &plugin.SpaceThemeInfo{Colors: []string{"#FF6B6B"}, Intensity: 0.7, Appearance: "light"},
+				HasMeta:   true,
+				UpdatedAt: now.Format(time.RFC3339),
+			},
+			{
+				Folder:    "StarterTarget",
+				RemoteID:  "rem-starter",
+				Name:      "StarterTarget",
+				HasMeta:   true,
+				UpdatedAt: now.Format(time.RFC3339),
+			},
+			{
+				Folder:  "ExistingTarget",
+				Name:    "ExistingTarget",
+				HasMeta: false,
+			},
+		},
+	}
+	a.pluginsUI.startInstance = func(p *plugin.Installed) (plugin.Instance, error) {
+		mock.p = p
+		return mock, nil
+	}
+
+	a.openPlugins()
+	settle(tt)
+	if err := tt.Click("安装 云端同步"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("下载并安装"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// 1. Entry point: command palette includes "从云端拉取空间…" when cloud sync is enabled.
+	foundPullCmd := false
+	for _, act := range a.actions() {
+		if act.title == "从云端拉取空间…" {
+			foundPullCmd = true
+			break
+		}
+	}
+	if !foundPullCmd {
+		t.Fatalf("expected palette command 从云端拉取空间…")
+	}
+
+	// 2. Esc closes settings while auto-saving typed pending secrets.
+	if err := tt.Click("WebDAV"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	*a.pluginsUI.settings.strBufs["webdavURL"] = srv.URL + "/dav/"
+	*a.pluginsUI.settings.strBufs["webdavUsername"] = "alice"
+	*a.pluginsUI.settings.secretBufs["webdavPassword"] = "secret-from-esc"
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.pluginsUI.settings.open {
+		t.Fatalf("expected settings modal to close on Escape")
+	}
+	sk, err := plugin.SecretKey(cloudSyncPluginID, "webdavPassword")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, gerr := a.qa.secrets.Get(sk); gerr != nil || string(raw) != "secret-from-esc" {
+		t.Fatalf("expected pending secret to be auto-saved on Esc close, got err=%v val=%q", gerr, string(raw))
+	}
+
+	// 3. Re-open via openCloudSyncPull; simulate list error and inline retry, then empty state, then populated list.
+	mock.failListErr = errors.New("network timeout")
+	a.openCloudSyncPull()
+	a.modelChanged()
+	tt.Frame()
+	for range 6 {
+		tt.Scroll(ui.Point{X: 600, Y: 380}, 0, 180)
+	}
+	tt.Frame()
+	if !tt.HasText("network timeout") || !tt.HasText("重试") {
+		t.Fatalf("expected remote spaces error and inline Retry button, got %q", tt.Texts())
+	}
+	mock.failListErr = nil
+	savedRemote := mock.remoteSpaces
+	mock.remoteSpaces = nil
+	if err := tt.Click("重试"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("云端暂无空间（开启本机空间开关并同步后将上传）。") {
+		t.Fatalf("expected empty cloud spaces distinction message, got %q", tt.Texts())
+	}
+	mock.remoteSpaces = savedRemote
+	if err := tt.Click("刷新云端"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("更新于 今天") {
+		t.Fatalf("expected formatted UpdatedAt on remote space row, got %q", tt.Texts())
+	}
+
+	// 4. Busy status displays inside settings modal.
+	st := a.pluginRunState(cloudSyncPluginID)
+	st.busy = true
+	st.busyLabel = "正在测试连接…"
+	a.modelChanged()
+	tt.Frame()
+	if !tt.HasText("正在测试连接…") {
+		t.Fatalf("expected busy status inside plugin settings modal, got %q", tt.Texts())
+	}
+	st.busy = false
+	st.busyLabel = ""
+	a.modelChanged()
+	tt.Frame()
+
+	// 5. Failed pull rolls back newly-created empty local space and keeps remote item pullable.
+	initialSpaces := len(a.state.Spaces)
+	mock.failSyncErr = errors.New("bucket forbidden")
+	if err := tt.Click("拉取 Design"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if len(a.state.Spaces) != initialSpaces {
+		t.Fatalf("expected failed pull to roll back empty space, got %d spaces (want %d)", len(a.state.Spaces), initialSpaces)
+	}
+	if !tt.HasText("拉取 Design") {
+		t.Fatalf("expected Design to stay pullable after rollback, got %q", tt.Texts())
+	}
+	if !tt.HasText("已恢复未拉取状态") {
+		t.Fatalf("expected rollback status in settings modal, got %q", tt.Texts())
+	}
+
+	// 6. Successful pull shows "已拉取空间" banner with "打开空间" which switches active space.
+	mock.failSyncErr = nil
+	if err := tt.Click("拉取 Design"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("已拉取空间「Design」") || !tt.HasText("打开空间") {
+		t.Fatalf("expected pulled space banner with Open Space button, got %q", tt.Texts())
+	}
+	if !tt.HasText("云端目录：Design · 已启用") {
+		t.Fatalf("expected active binding subtitle on local space, got %q", tt.Texts())
+	}
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
+	tt.Advance(6 * time.Second)
+	settle(tt)
+	if err := tt.Click("打开空间"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.pluginsUI.settings.open {
+		t.Fatalf("expected settings modal to close after clicking Open Space")
+	}
+	if act := a.state.ActiveSpace(); act == nil || act.Name != "Design" {
+		t.Fatalf("expected active space to switch to Design, got %+v", act)
+	}
+
+	// 7. Re-syncing metadata from cloud updates existing local space icon/theme.
+	designSp := a.state.ActiveSpace()
+	designSp.SetIcon("📝", "")
+	mock.remoteSpaces[0].Icon = "🚀"
+	a.applyRemoteSpaceMeta(designSp, mock.remoteSpaces[0])
+	if designSp.Icon != "🚀" {
+		t.Fatalf("expected applyRemoteSpaceMeta to update icon, got %q", designSp.Icon)
+	}
+
+	// 8. Binding to a space with unmodified starter file prompts starter removal & pulls cleanly.
+	starterDir := filepath.Join(t.TempDir(), "starter-space")
+	if err := os.MkdirAll(starterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeStarter(starterDir, starterFile()); err != nil {
+		t.Fatal(err)
+	}
+	starterSp := a.state.Add("StarterLocal", starterDir)
+	a.openPluginSettings(cloudSyncPluginID)
+	a.modelChanged()
+	tt.Frame()
+	a.requestBindRemoteSpace(starterSp.ID, mock.remoteSpaces[1])
+	a.modelChanged()
+	tt.Frame()
+	if !tt.HasText("移除引导页并拉取") {
+		t.Fatalf("expected starter confirmation banner, got %q", tt.Texts())
+	}
+	if err := tt.Click("移除引导页并拉取"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if _, err := os.Stat(filepath.Join(starterDir, starterFile())); !os.IsNotExist(err) {
+		t.Fatalf("expected starter page to be removed before pull")
+	}
+	if got, err := os.ReadFile(filepath.Join(starterDir, "FromCloud.md")); err != nil || string(got) != "# Cloud Doc\n" {
+		t.Fatalf("expected FromCloud.md synced after bind, err=%v data=%q", err, got)
+	}
+
+	// 9. Binding to a space with user files prompts merge confirmation; Cancel aborts, Confirm links & syncs.
+	userDir := filepath.Join(t.TempDir(), "user-space")
+	if err := os.MkdirAll(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userDir, "MyNote.md"), []byte("# Mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	userSp := a.state.Add("UserLocal", userDir)
+	a.requestBindRemoteSpace(userSp.ID, mock.remoteSpaces[2])
+	a.modelChanged()
+	tt.Frame()
+	if !tt.HasText("确认关联并同步") {
+		t.Fatalf("expected non-empty bind confirmation banner, got %q", tt.Texts())
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.pluginsUI.settings.bindConfirm != nil {
+		t.Fatalf("expected Cancel to clear bindConfirm")
+	}
+	if _, err := os.Stat(filepath.Join(userDir, "RemoteDoc.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected RemoteDoc.md not downloaded after Cancel")
+	}
+	a.requestBindRemoteSpace(userSp.ID, mock.remoteSpaces[2])
+	a.modelChanged()
+	tt.Frame()
+	if err := tt.Click("确认关联并同步"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got, err := os.ReadFile(filepath.Join(userDir, "RemoteDoc.md")); err != nil || string(got) != "# Remote Doc\n" {
+		t.Fatalf("expected RemoteDoc.md synced after Confirm, err=%v data=%q", err, got)
+	}
+
+	// 10. gitChangesView renders busy indicator & error state for cloud sync.
+	a.pluginsUI.settings.open = false
+	a.openGitChanges()
+	st.busy = true
+	st.busyLabel = "正在同步云端空间…"
+	a.modelChanged()
+	tt.Frame()
+	if !tt.HasText("同步中…") || !tt.HasText("正在同步云端空间…") {
+		t.Fatalf("expected syncing state inside gitChangesView, got %q", tt.Texts())
+	}
+	st.busy = false
+	st.busyLabel = ""
+	st.err = "上次同步出错"
+	a.modelChanged()
+	tt.Frame()
+	if !tt.HasText("上次同步出错") {
+		t.Fatalf("expected sync error inside gitChangesView, got %q", tt.Texts())
 	}
 }
