@@ -391,6 +391,8 @@ type Editor struct {
 	complete      completion
 	autoSpace     bool
 	copyPlainText bool
+	// taskRowClickOff disables toggling a task by clicking its text.
+	taskRowClickOff bool
 	// goalEditing shows the box that takes a word goal of the writer's own.
 	goalEditing bool
 	goalText    string
@@ -864,7 +866,11 @@ type Options struct {
 	// so external apps paste plain text while ArcMD keeps fragmentFormat for
 	// in-app rich paste.
 	CopyPlainText bool
-	PreviewWiki   func(name string) WikiPreview
+	// TaskRowClickOff disables toggling a task from a single click on its text,
+	// leaving only the checkbox itself to toggle it. Clicks on a row's blank
+	// area never toggle regardless. Zero keeps the row's text clickable.
+	TaskRowClickOff bool
+	PreviewWiki     func(name string) WikiPreview
 	// Footer, when set, draws below the document, in the page's text
 	// column: the host's backlinks.
 	Footer func()
@@ -1164,6 +1170,7 @@ func View(e *Editor, o Options) ui.Element {
 		o = mount.options
 		e.asyncPDF = o.AsyncPDF && !c.Instant()
 		e.noAutoPair, e.autoSpace, e.copyPlainText, e.codeNoWrap = o.NoAutoPair, o.AutoSpace, o.CopyPlainText, o.CodeNoWrap
+		e.taskRowClickOff = o.TaskRowClickOff
 		e.noCodeAutoFormat = o.NoCodeAutoFormat
 		e.codeMaxHeight, e.imageMaxHeight = o.CodeMaxHeight, o.ImageMaxHeight
 		if e.ReadOnly {
@@ -3678,14 +3685,44 @@ func (e *Editor) toggleTaskBlock(b *document.Block) {
 
 // armTaskToggle remembers the task row a press landed on. The release toggles
 // it when the pointer never moved, so dragging still selects the row's words
-// and a double click still edits them.
-func (e *Editor) armTaskToggle(at int) bool {
+// and a double click still edits them. A press toggles only when it lands on
+// the checkbox (always) or on the row's text (unless TaskRowClickOff); clicking
+// the blank area of the line never toggles it.
+func (e *Editor) armTaskToggle(at int, x, y float32) bool {
 	r := e.rowAt(at)
 	if r == nil || r.leaf.Block == nil || r.leaf.Block.Kind != "task" || e.ReadOnly {
 		return false
 	}
-	e.pendingTaskID = r.leaf.Block.ID
-	return true
+	box, onBox := e.taskCheckboxRect(r)
+	if onBox {
+		if x >= box.X-2 && x <= box.X+box.W+2 && y >= box.Y-2 && y <= box.Y+box.H+2 {
+			e.pendingTaskID = r.leaf.Block.ID
+			return true
+		}
+	}
+	if e.taskRowClickOff {
+		return false
+	}
+	// Only the text itself toggles; clicking the trailing blank space of the
+	// line places a caret instead.
+	if r.leaf.End > r.leaf.Start && e.pointInTextRange(x, y, r.leaf.Start, r.leaf.End) {
+		e.pendingTaskID = r.leaf.Block.ID
+		return true
+	}
+	return false
+}
+
+// taskCheckboxRect returns the screen rectangle of a task row's checkbox, and
+// whether it could be computed.
+func (e *Editor) taskCheckboxRect(r *row) (ui.Rect, bool) {
+	if r == nil || r.layout == nil {
+		return ui.Rect{}, false
+	}
+	z := e.zoomFactor()
+	line := r.layout.Caret(0)
+	cy := r.y + line.Y + max(line.H, 26*z)/2
+	boxSize := 16 * z
+	return ui.Rect{X: r.x - 24*z, Y: cy - boxSize/2, W: boxSize, H: boxSize}, true
 }
 
 // releaseTaskToggle toggles the row armed by the press when no selection was

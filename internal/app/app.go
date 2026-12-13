@@ -196,7 +196,10 @@ type App struct {
 	// openDocs are the pinned documents kept open behind the one shown,
 	// and bounce the row springing from a close (opendocs.go).
 	openDocs map[place]*document
-	bounce   bounce
+	// tabPins are documents pinned in the top tab strip only; unlike a Space
+	// pin they keep their row and order in the sidebar, and live for the session.
+	tabPins map[place]bool
+	bounce  bounce
 	// overClose is the row whose minus is under the pointer this frame,
 	// overClosed the one the frame before; it shows no preview.
 	overClose, overClosed place
@@ -332,6 +335,9 @@ type App struct {
 	deferredNotices []deferredNotice
 	// undos are toasts that offer to undo a file operation (undo.go).
 	undos []ui.Toast
+	// liveToasts are transient toasts pushed from background work, such as an
+	// image upload's progress; a stable ID updates one in place.
+	liveToasts []ui.Toast
 	// replace is the find and replace across documents (replace.go).
 	replace replaceState
 	// tagRename is the window renaming a #tag everywhere (tags.go).
@@ -475,6 +481,7 @@ func New(cfg Config) (*App, error) {
 		plugins:    plugin.NewManager(filepath.Join(cfg.ConfigDir, "plugins")),
 		sessions:   make(map[string]*spaceSession),
 		openDocs:   make(map[place]*document),
+		tabPins:    make(map[place]bool),
 		readingPos: make(map[place]readingPosition),
 		prefStore:  prefs.Store{Path: filepath.Join(cfg.ConfigDir, "prefs.json")},
 		bin:        trashbin.Bin{Dir: filepath.Join(cfg.ConfigDir, "trash")},
@@ -1673,6 +1680,13 @@ func (a *App) newDocAt(dir string, index int) {
 		title := model.NewBlock("heading", "")
 		title.Level = 1
 		doc.Blocks = []*model.Block{title, model.NewBlock("paragraph", "")}
+	}
+	// A new document can start centered, so the first line and the paragraphs
+	// that follow it (which inherit the split line's alignment) are centered.
+	if a.prefs != nil && a.prefs.DefaultCenterAlign {
+		for _, b := range doc.Blocks {
+			b.Align = "center"
+		}
 	}
 	content := a.exportNewMarkdown(doc)
 	rel, err := vault.CreateFile(sp.Root, dir, untitled, ".md", content)

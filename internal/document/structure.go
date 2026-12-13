@@ -140,6 +140,12 @@ func (e *Engine) Join(backward bool) bool {
 		case len(owner.Children) > 0 && Empty(owner):
 			// An emptied table or column layout goes as a whole.
 			e.removeTop(e.topIndex(owner.ID), backward)
+		case here.Block.Kind == "paragraph" && here.Block.Text() == "" && here.Block.Align != "" && len(here.Block.Children) == 0:
+			// Deleting at the edge of an empty aligned paragraph clears the
+			// alignment instead of merging, so the centered layout that a line
+			// inherits from the one above can be undone with Backspace/Delete.
+			here.Block.Align = ""
+			e.Anchor, e.Caret = here.Start, here.Start
 		case isRule(here.Block) || isMedia(here.Block) && here.Block.Text() == "":
 			e.removeLeaf(here, backward)
 		case backward && here.Block.Kind != "paragraph" && here.Block.Kind != "cell" && !isMedia(here.Block) && !(isVerbatim(here.Block) && here.Block.Text() != ""):

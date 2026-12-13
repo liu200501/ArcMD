@@ -346,6 +346,10 @@ func (a *App) maintainWindow(c *ui.Context) {
 		c.AddToast(u)
 	}
 	a.undos = a.undos[:0]
+	for _, t := range a.liveToasts {
+		c.AddToast(t)
+	}
+	a.liveToasts = a.liveToasts[:0]
 	a.updateTick()
 	a.updateToastTick()
 

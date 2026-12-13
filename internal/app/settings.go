@@ -763,6 +763,8 @@ func (a *App) settingsGeneral(pal settingsLook) {
 		a.savePrefs()
 	})
 	settingsDivider(pal)
+	settingsToggleRow(pal, "default-center", i18n.T("默认居中对齐"), i18n.T("新建文档时正文默认居中排版，之后换行新建的段落也保持居中。"), &a.prefs.DefaultCenterAlign, a.savePrefs)
+	settingsDivider(pal)
 	autosave := !a.prefs.NoAutosave
 	settingsToggleRow(pal, "autosave", i18n.T("自动保存"), fmt.Sprintf(i18n.T("编辑后自动写入文件；关闭后需按 %s 手动保存。"), a.keyLabel("save")), &autosave, a.toggleAutosave)
 	settingsDivider(pal)
@@ -787,6 +789,12 @@ func (a *App) settingsGeneral(pal settingsLook) {
 	settingsToggleRow(pal, "auto-space", i18n.T("中英文之间自动加空格"), i18n.T("输入时在汉字与英文字母、数字之间加一个空格；代码与公式不受影响。"), &a.prefs.AutoSpace, a.savePrefs)
 	settingsDivider(pal)
 	settingsToggleRow(pal, "copy-plain-text", i18n.T("默认复制去除 Markdown 格式"), i18n.T("常规复制到其他应用时去除列表符号、标题与样式标记；在 ArcMD 内粘贴仍保留格式。"), &a.prefs.CopyPlainText, a.savePrefs)
+	settingsDivider(pal)
+	taskRowClick := !a.prefs.DisableTaskRowClick
+	settingsToggleRow(pal, "task-row-click", i18n.T("单击此行切换状态"), i18n.T("开启时单击待办文字即可切换勾选；关闭后只能点击待办方框切换。点击行内空白区域始终不切换。"), &taskRowClick, func() {
+		a.prefs.DisableTaskRowClick = !taskRowClick
+		a.savePrefs()
+	})
 	settingsDivider(pal)
 	codeWrap := !a.prefs.CodeNoWrap
 	settingsToggleRow(pal, "code-wrap", i18n.T("代码块自动换行"), i18n.T("关闭后长代码行横向滚动，也可在单个代码块右上角单独切换。"), &codeWrap, func() {

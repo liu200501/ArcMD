@@ -902,6 +902,21 @@ func (a *App) pickedMenu(m *editor.PopupMenu, sp *space.Space, rawGroup []string
 			a.openPickedInSplit(sp, docPaths)
 		})
 	}
+	// Open picked documents as tabs in the top strip, keeping the others open.
+	var tabDocs []string
+	for _, p := range docPaths {
+		if vault.IsDocument(p) {
+			tabDocs = append(tabDocs, p)
+		}
+	}
+	if !anyDir && len(tabDocs) > 0 {
+		menuItem(m, iconAppWindow, i18n.T("在新标签页打开")).OnClick(func() {
+			for _, p := range tabDocs {
+				a.openAnywhere(sp.ID, p)
+			}
+			a.clearPicks("")
+		})
+	}
 
 	var openPins []string
 	for _, p := range rawGroup {

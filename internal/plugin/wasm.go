@@ -557,6 +557,42 @@ func (h *WASMHost) dispatch(ctx context.Context, inv *invocationState, req HostR
 	}
 }
 
+// clientThroughProxy returns a shallow client copy whose transport routes
+// through req.ProxyURL, or the client unchanged for a direct connection.
+func clientThroughProxy(client *http.Client, req HostRequest) (*http.Client, error) {
+	raw := strings.TrimSpace(req.ProxyURL)
+	if raw == "" {
+		return client, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("invalid proxy URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5":
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+	}
+	if req.ProxyUsername != "" || req.ProxyPassword != "" {
+		u.User = url.UserPassword(req.ProxyUsername, req.ProxyPassword)
+	} else {
+		u.User = nil
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	tr, ok := base.(*http.Transport)
+	if !ok {
+		return nil, errors.New("proxy requires an HTTP transport")
+	}
+	clone := tr.Clone()
+	clone.Proxy = http.ProxyURL(u)
+	out := *client
+	out.Transport = clone
+	return &out, nil
+}
+
 func (h *WASMHost) doHTTP(ctx context.Context, req HostRequest, body []byte, budget *httpBatchBudget) (HostReply, []byte) {
 	fail := func(code string, err error) (HostReply, []byte) {
 		return HostReply{OK: false, Code: code, Error: err.Error()}, nil
@@ -599,6 +635,11 @@ func (h *WASMHost) doHTTP(ctx context.Context, req HostRequest, body []byte, bud
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	if proxied, perr := clientThroughProxy(client, req); perr != nil {
+		return fail(CodeInvalidArgument, perr)
+	} else {
+		client = proxied
 	}
 	// Shallow copy so CheckRedirect guards every hop without mutating a shared client.
 	guarded := *client
