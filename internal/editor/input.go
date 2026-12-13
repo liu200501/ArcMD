@@ -197,7 +197,7 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		// starts a selection so a drag can pick the row's words; pointerup
 		// toggles only when nothing was selected.
 		if ev.Clicks < 2 {
-			e.armTaskToggle(at)
+			e.armTaskToggle(at, ev.X, ev.Y)
 		}
 		if e.clickNumberedMarker(ev.X, ev.Y) {
 			return true

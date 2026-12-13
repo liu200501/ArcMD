@@ -251,7 +251,25 @@ func matchTextColorCSS(val string, allowLightGray bool) string {
 		}
 		return ""
 	}
+	// Imported rich text keeps its own layout but not every muted designer tint:
+	// snapping a muddy brown/olive body color to the nearest palette swatch made
+	// pasted paragraphs look green. Only vivid colors map to a text swatch; a
+	// document's own Markdown colors keep the previous nearest-color matching.
+	if !allowLightGray && colorSaturation(r, g, b) < 0.5 {
+		return ""
+	}
 	return nearestPaletteColor(r, g, b, textColorHex, document.TextColors)
+}
+
+// colorSaturation is the HSL saturation (0–1) of an RGB color.
+func colorSaturation(r, g, b uint8) float64 {
+	rf, gf, bf := float64(r)/255, float64(g)/255, float64(b)/255
+	hi, lo := max(rf, max(gf, bf)), min(rf, min(gf, bf))
+	if hi == lo {
+		return 0
+	}
+	l := (hi + lo) / 2
+	return (hi - lo) / (1 - math.Abs(2*l-1))
 }
 
 func matchHighlightCSS(val string) string {

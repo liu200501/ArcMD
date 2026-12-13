@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
@@ -17,7 +18,47 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
+	"github.com/egoist/mygo/ui"
 )
+
+// imageUploadToastID names the toast that shows an image upload's progress, so
+// repeated updates change the same toast in place.
+const imageUploadToastID = "image-upload"
+
+// showUploadProgress updates the upload progress toast with how many of total
+// images have been sent to the image host.
+func (a *App) showUploadProgress(done, total int) {
+	a.liveToasts = append(a.liveToasts, ui.Toast{
+		ID:          imageUploadToastID,
+		Title:       i18n.T("正在上传图片到图床"),
+		Description: fmt.Sprintf(i18n.T("已完成 %d / %d"), done, total),
+		Timeout:     -1,
+	})
+	a.modelChanged()
+}
+
+// finishUploadProgress replaces the progress toast with its outcome and lets it
+// fade after a moment.
+func (a *App) finishUploadProgress(uploaded, total int) {
+	title := fmt.Sprintf(i18n.T("已上传 %d 张图片到图床"), uploaded)
+	toast := ui.Toast{ID: imageUploadToastID, Title: title, Timeout: 3 * time.Second}
+	if uploaded == 0 && total > 0 {
+		toast.Title = i18n.T("图片上传失败")
+		toast.Type = "error"
+	}
+	a.liveToasts = append(a.liveToasts, toast)
+	a.modelChanged()
+}
+
+func countUploaded(results []uploadImageResult) int {
+	n := 0
+	for _, r := range results {
+		if r.err == nil && r.url != "" {
+			n++
+		}
+	}
+	return n
+}
 
 type pendingImage struct {
 	name        string
@@ -185,23 +226,33 @@ func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
 		}
 	}
 
-	uploadAll := func() []uploadImageResult {
+	uploadAll := func(onProgress func(done int)) []uploadImageResult {
 		results := make([]uploadImageResult, len(items))
 		for i, it := range items {
 			u, uerr := invokeImageHostUpload(context.Background(), inst, it, spaceID)
 			results[i] = uploadImageResult{item: it, url: u, err: uerr}
+			if onProgress != nil {
+				onProgress(i + 1)
+			}
 		}
 		return results
 	}
 
 	post := a.asyncPost()
 	if a.pluginsUI.sync || post == nil {
-		apply(uploadAll())
+		apply(uploadAll(nil))
 		return
 	}
+	total := len(items)
+	a.showUploadProgress(0, total)
 	go func() {
-		results := uploadAll()
-		post(func() { apply(results) })
+		results := uploadAll(func(done int) {
+			post(func() { a.showUploadProgress(done, total) })
+		})
+		post(func() {
+			apply(results)
+			a.finishUploadProgress(countUploaded(results), total)
+		})
 	}()
 }
 

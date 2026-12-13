@@ -647,6 +647,16 @@ func (e *Editor) dismissInlineMenusOnPaste(startID string) {
 	}
 }
 
+// insertableBlockKind reports whether the "/" insertion menu may open in a
+// block: plain text blocks and list items, including a task made by "- [ ]".
+func insertableBlockKind(kind string) bool {
+	switch kind {
+	case "paragraph", "heading", "bullet", "numbered", "task", "quote", "toggle":
+		return true
+	}
+	return false
+}
+
 func (e *Editor) watchSlash() {
 	wasOpen := e.slashOpen
 	leaf := e.Engine.LeafAt(e.Caret)
@@ -654,7 +664,8 @@ func (e *Editor) watchSlash() {
 	if e.isSlashDismissed(leaf.Block.ID) && !strings.HasPrefix(text, "/") {
 		e.clearSlashDismissed(leaf.Block.ID)
 	}
-	show := !e.ReadOnly && !e.isSlashDismissed(leaf.Block.ID) && e.Anchor == e.Caret && e.Caret > leaf.Start && (leaf.Block.Kind == "paragraph" || leaf.Block.Kind == "heading") && strings.HasPrefix(text, "/") && !strings.Contains(text, "\n")
+	show := !e.ReadOnly && !e.isSlashDismissed(leaf.Block.ID) && e.Anchor == e.Caret && e.Caret > leaf.Start &&
+		insertableBlockKind(leaf.Block.Kind) && strings.HasPrefix(text, "/") && !strings.Contains(text, "\n")
 	if !show {
 		e.slashOpen = false
 		e.resetSlashSub()

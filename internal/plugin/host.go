@@ -158,6 +158,11 @@ type HostRequest struct {
 	Headers           map[string]string `json:"headers,omitempty"`
 	AllowInsecureHTTP bool              `json:"allowInsecureHttp,omitempty"`
 	NoRedirect        bool              `json:"noRedirect,omitempty"`
+	// ProxyURL, with optional ProxyUsername/ProxyPassword, routes this request
+	// through an HTTP(S) or SOCKS5 proxy; empty means a direct connection.
+	ProxyURL      string `json:"proxyUrl,omitempty"`
+	ProxyUsername string `json:"proxyUsername,omitempty"`
+	ProxyPassword string `json:"proxyPassword,omitempty"`
 }
 
 // HostReply is the JSON header of a host-to-guest ABI response.

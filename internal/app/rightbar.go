@@ -213,7 +213,17 @@ func (a *App) rightbarView(targetW, shown func() float32) {
 			}
 			return max(width, targetW())
 		}), style.Grow(1), style.MinHeight(0), style.Padding(0, 6, 8, 6)).Children(func() {
-			header := ui.Row().Key("rightbar-head").Style(style.Height(max(bar.Height, 46)), style.PaddingStart(8), style.PaddingEnd(func() float32 { return c.TitleBar().Get().Right }), style.Gap(4), style.Align(style.Center)).DragWindow()
+			header := ui.Row().Key("rightbar-head").Style(style.Height(max(bar.Height, 46)), style.PaddingStart(8), style.PaddingEnd(func() float32 {
+				a.watchModel()
+				// The custom caption buttons are drawn over the window's top-right
+				// corner; reserve their width too, or the close button hides under
+				// them. The question panel owns that corner when it is shown.
+				caption := float32(0)
+				if a.qa.shown <= 0.5 {
+					caption = a.captionWidth()
+				}
+				return c.TitleBar().Get().Right + caption
+			}), style.Gap(4), style.Align(style.Center)).DragWindow()
 			header.Style(style.Overflow(style.Clip))
 			header.Children(func() {
 				ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.tab }, func(string) {

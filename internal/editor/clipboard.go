@@ -14,6 +14,12 @@ import (
 const fragmentFormat transfer.Format = "application/vnd.arcmd.document+json"
 
 func (e *Editor) copySelection(write func(string)) {
+	// Copying from a read-only page yields plain text so it carries no styling
+	// to other apps; editing keeps the rich fragment, Markdown and HTML.
+	if e.ReadOnly {
+		e.copyPlainSelection(write)
+		return
+	}
 	r := e.Selection().Range
 	if r.Start == r.End {
 		return

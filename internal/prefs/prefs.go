@@ -59,6 +59,9 @@ type Prefs struct {
 	// NoDefaultTitle starts newly created blank documents with an empty
 	// paragraph instead of a default H1 page title.
 	NoDefaultTitle bool `json:"noDefaultTitle,omitempty"`
+	// DefaultCenterAlign starts newly created blank documents center-aligned,
+	// so following paragraphs inherit the centered layout as they are written.
+	DefaultCenterAlign bool `json:"defaultCenterAlign,omitempty"`
 	// ToolbarItems lists the quick-action IDs shown in the document toolbar,
 	// in user-chosen order.
 	ToolbarItems []string `json:"toolbarItems,omitempty"`
@@ -68,6 +71,10 @@ type Prefs struct {
 	// pasteboard formats on standard copy while keeping ArcMD's internal
 	// fragment format for in-app rich paste.
 	CopyPlainText bool `json:"copyPlainText,omitempty"`
+	// DisableTaskRowClick turns off toggling a task when its text is clicked,
+	// leaving only the checkbox to toggle it. Clicking a row's blank area never
+	// toggles, regardless.
+	DisableTaskRowClick bool `json:"disableTaskRowClick,omitempty"`
 	// CodeNoWrap disables soft wrapping in code blocks by default so long
 	// lines scroll horizontally instead.
 	CodeNoWrap bool `json:"codeNoWrap,omitempty"`

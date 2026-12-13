@@ -1057,6 +1057,219 @@ func (a *App) savePluginSettings() bool {
 	return true
 }
 
+// pluginConfigExport is the JSON written by "导出配置…": the plugin's declared
+// non-secret settings, with its id and version.
+func pluginConfigExport(p *plugin.Installed, cfg map[string]any) ([]byte, error) {
+	values := map[string]any{}
+	for _, f := range p.Manifest.Contributes.Settings {
+		if f.Type == "secret" {
+			continue
+		}
+		if v, ok := cfg[f.ID]; ok {
+			values[f.ID] = v
+		}
+	}
+	doc := map[string]any{
+		"id":         p.Manifest.ID,
+		"version":    p.Manifest.Version,
+		"exportedAt": time.Now().Format(time.RFC3339),
+		"values":     values,
+	}
+	return json.MarshalIndent(doc, "", "  ")
+}
+
+// pluginConfigImportedValues reads an exported document (or a flat values map)
+// and keeps only values whose id is a declared, non-secret setting of the type
+// the field expects.
+func pluginConfigImportedValues(p *plugin.Installed, raw []byte) (map[string]any, int, error) {
+	var doc struct {
+		Values map[string]any `json:"values"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, 0, err
+	}
+	vals := doc.Values
+	if vals == nil {
+		var flat map[string]any
+		if err := json.Unmarshal(raw, &flat); err != nil {
+			return nil, 0, err
+		}
+		vals = flat
+	}
+	fields := make(map[string]plugin.SettingField, len(p.Manifest.Contributes.Settings))
+	for _, f := range p.Manifest.Contributes.Settings {
+		fields[f.ID] = f
+	}
+	out := map[string]any{}
+	for k, v := range vals {
+		f, ok := fields[k]
+		if !ok || f.Type == "secret" {
+			continue
+		}
+		cv, ok := normalizeImportedSetting(f, v)
+		if !ok {
+			continue
+		}
+		out[k] = cv
+	}
+	return out, len(out), nil
+}
+
+func normalizeImportedSetting(f plugin.SettingField, v any) (any, bool) {
+	switch f.Type {
+	case "bool":
+		b, ok := v.(bool)
+		return b, ok
+	case "string":
+		s, ok := v.(string)
+		return s, ok
+	case "select", "segmented":
+		s, ok := v.(string)
+		if !ok {
+			return nil, false
+		}
+		if len(f.Options) > 0 {
+			for _, o := range f.Options {
+				if o.Value == s {
+					return s, true
+				}
+			}
+			return nil, false
+		}
+		return s, true
+	case "spaces":
+		if list, ok := v.([]any); ok {
+			var out []string
+			for _, it := range list {
+				if s, ok := it.(string); ok && s != "" {
+					out = append(out, s)
+				}
+			}
+			return out, true
+		}
+		if list, ok := v.([]string); ok {
+			return list, true
+		}
+	}
+	return nil, false
+}
+
+// exportPluginConfig writes the plugin's settings to a JSON file chosen by the
+// user. Secrets never leave the credentials store.
+func (a *App) exportPluginConfig(p *plugin.Installed) {
+	if p == nil || p.Manifest == nil {
+		return
+	}
+	data, err := pluginConfigExport(p, a.pluginConfig(p))
+	if err != nil {
+		a.notify("导出插件配置失败。%v", err)
+		return
+	}
+	name := strings.NewReplacer("/", "-", `\`, "-", ":", "-").Replace(p.Manifest.ID) + "-config.json"
+	a.saveConfigFile(name, func(path string) {
+		if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+			a.notify("保存插件配置失败。%v", err)
+			return
+		}
+		a.notify("已导出插件配置：%s", filepath.Base(path))
+	})
+}
+
+// importPluginConfig loads a previously exported JSON file into the plugin's
+// settings, keeping credentials and unknown fields untouched.
+func (a *App) importPluginConfig(p *plugin.Installed) {
+	if p == nil || p.Manifest == nil {
+		return
+	}
+	a.pickConfigFile(func(path string) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			a.notify("读取插件配置失败。%v", err)
+			return
+		}
+		vals, n, err := pluginConfigImportedValues(p, raw)
+		if err != nil {
+			a.notify("解析插件配置失败。%v", err)
+			return
+		}
+		if n == 0 {
+			a.notify("没有可导入的设置。")
+			return
+		}
+		if a.pluginsUI.cfg == nil {
+			a.notify("插件配置不可用。")
+			return
+		}
+		cfg := map[string]any{}
+		if cur := a.pluginConfig(p); cur != nil {
+			cfg = maps.Clone(cur)
+		}
+		for k, v := range vals {
+			cfg[k] = v
+		}
+		if err := a.pluginsUI.cfg.Save(p.Manifest, cfg); err != nil {
+			a.notify("保存插件配置失败。%v", err)
+			return
+		}
+		if a.pluginsUI.cachedConfigs == nil {
+			a.pluginsUI.cachedConfigs = map[string]map[string]any{}
+		}
+		a.pluginsUI.cachedConfigs[p.Manifest.ID] = maps.Clone(cfg)
+		a.openPluginSettings(p.Manifest.ID)
+		a.notify("已导入插件配置：%d 项", n)
+	})
+}
+
+func (a *App) saveConfigFile(defaultName string, done func(string)) {
+	if a.saveImageDialog != nil {
+		a.saveImageDialog(defaultName, done)
+		return
+	}
+	if a.win == nil {
+		return
+	}
+	win := a.win
+	opts := mygo.SaveDialogOptions{
+		Parent:            win,
+		Title:             i18n.T("导出插件配置"),
+		DefaultPath:       defaultName,
+		CreateDirectories: true,
+		Filters:           []mygo.FileFilter{{Name: i18n.T("JSON"), Extensions: []string{"json"}}},
+	}
+	go func() {
+		path, err := mygo.Dialog.Save(opts)
+		if err == nil && path != "" {
+			win.Update(func() { done(path) })
+		}
+	}()
+}
+
+func (a *App) pickConfigFile(done func(string)) {
+	if a.pickFiles != nil {
+		a.pickFiles(func(paths []string) {
+			if len(paths) > 0 {
+				done(paths[0])
+			}
+		})
+		return
+	}
+	if a.win == nil {
+		return
+	}
+	win := a.win
+	opts := mygo.OpenDialogOptions{
+		Parent:  win,
+		Title:   i18n.T("导入插件配置"),
+		Filters: []mygo.FileFilter{{Name: i18n.T("JSON"), Extensions: []string{"json"}}},
+	}
+	go func() {
+		paths, err := mygo.Dialog.Open(opts)
+		if err == nil && len(paths) > 0 {
+			win.Update(func() { done(paths[0]) })
+		}
+	}()
+}
+
 func (a *App) savePluginSecret(fieldID string) bool {
 	ss := &a.pluginsUI.settings
 	ptr := ss.secretBufs[fieldID]
@@ -1334,6 +1547,12 @@ func (a *App) pluginSettingsView() {
 							}
 						})
 					}
+				})
+				a.button("export-config", i18n.T("导出配置…"), sbtnGhost, false).OnClick(func() {
+					a.exportPluginConfig(p)
+				})
+				a.button("import-config", i18n.T("导入配置…"), sbtnGhost, false).OnClick(func() {
+					a.importPluginConfig(p)
 				})
 				ui.Spacer()
 				modelView(a, func() bool { return ss.err != "" }, func() {

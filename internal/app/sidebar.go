@@ -1787,6 +1787,9 @@ func (a *App) nodeMenu(m *editor.PopupMenu, sp *space.Space, n *vault.Node) {
 		menuItem(m, iconAppWindow, i18n.T("在新窗口中打开")).OnClick(func() {
 			a.openInWindow(sp, n.Path)
 		})
+		menuItem(m, iconAppWindow, i18n.T("在新标签页打开")).OnClick(func() {
+			a.openAnywhere(sp.ID, n.Path)
+		})
 		if vault.IsDatabase(n.Path) {
 			a.databaseNodeMenu(m, sp, n)
 		}

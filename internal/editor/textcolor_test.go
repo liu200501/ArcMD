@@ -171,3 +171,16 @@ func TestUnsupportedHTMLColorsStayPlain(t *testing.T) {
 		}
 	}
 }
+
+// Muted pasted body colors (warm brown, olive) used to snap to the nearest
+// palette swatch — green — making otherwise plain formatted text look green.
+// Vivid colors still map to their swatch.
+func TestPastedMuddyColorsDoNotTurnGreen(t *testing.T) {
+	doc := ImportHTML(`<p><span style="color:#5A4A3A">暖褐</span><span style="color:#4A5D23">橄榄</span><span style="color:#00FF00">鲜绿</span></p>`)
+	if len(doc.Blocks) != 1 {
+		t.Fatalf("blocks = %+v; want one paragraph", doc.Blocks)
+	}
+	if got, want := runColors(doc.Blocks[0].Runs), "暖褐橄榄= 鲜绿=green"; got != want {
+		t.Fatalf("pasted muddy colors = %q; want %q", got, want)
+	}
+}

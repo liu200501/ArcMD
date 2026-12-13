@@ -250,8 +250,13 @@ func (e *Editor) blockKeys(ev canvasinput.Event, write func(string)) bool {
 	return false
 }
 
-// copyBlocks puts the blocks ids on the clipboard, whole.
+// copyBlocks puts the blocks ids on the clipboard, whole. In a read-only page
+// it falls back to plain text so no rich formatting leaves the app.
 func (e *Editor) copyBlocks(ids []string, write func(string)) {
+	if e.ReadOnly {
+		e.copyBlocksPlain(ids, write)
+		return
+	}
 	e.writeFragment(e.Engine.BlocksFragment(ids), "", write)
 }
 
