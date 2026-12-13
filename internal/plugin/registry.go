@@ -35,6 +35,7 @@ type Listing struct {
 	Author      string       `json:"author,omitempty"`
 	Homepage    string       `json:"homepage,omitempty"`
 	Icon        string       `json:"icon,omitempty"`
+	Category    string       `json:"category,omitempty"`
 	Tags        []string     `json:"tags,omitempty"`
 	Permissions []Permission `json:"permissions,omitempty"`
 	// Download is the URL of the release's zip, holding the manifest at

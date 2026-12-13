@@ -31,6 +31,7 @@ import (
 
 const (
 	cloudSyncPluginID        = "dev.arcmd.cloud-sync"
+	githubSyncPluginID       = "dev.arcmd.github-sync"
 	imageHostPluginID        = "dev.arcmd.image-host"
 	defaultPluginRegistryURL = "https://github.com/Ciao1019/arcmd-plugins/releases/download/catalog/index.json"
 )
@@ -352,6 +353,45 @@ func pluginIconSVG(name string) *ui.SVG {
 	return iconPlugins
 }
 
+// pluginCategoryOrder is the order categories appear in the plugin list:
+// every sync provider first, then image hosts, then anything else.
+func pluginCategoryOrder() []string {
+	return []string{plugin.CategorySync, plugin.CategoryImage, ""}
+}
+
+// pluginCategoryOf resolves a plugin's category, falling back to its id or
+// icon for manifests and catalog entries that predate the category field.
+// Every cloud sync provider (S3, WebDAV, GitHub…) shares one category, so the
+// list reads them as a single family.
+func pluginCategoryOf(category, icon, id string) string {
+	switch category {
+	case plugin.CategorySync, plugin.CategoryImage:
+		return category
+	}
+	switch {
+	case id == cloudSyncPluginID, id == githubSyncPluginID, icon == "cloud":
+		return plugin.CategorySync
+	case id == imageHostPluginID, icon == "image":
+		return plugin.CategoryImage
+	}
+	return ""
+}
+
+func pluginCategoryLabel(category string) string {
+	switch category {
+	case plugin.CategorySync:
+		return i18n.T("同步")
+	case plugin.CategoryImage:
+		return i18n.T("图床")
+	default:
+		return i18n.T("其他")
+	}
+}
+
+func pluginCategoryHeader(label string, ink style.Color) {
+	ui.Text(label).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(ink.Alpha(0.45)), style.Padding(8, 4, 0, 10))
+}
+
 func (a *App) pluginRegistryURL() string {
 	if u := strings.TrimSpace(a.pluginsUI.registryURL); u != "" {
 		return u
@@ -484,6 +524,15 @@ func (a *App) libraryPlugins() {
 				a.fetchPluginRegistry(true)
 			})
 		}
+		configBtn := a.iconMenuButton("plugins-config", iconEllipsis, i18n.T("插件配置"), i18n.T("导入或导出全部插件配置"), false, func(menu *editor.PopupMenu) {
+			menuItem(menu, iconDownload, i18n.T("导出全部配置…")).OnClick(func() {
+				a.exportAllPluginConfig()
+			})
+			menuItem(menu, iconUpload, i18n.T("导入全部配置…")).OnClick(func() {
+				a.importAllPluginConfig()
+			})
+		})
+		configBtn.Style(style.Width(36), style.Height(36), style.NoShrink(true), style.Radius(10), style.Background(librarySearch(t)))
 	})
 
 	type listKey struct {
@@ -544,8 +593,20 @@ func (a *App) pluginList(query string, t *ui.Theme, ink style.Color) {
 	ui.ScrollView().Key("plugins-list").Style(style.Grow(1), style.MinHeight(0), style.Padding(4, 8, 12, 8), style.Gap(8)).Children(func() {
 		if len(shownInstalled) > 0 {
 			ui.Text(i18n.T("已安装")).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(ink.Alpha(0.6)), style.Padding(4, 4, 0, 4))
-			for _, p := range shownInstalled {
-				ui.DynamicOn(func() pluginRunState { a.watchModel(); return *a.pluginRunState(p.Manifest.ID) }, func(pluginRunState) { a.installedPluginCard(p) })
+			for _, category := range pluginCategoryOrder() {
+				var group []*plugin.Installed
+				for _, p := range shownInstalled {
+					if pluginCategoryOf(p.Manifest.Category, p.Manifest.Icon, p.Manifest.ID) == category {
+						group = append(group, p)
+					}
+				}
+				if len(group) == 0 {
+					continue
+				}
+				pluginCategoryHeader(pluginCategoryLabel(category), ink)
+				for _, p := range group {
+					ui.DynamicOn(func() pluginRunState { a.watchModel(); return *a.pluginRunState(p.Manifest.ID) }, func(pluginRunState) { a.installedPluginCard(p) })
+				}
 			}
 		}
 		if len(a.brokenPlugins) > 0 && len(words) == 0 {
@@ -562,8 +623,20 @@ func (a *App) pluginList(query string, t *ui.Theme, ink style.Color) {
 		}
 		if hasCatalogSection {
 			ui.Text(i18n.T("官方插件")).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(ink.Alpha(0.6)), style.Padding(6, 4, 0, 4))
-			for _, listing := range shownRemote {
-				a.remoteCatalogPluginCard(listing)
+			for _, category := range pluginCategoryOrder() {
+				var group []plugin.Listing
+				for _, listing := range shownRemote {
+					if pluginCategoryOf(listing.Category, listing.Icon, listing.ID) == category {
+						group = append(group, listing)
+					}
+				}
+				if len(group) == 0 {
+					continue
+				}
+				pluginCategoryHeader(pluginCategoryLabel(category), ink)
+				for _, listing := range group {
+					a.remoteCatalogPluginCard(listing)
+				}
 			}
 			if a.pluginsUI.registryLoading {
 				ui.Text(i18n.T("正在获取远程插件列表…")).Style(style.FontSize(12), style.TextColor(ink.Alpha(0.55)), style.Padding(2, 4))
@@ -1217,6 +1290,139 @@ func (a *App) importPluginConfig(p *plugin.Installed) {
 		a.pluginsUI.cachedConfigs[p.Manifest.ID] = maps.Clone(cfg)
 		a.openPluginSettings(p.Manifest.ID)
 		a.notify("已导入插件配置：%d 项", n)
+	})
+}
+
+// pluginConfigExportAll is the JSON written by "导出全部配置…": every installed
+// plugin's declared non-secret settings, keyed by plugin id.
+func (a *App) pluginConfigExportAll() ([]byte, error) {
+	plugins := map[string]any{}
+	for _, p := range a.installed {
+		if p == nil || p.Manifest == nil || len(p.Manifest.Contributes.Settings) == 0 {
+			continue
+		}
+		values := map[string]any{}
+		cfg := a.pluginConfig(p)
+		for _, f := range p.Manifest.Contributes.Settings {
+			if f.Type == "secret" {
+				continue
+			}
+			if v, ok := cfg[f.ID]; ok {
+				values[f.ID] = v
+			}
+		}
+		plugins[p.Manifest.ID] = map[string]any{
+			"name":    p.Manifest.Name,
+			"version": p.Manifest.Version,
+			"values":  values,
+		}
+	}
+	doc := map[string]any{
+		"schema":     "arcmd-plugin-config",
+		"version":    1,
+		"exportedAt": time.Now().Format(time.RFC3339),
+		"plugins":    plugins,
+	}
+	return json.MarshalIndent(doc, "", "  ")
+}
+
+// pluginConfigImportAll applies a document written by "导出全部配置…" (or a
+// single plugin's export) to every installed plugin it names. It reports how
+// many plugins and settings it changed; secrets are never imported.
+func (a *App) pluginConfigImportAll(raw []byte) (int, int, error) {
+	if a.pluginsUI.cfg == nil {
+		return 0, 0, errors.New("插件配置不可用")
+	}
+	var multi struct {
+		Plugins map[string]json.RawMessage `json:"plugins"`
+	}
+	if err := json.Unmarshal(raw, &multi); err != nil {
+		return 0, 0, err
+	}
+	entries := multi.Plugins
+	if len(entries) == 0 {
+		// Accept a single plugin's export: {"id": "...", "values": {...}}.
+		var single struct {
+			ID     string          `json:"id"`
+			Values json.RawMessage `json:"values"`
+		}
+		if err := json.Unmarshal(raw, &single); err == nil && single.ID != "" && len(single.Values) > 0 {
+			entries = map[string]json.RawMessage{single.ID: raw}
+		}
+	}
+	if len(entries) == 0 {
+		return 0, 0, errors.New("配置文件中没有找到插件设置")
+	}
+	appliedPlugins, appliedFields := 0, 0
+	for id, payload := range entries {
+		p := a.findInstalledPlugin(id)
+		if p == nil || p.Manifest == nil || len(p.Manifest.Contributes.Settings) == 0 {
+			continue
+		}
+		vals, n, err := pluginConfigImportedValues(p, payload)
+		if err != nil {
+			return appliedPlugins, appliedFields, fmt.Errorf("%s: %w", id, err)
+		}
+		if n == 0 {
+			continue
+		}
+		cfg := map[string]any{}
+		if cur := a.pluginConfig(p); cur != nil {
+			cfg = maps.Clone(cur)
+		}
+		for k, v := range vals {
+			cfg[k] = v
+		}
+		if err := a.pluginsUI.cfg.Save(p.Manifest, cfg); err != nil {
+			return appliedPlugins, appliedFields, err
+		}
+		if a.pluginsUI.cachedConfigs == nil {
+			a.pluginsUI.cachedConfigs = map[string]map[string]any{}
+		}
+		a.pluginsUI.cachedConfigs[p.Manifest.ID] = maps.Clone(cfg)
+		appliedPlugins++
+		appliedFields += n
+	}
+	return appliedPlugins, appliedFields, nil
+}
+
+func (a *App) exportAllPluginConfig() {
+	data, err := a.pluginConfigExportAll()
+	if err != nil {
+		a.notify("导出插件配置失败。%v", err)
+		return
+	}
+	a.saveConfigFile("arcmd-plugin-config.json", func(path string) {
+		if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+			a.notify("保存插件配置失败。%v", err)
+			return
+		}
+		a.notify("已导出全部插件配置：%s", filepath.Base(path))
+	})
+}
+
+func (a *App) importAllPluginConfig() {
+	a.pickConfigFile(func(path string) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			a.notify("读取插件配置失败。%v", err)
+			return
+		}
+		pluginsChanged, fields, err := a.pluginConfigImportAll(raw)
+		if err != nil {
+			a.notify("导入插件配置失败。%v", err)
+			return
+		}
+		if pluginsChanged == 0 {
+			a.notify("没有可导入的插件设置。")
+			return
+		}
+		if a.pluginsUI.settings.open {
+			if p := a.findInstalledPlugin(a.pluginsUI.settings.pluginID); p != nil {
+				a.openPluginSettings(p.Manifest.ID)
+			}
+		}
+		a.notify("已导入插件配置：%d 个插件，%d 项设置", pluginsChanged, fields)
 	})
 }
 

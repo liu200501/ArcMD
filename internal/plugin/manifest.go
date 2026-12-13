@@ -60,6 +60,15 @@ var Permissions = map[Permission]string{
 	PermUIPanel:       "Show a panel in the sidebar",
 }
 
+// Plugin categories used to group plugins in the marketplace list.
+const (
+	// CategorySync groups every plugin that syncs spaces to a remote
+	// provider (S3, WebDAV, GitHub…), so they read as one family.
+	CategorySync = "sync"
+	// CategoryImage groups image-host plugins.
+	CategoryImage = "image"
+)
+
 // Manifest describes a plugin: arcmd-plugin.json.
 type Manifest struct {
 	// ID is unique in the marketplace, reverse-DNS style, as
@@ -72,6 +81,8 @@ type Manifest struct {
 	License     string `json:"license,omitempty"` // SPDX identifier
 	Homepage    string `json:"homepage,omitempty"`
 	Icon        string `json:"icon,omitempty"`
+	// Category groups the plugin in ArcMD's list, as "sync" or "image".
+	Category string `json:"category,omitempty"`
 	// Engine is the lowest ArcMD version the plugin works with, as
 	// "0.1.0"; "" is any.
 	Engine string `json:"engine,omitempty"`
