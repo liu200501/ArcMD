@@ -71,6 +71,12 @@ type WASMHost struct {
 	rt     wazero.Runtime
 	mu     sync.Mutex
 	closed bool
+
+	// proxied caches one Transport per proxy configuration so plugin HTTP calls
+	// reuse keep-alive connections instead of rebuilding a pool (and paying a
+	// TCP + TLS handshake) on every request.
+	proxiedMu sync.Mutex
+	proxied   map[string]*http.Transport
 }
 
 // NewWASMHost initializes a wazero runtime with WASI (no filesystem or sockets)
@@ -117,6 +123,12 @@ func (h *WASMHost) Close() error {
 	}
 	h.closed = true
 	h.mu.Unlock()
+	h.proxiedMu.Lock()
+	for _, tr := range h.proxied {
+		tr.CloseIdleConnections()
+	}
+	h.proxied = nil
+	h.proxiedMu.Unlock()
 	return h.rt.Close(context.Background())
 }
 
@@ -558,8 +570,10 @@ func (h *WASMHost) dispatch(ctx context.Context, inv *invocationState, req HostR
 }
 
 // clientThroughProxy returns a shallow client copy whose transport routes
-// through req.ProxyURL, or the client unchanged for a direct connection.
-func clientThroughProxy(client *http.Client, req HostRequest) (*http.Client, error) {
+// through req.ProxyURL, or the client unchanged for a direct connection. The
+// proxied transport is cached per proxy configuration so sequential API calls
+// keep their keep-alive connections instead of redoing TCP + TLS every time.
+func (h *WASMHost) clientThroughProxy(client *http.Client, req HostRequest) (*http.Client, error) {
 	raw := strings.TrimSpace(req.ProxyURL)
 	if raw == "" {
 		return client, nil
@@ -586,8 +600,19 @@ func clientThroughProxy(client *http.Client, req HostRequest) (*http.Client, err
 	if !ok {
 		return nil, errors.New("proxy requires an HTTP transport")
 	}
-	clone := tr.Clone()
-	clone.Proxy = http.ProxyURL(u)
+	key := raw + "\x00" + req.ProxyUsername + "\x00" + req.ProxyPassword + "\x00" + fmt.Sprintf("%p", tr)
+	h.proxiedMu.Lock()
+	if h.proxied == nil {
+		h.proxied = map[string]*http.Transport{}
+	}
+	clone, ok := h.proxied[key]
+	if !ok {
+		clone = tr.Clone()
+		clone.Proxy = http.ProxyURL(u)
+		clone.MaxIdleConnsPerHost = 8
+		h.proxied[key] = clone
+	}
+	h.proxiedMu.Unlock()
 	out := *client
 	out.Transport = clone
 	return &out, nil
@@ -636,7 +661,7 @@ func (h *WASMHost) doHTTP(ctx context.Context, req HostRequest, body []byte, bud
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
 	}
-	if proxied, perr := clientThroughProxy(client, req); perr != nil {
+	if proxied, perr := h.clientThroughProxy(client, req); perr != nil {
 		return fail(CodeInvalidArgument, perr)
 	} else {
 		client = proxied

@@ -7,13 +7,14 @@ import (
 
 func TestClientThroughProxy(t *testing.T) {
 	base := &http.Client{}
+	h := &WASMHost{}
 
-	direct, err := clientThroughProxy(base, HostRequest{})
+	direct, err := h.clientThroughProxy(base, HostRequest{})
 	if err != nil || direct.Transport != nil {
 		t.Fatalf("direct client changed: %+v, %v", direct, err)
 	}
 
-	proxied, err := clientThroughProxy(base, HostRequest{
+	proxied, err := h.clientThroughProxy(base, HostRequest{
 		ProxyURL:      "http://127.0.0.1:7890",
 		ProxyUsername: "u",
 		ProxyPassword: "p",
@@ -40,10 +41,24 @@ func TestClientThroughProxy(t *testing.T) {
 		t.Fatal("proxy password not applied")
 	}
 
-	if _, err := clientThroughProxy(base, HostRequest{ProxyURL: "ftp://proxy"}); err == nil {
+	// A second call with the same proxy config reuses the same transport, so
+	// keep-alive connections survive between requests.
+	again, err := h.clientThroughProxy(base, HostRequest{
+		ProxyURL:      "http://127.0.0.1:7890",
+		ProxyUsername: "u",
+		ProxyPassword: "p",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Transport != proxied.Transport {
+		t.Fatal("proxied transport was not reused for identical config")
+	}
+
+	if _, err := h.clientThroughProxy(base, HostRequest{ProxyURL: "ftp://proxy"}); err == nil {
 		t.Fatal("unsupported proxy scheme accepted")
 	}
-	if _, err := clientThroughProxy(base, HostRequest{ProxyURL: "not a url"}); err == nil {
+	if _, err := h.clientThroughProxy(base, HostRequest{ProxyURL: "not a url"}); err == nil {
 		t.Fatal("invalid proxy URL accepted")
 	}
 }
