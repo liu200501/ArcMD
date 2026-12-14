@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/draw"
 	_ "image/png"
+	"math"
 	"runtime"
 	"sync"
 	"syscall"
@@ -43,21 +44,25 @@ var (
 	// {C7D2D82F-F789-41A4-B0D0-EE703E47ADAD} IPdfPageRenderOptions
 	iidIPdfPageRenderOptions = winGUID{0x3C98056F, 0xB7CF, 0x4C29, [8]byte{0x9A, 0x04, 0x52, 0xD9, 0x02, 0x67, 0xF4, 0x25}}
 
-	winOnce             sync.Once
-	winReady            bool
-	winRTWork           chan func()
-	combaseDLL          = windows.NewLazySystemDLL("combase.dll")
-	shcoreDLL           = windows.NewLazySystemDLL("shcore.dll")
-	kernel32DLL         = windows.NewLazySystemDLL("kernel32.dll")
-	procRoInitialize    = combaseDLL.NewProc("RoInitialize")
-	procRoGetFactory    = combaseDLL.NewProc("RoGetActivationFactory")
-	procRoActivateInst  = combaseDLL.NewProc("RoActivateInstance")
-	procWinCreateString = combaseDLL.NewProc("WindowsCreateString")
-	procWinDeleteString = combaseDLL.NewProc("WindowsDeleteString")
-	procCreateRASOnFile = shcoreDLL.NewProc("CreateRandomAccessStreamOnFile")
-	procCreateStreamRAS = shcoreDLL.NewProc("CreateStreamOverRandomAccessStream")
-	procSleep           = kernel32DLL.NewProc("Sleep")
-	procRtlMoveMemory   = kernel32DLL.NewProc("RtlMoveMemory")
+	winOnce              sync.Once
+	winReady             bool
+	winRTWork            chan func()
+	combaseDLL           = windows.NewLazySystemDLL("combase.dll")
+	shcoreDLL            = windows.NewLazySystemDLL("shcore.dll")
+	kernel32DLL          = windows.NewLazySystemDLL("kernel32.dll")
+	user32DLL            = windows.NewLazySystemDLL("user32.dll")
+	procRoInitialize     = combaseDLL.NewProc("RoInitialize")
+	procRoGetFactory     = combaseDLL.NewProc("RoGetActivationFactory")
+	procRoActivateInst   = combaseDLL.NewProc("RoActivateInstance")
+	procWinCreateString  = combaseDLL.NewProc("WindowsCreateString")
+	procWinDeleteString  = combaseDLL.NewProc("WindowsDeleteString")
+	procCreateRASOnFile  = shcoreDLL.NewProc("CreateRandomAccessStreamOnFile")
+	procCreateStreamRAS  = shcoreDLL.NewProc("CreateStreamOverRandomAccessStream")
+	procSleep            = kernel32DLL.NewProc("Sleep")
+	procRtlMoveMemory    = kernel32DLL.NewProc("RtlMoveMemory")
+	procGetDpiForSystem  = user32DLL.NewProc("GetDpiForSystem")
+	procMonitorFromPt    = user32DLL.NewProc("MonitorFromPoint")
+	procGetDpiForMonitor = shcoreDLL.NewProc("GetDpiForMonitor")
 )
 
 func initWinPDF() bool {
@@ -287,6 +292,34 @@ func openPlatformBytes(data []byte) (platformDoc, error) {
 
 func (w *winPDF) PageCount() int { return w.cnt }
 
+// winRenderScale is the DPI factor WinRT multiplies PdfPageRenderOptions
+// destination sizes by (it treats them as DIPs). Requesting N device pixels
+// without dividing by it renders ~N×scale (e.g. 1.25× at 125%), wasting ~56%
+// more pixels. Falls back to 1 when the API is unavailable.
+func winRenderScale() float64 {
+	// GetDpiForMonitor reports the real monitor DPI even when the process is not
+	// DPI-aware; GetDpiForSystem then answers 96 in that case.
+	if procGetDpiForMonitor.Find() == nil && procMonitorFromPt.Find() == nil {
+		// POINT{0,0} is passed by value as an 8-byte integer on x64.
+		hmon, _, _ := procMonitorFromPt.Call(0, 1) // MONITOR_DEFAULTTOPRIMARY
+		if hmon != 0 {
+			var dx, dy uint32
+			hr, _, _ := procGetDpiForMonitor.Call(hmon, 0, uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy))) // MDT_EFFECTIVE_DPI
+			if int32(hr) >= 0 && dx >= 48 && dx <= 480 {
+				return float64(dx) / 96.0
+			}
+		}
+	}
+	if err := procGetDpiForSystem.Find(); err != nil {
+		return 1
+	}
+	dpi, _, _ := procGetDpiForSystem.Call()
+	if dpi < 48 || dpi > 480 {
+		return 1
+	}
+	return float64(dpi) / 96.0
+}
+
 // PageInfo delegates to the pure-Go parser via Open's fallback instead of
 // invoking IPdfPage WinRT property slots across COM ABIs.
 func (w *winPDF) PageInfo(page int) (PageInfo, bool) { return PageInfo{}, false }
@@ -296,6 +329,12 @@ func (w *winPDF) RenderPage(page int, widthPx, heightPx int, extraRotate int) (*
 	baseW, baseH := widthPx, heightPx
 	if rot == 90 || rot == 270 {
 		baseW, baseH = heightPx, widthPx
+	}
+	// Compensate for WinRT's DPI scaling so the bitmap matches the requested
+	// device-pixel size instead of being scale× larger.
+	if scale := winRenderScale(); scale > 0 {
+		baseW = max(1, int(math.Round(float64(baseW)/scale)))
+		baseH = max(1, int(math.Round(float64(baseH)/scale)))
 	}
 
 	var (
@@ -314,10 +353,45 @@ func (w *winPDF) RenderPage(page int, widthPx, heightPx int, extraRotate int) (*
 	if err != nil {
 		return nil, err
 	}
-	b := img.Bounds()
-	rgba := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(rgba, rgba.Bounds(), img, b.Min, draw.Src)
-	return rotateRGBA(rgba, rot), nil
+	// PNG decodes RGBA pages straight to *image.RGBA; reuse it instead of
+	// copying the whole page into a second buffer before rotating.
+	var rgba *image.RGBA
+	if decoded, ok := img.(*image.RGBA); ok && decoded.Bounds().Min == (image.Point{}) {
+		rgba = rotateRGBA(decoded, rot)
+	} else {
+		b := img.Bounds()
+		rgba = image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+		draw.Draw(rgba, rgba.Bounds(), img, b.Min, draw.Src)
+		rgba = rotateRGBA(rgba, rot)
+	}
+	// WinRT may still answer a slightly different pixel size than requested;
+	// scale so callers always get exactly (widthPx, heightPx).
+	if rgba.Bounds().Dx() != widthPx || rgba.Bounds().Dy() != heightPx {
+		rgba = resizeNearestRGBA(rgba, widthPx, heightPx)
+	}
+	return rgba, nil
+}
+
+func resizeNearestRGBA(src *image.RGBA, w, h int) *image.RGBA {
+	if src == nil || w <= 0 || h <= 0 {
+		return src
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw == w && sh == h {
+		return src
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		sy := sb.Min.Y + y*sh/h
+		srow := src.Pix[(sy-sb.Min.Y)*src.Stride:]
+		drow := dst.Pix[y*dst.Stride:]
+		for x := range w {
+			sx := sb.Min.X + x*sw/w
+			copy(drow[x*4:x*4+4], srow[(sx-sb.Min.X)*4:(sx-sb.Min.X)*4+4])
+		}
+	}
+	return dst
 }
 
 func (w *winPDF) renderPagePNGOnWorker(page int, baseW, baseH int) ([]byte, error) {

@@ -3232,7 +3232,11 @@ func buildSpaceHomeCard(sp *space.Space, ix *search.Index, st vault.DocStat, wor
 		card.kind = "pdf"
 		card.kindBadge = "PDF"
 		card.kindDetail = i18n.T("只读 PDF")
-		if full, err := vault.Resolve(sp.Root, st.Path); err == nil {
+		// Reuse the search index's extracted text; opening and parsing every PDF
+		// again on each home render is what made folders with many PDFs slow.
+		if txt, ok := ix.TextOf(sp.ID, st.Path); ok && strings.TrimSpace(txt) != "" {
+			card.excerpt = cleanHomeExcerpt(txt, card.title)
+		} else if full, err := vault.Resolve(sp.Root, st.Path); err == nil {
 			if doc, pErr := pdfdoc.Open(full); pErr == nil {
 				pages := doc.PageCount()
 				if pages > 0 {

@@ -536,6 +536,37 @@ func (v *PDFViewer) pageBitmap(page, targetPx int, now time.Time, invalidate fun
 		return bmp
 	}
 
+	if fallback == nil {
+		// Progressive first paint: render a cheap low-resolution preview first so
+		// the page appears quickly, then the exact-resolution frame replaces it.
+		previewBucket := quantizePDFWidth(min(bucket, 512))
+		if previewBucket < bucket {
+			pkey := pdfBitmapKey{page: page, widthPx: previewBucket, rotate: rot}
+			if !v.inflight[pkey] {
+				v.inflight[pkey] = true
+				doc := v.Doc
+				go func() {
+					pdfRenderSem <- struct{}{}
+					defer func() { <-pdfRenderSem }()
+					if v.closed.Load() {
+						return
+					}
+					img, err := doc.RenderPage(page, previewBucket, rot)
+					if v.closed.Load() {
+						return
+					}
+					select {
+					case v.results <- pdfRenderResult{key: pkey, img: img, err: err}:
+					default:
+					}
+					invalidate()
+				}()
+			}
+			v.mu.Unlock()
+			return nil
+		}
+	}
+
 	if !v.inflight[key] {
 		v.inflight[key] = true
 		doc := v.Doc
@@ -1034,7 +1065,9 @@ func (v *PDFViewer) pageAtScroll(y, availH float32) int {
 
 func (v *PDFViewer) paintPages(p *ui.Painter, bounds ui.Rect, scrollY, viewH float32, t *ui.Theme, pg Page, invalidate func()) {
 	dpi := max(p.Scale(), 1.0)
-	overscan := max(viewH*0.85, 360)
+	// Keep a smaller overscan: fewer pages are queued for rasterization up front,
+	// so the visible page finishes rendering sooner.
+	overscan := max(viewH*0.6, 280)
 	visTop := scrollY - overscan
 	visBot := scrollY + max(viewH, 480) + overscan
 
