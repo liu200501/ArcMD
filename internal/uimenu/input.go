@@ -81,6 +81,7 @@ func inlineInput(value *string, submit, blur, cancel func(), step func(int)) *ui
 		}
 	}
 	in.OnFocus(func(focused bool) {
+		println("DEBUG input focus", focused, *value)
 		if focused {
 			menuFocus = false
 		} else if !menuFocus {
@@ -88,6 +89,7 @@ func inlineInput(value *string, submit, blur, cancel func(), step func(int)) *ui
 		}
 	})
 	in.OnSubmit(func() {
+		println("DEBUG input submit", *value)
 		if strings.TrimSpace(*value) == "" && step == nil {
 			submit()
 			return
