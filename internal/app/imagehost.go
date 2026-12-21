@@ -253,7 +253,11 @@ func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int, don
 	a.showUploadProgress(0, total)
 	go func() {
 		results := uploadAll(func(done int) {
-			post(func() { a.showUploadProgress(done, total) })
+			// The final count is replaced by the outcome toast right after
+			// apply, so only intermediate progress needs its own callback.
+			if done < total {
+				post(func() { a.showUploadProgress(done, total) })
+			}
 		})
 		post(func() {
 			apply(results)

@@ -800,9 +800,6 @@ func needsAutoformatCheck(kind string, blockOffset int, text string) bool {
 	if text == " " && blockOffset <= 10 {
 		return true
 	}
-	if kind == "bullet" && (text == "]" || text == "] ") && blockOffset <= 10 {
-		return true
-	}
 	if blockOffset == 0 {
 		if _, _, ok := leadingHeadingPrefix(text); ok {
 			return true
