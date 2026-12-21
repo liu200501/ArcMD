@@ -2101,7 +2101,6 @@ func (a *App) commitRename() { a.finishRename(true) }
 
 func (a *App) finishRename(openDuplicated bool) {
 	rel, name := a.renaming, strings.TrimSpace(a.newName)
-	println("DEBUG finishRename", openDuplicated, rel, name)
 	openPending := openDuplicated && a.openAfterRename != "" && a.openAfterRename == rel
 	dupPending := a.pendingDupUndo != nil && a.pendingDupUndo.space == a.renameSpace && a.pendingDupUndo.rel == rel
 	a.renaming = ""

@@ -288,7 +288,13 @@ func (a *App) favoriteTile(i int, f space.Favorite, grid *ui.Memo[favoriteGrid],
 		})
 	})
 	if sp != nil && a.renameSpace == sp.ID && a.renaming == f.Path {
-		a.renameUnder(tile)
+		// A favorite in the active space also has its row in the tree, which
+		// is kept while renaming. Only the other space's tile, with no row
+		// here, hosts the field; two auto-focused fields would blur each
+		// other and cancel the rename.
+		if active := a.state.ActiveSpace(); active == nil || active.ID != sp.ID {
+			a.renameUnder(tile)
+		}
 	}
 	a.contextMenu(tile, func(m *editor.PopupMenu) {
 		a.holdSidebarMenu()

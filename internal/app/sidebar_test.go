@@ -843,13 +843,8 @@ func TestSidebarAutoPeekSettingAndBehavior(t *testing.T) {
 	tt.Frame()
 	tt.Type("重命名文档")
 	tt.Key(0, ui.KeyEnter)
-	tt.Frame()
-	t.Logf("DEBUG after enter: renaming=%q newName=%q renameSpace=%q focus=%v library=%v peek=%v folded=%v focusedName=%v docRel=%q sidebarHidden=%v narrow=%v narrowShown=%v",
-		a.renaming, a.newName, a.renameSpace, a.focus, a.library.open, a.peek, a.folded(), tt.Focused("名称"), a.doc.rel, a.sidebarHidden, a.narrow, a.narrowShown)
 	tt.Advance(time.Second)
 	tt.Frame()
-	t.Logf("DEBUG after advance: renaming=%q newName=%q renameSpace=%q focus=%v library=%v peek=%v folded=%v focusedName=%v docRel=%q sidebarHidden=%v narrow=%v narrowShown=%v",
-		a.renaming, a.newName, a.renameSpace, a.focus, a.library.open, a.peek, a.folded(), tt.Focused("名称"), a.doc.rel, a.sidebarHidden, a.narrow, a.narrowShown)
 	if a.folded() || a.renaming == "" || !tt.Focused("名称") {
 		t.Fatalf("palette rename with auto-peek off should reveal docked sidebar: folded=%v renaming=%q focused=%v", a.folded(), a.renaming, tt.Focused("名称"))
 	}
