@@ -181,3 +181,54 @@ func TestExportMermaidMeasureWideLetters(t *testing.T) {
 		t.Fatalf("20 W at 13 DIP measure %.1f, want the rendered width", w)
 	}
 }
+
+func TestExportHTMLImageAlignment(t *testing.T) {
+	doc := document.New()
+	defImg := document.NewBlock("image", "default.png")
+	defImg.URL = "assets/default.png"
+	centerBare := document.NewBlock("image", "")
+	centerBare.URL = "assets/center.png"
+	centerBare.Align = "center"
+	rightBare := document.NewBlock("image", "right")
+	rightBare.URL = "assets/right.png"
+	rightBare.Align = "right"
+	capLeft := document.NewBlock("image", "图一 · 默认")
+	capLeft.URL = "assets/a.png"
+	capCenter := document.NewBlock("image", "图二 · 居中")
+	capCenter.URL = "assets/b.png"
+	capCenter.Align = "center"
+	capRight := document.NewBlock("image", "图三 · 右对齐")
+	capRight.URL = "assets/c.png"
+	capRight.Align = "right"
+	doc.Blocks = []*document.Block{defImg, centerBare, rightBare, capLeft, capCenter, capRight}
+
+	out := ExportHTML(doc)
+	wantClip := `<html><body><!--StartFragment-->` +
+		`<img src="assets/default.png" alt="default.png">` +
+		`<p style="text-align:center"><img src="assets/center.png" alt=""></p>` +
+		`<img src="assets/right.png" alt="right" align="right">` +
+		`<img src="assets/a.png" alt="图一 · 默认">` +
+		`<p style="text-align:center"><img src="assets/b.png" alt="图二 · 居中"></p>` +
+		`<img src="assets/c.png" alt="图三 · 右对齐" align="right">` +
+		`<!--EndFragment--></body></html>`
+	if out != wantClip {
+		t.Fatalf("ExportHTML image alignment:\n got: %s\nwant: %s", out, wantClip)
+	}
+
+	pageOut := ExportHTMLPage(doc, testHTMLTheme())
+	if strings.Contains(pageOut, "<html>") || strings.Contains(pageOut, "<body>") || strings.Contains(pageOut, "<!--StartFragment-->") {
+		t.Fatalf("ExportHTMLPage should return inner article markup without clipboard html/body wrapper:\n%s", pageOut)
+	}
+	for _, wantFrag := range []string{
+		`<figure class="arcmd-figure"><img src="assets/default.png" alt="default.png"></figure>`,
+		`<figure class="arcmd-figure" style="text-align:center"><img src="assets/center.png" alt=""></figure>`,
+		`<figure class="arcmd-figure" style="text-align:right"><img src="assets/right.png" alt="right"></figure>`,
+		`<figure class="arcmd-figure"><img src="assets/a.png" alt="图一 · 默认"><figcaption>图一 · 默认</figcaption></figure>`,
+		`<figure class="arcmd-figure" style="text-align:center"><img src="assets/b.png" alt="图二 · 居中"><figcaption>图二 · 居中</figcaption></figure>`,
+		`<figure class="arcmd-figure" style="text-align:right"><img src="assets/c.png" alt="图三 · 右对齐"><figcaption>图三 · 右对齐</figcaption></figure>`,
+	} {
+		if !strings.Contains(pageOut, wantFrag) {
+			t.Fatalf("ExportHTMLPage missing %q:\n%s", wantFrag, pageOut)
+		}
+	}
+}

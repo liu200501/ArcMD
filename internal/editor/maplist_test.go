@@ -20,6 +20,9 @@ func TestMapListCodePlacement(t *testing.T) {
 		{"indented outer", "- Outer\n  - Inner\n\n  " + strings.ReplaceAll(fence, "\n", "\n  ") + "\n\n- Tail", []int{0, 1, 1, 0}},
 		{"empty item", "- `pd.read_csv(data_file)`\n-\n```python\ninputs, outputs = data.iloc[:, 0:2], data.iloc[:, 2]\ninputs = inputs.fillna(inputs.mean())\n```\n\n\n", []int{0, 0}},
 		{"nested empty item", "- Outer\n  - Inner\n  -\n" + fence + "\n\n- Tail", []int{0, 1, 1, 0}},
+		{"empty checkboxes", "- [ ] \n- [x] \n", []int{0, 0}},
+		{"formula as item body", "- $$x$$\n", []int{0, 1}},
+		{"empty numbered item", "1. A\n2. \n3. C\n", []int{0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := ImportMarkdown(tc.source)

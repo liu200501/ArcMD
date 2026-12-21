@@ -1,7 +1,9 @@
 package mermaid
 
 import (
+	"cmp"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -153,6 +155,146 @@ func TestFlowchartNestedSiblingFrames(t *testing.T) {
 				}
 			}
 			assertNoLabelOverlap(t, d.Labels)
+			assertNoPathCutsNonEndpointNodes(t, d)
+		})
+	}
+}
+
+func TestFlowchartSubgraphEdgesLR(t *testing.T) {
+	src := `flowchart LR
+	subgraph 1["a"]
+		2["b"]
+		3["c"]
+		4["d"]
+	end
+	subgraph A["a"]
+		B["b"]
+		C["c"]
+		D["d"]
+	end
+	subgraph AA["aa"]
+		BB["bb"]
+	end
+
+	1 -- "test" --> A
+	A -. "test" .-> AA`
+
+	d, err := ParseAndLayout(src, nil)
+	if err != nil {
+		t.Fatalf("ParseAndLayout failed: %v", err)
+	}
+	assertDiagramBounds(t, d)
+
+	var groups, nodes []ShapeOp
+	for _, s := range d.Shapes {
+		switch s.Role {
+		case RoleSubgraph:
+			groups = append(groups, s)
+		case RoleNode:
+			nodes = append(nodes, s)
+		}
+	}
+	if len(groups) != 3 || len(nodes) != 7 || len(d.Paths) != 2 {
+		t.Fatalf("got %d subgraphs, %d nodes, %d paths; want 3, 7, 2", len(groups), len(nodes), len(d.Paths))
+	}
+	assertNoOverlap(t, groups)
+	assertNoOverlap(t, nodes)
+	assertNoLabelOverlap(t, d.Labels)
+	assertNoEdgeLabelOverlapsNode(t, d)
+	assertNoPathCutsNonEndpointNodes(t, d)
+
+	for _, lb := range d.Labels {
+		if lb.Role == RoleNode && (lb.Text == "1" || lb.Text == "A" || lb.Text == "AA") {
+			t.Fatalf("unexpected standalone node label %q created for subgraph ID", lb.Text)
+		}
+	}
+
+	slices.SortFunc(groups, func(a, b ShapeOp) int {
+		return cmp.Compare(a.X, b.X)
+	})
+	g1, gA, gAA := groups[0], groups[1], groups[2]
+	if g1.X+g1.W >= gA.X || gA.X+gA.W >= gAA.X {
+		t.Fatalf("expected subgraphs ordered strictly left-to-right: g1=%+v gA=%+v gAA=%+v", g1, gA, gAA)
+	}
+
+	var solidEdge, dashedEdge PathOp
+	for _, p := range d.Paths {
+		switch p.Style {
+		case EdgeSolid:
+			solidEdge = p
+		case EdgeDashed:
+			dashedEdge = p
+		}
+	}
+	if len(solidEdge.Points) < 2 || len(dashedEdge.Points) < 2 {
+		t.Fatalf("expected both solid and dashed paths, got %+v", d.Paths)
+	}
+	if abs32(solidEdge.Points[0][0]-(g1.X+g1.W)) > 1 || abs32(solidEdge.Points[len(solidEdge.Points)-1][0]-gA.X) > 1 {
+		t.Fatalf("solid edge endpoints %v do not attach to g1->gA borders (%+v -> %+v)", solidEdge.Points, g1, gA)
+	}
+	if abs32(dashedEdge.Points[0][0]-(gA.X+gA.W)) > 1 || abs32(dashedEdge.Points[len(dashedEdge.Points)-1][0]-gAA.X) > 1 {
+		t.Fatalf("dashed edge endpoints %v do not attach to gA->gAA borders (%+v -> %+v)", dashedEdge.Points, gA, gAA)
+	}
+
+	var edgeLabels []LabelOp
+	for _, lb := range d.Labels {
+		if lb.Role == RoleEdgeLabel {
+			edgeLabels = append(edgeLabels, lb)
+			for _, g := range groups {
+				if lb.X < g.X+g.W && g.X < lb.X+lb.W && lb.Y < g.Y+g.H && g.Y < lb.Y+lb.H {
+					t.Fatalf("edge label %+v overlaps subgraph %+v", lb, g)
+				}
+			}
+		}
+	}
+	if len(edgeLabels) != 2 {
+		t.Fatalf("expected 2 edge labels, got %d", len(edgeLabels))
+	}
+}
+
+func TestFlowchartSubgraphMixedAndMultiRankEdges(t *testing.T) {
+	const body = `
+	Start --> S1
+	subgraph S1[First]
+		A1 --> A2
+	end
+	subgraph S2[Second]
+		B1
+		B2
+	end
+	subgraph S3[Third]
+		C1
+	end
+	S1 -- "step" --> S2
+	S2 -. "next" .-> S3
+	S1 -->|skip| S3
+	S2 -.-> S1
+	S3 --> Done`
+
+	for _, dir := range []string{"LR", "RL", "TD", "BT"} {
+		t.Run(dir, func(t *testing.T) {
+			d, err := ParseAndLayout("flowchart "+dir+"\n"+body, nil)
+			if err != nil {
+				t.Fatalf("ParseAndLayout %s failed: %v", dir, err)
+			}
+			assertDiagramBounds(t, d)
+
+			var groups, nodes []ShapeOp
+			for _, s := range d.Shapes {
+				switch s.Role {
+				case RoleSubgraph:
+					groups = append(groups, s)
+				case RoleNode:
+					nodes = append(nodes, s)
+				}
+			}
+			if len(groups) != 3 || len(nodes) != 7 || len(d.Paths) != 7 {
+				t.Fatalf("%s: got %d subgraphs, %d nodes, %d paths; want 3, 7, 7", dir, len(groups), len(nodes), len(d.Paths))
+			}
+			assertNoOverlap(t, groups)
+			assertNoOverlap(t, nodes)
+			assertNoLabelOverlap(t, d.Labels)
+			assertNoEdgeLabelOverlapsNode(t, d)
 			assertNoPathCutsNonEndpointNodes(t, d)
 		})
 	}

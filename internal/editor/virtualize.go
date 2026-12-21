@@ -123,14 +123,24 @@ func tableStamp(b *document.Block) runsStamp {
 	lo := uint64(14695981039346656037)
 	hi := uint64(0x9e3779b97f4a7c15) ^ uint64(len(b.Children))
 	lo = fnvMixUint64(lo, uint64(len(b.Widths)))
+	lo = fnvMixUint32(lo, math.Float32bits(b.TableWidth))
+	if b.NoHeader {
+		hi = fnvMixUint64(hi, 0x7a5c3d1e)
+	}
 	for _, w := range b.Widths {
 		lo = fnvMixUint32(lo, math.Float32bits(w))
 	}
 	for ri, tr := range b.Children {
 		hi = fnvMixUint64(hi, uint64(ri+1)<<8|uint64(len(tr.Children)))
+		if tr.RowHeight > 0 {
+			lo = fnvMixUint32(lo, math.Float32bits(tr.RowHeight))
+		}
 		for _, cell := range tr.Children {
 			st := makeRunsStamp(cell.Runs)
 			lo = fnvMixUint64(lo, st.lo^uint64(cell.ColSpan)<<16^uint64(cell.RowSpan))
+			if cell.VAlign != "" {
+				lo = fnvMixUint64(lo, uint64(cell.VAlign[0])<<24)
+			}
 			hi = fnvMixUint64(hi, st.hi)
 		}
 	}
@@ -241,7 +251,7 @@ func (e *Editor) cachedTableNaturalWidths(b *document.Block, padX float32) cache
 	nrows := len(b.Children)
 	nonEmpty := false
 
-	measureCell := func(cell *document.Block) (cellNat, cellMath float32) {
+	measureCell := func(cell *document.Block, isHeader bool) (cellNat, cellMath float32) {
 		txt := cell.Text()
 		if txt == "" {
 			return baseEmpty, 0
@@ -287,8 +297,15 @@ func (e *Editor) cachedTableNaturalWidths(b *document.Block, padX float32) cache
 			// Cap pure prose so a long sentence wraps instead of starving neighbor
 			// columns, while never capping inline formulas below their natural width.
 			proseW := lineW - lineMathW
+			if isHeader {
+				// Table headers render at semibold weight, which advances wider than regular prose.
+				proseW *= 1.06
+			}
 			cappedLineW := lineMathW + min(proseW, 380)
 			extraPad := float32(8)
+			if isHeader {
+				extraPad = 14
+			}
 			if lineMathW > 0 {
 				extraPad = 20
 			}
@@ -306,16 +323,17 @@ func (e *Editor) cachedTableNaturalWidths(b *document.Block, padX float32) cache
 		cellNat, cellMathNeed float32
 	}
 	var spans []spanCell
+	hasHeader := document.TableHasHeader(b)
 	for ri, tr := range b.Children {
+		isHeader := hasHeader && ri == 0
 		for ci, cell := range tr.Children {
 			if covered[cell] {
 				continue
 			}
 			spanCols, _ := document.Span(cell)
 			spanCols = min(spanCols, cols-ci)
-			_ = ri
 			_ = nrows
-			cNat, cMath := measureCell(cell)
+			cNat, cMath := measureCell(cell, isHeader)
 			if spanCols <= 1 {
 				nat[ci] = max(nat[ci], cNat)
 				mathNeed[ci] = max(mathNeed[ci], cMath)
@@ -369,8 +387,10 @@ func estimateSegmentAdvance(s string, fontSize float32) float32 {
 			w += fontSize * 2.0
 		case r >= 0x1100:
 			w += fontSize * 1.02
+		case r > 0x7f:
+			w += fontSize * 0.72
 		default:
-			w += fontSize * 0.56
+			w += fontSize * 0.58
 		}
 	}
 	return w
@@ -437,19 +457,45 @@ func distributeTableWidths(cw cachedTableWidths, w float32) []float32 {
 	return widths
 }
 
-// tableSpan gives a top-level table wider horizontal room on wide pages when
-// its columns or formulas naturally exceed the standard prose column, while
-// keeping margins for its left block handle and right bookmark mark.
+// tableSpan positions a table horizontally. Explicit pixel-sized tables
+// honor TableWidth (left-aligned to the body column when <= bodyW, centered
+// when widened into margins up to availW). Automatic/proportional tables stay
+// aligned with the body unless inline formulas require wider cells.
 func (e *Editor) tableSpan(b *document.Block, pageW, bodyW float32) (x, w float32) {
 	if b == nil || b.Kind != "table" || b.Indent > 0 || e.printing || e.mapTablePreview || len(b.Children) == 0 || len(b.Children[0].Children) == 0 {
 		return e.padding, bodyW
 	}
 	availW := max(bodyW, pageW-160)
+	cw := e.cachedTableNaturalWidths(b, 14*e.zoomFactor())
+	if b.TableWidth > 0 && len(b.Widths) == cw.cols {
+		minTotal := min(availW, float32(cw.cols)*48)
+		wantW := max(minTotal, b.TableWidth)
+		if !cw.allEmpty {
+			baseMin := min(float32(52), bodyW/float32(cw.cols))
+			sumMathMin := float32(0)
+			for _, need := range cw.mathNeed {
+				sumMathMin += max(baseMin, need)
+			}
+			wantW = max(wantW, sumMathMin)
+		}
+		tw := min(availW, wantW)
+		if tw <= bodyW+0.5 {
+			return e.padding, tw
+		}
+		return (pageW - tw) / 2, tw
+	}
 	if availW <= bodyW {
 		return e.padding, bodyW
 	}
-	cw := e.cachedTableNaturalWidths(b, 14*e.zoomFactor())
 	wantW := bodyW
+	if !cw.allEmpty {
+		baseMin := min(float32(52), bodyW/float32(cw.cols))
+		sumMathMin := float32(0)
+		for _, need := range cw.mathNeed {
+			sumMathMin += max(baseMin, need)
+		}
+		wantW = max(wantW, sumMathMin)
+	}
 	if len(b.Widths) == cw.cols {
 		sum := float32(0)
 		for _, v := range b.Widths {
@@ -462,12 +508,6 @@ func (e *Editor) tableSpan(b *document.Block, pageW, bodyW float32) (x, w float3
 				}
 			}
 		}
-	} else if !cw.allEmpty {
-		sumNat := float32(0)
-		for _, v := range cw.nat {
-			sumNat += v
-		}
-		wantW = max(wantW, sumNat)
 	}
 	tw := min(availW, wantW)
 	if tw <= bodyW+0.5 {
@@ -476,7 +516,7 @@ func (e *Editor) tableSpan(b *document.Block, pageW, bodyW float32) (x, w float3
 	return (pageW - tw) / 2, tw
 }
 
-func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, winTop, winBottom float32, leafOf func(string) document.Leaf, cellTop *float32, header *bool, blockLayout func(*document.Block, float32, float32, float32) float32) float32 {
+func (e *Editor) layoutTable(b *document.Block, x, y, w, maxTableW, bodyW float32, canDefer bool, winTop, winBottom float32, leafOf func(string) document.Leaf, cellTop *float32, header *bool, blockLayout func(*document.Block, float32, float32, float32) float32) float32 {
 	if len(b.Children) == 0 || b.Children[0] == nil || len(b.Children[0].Children) == 0 {
 		return 0
 	}
@@ -485,10 +525,17 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 	if e.mapTablePreview {
 		padX, padY, minRow, extra = mapCellX, mapCellY, mapCellMinRow, 2*mapCellY
 	}
+	hasHeader := document.TableHasHeader(b)
 	start := y
 	y += 22
 	top := y
 	cols := len(b.Children[0].Children)
+	if b.TableWidth > 0 && len(b.Widths) == cols && !e.printing && !e.mapTablePreview {
+		minTotal := min(w, float32(cols)*48)
+		if b.TableWidth < w {
+			w = max(minTotal, b.TableWidth)
+		}
+	}
 	var widths []float32
 	var tStamp runsStamp
 	if len(b.Widths) == cols {
@@ -537,6 +584,7 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 			table := ui.Rect{X: x, Y: top, W: w, H: estInner}
 			var cells []decoration
 			for ri, tr := range b.Children {
+				isHdr := hasHeader && ri == 0
 				for ci, cell := range tr.Children {
 					if ci >= cols || covered[cell] {
 						continue
@@ -555,17 +603,20 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 						x:            colEdges[ci] + padX,
 						y:            rect.Y + padY,
 						size:         14 * z,
-						tableHeader:  ri == 0,
+						tableHeader:  isHdr,
 					})
-					cells = append(cells, decoration{kind: "cell", rect: rect, table: table, header: ri == 0, right: ci+spanCols < cols, below: ri+spanRows < nrows, tone: cell.Background, id: cell.ID, ownerID: b.ID, rowIdx: ri, colIdx: ci, rowSpan: spanRows, colSpan: spanCols})
+					cells = append(cells, decoration{kind: "cell", rect: rect, table: table, header: isHdr, right: ci+spanCols < cols, below: ri+spanRows < nrows, tone: cell.Background, id: cell.ID, ownerID: b.ID, rowIdx: ri, colIdx: ci, rowSpan: spanRows, colSpan: spanCols})
 				}
 			}
 			e.decorations = append(e.decorations, cells...)
 			e.decorations = append(e.decorations, decoration{kind: "table", rect: table, id: b.ID, ownerID: b.ID, cols: colEdges, rows: rowEdges})
 			cx := x
-			for col := 0; col < cols-1; col++ {
+			for col := 0; col < cols; col++ {
 				cx += widths[col]
-				e.resizers = append(e.resizers, columnHandle{id: b.ID, col: col, x: cx, y: top, h: estInner, width: w, widths: widths})
+				e.resizers = append(e.resizers, columnHandle{id: b.ID, col: col, x: cx, y: top, h: estInner, width: w, maxTableW: maxTableW, bodyW: bodyW, widths: widths, isTable: true})
+			}
+			for ri := 0; ri < nrows; ri++ {
+				e.resizers = append(e.resizers, columnHandle{id: b.ID, row: ri, x: x, y: rowEdges[ri+1], h: rowH, width: w, minSize: max(28*z, minRow), isTable: true, isRowHeight: true})
 			}
 			return estTotal
 		}
@@ -578,11 +629,13 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 		cell                    *document.Block
 	}
 	var spots []placed
+	contentH := make([]float32, nrows)
 	heights := make([]float32, nrows)
+	naturalMin := make([]float32, nrows)
 	rowTop := top
 	for ri, tr := range b.Children {
-		heights[ri] = minRow
-		*header = ri == 0
+		contentH[ri] = 0
+		*header = hasHeader && ri == 0
 		*cellTop = rowTop
 		for ci, cell := range tr.Children {
 			if ci >= cols || covered[cell] {
@@ -598,10 +651,16 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 			}
 			spots = append(spots, placed{index, ri, ci, spanRows, spanCols, h, cell})
 			if spanRows == 1 {
-				heights[ri] = max(heights[ri], h)
+				contentH[ri] = max(contentH[ri], h)
 			}
 		}
 		*header = false
+		naturalMin[ri] = max(28*z, contentH[ri])
+		if tr.RowHeight > 0 {
+			heights[ri] = max(naturalMin[ri], tr.RowHeight)
+		} else {
+			heights[ri] = max(minRow, contentH[ri])
+		}
 		rowTop += heights[ri]
 	}
 	*cellTop = 0
@@ -612,7 +671,9 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 				sum += h
 			}
 			if sum < sp.h {
-				heights[sp.r+sp.rows-1] += sp.h - sum
+				lastRow := sp.r + sp.rows - 1
+				heights[lastRow] += sp.h - sum
+				naturalMin[lastRow] = max(naturalMin[lastRow], heights[lastRow])
 			}
 		}
 	}
@@ -624,9 +685,20 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 	for _, sp := range spots {
 		rect := ui.Rect{X: colEdges[sp.c], Y: rowEdges[sp.r], W: colEdges[sp.c+sp.cols] - colEdges[sp.c], H: rowEdges[sp.r+sp.rows] - rowEdges[sp.r]}
 		r := &e.rows[sp.index]
-		r.y += rect.Y + padY
+		cH := max(0, sp.h-extra)
+		availH := rect.H - 2*padY
+		dy := padY
+		if availH > cH {
+			switch sp.cell.VAlign {
+			case "middle":
+				dy = padY + (availH-cH)*0.5
+			case "bottom":
+				dy = rect.H - padY - cH
+			}
+		}
+		r.y += rect.Y + dy
 		r.rect = rect
-		cells = append(cells, decoration{kind: "cell", rect: rect, header: sp.r == 0, right: sp.c+sp.cols < cols, below: sp.r+sp.rows < nrows, tone: sp.cell.Background, id: sp.cell.ID, ownerID: b.ID, rowIdx: sp.r, colIdx: sp.c, rowSpan: sp.rows, colSpan: sp.cols})
+		cells = append(cells, decoration{kind: "cell", rect: rect, header: hasHeader && sp.r == 0, right: sp.c+sp.cols < cols, below: sp.r+sp.rows < nrows, tone: sp.cell.Background, id: sp.cell.ID, ownerID: b.ID, rowIdx: sp.r, colIdx: sp.c, rowSpan: sp.rows, colSpan: sp.cols})
 	}
 	table := ui.Rect{X: x, Y: top, W: w, H: y - top}
 	for _, d := range cells {
@@ -635,9 +707,12 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 	}
 	e.decorations = append(e.decorations, decoration{kind: "table", rect: table, id: b.ID, ownerID: b.ID, cols: colEdges, rows: rowEdges})
 	cx := x
-	for col := 0; col < cols-1; col++ {
+	for col := 0; col < cols; col++ {
 		cx += widths[col]
-		e.resizers = append(e.resizers, columnHandle{id: b.ID, col: col, x: cx, y: top, h: y - top, width: w, widths: widths})
+		e.resizers = append(e.resizers, columnHandle{id: b.ID, col: col, x: cx, y: top, h: y - top, width: w, maxTableW: maxTableW, bodyW: bodyW, widths: widths, isTable: true})
+	}
+	for ri := 0; ri < nrows; ri++ {
+		e.resizers = append(e.resizers, columnHandle{id: b.ID, row: ri, x: x, y: rowEdges[ri+1], h: heights[ri], width: w, minSize: naturalMin[ri], isTable: true, isRowHeight: true})
 	}
 	if e.shouldVirtualize() {
 		e.recordTableHeight(b, w, cols, tStamp, y-top)
@@ -657,6 +732,9 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		bottom: 8 * z,
 		gap:    8 * z,
 	}
+	if e.cardDigest {
+		m.bottom, m.gap = 4*z, 4*z
+	}
 	if e.readingLine >= 1.2 && e.readingLine <= 2.2 {
 		m.font.LineHeight = e.readingLine
 	}
@@ -670,25 +748,45 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 	switch b.Kind {
 	case "heading":
 		level := min(6, max(1, b.Level))
-		baseH := []float32{26, 22, 20, 18, 16, 16}[level-1]
-		m.font.Size = baseH * z
-		m.font.LineHeight = []float32{36.4, 30.8, 28, 25.2, 26, 26}[level-1] / baseH
 		m.font.Weight = e.page.HeadingFontWeight()
+		if e.compactCardMode() {
+			sz, lh, top, bot := compactCardHeadingMetrics(level)
+			m.font.Size = sz * z
+			m.font.LineHeight = lh
+			m.top = top * z
+			m.bottom = bot * z
+			if len(e.Doc.Blocks) > 0 && e.Doc.Blocks[0].ID == b.ID {
+				m.top = 0
+			}
+		} else if e.cardExpanded {
+			sz, lh, top, bot := expandedCardHeadingMetrics(level)
+			m.font.Size = sz * z
+			m.font.LineHeight = lh
+			m.top = top * z
+			m.bottom = bot * z
+			if len(e.Doc.Blocks) > 0 && e.Doc.Blocks[0].ID == b.ID {
+				m.top = 0
+			}
+		} else {
+			baseH := []float32{26, 22, 20, 18, 16, 16}[level-1]
+			m.font.Size = baseH * z
+			m.font.LineHeight = []float32{36.4, 30.8, 28, 25.2, 26, 26}[level-1] / baseH
+			m.top = []float32{26, 22, 20, 18, 18, 16}[level-1] * z
+			m.bottom = []float32{10, 8, 8, 8, 8, 8}[level-1] * z
+			if len(e.Doc.Blocks) > 0 && e.Doc.Blocks[0].ID == b.ID {
+				m.top = 0
+				if b.Level <= 1 {
+					// A level-1 first heading is the page title: 34 on 55.25.
+					m.font.Size, m.font.LineHeight = 34*z, 55.25/34
+					m.bottom = 22 * z
+				}
+			}
+		}
 		if number := e.layoutInputs.headingNumbers[b.ID]; number != "" {
 			m.left = headingNumberInset(number, m.font.Size)
 		}
-		m.top = []float32{26, 22, 20, 18, 18, 16}[level-1] * z
-		m.bottom = []float32{10, 8, 8, 8, 8, 8}[level-1] * z
-		if len(e.Doc.Blocks) > 0 && e.Doc.Blocks[0].ID == b.ID {
-			m.top = 0
-			if b.Level <= 1 {
-				// A level-1 first heading is the page title: 34 on 55.25.
-				m.font.Size, m.font.LineHeight = 34*z, 55.25/34
-				m.bottom = 22 * z
-			}
-		}
 	case "code", "raw", "math":
-		m.font.Family, m.font.Size, m.font.LineHeight = "monospace", 14*z, 22.0/14
+		m.font.Family, m.font.Size, m.font.LineHeight = e.codeFamily(), 14*z, 22.0/14
 		m.gap = 8 * z
 		m.left, m.right, m.top, m.bottom = 20*z, 20*z, 16*z, 16*z+m.gap
 		if b.Kind == "code" {
@@ -702,7 +800,11 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		}
 		if b.Kind == "math" {
 			m.font.Size, m.font.LineHeight = 14.4*z, 22.0/14.4
-			m.left, m.right = mathPaddingX, mathPaddingX
+			m.left, m.right = mathSourcePadX, mathSourcePadX
+			if e.cardDigest {
+				m.gap = 4 * z
+				m.top, m.bottom = 6*z, 6*z+m.gap
+			}
 		}
 	case "quote":
 		m.left, m.top, m.bottom, m.gap = 14*z, 0, 8*z, 8*z
@@ -710,8 +812,20 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		m.gap = 8 * z
 		m.left, m.right, m.top, m.bottom = 48*z, 16*z, 16*z, 16*z+m.gap
 	case "bullet", "numbered", "task":
-		m.left = (24 + float32(b.Indent)*24) * z
+		listStep := float32(24)
 		m.bottom = 8 * z
+		if e.cardDigest {
+			listStep = 20
+			m.bottom = 2.5 * z
+			m.gap = 2.5 * z
+		}
+		m.left = (listStep + float32(b.Indent)*listStep) * z
+		if number, ok := e.layoutInputs.listNumbers[b.ID]; ok {
+			// Deep lists need room for a marker wider than the usual gutter;
+			// keep single-digit top-level markers ("1."-"9.") aligned to listStep*z.
+			extra := max(0, float32(len(number.label(number.ordinal)))*8+6-listStep) * z
+			m.left += min(extra, max(0, w-m.left-listStep*z))
+		}
 	case "toggle":
 		m.left = (20 + float32(b.Indent)*20) * z
 	}
@@ -729,10 +843,13 @@ func (e *Editor) blockShapeKey(b *document.Block, font textlayout.Font, header b
 		revealed = e.inlineEditing
 	}
 	lang := ""
+	latin := ""
 	if b.Kind == "code" {
 		lang = b.Language
+	} else if b.Kind != "raw" && b.Kind != "math" {
+		latin = e.latinFontFamily
 	}
-	return shapeStyle{font: font, align: e.effectiveBlockAlign(b, header), kind: b.Kind, language: lang, revealed: revealed, notes: e.noteKey(), checked: b.Checked, header: header, noWrap: e.isCodeNoWrap(b)}
+	return shapeStyle{font: font, latinFontFamily: latin, align: e.effectiveBlockAlign(b, header), kind: b.Kind, language: lang, revealed: revealed, notes: e.noteKey(), checked: b.Checked, header: header, noWrap: e.isCodeNoWrap(b), escapeHint: e.escapeHint(b)}
 }
 
 func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool, theme *ui.Theme) []ui.Span {
@@ -795,7 +912,7 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 			attrs = append(attrs, mygostyle.FontWeight(mygostyle.Weight(weight)), mygostyle.TextColor(pg.InlineText))
 		}
 		if style.Code {
-			attrs = append(attrs, mygostyle.Font("monospace"), mygostyle.FontSize(font.Size*.875), mygostyle.Background(pg.InlineFill), mygostyle.Radius(4), mygostyle.TextColor(pg.InlineText))
+			attrs = append(attrs, mygostyle.Font(e.codeFamily()), mygostyle.FontSize(font.Size*.875), mygostyle.Background(pg.InlineFill), mygostyle.Radius(4), mygostyle.TextColor(pg.InlineText))
 		}
 		if style.Link != "" {
 			attrs = append(attrs, mygostyle.TextColor(theme.Accent), mygostyle.Underline(style.Underline), mygostyle.DecorationColor(theme.Accent.Alpha(.35)))
@@ -803,10 +920,15 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 		if c, ok := pg.TextColors[style.Color]; ok {
 			attrs = append(attrs, mygostyle.TextColor(c), mygostyle.DecorationColor(c))
 		}
-		if !style.Kbd && style.Highlight != "" {
+		if !style.Kbd && (style.Highlight != "" || style.Background != "") {
+			// Highlights cover the text background without replacing it.
+			name := style.Highlight
+			if name == "" {
+				name = style.Background
+			}
 			if style.Highlight == "light-yellow" && pg.HighlightDefault != (mygostyle.Color{}) {
 				attrs = append(attrs, mygostyle.Background(pg.HighlightDefault), mygostyle.Radius(2))
-			} else if c, ok := pg.Highlights[style.Highlight]; ok {
+			} else if c, ok := pg.Highlights[name]; ok {
 				attrs = append(attrs, mygostyle.Background(c), mygostyle.Radius(2))
 			}
 		}
@@ -818,10 +940,13 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 				weight = max(weight, e.tableHeaderWeight())
 			}
 			attrs = append(attrs, mygostyle.FontWeight(mygostyle.Weight(weight)))
-		case b.Kind == "quote":
+		case b.Kind == "quote" && style.Color == "":
 			attrs = append(attrs, mygostyle.TextColor(pg.Caption))
 		case b.Kind == "task" && b.Checked:
-			attrs = append(attrs, mygostyle.TextColor(pg.TaskDone), mygostyle.Strikethrough(true), mygostyle.DecorationColor(pg.TaskDone))
+			attrs = append(attrs, mygostyle.Strikethrough(true))
+			if style.Color == "" {
+				attrs = append(attrs, mygostyle.TextColor(pg.TaskDone), mygostyle.DecorationColor(pg.TaskDone))
+			}
 		}
 		span := ui.Span{Text: run.Text}
 		if len(attrs) > 0 {
@@ -833,7 +958,13 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 		}
 		spans = append(spans, span)
 	}
+	if end := e.escapeHint(b); end > 0 {
+		spans = e.tintEscape(spans, end)
+	}
 	if b.Kind != "math" && b.Kind != "raw" {
+		if e.latinFontFamily != "" {
+			spans = textlayout.SplitLatinSpans(spans, e.latinFontFamily)
+		}
 		spans = padDecoratedSpans(spans, b.Runs, font.Size)
 	}
 	if len(spans) == 0 {
@@ -851,9 +982,6 @@ func (e *Editor) shapeBlock(b *document.Block, key shapeStyle, shapeWidth float3
 	}
 	if key.align == "right" {
 		align = mygostyle.End
-	}
-	if b.Kind == "math" || b.Kind == "image" {
-		align = mygostyle.Center
 	}
 	layoutWidth := shapeWidth
 	if key.noWrap {
@@ -920,14 +1048,14 @@ func (e *Editor) estimateBlockHeight(b *document.Block, font textlayout.Font, sh
 	avail := shapeWidth
 	if noWrap {
 		avail = -shapeWidth
-	} else if font.Family != "monospace" {
+	} else if font.Family != e.codeFamily() {
 		// Word-boundary wrapping breaks slightly earlier than glyph sums.
 		avail *= 0.94
 	}
 	avail = max(16, avail)
 	lines := 1
 	curW := float32(0)
-	baseMono := font.Family == "monospace"
+	baseMono := font.Family == e.codeFamily()
 	for i := range b.Runs {
 		run := &b.Runs[i]
 		if run.IsImage() {
@@ -1208,12 +1336,6 @@ func (e *Editor) syncMotionAfterShift(owner string, afterY, dy float32) {
 			}
 		}
 	}
-	for trID, slide := range e.motion.tableRows {
-		if slide.laidY >= afterY {
-			slide.laidY += dy
-			e.motion.tableRows[trID] = slide
-		}
-	}
 }
 
 func (e *Editor) resizerRangeForOwner(owner string) (start, end int) {
@@ -1290,14 +1412,14 @@ func (e *Editor) materializeTable(rowIndex int, owner string, o Options) bool {
 		if e.motion.tableRows != nil && len(table.Children)+1 == len(newTable.rows) {
 			for ri, tr := range table.Children {
 				if _, ok := e.motion.tableRows[tr.ID]; ok {
-					e.motion.tableRows[tr.ID] = blockSlide{laidY: newTable.rows[ri]}
+					e.motion.tableRows[tr.ID] = blockSlide{laidY: newTable.rows[ri] - newTable.rect.Y}
 				}
 			}
 		}
 		if e.motion.tableCols != nil && len(table.Children) > 0 && len(table.Children[0].Children)+1 == len(newTable.cols) {
 			for ci, cell := range table.Children[0].Children {
 				if _, ok := e.motion.tableCols[cell.ID]; ok {
-					e.motion.tableCols[cell.ID] = blockSlide{laidX: newTable.cols[ci]}
+					e.motion.tableCols[cell.ID] = blockSlide{laidX: newTable.cols[ci] - newTable.rect.X}
 				}
 			}
 		}

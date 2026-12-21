@@ -214,7 +214,7 @@ func (a *App) createMilestone() {
 		} else {
 			committed := d.ed.Committed()
 			if strings.EqualFold(path.Ext(d.rel), ".arcmd") {
-				content, _ = committed.Encode()
+				content, _ = committed.EncodeFile()
 			} else {
 				content = editor.ExportMarkdown(committed)
 			}

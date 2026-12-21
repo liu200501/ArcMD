@@ -175,7 +175,10 @@ func (a *App) longImageEditorOptions(source *document, title string, hideFM bool
 		Width:           float32(widthDIP),
 		FontSize:        a.prefs.ReadingSize(),
 		LineHeight:      a.prefs.ReadingLine(),
-		FontFamily:      a.prefs.BodyFamily(),
+		FontFamily:      a.prefs.BodyBaseFamily(),
+		LatinFontFamily: a.prefs.BodyLatinFamily(),
+		CodeFontFamily:  a.prefs.CodeFamily(),
+		FontRevision:    a.fonts.revision,
 		DocTitle:        title,
 		HideFrontmatter: hideFM,
 		CodeNoWrap:      a.prefs.CodeNoWrap,
@@ -255,7 +258,7 @@ func (a *App) copyLongImageWith(d *document, dark bool, widthDIP int, scale floa
 	if err != nil {
 		source = d
 	}
-	store, _, _, _ := a.owningDatabaseFor(d)
+	store, _, _ := a.owningDatabaseFor(d)
 	eo := a.longImageEditorOptions(source, d.title(), store != nil, widthDIP, dark)
 	ed := editor.FromDocument(doc)
 	plan := editor.PlanLongImage(ed, editor.LongImageOptions{
@@ -304,7 +307,7 @@ func (a *App) startLongImageRender(job *imgExport) {
 		a.notify("导出失败。%v", err)
 		return
 	}
-	store, _, _, _ := a.owningDatabaseFor(d)
+	store, _, _ := a.owningDatabaseFor(d)
 	job.doc = d
 	job.source = source
 	job.root = root

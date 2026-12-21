@@ -7,6 +7,23 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/document"
 )
 
+func TestLegacyChapterMarkerRoundTrip(t *testing.T) {
+	const marker = "<!-- arcmd:chapter {\"id\":\"same\",\"level\":9,\"title\":\"Deep\"} -->"
+	const invalid = "<!-- arcmd:chapter {broken} -->"
+	const source = marker + "\n\n" + invalid + "\n\n~~~md\n" + marker + "\n~~~\n"
+	doc := ImportMarkdown(source)
+	if got := doc.Blocks[0]; got.Kind != "heading" || got.Level != 6 || got.Text() != "Deep" {
+		t.Fatalf("deep marker: %+v", got)
+	}
+	want := strings.Replace(source, marker, "###### Deep", 1)
+	if got := ExportMarkdown(doc); got != want {
+		t.Fatalf("expected only the valid standalone marker to change: %q", got)
+	}
+	if text, _ := ExtractMarkdownText(source); !strings.HasPrefix(text, "Deep\n") || !strings.Contains(text, marker) {
+		t.Fatalf("search text lost the title or the fenced example: %q", text)
+	}
+}
+
 func TestMarkdownTrailingProseWhitespace(t *testing.T) {
 	for _, tc := range []struct{ source, want string }{
 		{"line ", "line "},
@@ -23,6 +40,41 @@ func TestMarkdownTrailingProseWhitespace(t *testing.T) {
 		}
 		if got := ImportMarkdown(ExportMarkdown(doc)).PlainText(); got != tc.want {
 			t.Errorf("reopen %q: got %q, want %q", tc.source, got, tc.want)
+		}
+	}
+}
+
+func TestMarkdownEmptyTaskMarkers(t *testing.T) {
+	for _, tc := range []struct {
+		source, kind, text string
+		checked            bool
+	}{
+		{"- [ ] \n", "task", "", false},
+		{"- [x] \n", "task", "", true},
+		{"* [X]\t\r\n", "task", "", true},
+		{"+ [ ]", "task", "", false},
+		{"1. [x]", "task", "", true},
+		{"- \\[x]", "bullet", "[x]", false},
+		{"- [ ] [x]", "task", "[x]", false},
+		{"- [x]word", "bullet", "[x]word", false},
+		{"- [x]\n  next", "bullet", "[x]\nnext", false},
+		{"-\n  [x]", "bullet", "[x]", false},
+	} {
+		doc := ImportMarkdown(tc.source)
+		if len(doc.Blocks) != 1 {
+			t.Errorf("import %q: got %d blocks", tc.source, len(doc.Blocks))
+			continue
+		}
+		b := doc.Blocks[0]
+		if b.Kind != tc.kind || b.Text() != tc.text || b.Checked != tc.checked {
+			t.Errorf("import %q: kind=%q text=%q checked=%v", tc.source, b.Kind, b.Text(), b.Checked)
+		}
+		if tc.kind == "task" {
+			doc.ImportSource = ""
+			out := ExportMarkdown(doc)
+			if !sameDocumentSemantics(ImportMarkdown(out), doc) {
+				t.Errorf("task changed when reopening %q as %q", tc.source, out)
+			}
 		}
 	}
 }
@@ -150,6 +202,7 @@ func TestAllPaletteColorsAndAnnotationsRoundTrip(t *testing.T) {
 	}
 	for _, h := range document.TextHighlights {
 		runs = append(runs, document.Run{Text: h, Style: document.Style{Highlight: h}}, document.Run{Text: " "})
+		runs = append(runs, document.Run{Text: h, Style: document.Style{Background: h}}, document.Run{Text: " "})
 	}
 	for i, a := range document.Annotations {
 		ac := document.TextColors[i%len(document.TextColors)]
@@ -158,6 +211,7 @@ func TestAllPaletteColorsAndAnnotationsRoundTrip(t *testing.T) {
 	// Intraword CJK + bold + color + annotation without spaces.
 	runs = append(runs,
 		document.Run{Text: "前缀"},
+		document.Run{Text: "叠加", Style: document.Style{Background: "light-blue", Highlight: "light-yellow", Color: "green"}},
 		document.Run{Text: "高亮重点", Style: document.Style{Bold: true, Italic: true, Color: "red", Highlight: "yellow", Annotation: "underline", AnnotationColor: "blue"}},
 		document.Run{Text: "后缀"},
 	)
@@ -515,4 +569,569 @@ func TestHTMLTagsKbdCenterHrAndCommentsRoundTrip(t *testing.T) {
 	if !sameDocumentSemantics(fresh, reloaded) {
 		t.Fatalf("fresh <kbd> round-trip mismatch:\n md=%s\n got=%+v", md, reloaded.Blocks[0].Runs)
 	}
+}
+
+func TestIssue383LeadingBracketAndBlockSyntaxRoundTrip(t *testing.T) {
+	t.Run("literal-leading-brackets-and-block-prefixes-roundtrip", func(t *testing.T) {
+		nestedBullet1 := document.NewBlock("bullet", "父项")
+		nestedBullet2 := document.NewBlock("bullet", "[子项] 二层")
+		nestedBullet2.Indent = 1
+		nestedBullet3 := document.NewBlock("bullet", "[孙项] 三层")
+		nestedBullet3.Indent = 2
+
+		styledQuote := document.NewBlock("quote", "[高亮引用] 内容")
+		styledQuote.Background = "light-yellow"
+
+		quotedList := &document.Block{
+			ID:   document.NewID(),
+			Kind: "blockquote",
+			Children: []*document.Block{
+				document.NewBlock("bullet", "引用父项"),
+				func() *document.Block { b := document.NewBlock("bullet", "引用二层"); b.Indent = 1; return b }(),
+				func() *document.Block {
+					b := document.NewBlock("bullet", "[引用三层] 文本")
+					b.Indent = 2
+					return b
+				}(),
+			},
+		}
+
+		cases := []struct {
+			name   string
+			blocks []*document.Block
+		}{
+			{
+				name: "paragraph-leading-bracket-followed-by-prose",
+				blocks: []*document.Block{
+					document.NewBlock("paragraph", "[重要] 会议纪要"),
+					document.NewBlock("paragraph", "后续正文不能被公式块吞掉"),
+				},
+			},
+			{
+				name: "paragraph-literal-link-footnote-and-backslash-bracket",
+				blocks: []*document.Block{
+					document.NewBlock("paragraph", "[not a link](/foo/bar)"),
+					document.NewBlock("paragraph", "[^1]: literal footnote"),
+					document.NewBlock("paragraph", `[x\]`),
+					document.NewBlock("paragraph", "第一行\u2028[第二行] 软换行"),
+				},
+			},
+			{
+				name: "task-and-list-leading-brackets",
+				blocks: []*document.Block{
+					document.NewBlock("task", "[] 同类任务"),
+					document.NewBlock("bullet", "[a] b"),
+					document.NewBlock("bullet", "[ ] 非任务项"),
+					document.NewBlock("bullet", "[x] 非已完成任务"),
+					nestedBullet1,
+					nestedBullet2,
+					nestedBullet3,
+				},
+			},
+			{
+				name: "quote-literal-alert-and-nested-quoted-list",
+				blocks: []*document.Block{
+					document.NewBlock("quote", "[!NOTE]"),
+					document.NewBlock("quote", "> 同类引用"),
+					document.NewBlock("quote", "> 第一行\u2028> 第二行"),
+					styledQuote,
+					quotedList,
+					document.NewBlock("callout", "==="),
+					document.NewBlock("callout", "--"),
+				},
+			},
+			{
+				name: "literal-block-prefixes-in-lists-and-paragraphs",
+				blocks: []*document.Block{
+					document.NewBlock("bullet", "- 同类列表"),
+					document.NewBlock("bullet", "+ 加号项"),
+					document.NewBlock("bullet", "1. 数字项"),
+					document.NewBlock("bullet", "> 引用文本"),
+					document.NewBlock("bullet", "## 标题文本"),
+					document.NewBlock("task", "- 任务里的横杠"),
+					document.NewBlock("numbered", "2. 编号里的数字"),
+					document.NewBlock("paragraph", "    【】 保持正文"),
+					document.NewBlock("paragraph", "\t制表符开头"),
+					document.NewBlock("paragraph", "    - 四格横杠"),
+					document.NewBlock("paragraph", "    [重要] 四格方括号"),
+					document.NewBlock("paragraph", "- 普通段落横杠"),
+					document.NewBlock("paragraph", "+ 普通段落加号"),
+					document.NewBlock("paragraph", "> 普通段落大于号"),
+					document.NewBlock("paragraph", "# 普通段落井号"),
+					document.NewBlock("paragraph", "1. 普通段落编号"),
+					document.NewBlock("paragraph", "2) 普通段落右括号编号"),
+					document.NewBlock("paragraph", "---"),
+					document.NewBlock("paragraph", "~~~"),
+					{ID: document.NewID(), Kind: "paragraph", Runs: []document.Run{{Text: "$$", Style: document.Style{NoMath: true}}}},
+					document.NewBlock("paragraph", "标题行\u2028---"),
+					document.NewBlock("paragraph", "标题行\u2028==="),
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := document.New()
+				doc.Blocks = tc.blocks
+				if err := doc.Validate(); err != nil {
+					t.Fatalf("fixture invalid: %v", err)
+				}
+				md1 := ExportMarkdown(doc)
+				reloaded1 := ImportMarkdown(md1)
+				if err := reloaded1.Validate(); err != nil {
+					t.Fatalf("reloaded1 invalid: %v\nmd:\n%s", err, md1)
+				}
+				if !sameBlockSliceSemantics(doc.Blocks, reloaded1.Blocks) {
+					for i := 0; i < max(len(doc.Blocks), len(reloaded1.Blocks)); i++ {
+						if i >= len(doc.Blocks) || i >= len(reloaded1.Blocks) || !sameBlockSemantics(doc.Blocks[i], reloaded1.Blocks[i]) {
+							var wb, gb any
+							if i < len(doc.Blocks) {
+								wb = *doc.Blocks[i]
+							}
+							if i < len(reloaded1.Blocks) {
+								gb = *reloaded1.Blocks[i]
+							}
+							t.Errorf("block %d mismatch:\n  want: %+v\n  got:  %+v", i, wb, gb)
+						}
+					}
+					t.Fatalf("first round-trip mismatch:\nmd:\n%s", md1)
+				}
+				// Clear ImportSource and verify a second full export/import cycle stays identical.
+				reloaded1.ImportSource = ""
+				md2 := ExportMarkdown(reloaded1)
+				reloaded2 := ImportMarkdown(md2)
+				if !sameBlockSliceSemantics(doc.Blocks, reloaded2.Blocks) {
+					t.Fatalf("second round-trip mismatch:\nmd2:\n%s\nwant: %+v\ngot:  %+v", md2, doc.Blocks, reloaded2.Blocks)
+				}
+			})
+		}
+	})
+
+	t.Run("valid-latex-bracket-math-and-code-blocks-preserved", func(t *testing.T) {
+		const mixed = "\\[重要] 会议纪要\n\n\\[\nx + y\n\\]\n\n\\[a^2 + b^2 = c^2\\]\n\n> \\[\n> \\alpha + \\beta\n> \\]\n\n```\n\\[\nnot math\n```\n\n    \\[indented code]\n\n后续正文\n"
+		doc := ImportMarkdown(mixed)
+		if err := doc.Validate(); err != nil {
+			t.Fatalf("ImportMarkdown(mixed) invalid: %v", err)
+		}
+		if len(doc.Blocks) != 7 {
+			t.Fatalf("expected 7 blocks, got %d: %+v", len(doc.Blocks), doc.Blocks)
+		}
+		if b := doc.Blocks[0]; b.Kind != "paragraph" || b.Text() != "[重要] 会议纪要" {
+			t.Fatalf("block 0 = (%q, %q), want paragraph [重要] 会议纪要", b.Kind, b.Text())
+		}
+		if b := doc.Blocks[1]; b.Kind != "math" || b.Text() != "x + y" {
+			t.Fatalf("block 1 = (%q, %q), want math x + y", b.Kind, b.Text())
+		}
+		if b := doc.Blocks[2]; b.Kind != "math" || b.Text() != "a^2 + b^2 = c^2" {
+			t.Fatalf("block 2 = (%q, %q), want single-line math", b.Kind, b.Text())
+		}
+		if b := doc.Blocks[3]; b.Kind != "math" || b.Text() != `\alpha + \beta` {
+			t.Fatalf("block 3 = %+v, want quoted math", b)
+		}
+		if b := doc.Blocks[4]; b.Kind != "code" || b.Text() != "\\[\nnot math" {
+			t.Fatalf("block 4 = (%q, %q), want untouched fenced code", b.Kind, b.Text())
+		}
+		if b := doc.Blocks[5]; b.Kind != "code" || b.Text() != `\[indented code]` {
+			t.Fatalf("block 5 = (%q, %q), want untouched indented code", b.Kind, b.Text())
+		}
+		if b := doc.Blocks[6]; b.Kind != "paragraph" || b.Text() != "后续正文" {
+			t.Fatalf("block 6 = (%q, %q), want trailing paragraph", b.Kind, b.Text())
+		}
+
+		// SourceMap and partial edit preserve original ImportSource spans accurately.
+		sm := BuildMarkdownSourceMap(mixed)
+		tailOff := len([]rune(mixed[:strings.Index(mixed, "后续正文")]))
+		tailAnchor, _, _ := sm.AnchorAtRuneOffset(doc, tailOff)
+		if tailAnchor.BlockID != doc.Blocks[6].ID || sm.SourceOffset(doc, tailAnchor) != tailOff {
+			t.Fatalf("SourceMap anchor for trailing paragraph = %+v (srcOff=%d, want %d), want block %s",
+				tailAnchor, sm.SourceOffset(doc, tailAnchor), tailOff, doc.Blocks[6].ID)
+		}
+		eng := document.NewEngine(doc)
+		lastLeaf := eng.Doc.Leaves()[len(eng.Doc.Leaves())-1]
+		eng.Replace(lastLeaf.Start, lastLeaf.End, "已修改尾段")
+		exported := ExportMarkdown(eng.Doc)
+		if !strings.HasPrefix(exported, "\\[重要] 会议纪要\n\n") || !strings.HasSuffix(exported, "已修改尾段\n") {
+			t.Fatalf("partial edit corrupted unedited leading bracket span:\n%s", exported)
+		}
+	})
+
+	t.Run("no-spurious-escapes-on-headings-tags-and-signed-numbers", func(t *testing.T) {
+		doc := document.New()
+		h1 := document.NewBlock("heading", "1. 引言")
+		h1.Level = 1
+		h2 := document.NewBlock("heading", "- 副标题")
+		h2.Level = 2
+		doc.Blocks = []*document.Block{
+			h1,
+			h2,
+			document.NewBlock("paragraph", "#标签 正常"),
+			document.NewBlock("paragraph", "-5°C 到 +10°C"),
+		}
+		got := ExportMarkdown(doc)
+		want := "# 1. 引言\n\n## - 副标题\n\n#标签 正常\n\n-5°C 到 +10°C\n"
+		if got != want {
+			t.Fatalf("unexpected escaping:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+
+		// Plain "$$" paragraph without NoMath still stays a paragraph after save/reload.
+		plainDollar := document.New()
+		plainDollar.Blocks = []*document.Block{document.NewBlock("paragraph", "$$")}
+		reloadedDollar := ImportMarkdown(ExportMarkdown(plainDollar))
+		if len(reloadedDollar.Blocks) != 1 || reloadedDollar.Blocks[0].Kind != "paragraph" || reloadedDollar.Blocks[0].Text() != "$$" {
+			t.Fatalf("plain $$ paragraph degraded on round-trip: %+v", reloadedDollar.Blocks)
+		}
+	})
+}
+
+// Leading "~~~" and "$$" are escaped so they cannot open a code fence or a
+// display formula, but the escape must not swallow a strikethrough that
+// follows literal tildes or leave a second "$" free to pair as inline math.
+func TestLeadingTildeAndDollarEscapesKeepInlineMarks(t *testing.T) {
+	strike := document.Style{Strike: true}
+	para := func(runs ...document.Run) *document.Block {
+		return &document.Block{ID: document.NewID(), Kind: "paragraph", Runs: runs}
+	}
+	for _, tc := range []struct {
+		name  string
+		block *document.Block
+		want  string
+		// textOnly compares the reloaded text instead of the runs: a leading
+		// "$$" without NoMath comes back as escaped literal dollars.
+		textOnly bool
+	}{
+		{"literal-tilde-then-strike", para(document.Run{Text: "~"}, document.Run{Text: "approx", Style: strike}), `\~~~approx~~`, false},
+		{"two-literal-tildes-then-strike", para(document.Run{Text: "~~"}, document.Run{Text: "approx", Style: strike}), `\~\~~~approx~~`, false},
+		{"literal-tildes-with-trailing-pair", para(document.Run{Text: "~~~a~~"}), `\~\~\~a~~`, false},
+		{"strike-text-starting-with-tilde", para(document.Run{Text: "~approx", Style: strike}), `<del>~approx</del>`, false},
+		{"strike-after-soft-break", para(document.Run{Text: "x ~"}, document.Run{Text: "approx", Style: strike}), "x  \n" + `\~~~approx~~`, false},
+		{"callout-tilde-then-strike", &document.Block{ID: document.NewID(), Kind: "callout", Runs: []document.Run{{Text: "~"}, {Text: "approx", Style: strike}}}, `\~~~approx~~`, false},
+		{"leading-double-dollar", para(document.Run{Text: "$$100 and $200$"}), `\$\$100 and $200$`, true},
+		{"leading-double-dollar-literal", para(document.Run{Text: "$$100 and $200$", Style: document.Style{NoMath: true}}), `\$\$100 and \$200\$`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := document.New()
+			doc.Blocks = []*document.Block{tc.block}
+			if err := doc.Validate(); err != nil {
+				t.Fatalf("fixture invalid: %v", err)
+			}
+			md := ExportMarkdown(doc)
+			if !strings.Contains(md, tc.want) {
+				t.Fatalf("export %q does not contain %q", md, tc.want)
+			}
+			reloaded := ImportMarkdown(md)
+			if len(reloaded.Blocks) != 1 || reloaded.Blocks[0].Kind != tc.block.Kind || reloaded.Blocks[0].Text() != tc.block.Text() ||
+				!tc.textOnly && !sameBlockSemantics(tc.block, reloaded.Blocks[0]) {
+				t.Fatalf("round-trip changed the block\nmd: %q\nwant: %+v\ngot:  %+v", md, *tc.block, reloaded.Blocks)
+			}
+			if again := ExportMarkdown(reloaded); again != md {
+				t.Fatalf("second export differs:\nfirst:  %q\nsecond: %q", md, again)
+			}
+		})
+	}
+}
+
+func TestIssue388LiteralBracketMathAndLeadingWhitespaceRoundTrip(t *testing.T) {
+	t.Run("literal-backslash-bracket-across-containers", func(t *testing.T) {
+		h1 := document.NewBlock("heading", `\[a\]`)
+		h1.Level = 1
+
+		quotedList := &document.Block{
+			ID:   document.NewID(),
+			Kind: "blockquote",
+			Children: []*document.Block{
+				document.NewBlock("bullet", `\[a\]`),
+			},
+		}
+
+		calloutEmoji := document.NewBlock("callout", `\[a\]`)
+		calloutEmoji.Color = "purple"
+		calloutEmoji.Emoji = "🎯"
+		calloutEmoji.Align = "center"
+
+		tbl := document.Table(2, 2)
+		tbl.Children[0].Children[0].Runs = []document.Run{{Text: "Header"}}
+		tbl.Children[0].Children[1].Runs = []document.Run{{Text: `\[a\]`}}
+		tbl.Children[1].Children[0].Runs = []document.Run{{Text: `foo \[a\] bar`}}
+		tbl.Children[1].Children[1].Runs = []document.Run{{Text: `x [a\]`}}
+
+		fn := document.NewBlock("footnote", `\[a\]`)
+		fn.NoteLabel = "n1"
+
+		toggle := document.NewBlock("toggle", "Toggle")
+		toggle.Folded = false
+		toggleBody := document.NewBlock("paragraph", `\[a\]`)
+		toggleBody.Indent = 1
+
+		cols := document.Columns()
+		cols.Children[0].Children = []*document.Block{document.NewBlock("paragraph", `\[a\]`)}
+		cols.Children[1].Children = []*document.Block{document.NewBlock("callout", `    \[a\]`)}
+
+		boldInside := &document.Block{
+			ID:   document.NewID(),
+			Kind: "paragraph",
+			Runs: []document.Run{
+				{Text: `\[`},
+				{Text: "a", Style: document.Style{Bold: true}},
+				{Text: `\]`},
+			},
+		}
+		codeClose := &document.Block{
+			ID:   document.NewID(),
+			Kind: "paragraph",
+			Runs: []document.Run{
+				{Text: "[note] use "},
+				{Text: `\]`, Style: document.Style{Code: true}},
+			},
+		}
+		mathClose := document.NewBlock("paragraph", `[note] see $\]$`)
+		withDigitMath := document.NewBlock("paragraph", `\[a\] and $1+2$`)
+		withDollarInside := document.NewBlock("paragraph", `\[$a$\]`)
+		withPriceNoMath := &document.Block{
+			ID:   document.NewID(),
+			Kind: "paragraph",
+			Runs: []document.Run{{Text: `\[$100\]`, Style: document.Style{NoMath: true}}},
+		}
+
+		doc := document.New()
+		doc.Blocks = []*document.Block{
+			document.NewBlock("paragraph", `\[a\]`),
+			document.NewBlock("paragraph", `foo \[a\] bar`),
+			document.NewBlock("paragraph", `x [a\] y`),
+			document.NewBlock("paragraph", `\[a\] and \[b\]`),
+			document.NewBlock("paragraph", `\[\]`),
+			document.NewBlock("paragraph", `\[a\\]`),
+			document.NewBlock("paragraph", "\\[a\u2028\\]"),
+			boldInside,
+			codeClose,
+			mathClose,
+			withDigitMath,
+			withDollarInside,
+			withPriceNoMath,
+			h1,
+			document.NewBlock("bullet", `\[a\]`),
+			document.NewBlock("numbered", `\[a\]`),
+			document.NewBlock("task", `\[a\]`),
+			document.NewBlock("quote", `\[a\]`),
+			quotedList,
+			document.NewBlock("callout", `\[a\]`),
+			calloutEmoji,
+			tbl,
+			fn,
+			toggle,
+			toggleBody,
+			cols,
+		}
+		if err := doc.Validate(); err != nil {
+			t.Fatalf("fixture invalid: %v", err)
+		}
+
+		md1 := ExportMarkdown(doc)
+		if !strings.HasPrefix(md1, `\\\[a\\]`+"\n") {
+			t.Fatalf("expected clean CommonMark export for literal \\[a\\], got:\n%s", md1)
+		}
+
+		reloaded1 := ImportMarkdown(md1)
+		if err := reloaded1.Validate(); err != nil {
+			t.Fatalf("reloaded1 invalid: %v\nmd:\n%s", err, md1)
+		}
+		if !sameBlockSliceSemantics(doc.Blocks, reloaded1.Blocks) {
+			for i := 0; i < max(len(doc.Blocks), len(reloaded1.Blocks)); i++ {
+				if i >= len(doc.Blocks) || i >= len(reloaded1.Blocks) || !sameBlockSemantics(doc.Blocks[i], reloaded1.Blocks[i]) {
+					var wb, gb any
+					if i < len(doc.Blocks) {
+						wb = *doc.Blocks[i]
+					}
+					if i < len(reloaded1.Blocks) {
+						gb = *reloaded1.Blocks[i]
+					}
+					t.Errorf("block %d mismatch:\n  want: %+v\n  got:  %+v", i, wb, gb)
+				}
+			}
+			t.Fatalf("first round-trip mismatch:\nmd:\n%s", md1)
+		}
+
+		reloaded1.ImportSource = ""
+		md2 := ExportMarkdown(reloaded1)
+		reloaded2 := ImportMarkdown(md2)
+		if !sameBlockSliceSemantics(doc.Blocks, reloaded2.Blocks) {
+			t.Fatalf("second round-trip mismatch:\nmd2:\n%s", md2)
+		}
+		if md2 != md1 {
+			t.Fatalf("second export drifted:\nmd1:\n%s\nmd2:\n%s", md1, md2)
+		}
+	})
+
+	t.Run("external-inline-latex-math-and-reference-links-preserved", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+			want string
+		}{
+			{"inline-bracket-math", `Here is \[a + b\] inline.`, "Here is $a + b$ inline."},
+			{"latex-row-break-before-close", `Here is \[a\\\] inline.`, `Here is $a\\$ inline.`},
+			{"latex-inequality-with-later-gt", `Check \[a<b\] and x>y`, "Check $a<b$ and x>y"},
+			{"literal-then-real-bracket-math", `\\\[a\\] and \[b\]`, `\[a\] and $b$`},
+			{"escaped-paren-even-backslashes", `\(a\\)`, `(a\)`},
+			{"real-inline-paren-math", `Value \(x + y\) done.`, "Value $x + y$ done."},
+			{"html-comment-inside-paragraph", `\[note] <!-- \] --> tail`, "[note]  tail"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := ImportMarkdown(tc.src)
+				if len(doc.Blocks) != 1 || doc.Blocks[0].Kind != "paragraph" || doc.Blocks[0].Text() != tc.want {
+					t.Fatalf("ImportMarkdown(%q) = %+v (text=%q), want %q", tc.src, doc.Blocks, doc.Blocks[0].Text(), tc.want)
+				}
+			})
+		}
+
+		// Reference link in the same paragraph must survive rescuing \\\[a\\].
+		refSrc := "See [foo][bar] and \\\\\\[a\\\\].\n\n[bar]: https://example.com\n"
+		refDoc := ImportMarkdown(refSrc)
+		if len(refDoc.Blocks) != 1 || refDoc.Blocks[0].Text() != `See foo and \[a\].` {
+			t.Fatalf("ref link paragraph = %+v", refDoc.Blocks)
+		}
+		foundLink := false
+		for _, r := range refDoc.Blocks[0].Runs {
+			if r.Text == "foo" && r.Style.Link == "https://example.com" {
+				foundLink = true
+			}
+		}
+		if !foundLink {
+			t.Fatalf("reference link lost when rescuing \\[a\\]: %+v", refDoc.Blocks[0].Runs)
+		}
+
+		// Local image with spaces in the same paragraph as \\\[a\\] must also rescue cleanly.
+		imgSrc := `\\\[a\\] ![pic](my folder/a b.png)`
+		imgDoc := ImportMarkdown(imgSrc)
+		if len(imgDoc.Blocks) != 1 || len(imgDoc.Blocks[0].Runs) != 2 ||
+			imgDoc.Blocks[0].Runs[0].Text != `\[a\] ` || !imgDoc.Blocks[0].Runs[1].IsImage() ||
+			imgDoc.Blocks[0].Runs[1].Image.URL != "my folder/a b.png" {
+			t.Fatalf("image+bracket paragraph = %+v", imgDoc.Blocks)
+		}
+	})
+
+	t.Run("callout-and-heading-leading-whitespace-roundtrip", func(t *testing.T) {
+		mkHeading := func(level int, text string) *document.Block {
+			b := document.NewBlock("heading", text)
+			b.Level = level
+			return b
+		}
+		calloutEmoji := document.NewBlock("callout", "    带图标前导空格")
+		calloutEmoji.Color = "green"
+		calloutEmoji.Emoji = "🎯"
+		calloutEmoji.Align = "center"
+
+		calloutStyled := &document.Block{
+			ID:   document.NewID(),
+			Kind: "callout",
+			Runs: []document.Run{{Text: "    粗体前导空格", Style: document.Style{Bold: true}}},
+		}
+		calloutStrike := &document.Block{
+			ID:   document.NewID(),
+			Kind: "callout",
+			Runs: []document.Run{
+				{Text: "  ~"},
+				{Text: "approx", Style: document.Style{Strike: true}},
+			},
+		}
+		headingStyled := &document.Block{
+			ID:    document.NewID(),
+			Kind:  "heading",
+			Level: 2,
+			Runs: []document.Run{
+				{Text: "    "},
+				{Text: "粗体标题", Style: document.Style{Bold: true}},
+			},
+		}
+
+		doc := document.New()
+		doc.Blocks = []*document.Block{
+			document.NewBlock("callout", "    保留空格"),
+			document.NewBlock("callout", " 保留一格"),
+			document.NewBlock("callout", "  保留两格"),
+			document.NewBlock("callout", "   保留三格"),
+			document.NewBlock("callout", "\t保留制表"),
+			document.NewBlock("callout", " \t 混合空白"),
+			document.NewBlock("callout", "  第一行\u2028    第二行"),
+			document.NewBlock("callout", "  - 不变列表"),
+			document.NewBlock("callout", "  ==="),
+			document.NewBlock("callout", `    \[a\]`),
+			calloutEmoji,
+			calloutStyled,
+			calloutStrike,
+			mkHeading(1, "    保留空格"),
+			mkHeading(2, " 保留一格"),
+			mkHeading(3, "  保留两格"),
+			mkHeading(4, "\t保留制表"),
+			mkHeading(5, "  标题两侧空格  "),
+			mkHeading(6, `    \[a\]`),
+			mkHeading(1, "    # 保留井号"),
+			headingStyled,
+			document.NewBlock("paragraph", "    段落四格缩进"),
+			document.NewBlock("paragraph", "\t段落制表缩进"),
+			document.NewBlock("paragraph", "a\u2028    b"),
+		}
+		if err := doc.Validate(); err != nil {
+			t.Fatalf("fixture invalid: %v", err)
+		}
+
+		md1 := ExportMarkdown(doc)
+		reloaded1 := ImportMarkdown(md1)
+		if err := reloaded1.Validate(); err != nil {
+			t.Fatalf("reloaded1 invalid: %v\nmd:\n%s", err, md1)
+		}
+		if !sameBlockSliceSemantics(doc.Blocks, reloaded1.Blocks) {
+			for i := 0; i < max(len(doc.Blocks), len(reloaded1.Blocks)); i++ {
+				if i >= len(doc.Blocks) || i >= len(reloaded1.Blocks) || !sameBlockSemantics(doc.Blocks[i], reloaded1.Blocks[i]) {
+					var wb, gb any
+					if i < len(doc.Blocks) {
+						wb = *doc.Blocks[i]
+					}
+					if i < len(reloaded1.Blocks) {
+						gb = *reloaded1.Blocks[i]
+					}
+					t.Errorf("block %d mismatch:\n  want: %+v\n  got:  %+v", i, wb, gb)
+				}
+			}
+			t.Fatalf("first round-trip mismatch:\nmd:\n%s", md1)
+		}
+
+		reloaded1.ImportSource = ""
+		md2 := ExportMarkdown(reloaded1)
+		reloaded2 := ImportMarkdown(md2)
+		if !sameBlockSliceSemantics(doc.Blocks, reloaded2.Blocks) {
+			t.Fatalf("second round-trip mismatch:\nmd2:\n%s", md2)
+		}
+		if md2 != md1 {
+			t.Fatalf("second export drifted:\nmd1:\n%s\nmd2:\n%s", md1, md2)
+		}
+
+		// Search text extraction decodes &#32; cleanly without leaking entities.
+		extracted, _ := ExtractMarkdownText(md1)
+		if strings.Contains(extracted, "&#32;") || strings.Contains(extracted, "&#9;") {
+			t.Fatalf("ExtractMarkdownText leaked HTML entities: %q", extracted)
+		}
+		if !strings.Contains(extracted, "保留空格") || !strings.Contains(extracted, `\[a\]`) {
+			t.Fatalf("ExtractMarkdownText missing expected text: %q", extracted)
+		}
+	})
+
+	t.Run("external-github-alerts-unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			src   string
+			color string
+			want  string
+		}{
+			{"> [!NOTE]\n> Body", "", "Body"},
+			{"> [!TIP] Inline alert", "green", "Inline alert"},
+			{"> [!WARNING]  \n> Hard break alert", "yellow", "Hard break alert"},
+			{"> [!CAUTION]\n>\n> Separated body", "red", "Separated body"},
+			{"> [!IMPORTANT]\n>   External indented", "purple", "External indented"},
+		} {
+			d := ImportMarkdown(tc.src)
+			if len(d.Blocks) != 1 || d.Blocks[0].Kind != "callout" || d.Blocks[0].Color != tc.color || d.Blocks[0].Text() != tc.want {
+				t.Fatalf("ImportMarkdown(%q) = %+v, want callout(%q, %q)", tc.src, d.Blocks, tc.color, tc.want)
+			}
+		}
+	})
 }

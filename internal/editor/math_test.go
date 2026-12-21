@@ -752,3 +752,60 @@ func TestInlineMathEscapedUnderscoreRoundTripAndLayout(t *testing.T) {
 		t.Fatalf("Markdown round-trip mismatch: got %q, want %q", exported, source)
 	}
 }
+
+func TestDisplayMathSourceDefaultsToLeftAligned(t *testing.T) {
+	const source = "\\begin{aligned}\n  a &= b + c \\\\\n  d &= e + f\n\\end{aligned}"
+	e, tt := newTester("$$\n" + source + "\n$$")
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	focus(e, tt)
+	e.SetSelection(0, 0)
+	tt.Frame()
+
+	r := e.rows[0]
+	if r.mathHidden || r.mathPanel == 0 || r.layout == nil {
+		t.Fatalf("display math source card did not open: hidden=%v panel=%g layout=%v", r.mathHidden, r.mathPanel, r.layout)
+	}
+	if r.x != r.rect.X+mathSourcePadX {
+		t.Fatalf("math source left x = %g, want %g (aligned with $$ fence)", r.x, r.rect.X+mathSourcePadX)
+	}
+
+	line1Off := 0
+	line2Off := strings.Index(source, "  a")
+	line2TextOff := strings.Index(source, "a &= b")
+	line3TextOff := strings.Index(source, "d &= e")
+	line4Off := strings.Index(source, `\end{aligned}`)
+
+	c1 := r.layout.Caret(line1Off)
+	c2 := r.layout.Caret(line2Off)
+	c2Text := r.layout.Caret(line2TextOff)
+	c3Text := r.layout.Caret(line3TextOff)
+	c4 := r.layout.Caret(line4Off)
+
+	if c1.X > 1 || c2.X > 1 || c4.X > 1 {
+		t.Fatalf("math source lines should start at the left edge, got X: line1=%g line2=%g line4=%g (width=%g)", c1.X, c2.X, c4.X, r.rect.W)
+	}
+	if math.Abs(float64(c1.X-c4.X)) > 0.5 {
+		t.Fatalf("unindented lines should align vertically: line1=%g line4=%g", c1.X, c4.X)
+	}
+	if c2Text.X <= c1.X+8 {
+		t.Fatalf("indented line did not advance right of column 0: line1=%g line2Text=%g", c1.X, c2Text.X)
+	}
+	if math.Abs(float64(c2Text.X-c3Text.X)) > 0.5 {
+		t.Fatalf("equally indented lines should align vertically: line2=%g line3=%g", c2Text.X, c3Text.X)
+	}
+
+	// An empty display math card also places the caret at the left edge of the source well.
+	eEmpty, ttEmpty := newTester("")
+	focus(eEmpty, ttEmpty)
+	typeKeys(ttEmpty, "$$")
+	er := eEmpty.rows[0]
+	if er.mathHidden || er.mathPanel == 0 || er.layout == nil {
+		t.Fatalf("empty display math card did not open: %+v", er)
+	}
+	if er.x != er.rect.X+mathSourcePadX {
+		t.Fatalf("empty math source left x = %g, want %g", er.x, er.rect.X+mathSourcePadX)
+	}
+	if ec := er.layout.Caret(0); ec.X > 1 {
+		t.Fatalf("empty math caret should start at left edge, got X=%g (width=%g)", ec.X, er.rect.W)
+	}
+}

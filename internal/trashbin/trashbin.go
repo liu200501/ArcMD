@@ -32,20 +32,29 @@ const (
 )
 
 // Bin is the folder holding the copies, one folder each.
-type Bin struct{ Dir string }
+type Bin struct {
+	Dir string
+	// A host may keep companion files outside the bin. Clean them up
+	// before forgetting an item and sweep unpaired backups on list.
+	BeforeForget func(Item) error
+	AfterList    func(time.Time, []Item) error
+}
 
 // Item is something deleted.
 type Item struct {
 	ID string `json:"-"`
 	// Space is the ID of the space it was in, SpaceName its name then, and
 	// Path where it was in the space's folder.
-	Space     string    `json:"space"`
-	SpaceName string    `json:"spaceName"`
-	Path      string    `json:"path"`
-	Dir       bool      `json:"dir,omitempty"`
-	Assets    bool      `json:"assets,omitempty"`
-	AssetsRel string    `json:"assetsRel,omitempty"`
-	Deleted   time.Time `json:"deleted"`
+	Space             string    `json:"space"`
+	SpaceName         string    `json:"spaceName"`
+	Path              string    `json:"path"`
+	Dir               bool      `json:"dir,omitempty"`
+	Assets            bool      `json:"assets,omitempty"`
+	AssetsRel         string    `json:"assetsRel,omitempty"`
+	RestoredPath      string    `json:"restoredPath,omitempty"`
+	OSTrashPath       string    `json:"osTrashPath,omitempty"`
+	OSAssetsTrashPath string    `json:"osAssetsTrashPath,omitempty"`
+	Deleted           time.Time `json:"deleted"`
 }
 
 // Name is the item's file or folder name.
@@ -65,6 +74,16 @@ func (b Bin) Add(space, spaceName, root, rel string, now time.Time) (Item, error
 // directory assetsRel alongside rel when non-empty (instead of only checking
 // sibling <stem>.assets).
 func (b Bin) AddWithAssets(space, spaceName, root, rel, assetsRel string, now time.Time) (Item, error) {
+	return b.add(space, spaceName, root, rel, assetsRel, now, true)
+}
+
+// AddFile backs up only the file when its attachments remain in the space,
+// as when merging several documents into one that still uses their images.
+func (b Bin) AddFile(space, spaceName, root, rel string, now time.Time) (Item, error) {
+	return b.add(space, spaceName, root, rel, "", now, false)
+}
+
+func (b Bin) add(space, spaceName, root, rel, assetsRel string, now time.Time, withAssets bool) (Item, error) {
 	src, err := vault.Resolve(root, rel)
 	if err != nil {
 		return Item{}, err
@@ -75,7 +94,7 @@ func (b Bin) AddWithAssets(space, spaceName, root, rel, assetsRel string, now ti
 	}
 	total := size(src)
 	var assetsSrc, storedAssetsRel string
-	if !info.IsDir() {
+	if withAssets && !info.IsDir() {
 		if cleanAssets := strings.TrimSpace(filepath.ToSlash(assetsRel)); cleanAssets != "" {
 			cleanAssets = path.Clean(cleanAssets)
 			afull, rErr := vault.Resolve(root, cleanAssets)
@@ -193,13 +212,11 @@ func copyAll(src, dst string) error {
 // is older than Keep.
 func (b Bin) List(now time.Time) ([]Item, error) {
 	entries, err := os.ReadDir(b.Dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	var out []Item
+	var cleanupErr error
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -213,14 +230,21 @@ func (b Bin) List(now time.Time) ([]Item, error) {
 			continue
 		}
 		it.ID = e.Name()
-		if now.Sub(it.Deleted) > Keep {
-			os.RemoveAll(filepath.Join(b.Dir, e.Name()))
-			continue
+		// An unfinished restore is still needed for recovery.
+		if it.RestoredPath == "" && now.Sub(it.Deleted) > Keep {
+			if err := b.Forget(it); err == nil {
+				continue
+			} else {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
 		}
 		out = append(out, it)
 	}
 	slices.SortFunc(out, func(x, y Item) int { return y.Deleted.Compare(x.Deleted) })
-	return out, nil
+	if b.AfterList != nil {
+		cleanupErr = errors.Join(cleanupErr, b.AfterList(now, out))
+	}
+	return out, cleanupErr
 }
 
 func (b Bin) itemDir(it Item) (string, error) {
@@ -234,12 +258,98 @@ func (b Bin) itemDir(it Item) (string, error) {
 // numbered when the name is taken ("Plan 2.arcmd"), and lets the bin's
 // copy go. It returns the path it was written to.
 func (b Bin) Restore(it Item, root string) (string, error) {
+	_, rel, _, err := b.restoreImpl(it, root, false)
+	return rel, err
+}
+
+// RestorePreservingItem restores the document/folder body to root while keeping
+// the trash item (with RestoredPath recorded) until caller finishes post-restore
+// work (such as restoring sidecar comments) and calls Forget.
+// bodyCopied is true when a new copy was written to disk during this call.
+func (b Bin) RestorePreservingItem(it Item, root string) (updated Item, rel string, bodyCopied bool, err error) {
+	return b.restoreImpl(it, root, true)
+}
+
+// SetOSTrashPaths records where the operating system's trash placed the
+// original item (and its exclusive assets directory, if any), so restoring the
+// item from ArcMD can remove the duplicate left in the system trash/recycle bin.
+func (b Bin) SetOSTrashPaths(it Item, itemPath, assetsPath string) (Item, error) {
+	itemPath = strings.TrimSpace(itemPath)
+	assetsPath = strings.TrimSpace(assetsPath)
+	if itemPath == "" && assetsPath == "" {
+		return it, nil
+	}
 	dir, err := b.itemDir(it)
 	if err != nil {
-		return "", err
+		return it, err
+	}
+	it.OSTrashPath = itemPath
+	it.OSAssetsTrashPath = assetsPath
+	meta, err := json.MarshalIndent(it, "", "  ")
+	if err != nil {
+		return it, err
+	}
+	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "item.json"), meta, 0o644); err != nil {
+		return it, err
+	}
+	return it, nil
+}
+
+// RemoveOSTrashPath removes a previously trashed item from the OS trash/recycle
+// bin along with platform companion metadata (Windows $I file, Linux .trashinfo).
+// Missing files or errors are ignored so a manually emptied trash never blocks restore.
+func RemoveOSTrashPath(p string) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return
+	}
+	_ = os.RemoveAll(p)
+
+	// Windows Recycle Bin: data files are named $R<id>[.ext] paired with $I<id>[.ext]
+	// inside a $Recycle.Bin directory. Removing only $R leaves a broken entry in the UI.
+	dir := filepath.Dir(p)
+	base := filepath.Base(p)
+	if len(base) >= 2 && (base[0] == '$' && (base[1] == 'R' || base[1] == 'r')) &&
+		strings.Contains(strings.ToLower(dir), "$recycle.bin") {
+		infoName := "$I" + base[2:]
+		_ = os.Remove(filepath.Join(dir, infoName))
+	}
+
+	// Linux freedesktop.org Trash: <trashDir>/files/<name> paired with
+	// <trashDir>/info/<name>.trashinfo.
+	if filepath.Base(dir) == "files" {
+		infoPath := filepath.Join(filepath.Dir(dir), "info", base+".trashinfo")
+		_ = os.Remove(infoPath)
+	}
+}
+
+func (b Bin) restoreImpl(it Item, root string, keepItem bool) (Item, string, bool, error) {
+	if dir, err := b.itemDir(it); err == nil && it.OSTrashPath == "" && it.OSAssetsTrashPath == "" {
+		if data, rErr := os.ReadFile(filepath.Join(dir, "item.json")); rErr == nil {
+			var stored Item
+			if json.Unmarshal(data, &stored) == nil {
+				it.OSTrashPath = stored.OSTrashPath
+				it.OSAssetsTrashPath = stored.OSAssetsTrashPath
+			}
+		}
+	}
+	origIt := it
+	if it.RestoredPath != "" {
+		if target, rErr := vault.Resolve(root, it.RestoredPath); rErr == nil {
+			if _, stErr := os.Lstat(target); stErr == nil {
+				return it, it.RestoredPath, false, nil
+			}
+		}
+		// Previously restored target no longer exists; clear RestoredPath and
+		// restore the body from the trash item again instead of forgetting the backup.
+		it.RestoredPath = ""
+	}
+	dir, err := b.itemDir(it)
+	if err != nil {
+		return it, "", false, err
 	}
 	if _, err := vault.Resolve(root, it.Path); err != nil {
-		return "", err
+		return it, "", false, err
 	}
 	parent := path.Dir(it.Path)
 	if parent == "." {
@@ -248,7 +358,7 @@ func (b Bin) Restore(it Item, root string) (string, error) {
 	if parent != "" {
 		full, _ := vault.Resolve(root, parent)
 		if err := os.MkdirAll(full, 0o755); err != nil {
-			return "", err
+			return it, "", false, err
 		}
 	}
 	name := path.Base(it.Path)
@@ -265,7 +375,7 @@ func (b Bin) Restore(it Item, root string) (string, error) {
 		rel := path.Join(parent, candidate)
 		target, err := vault.Resolve(root, rel)
 		if err != nil {
-			return "", err
+			return it, "", false, err
 		}
 		if _, err := os.Lstat(target); err == nil {
 			continue
@@ -278,7 +388,7 @@ func (b Bin) Restore(it Item, root string) (string, error) {
 				hasSavedAssets = true
 				aTarget, rErr := vault.Resolve(root, restoredAssetsRel(it, rel))
 				if rErr != nil {
-					return "", rErr
+					return it, "", false, rErr
 				}
 				if _, lErr := os.Lstat(aTarget); lErr == nil {
 					continue
@@ -291,12 +401,12 @@ func (b Bin) Restore(it Item, root string) (string, error) {
 				continue
 			}
 			_ = os.RemoveAll(target)
-			return "", err
+			return it, "", false, err
 		}
 		if hasSavedAssets {
 			if err := os.MkdirAll(filepath.Dir(assetsTarget), 0o755); err != nil {
 				_ = os.RemoveAll(target)
-				return "", err
+				return it, "", false, err
 			}
 			if err := copyAll(filepath.Join(dir, "assets"), assetsTarget); err != nil {
 				_ = os.RemoveAll(target)
@@ -304,13 +414,34 @@ func (b Bin) Restore(it Item, root string) (string, error) {
 				if errors.Is(err, fs.ErrExist) {
 					continue
 				}
-				return "", err
+				return it, "", false, err
 			}
 		}
+		if keepItem {
+			it.RestoredPath = rel
+			meta, mErr := json.MarshalIndent(it, "", "  ")
+			if mErr != nil {
+				_ = os.RemoveAll(target)
+				if hasSavedAssets {
+					_ = os.RemoveAll(assetsTarget)
+				}
+				return origIt, "", false, mErr
+			}
+			if wErr := fsutil.WriteFileAtomic(filepath.Join(dir, "item.json"), meta, 0o644); wErr != nil {
+				_ = os.RemoveAll(target)
+				if hasSavedAssets {
+					_ = os.RemoveAll(assetsTarget)
+				}
+				return origIt, "", false, wErr
+			}
+			return it, rel, true, nil
+		}
+		RemoveOSTrashPath(it.OSTrashPath)
+		RemoveOSTrashPath(it.OSAssetsTrashPath)
 		os.RemoveAll(dir)
-		return rel, nil
+		return it, rel, true, nil
 	}
-	return "", errors.New("trashbin: no free name")
+	return it, "", false, errors.New("trashbin: no free name")
 }
 
 // Forget lets the bin's copy of the item go; the system's trash keeps the
@@ -319,6 +450,11 @@ func (b Bin) Forget(it Item) error {
 	dir, err := b.itemDir(it)
 	if err != nil {
 		return err
+	}
+	if b.BeforeForget != nil {
+		if err := b.BeforeForget(it); err != nil {
+			return err
+		}
 	}
 	return os.RemoveAll(dir)
 }

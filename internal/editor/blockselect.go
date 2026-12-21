@@ -86,6 +86,7 @@ func (e *Editor) SelectBlocks(from, to string) {
 		e.blocks.ids = append(e.blocks.ids, e.handles[i].id)
 	}
 	e.UnmarkText()
+	e.clearTableCellSel()
 	e.menuOpen, e.slashOpen, e.markPop.open, e.annotatePanel = false, false, false, false
 }
 
@@ -185,6 +186,10 @@ func (e *Editor) blockKeys(ev canvasinput.Event, write func(string)) bool {
 			delta = -1
 		}
 		return edit(func() { e.Engine.ShiftBlocks(ids, delta) })
+	case e.boundCommand(mods, key) == "move-line-up":
+		return edit(func() { e.Engine.ShiftBlocks(ids, -1) })
+	case e.boundCommand(mods, key) == "move-line-down":
+		return edit(func() { e.Engine.ShiftBlocks(ids, 1) })
 	case (key == ui.KeyUp || key == ui.KeyDown) && mods == ui.Shift:
 		// The end away from the anchor moves.
 		anchor := e.handleIndex(e.blocks.anchor)
@@ -250,8 +255,13 @@ func (e *Editor) blockKeys(ev canvasinput.Event, write func(string)) bool {
 	return false
 }
 
-// copyBlocks puts the blocks ids on the clipboard, whole.
+// copyBlocks puts the blocks ids on the clipboard, whole. In a read-only page
+// it falls back to plain text so no rich formatting leaves the app.
 func (e *Editor) copyBlocks(ids []string, write func(string)) {
+	if e.ReadOnly {
+		e.copyBlocksPlain(ids, write)
+		return
+	}
 	e.writeFragment(e.Engine.BlocksFragment(ids), "", write)
 }
 
@@ -343,22 +353,58 @@ func (e *Editor) marqueeTo(y float32) {
 	e.SelectBlocks(e.handles[anchor].id, e.handles[end].id)
 }
 
-// paintBlockSelection fills the selected blocks, which are always one run,
-// as one band under their text.
-func (e *Editor) paintBlockSelection(p *ui.Painter, bounds ui.Rect, t *ui.Theme) {
+func (e *Editor) blockSelectionRect(bounds ui.Rect) (ui.Rect, bool) {
 	if len(e.blocks.ids) == 0 || e.printing {
-		return
+		return ui.Rect{}, false
 	}
 	first, last := e.selectionEnds()
 	if first < 0 || last < 0 {
-		return
+		return ui.Rect{}, false
 	}
-	top := e.indexedHandle(first).top
-	bottom := e.contentEnd
-	if last+1 < len(e.handles) {
-		bottom = e.indexedHandle(last + 1).top
+	if plan := e.currentDragPlan(); plan.active && first >= plan.first && last <= plan.last {
+		return ui.Rect{}, false
 	}
-	p.Fill(ui.Rect{X: bounds.X + e.padding - 8, Y: bounds.Y + top - 4, W: e.bodyWidth() + 16, H: bottom - top}, t.Selection, 6)
+	if first == last {
+		id := e.handles[first].id
+		if r, ok := e.compactRect(id); ok {
+			dx, dy := e.visualOffset(*e.indexedRow(e.rowIDs[id]))
+			r.X += bounds.X + dx - 4
+			r.Y += bounds.Y + dy - 4
+			r.W += 8
+			return r, true
+		}
+	}
+	var visTop, visBottom float32
+	for i := first; i <= last; i++ {
+		h := e.indexedHandle(i)
+		hTop := h.top
+		hBottom := e.contentEnd
+		if i+1 < len(e.handles) {
+			hBottom = e.indexedHandle(i + 1).top
+		}
+		dy := e.ownerVisualDY(h.id)
+		top, bottom := hTop+dy, hBottom+dy
+		if i == first || top < visTop {
+			visTop = top
+		}
+		if i == first || bottom > visBottom {
+			visBottom = bottom
+		}
+	}
+	return ui.Rect{
+		X: bounds.X + e.padding - 8,
+		Y: bounds.Y + visTop - 4,
+		W: e.bodyWidth() + 16,
+		H: visBottom - visTop,
+	}, true
+}
+
+// paintBlockSelection fills the selected blocks, which are always one run,
+// as one band under their text, following their active slide animation offset.
+func (e *Editor) paintBlockSelection(p *ui.Painter, bounds ui.Rect, t *ui.Theme) {
+	if r, ok := e.blockSelectionRect(bounds); ok {
+		p.Fill(r, t.Selection, 6)
+	}
 }
 
 // writeFragment puts a fragment on the clipboard as ArcMD's structure,

@@ -3,6 +3,7 @@ package editor
 import (
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
@@ -95,17 +96,27 @@ func (m *MarkdownSourceMap) BlockAtRuneOffset(doc *document.Document, targetRune
 // top-level block ID in doc, whether targetRune precedes the first body block,
 // and the [0, 1] relative offset within that block's source span.
 func (m *MarkdownSourceMap) BlockAndFractionAtRuneOffset(doc *document.Document, targetRune int) (blockID string, atOrBeforeFirst bool, relFrac float32) {
+	anchor, before, frac := m.AnchorAtRuneOffset(doc, targetRune)
+	return anchor.BlockID, before, frac
+}
+
+// AnchorAtRuneOffset maps targetRune in m.source to the matching SourceAnchor
+// in doc (resolving to exact table row/cell, code line, and nested column or
+// toggle leaf when available), whether targetRune precedes the first body
+// block, and the [0, 1] relative offset within the owning block's source span.
+func (m *MarkdownSourceMap) AnchorAtRuneOffset(doc *document.Document, targetRune int) (anchor SourceAnchor, atOrBeforeFirst bool, relFrac float32) {
 	if doc == nil || len(doc.Blocks) == 0 {
-		return "", true, 0
+		return SourceAnchor{}, true, 0
 	}
 	if m == nil || m.doc == nil || len(m.doc.Blocks) == 0 {
-		return doc.Blocks[0].ID, true, 0
+		return SourceAnchor{BlockID: doc.Blocks[0].ID}, true, 0
 	}
 	targetByte := runeToByteOffset(m.source, targetRune)
 	match := m.alignBlocks(doc)
 
 	firstStart := -1
-	chosen := doc.Blocks[0].ID
+	chosenDoc := doc.Blocks[0]
+	var chosenSrc *document.Block
 	var chosenSpan [2]int
 	hasChosenSpan := false
 	for i, b := range doc.Blocks {
@@ -122,27 +133,212 @@ func (m *MarkdownSourceMap) BlockAndFractionAtRuneOffset(doc *document.Document,
 		}
 		if firstStart < 0 {
 			firstStart = sp[0]
-			chosen = b.ID
+			chosenDoc = b
+			chosenSrc = m.doc.Blocks[si]
 			chosenSpan, hasChosenSpan = sp, true
 			if targetByte < firstStart {
-				return chosen, true, 0
+				return SourceAnchor{BlockID: chosenDoc.ID}, true, 0
 			}
 		}
 		if sp[0] <= targetByte {
-			chosen = b.ID
+			chosenDoc = b
+			chosenSrc = m.doc.Blocks[si]
 			chosenSpan, hasChosenSpan = sp, true
 		} else {
 			break
 		}
 	}
 	if firstStart < 0 {
-		return doc.Blocks[0].ID, targetByte < m.bodyOffset, 0
+		return SourceAnchor{BlockID: doc.Blocks[0].ID}, targetByte < m.bodyOffset, 0
 	}
 	if hasChosenSpan && chosenSpan[1] > chosenSpan[0] {
 		f := float32(targetByte-chosenSpan[0]) / float32(chosenSpan[1]-chosenSpan[0])
 		relFrac = min(max(f, 0), 1)
 	}
-	return chosen, targetByte < firstStart, relFrac
+	anchor = SourceAnchor{BlockID: chosenDoc.ID}
+	if hasChosenSpan && chosenSrc != nil {
+		m.refineAnchorAtByte(chosenDoc, chosenSrc, chosenSpan, targetByte, &anchor)
+	}
+	return anchor, targetByte < firstStart, relFrac
+}
+
+func (m *MarkdownSourceMap) refineAnchorAtByte(docBlk, srcBlk *document.Block, sp [2]int, targetByte int, anchor *SourceAnchor) {
+	if docBlk == nil || srcBlk == nil || anchor == nil {
+		return
+	}
+	switch docBlk.Kind {
+	case "table":
+		rowIdx := -1
+		for ri, srcRow := range srcBlk.Children {
+			if rsp, ok := m.spanOf(srcRow); ok {
+				if rsp[0] <= targetByte {
+					rowIdx = ri
+				} else {
+					break
+				}
+			}
+		}
+		if rowIdx < 0 && len(srcBlk.Children) > 0 {
+			rowIdx = 0
+		}
+		if rowIdx >= 0 && rowIdx < len(docBlk.Children) && rowIdx < len(srcBlk.Children) {
+			docRow := docBlk.Children[rowIdx]
+			srcRow := srcBlk.Children[rowIdx]
+			colIdx := 0
+			for ci, srcCell := range srcRow.Children {
+				if csp, ok := m.spanOf(srcCell); ok {
+					if csp[0] <= targetByte {
+						colIdx = ci
+					} else {
+						break
+					}
+				}
+			}
+			if colIdx >= 0 && colIdx < len(docRow.Children) && docRow.Children[colIdx] != nil {
+				anchor.LeafID = docRow.Children[colIdx].ID
+				anchor.UTF16Off = 0
+				anchor.FromCaret = true
+			}
+		}
+	case "columns":
+		bestCol, bestChild := -1, -1
+		var bestSpan [2]int
+		for ci, srcCol := range srcBlk.Children {
+			if ci >= len(docBlk.Children) {
+				break
+			}
+			for bi, srcChild := range srcCol.Children {
+				if bi >= len(docBlk.Children[ci].Children) {
+					break
+				}
+				if csp, ok := m.spanOf(srcChild); ok {
+					if csp[0] <= targetByte {
+						bestCol, bestChild, bestSpan = ci, bi, csp
+					}
+				}
+			}
+		}
+		if bestCol >= 0 && bestChild >= 0 {
+			m.refineAnchorAtByte(docBlk.Children[bestCol].Children[bestChild], srcBlk.Children[bestCol].Children[bestChild], bestSpan, targetByte, anchor)
+		}
+	case "toggle", "blockquote":
+		childIdx := -1
+		var childSpan [2]int
+		for ci, srcChild := range srcBlk.Children {
+			if ci >= len(docBlk.Children) {
+				break
+			}
+			if csp, ok := m.spanOf(srcChild); ok {
+				start := csp[0]
+				if docBlk.Kind == "blockquote" {
+					start = expandQuoteLineStart(m.source, sp[0], start)
+				}
+				if start <= targetByte {
+					childIdx, childSpan = ci, csp
+				} else {
+					break
+				}
+			}
+		}
+		if childIdx >= 0 {
+			m.refineAnchorAtByte(docBlk.Children[childIdx], srcBlk.Children[childIdx], childSpan, targetByte, anchor)
+			return
+		}
+		anchor.LeafID = docBlk.ID
+		anchor.UTF16Off = 0
+		anchor.FromCaret = true
+	case "math":
+		anchor.LeafID = docBlk.ID
+		anchor.UTF16Off = 0
+		anchor.FromCaret = true
+	case "code":
+		lines := splitSourceLines(m.source, sp[0], sp[1])
+		if len(lines) == 0 {
+			return
+		}
+		li := lineIndexAtByte(lines, targetByte)
+		firstLine := m.source[lines[0].start:lines[0].end]
+		if fenceChar, _, fenced := isFenceLine(firstLine); fenced {
+			if li == 0 {
+				return
+			}
+			contentEnd := len(lines)
+			if contentEnd > 1 && isClosingFenceLine(m.source[lines[contentEnd-1].start:lines[contentEnd-1].end], fenceChar) {
+				contentEnd--
+			}
+			codeLine := 0
+			if contentEnd > 1 {
+				codeLine = min(li-1, contentEnd-2)
+			}
+			anchor.LeafID = docBlk.ID
+			anchor.UTF16Off = utf16StartOfLine(docBlk.Text(), codeLine)
+			anchor.FromCaret = true
+			return
+		}
+		anchor.LeafID = docBlk.ID
+		anchor.UTF16Off = utf16StartOfLine(docBlk.Text(), li)
+		anchor.FromCaret = true
+	case "raw":
+		lines := splitSourceLines(m.source, sp[0], sp[1])
+		if len(lines) == 0 {
+			return
+		}
+		li := lineIndexAtByte(lines, targetByte)
+		anchor.LeafID = docBlk.ID
+		anchor.UTF16Off = utf16StartOfLine(docBlk.Text(), li)
+		anchor.FromCaret = true
+	case "heading", "paragraph", "bullet", "numbered", "task", "quote", "footnote", "callout":
+		plain := docBlk.Text()
+		start := sp[0]
+		if docBlk.Kind == "callout" {
+			start = skipCalloutMarkerLine(m.source, start, sp[1], plain)
+			if targetByte < start {
+				return
+			}
+		}
+		anchor.LeafID = docBlk.ID
+		anchor.FromCaret = true
+		anchor.UTF16Off = inlineUTF16AtSource(m.source[start:sp[1]], docBlk.Kind, plain, targetByte-start)
+	}
+}
+
+func lineIndexAtByte(lines []sourceLineRange, targetByte int) int {
+	if len(lines) == 0 {
+		return 0
+	}
+	idx := 0
+	for i, lr := range lines {
+		if lr.start <= targetByte {
+			idx = i
+		} else {
+			break
+		}
+	}
+	return idx
+}
+
+func utf16StartOfLine(s string, lineIdx int) int {
+	if lineIdx <= 0 || s == "" {
+		return 0
+	}
+	line := 0
+	units := 0
+	lastLineStart := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			units += 2
+		} else {
+			units++
+		}
+		if r == '\n' || r == '\u2028' {
+			line++
+			lastLineStart = units
+			if line == lineIdx {
+				return units
+			}
+		}
+	}
+	return lastLineStart
 }
 
 // SourceLineSpan resolves anchor in doc to an inclusive 0-based [startLine, endLine]
@@ -210,7 +406,7 @@ func (m *MarkdownSourceMap) narrowAnchorSpan(docBlk, srcBlk *document.Block, lea
 					return childSpan, true
 				}
 			}
-		case "toggle":
+		case "toggle", "blockquote":
 			if leafID != docBlk.ID {
 				for i, child := range docBlk.Children {
 					if child != nil && (child.ID == leafID || blockContainsID(child, leafID)) && i < len(srcBlk.Children) {
@@ -226,10 +422,100 @@ func (m *MarkdownSourceMap) narrowAnchorSpan(docBlk, srcBlk *document.Block, lea
 	return m.spanOf(srcBlk)
 }
 
-func byteSpanToLineRange(src string, start, end int) (int, int, bool) {
-	if src == "" {
-		return 0, 0, false
+// SourceLeafLine associates a nested leaf block ID (such as a table row's
+// first cell) with its 0-based line index in the Markdown source.
+type SourceLeafLine struct {
+	LeafID string
+	Line   int
+}
+
+// SourceBlockLineSpan associates a top-level block ID in a rich Document with
+// its inclusive 0-based [StartLine, EndLine] range in the Markdown source.
+// For tables with multiple rows, Rows lists each subsequent row's first cell
+// and source line for finer scroll anchoring.
+type SourceBlockLineSpan struct {
+	BlockID   string
+	StartLine int
+	EndLine   int
+	Rows      []SourceLeafLine
+}
+
+// BlockLineSpans returns the aligned source line ranges for every top-level
+// block in doc that maps into m.source, preserving document block order in
+// O(len(m.source)) time.
+func (m *MarkdownSourceMap) BlockLineSpans(doc *document.Document) []SourceBlockLineSpan {
+	if m == nil || doc == nil || m.source == "" || len(doc.Blocks) == 0 {
+		return nil
 	}
+	match := m.alignBlocks(doc)
+	src := m.source
+	lastByte, lastLine := 0, 0
+	lineAt := func(byteOff int) int {
+		byteOff = min(max(byteOff, 0), len(src))
+		if byteOff >= lastByte {
+			lastLine += strings.Count(src[lastByte:byteOff], "\n")
+			lastByte = byteOff
+			return lastLine
+		}
+		return strings.Count(src[:byteOff], "\n")
+	}
+	out := make([]SourceBlockLineSpan, 0, len(doc.Blocks))
+	for i, b := range doc.Blocks {
+		if b == nil || b.ID == "" {
+			continue
+		}
+		si := match[i]
+		if si < 0 {
+			continue
+		}
+		srcBlk := m.doc.Blocks[si]
+		sp, ok := m.spanOf(srcBlk)
+		if !ok {
+			continue
+		}
+		trimEnd := trimSpanTrailingBlankLines(src, sp[0], sp[1])
+		sLine := lineAt(sp[0])
+		var rows []SourceLeafLine
+		if b.Kind == "table" && len(b.Children) > 1 && len(srcBlk.Children) > 1 {
+			nRows := min(len(b.Children), len(srcBlk.Children))
+			rows = make([]SourceLeafLine, 0, nRows-1)
+			for ri := 1; ri < nRows; ri++ {
+				if len(b.Children[ri].Children) == 0 || b.Children[ri].Children[0] == nil {
+					continue
+				}
+				if rsp, hasRow := m.spanOf(srcBlk.Children[ri]); hasRow {
+					rows = append(rows, SourceLeafLine{
+						LeafID: b.Children[ri].Children[0].ID,
+						Line:   lineAt(rsp[0]),
+					})
+				}
+			}
+		}
+		eLine := max(sLine, lineAt(trimEnd))
+		out = append(out, SourceBlockLineSpan{
+			BlockID:   b.ID,
+			StartLine: sLine,
+			EndLine:   eLine,
+			Rows:      rows,
+		})
+	}
+	return out
+}
+
+// FrontmatterEndLine returns the 0-based line index where YAML frontmatter
+// ends, or -1 when m has no frontmatter.
+func (m *MarkdownSourceMap) FrontmatterEndLine() int {
+	if m == nil || m.bodyOffset <= 0 || m.source == "" {
+		return -1
+	}
+	_, endLine, ok := byteSpanToLineRange(m.source, 0, m.bodyOffset)
+	if !ok {
+		return -1
+	}
+	return endLine
+}
+
+func trimSpanTrailingBlankLines(src string, start, end int) int {
 	start = min(max(start, 0), len(src))
 	end = min(max(end, start), len(src))
 	trimEnd := end
@@ -249,6 +535,15 @@ func byteSpanToLineRange(src string, start, end int) (int, int, bool) {
 		}
 		break
 	}
+	return trimEnd
+}
+
+func byteSpanToLineRange(src string, start, end int) (int, int, bool) {
+	if src == "" {
+		return 0, 0, false
+	}
+	start = min(max(start, 0), len(src))
+	trimEnd := trimSpanTrailingBlankLines(src, start, end)
 	startLine := strings.Count(src[:start], "\n")
 	endLine := max(startLine, strings.Count(src[:trimEnd], "\n"))
 	return startLine, endLine, true
@@ -392,6 +687,16 @@ func (m *MarkdownSourceMap) refineCaretOffset(docBlk, srcBlk *document.Block, sp
 			docChild := docBlk.Children[colIdx].Children[childIdx]
 			if childSpan, ok := m.spanOf(srcChild); ok {
 				return m.refineCaretOffset(docChild, srcChild, childSpan, leafID, utf16Off)
+			}
+		}
+		return sp[0]
+	case "blockquote":
+		for i, child := range docBlk.Children {
+			if i < len(srcBlk.Children) && blockContainsID(child, leafID) {
+				if childSpan, ok := m.spanOf(srcBlk.Children[i]); ok {
+					return m.refineCaretOffset(child, srcBlk.Children[i], childSpan, leafID, utf16Off)
+				}
+				break
 			}
 		}
 		return sp[0]
@@ -740,56 +1045,66 @@ func mapInlineCaretToSource(src string, bStart, bEnd int, kind, plain string, pl
 	if bStart >= bEnd || plainOff <= 0 {
 		return bStart
 	}
-	if plainOff > len(plain) {
-		plainOff = len(plain)
-	}
 	if kind == "callout" {
 		bStart = skipCalloutMarkerLine(src, bStart, bEnd, plain)
 	}
 	raw := src[bStart:bEnd]
 	pos := skipBlockPrefix(raw, kind)
-	before := plain[:plainOff]
-
-	for _, pr := range before {
-		if pr == '\u2028' || pr == '\n' {
-			// A line break in rich text can originate from either a newline or an inline <br>.
-			nl := strings.IndexByte(raw[pos:], '\n')
-			brIdx := findInlineBR(raw, pos, nl)
-			if brIdx >= 0 {
-				pos = brIdx
-				continue
-			}
-			if nl >= 0 {
-				pos += nl + 1
-				for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
-					pos++
-				}
-				if kind == "quote" || kind == "callout" {
-					for pos < len(raw) && (raw[pos] == '>' || raw[pos] == ' ' || raw[pos] == '\t') {
-						pos++
-					}
-				}
-			}
-			continue
-		}
-		if pr == '\uFFFC' {
-			pos = skipInlineImageToken(raw, pos)
-			continue
-		}
-		pos = skipTransparentInlineSyntax(raw, pos, pr)
+	for _, r := range plain[:min(plainOff, len(plain))] {
 		if pos >= len(raw) {
 			break
 		}
-		if r, sz := utf8.DecodeRuneInString(raw[pos:]); r == pr && sz > 0 {
-			pos += sz
-			continue
+		pos = afterInlineRune(raw, pos, kind, r)
+	}
+	return bStart + pos
+}
+
+// inlineUTF16AtSource uses the same Markdown walk in the opposite direction.
+// A source offset inside markup stays beside the text that is actually rendered.
+func inlineUTF16AtSource(raw, kind, plain string, sourceByte int) int {
+	pos := skipBlockPrefix(raw, kind)
+	units := 0
+	for _, r := range plain {
+		if pos >= sourceByte || pos >= len(raw) {
+			break
 		}
-		// Scan forward within the current line (or short bounded window) skipping inline markup.
-		if nextPos, ok := findNextMatchingRune(raw, pos, pr); ok {
-			pos = nextPos
+		pos = afterInlineRune(raw, pos, kind, r)
+		if pos > sourceByte {
+			break
+		}
+		units += utf16.RuneLen(r)
+	}
+	return units
+}
+
+func afterInlineRune(raw string, pos int, kind string, r rune) int {
+	switch r {
+	case '\u2028', '\n':
+		// Both a physical newline and <br> can produce a rich line break.
+		nl := strings.IndexByte(raw[pos:], '\n')
+		if end := findInlineBR(raw, pos, nl); end >= 0 {
+			return end
+		}
+		if nl >= 0 {
+			pos += nl + 1
+			for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '>' && (kind == "quote" || kind == "callout")) {
+				pos++
+			}
+		}
+		return pos
+	case '\uFFFC':
+		return skipInlineImageToken(raw, pos)
+	}
+	pos = skipTransparentInlineSyntax(raw, pos, r)
+	if pos < len(raw) {
+		if got, size := utf8.DecodeRuneInString(raw[pos:]); got == r {
+			return pos + size
+		}
+		if next, ok := findNextMatchingRune(raw, pos, r); ok {
+			return next
 		}
 	}
-	return bStart + min(pos, len(raw))
+	return pos
 }
 
 func findInlineBR(raw string, pos, nl int) int {

@@ -15,6 +15,7 @@ import (
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
 )
@@ -95,18 +96,80 @@ func isImage(name string) bool {
 	return slices.Contains(imageExtensions, ext)
 }
 
-// insertImages copies the pictures among paths beside the document and
-// inserts them, in order, as one step of the undo history: before the
-// top-level block at index, or at the caret for -1. Files that are no
-// pictures, folders included, are left out with a notice, as Markdown
-// has no attachments.
-func (a *App) insertImages(paths []string, at int) {
-	if a.doc == nil || a.doc.isWhiteboard() || a.doc.isPDF() || a.doc.isBook() || a.doc.isMDZ() || a.doc.isDatabase() || a.doc.ed.ReadOnly {
+// isAttachmentLink reports whether url links from rel in sp to a local regular
+// file that is not an ArcMD document, which is how a file attachment is
+// written. Document links, note sections and remote addresses are not.
+func (a *App) isAttachmentLink(sp *space.Space, rel, url string) bool {
+	if sp == nil || sp.IsExternal() {
+		return false
+	}
+	return a.canRevealAttachment(&document{space: sp, rel: rel}, url)
+}
+
+// canRevealAttachment reports whether url links to a local regular file that
+// is not an ArcMD document, so the file manager can show it.
+func (a *App) canRevealAttachment(d *document, url string) bool {
+	if d == nil || d.space == nil || url == "" || strings.Contains(url, "://") || strings.HasPrefix(url, "#") {
+		return false
+	}
+	base, _, _ := strings.Cut(url, "#")
+	if base == "" {
+		return false
+	}
+	full, err := d.localImage(base)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(full)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	return !vault.IsDocument(full)
+}
+
+// openWithDefaultApp opens a local file in the system's default application,
+// which is what clicking a file attachment should do.
+func (a *App) openWithDefaultApp(full string) {
+	if a.openPath != nil {
+		a.openPath(full)
 		return
 	}
+	if err := mygo.Shell.OpenPath(full); err != nil {
+		a.notify("无法打开 %s。%v", filepath.Base(full), err)
+	}
+}
+
+// insertImages copies the files among paths beside the document and inserts
+// them, in order, as one step of the undo history: pictures, PDFs, HTML and
+// EPUBs as their blocks, and every other file as a link the reader opens in
+// the system's default application. Folders are left out with a notice.
+func (a *App) insertImages(paths []string, at int) {
+	a.insertImagesFor(a.doc, paths, at, nil)
+}
+
+// Navigation after a mixed drop must run outside withDocument, even when the
+// image host replies synchronously or we fall back to a local attachment.
+func (a *App) insertImagesFor(d *document, paths []string, at int, done func()) {
+	var pending []pendingImage
+	if d == a.doc {
+		pending = a.insertLocalImages(paths, at)
+	} else if d != nil {
+		a.withDocument(d, func() { pending = a.insertLocalImages(paths, at) })
+	}
+	if len(pending) != 0 {
+		a.uploadImagesViaHost(d, pending, at, done)
+	} else if done != nil {
+		done()
+	}
+}
+
+func (a *App) insertLocalImages(paths []string, at int) []pendingImage {
+	if a.doc == nil || a.doc.isWhiteboard() || a.doc.isPDF() || a.doc.isBook() || a.doc.isMDZ() || a.doc.isDatabase() || a.doc.ed.ReadOnly {
+		return nil
+	}
 	d := a.doc
-	if d == nil || d.loadErr != nil || d.activeRichEditor() == nil {
-		return
+	if d.loadErr != nil || d.activeRichEditor() == nil {
+		return nil
 	}
 	autoUpload := a.imageHostAutoUploadEnabled()
 	var blocks []*model.Block
@@ -114,7 +177,7 @@ func (a *App) insertImages(paths []string, at int) {
 	var skipped []string
 	for _, src := range paths {
 		info, statErr := os.Stat(src)
-		if statErr == nil && info.IsDir() || (!isImage(src) && !vault.IsPDF(src) && !vault.IsBook(src)) {
+		if statErr != nil || !info.Mode().IsRegular() {
 			skipped = append(skipped, filepath.Base(src))
 			continue
 		}
@@ -126,7 +189,7 @@ func (a *App) insertImages(paths []string, at int) {
 			}
 			toUpload = append(toUpload, pendingImage{
 				name: filepath.Base(src),
-				alt:  filepath.Base(src),
+				alt:  "",
 				data: data,
 			})
 			continue
@@ -136,16 +199,19 @@ func (a *App) insertImages(paths []string, at int) {
 			a.notify("插入 %s 失败。%v", filepath.Base(src), err)
 			continue
 		}
-		blocks = append(blocks, imageBlock(filepath.Base(src), rel))
+		if isImage(src) {
+			blocks = append(blocks, imageBlock("", rel))
+		} else if vault.IsPDF(src) || vault.IsBook(src) {
+			blocks = append(blocks, imageBlock(filepath.Base(src), rel))
+		} else {
+			blocks = append(blocks, attachmentLinkBlock(filepath.Base(src), rel))
+		}
 	}
 	if len(skipped) > 0 {
-		supported := append(slices.Clone(imageExtensions), "pdf", "epub", "html", "htm")
-		a.notify("只能插入图片、PDF、HTML 或 EPUB（%s）：%s 未插入。", strings.Join(supported, "、"), strings.Join(skipped, "、"))
+		a.notify("以下项目不能作为附件插入：%s。", strings.Join(skipped, "、"))
 	}
 	a.placeImages(blocks, at)
-	if len(toUpload) > 0 {
-		a.uploadImagesViaHost(d, toUpload, at)
-	}
+	return toUpload
 }
 
 // pasteImage saves a picture pasted from the clipboard beside the document
@@ -173,10 +239,10 @@ func (a *App) pasteImage(data []byte) {
 	if a.imageHostAutoUploadEnabled() {
 		a.uploadImagesViaHost(d, []pendingImage{{
 			name:        fileName,
-			alt:         i18n.T("粘贴的图片"),
+			alt:         "",
 			contentType: contentType,
 			data:        data,
-		}}, -1)
+		}}, -1, nil)
 		return
 	}
 	rel, err := a.writeAsset(path.Dir(d.rel), fileName, data)
@@ -184,7 +250,7 @@ func (a *App) pasteImage(data []byte) {
 		a.notify("粘贴图片失败。%v", err)
 		return
 	}
-	a.placeImages([]*model.Block{imageBlock(i18n.T("粘贴的图片"), rel)}, -1)
+	a.placeImages([]*model.Block{imageBlock("", rel)}, -1)
 }
 
 func imageBlock(alt, rel string) *model.Block {
@@ -216,12 +282,42 @@ func (a *App) placeImages(blocks []*model.Block, at int) {
 		})
 	}
 	last := blocks[len(blocks)-1]
+	if last.Kind != "image" {
+		if leaf, ok := ed.Engine.LeafByID(last.ID); ok {
+			ed.SetSelection(leaf.End, leaf.End)
+		}
+		ed.Focus()
+		return
+	}
 	if vault.IsPDF(last.URL) || vault.IsBook(last.URL) {
 		ed.FocusBlock(last.ID)
 		ed.Focus()
 		return
 	}
+	if len(blocks) > 1 {
+		ids := make([]string, 0, len(blocks))
+		allPics := true
+		for _, b := range blocks {
+			if b.Kind != "image" || vault.IsPDF(b.URL) || vault.IsBook(b.URL) {
+				allPics = false
+				break
+			}
+			ids = append(ids, b.ID)
+		}
+		if allPics {
+			ed.FocusInsertedImages(ids)
+			return
+		}
+	}
 	ed.FocusInsertedImage(last.ID)
+}
+
+// attachmentLinkBlock is an ordinary paragraph holding a local link to the
+// copied file, as Markdown represents a file that is not a picture.
+func attachmentLinkBlock(name, rel string) *model.Block {
+	block := model.NewBlock("paragraph", name)
+	block.Runs = []model.Run{{Text: name, Style: model.Style{Link: rel}}}
+	return block
 }
 
 // copyAsset copies the file at src into the folder assets beside the

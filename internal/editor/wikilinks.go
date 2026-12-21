@@ -7,6 +7,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/canvasinput"
 	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
 	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -362,7 +363,12 @@ func (e *Editor) wikiMenu(surface ui.Element) {
 		panel.Children(func() {
 			ui.Text(title).Style(mygostyle.FontSize(12), mygostyle.FontWeight(500), mygostyle.TextColor(pal.muted), mygostyle.Padding(8, 12, 5, 12), mygostyle.AlignSelf(mygostyle.Start))
 			ui.Box().Style(mygostyle.Height(1), mygostyle.Margin(0, 6), mygostyle.Background(pal.sep), mygostyle.NoShrink(true))
-			ui.ScrollView().Key("wiki-scroll").Style(mygostyle.MaxHeight(min(8*(rowH+2)+10, max(rowH, maxH-34)))).TrackScroll(w.scroll.Track()).Children(func() {
+			var wikiScroll ui.Element
+			ui.Column().Key("wiki-scroll-wrap").Style(mygostyle.MaxHeight(min(8*(rowH+2)+10, max(rowH, maxH-34)))).Children(func() {
+				wikiScroll = ui.ScrollView().Key("wiki-scroll").Style(mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.PaddingEnd(uiscroll.Gutter))
+				uiscroll.Attach(wikiScroll, uiscroll.Options{Vertical: true, Track: w.scroll.Track()})
+			})
+			wikiScroll.Children(func() {
 				topAnchor := ui.Box().Key("wiki-top").Style(mygostyle.Height(0))
 				var selectedEl ui.Element
 				var hasSelected bool

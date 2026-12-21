@@ -186,6 +186,10 @@ func shouldSkipMapBlock(b *document.Block) bool {
 	if b.Kind == "rule" || (b.Kind == "raw" && isHTMLCommentBlock(b.Text())) {
 		return true
 	}
+	// An empty task still has a checkbox and a checked state.
+	if (b.Kind == "bullet" || b.Kind == "numbered") && len(b.Runs) == 0 {
+		return true
+	}
 	return b.Kind == "paragraph" && strings.TrimSpace(b.Text()) == ""
 }
 
@@ -239,9 +243,14 @@ func blockStamp(b *document.Block) (runsStamp, uint64) {
 	for _, w := range b.Widths {
 		h = fnvMixUint32(h, math.Float32bits(w))
 	}
+	h = fnvMixUint32(h, math.Float32bits(b.TableWidth))
+	if b.NoHeader {
+		h = fnvMixByte(h, 1)
+	}
 	h = fnvMixUint64(h, uint64(len(b.Children)))
 	if b.Kind == "table" {
 		for _, tr := range b.Children {
+			h = fnvMixUint32(h, math.Float32bits(tr.RowHeight))
 			for _, cell := range tr.Children {
 				h = fnvMixString(h, cell.Background)
 			}
@@ -485,6 +494,19 @@ func truncateMapBlock(src *document.Block) (preview *document.Block, clipped boo
 		}
 		return p, clipped, moreHint
 
+	case "blockquote", "column":
+		limit := min(len(src.Children), mapMaxColumnBlocks)
+		p := &document.Block{ID: src.ID, Kind: src.Kind, Indent: src.Indent}
+		clipped = len(src.Children) > limit
+		for _, child := range src.Children[:limit] {
+			preview, cut, _ := truncateMapBlock(child)
+			p.Children = append(p.Children, preview)
+			clipped = clipped || cut
+		}
+		if clipped {
+			moreHint = i18n.T("内容较长")
+		}
+		return p, clipped, moreHint
 	case "columns":
 		p := &document.Block{
 			ID:       src.ID,
@@ -493,22 +515,8 @@ func truncateMapBlock(src *document.Block) (preview *document.Block, clipped boo
 			Children: make([]*document.Block, 0, len(src.Children)),
 		}
 		for _, col := range src.Children {
-			colCopy := &document.Block{
-				ID:       col.ID,
-				Kind:     col.Kind,
-				Children: make([]*document.Block, 0, min(len(col.Children), mapMaxColumnBlocks)),
-			}
-			limit := min(len(col.Children), mapMaxColumnBlocks)
-			if len(col.Children) > limit {
-				clipped = true
-			}
-			for ci := 0; ci < limit; ci++ {
-				child, cClipped, _ := truncateMapBlock(col.Children[ci])
-				if cClipped {
-					clipped = true
-				}
-				colCopy.Children = append(colCopy.Children, child)
-			}
+			colCopy, cut, _ := truncateMapBlock(col)
+			clipped = clipped || cut
 			p.Children = append(p.Children, colCopy)
 		}
 		if clipped {
@@ -906,7 +914,7 @@ func (b *mapBody) paint(p *ui.Painter, r ui.Rect, z float32, showBadge bool, t *
 
 func (m *MindMap) sync(e *Editor, o Options) {
 	doc := e.Doc
-	key := layoutPageKey{has: true, page: o.Page, fontFamily: o.FontFamily, lineHeight: o.LineHeight, column: m.wrapWidth}
+	key := layoutPageKey{has: true, page: o.Page, fontFamily: o.FontFamily, latinFontFamily: o.LatinFontFamily, lineHeight: o.LineHeight, column: m.wrapWidth}
 	reuse := m.theme == *o.Theme && sameLayoutPageKey(key, m.style) && m.syncHeadingsOnly == m.headingsOnly
 	if m.doc == doc && m.revision == e.Revision() && reuse && m.importSource == doc.ImportSource && m.docTitle == o.DocTitle {
 		return
@@ -988,10 +996,17 @@ func (m *MindMap) sync(e *Editor, o Options) {
 
 	lastVisible := m.title.ID
 	var headings, lists, counters []int
-	for _, b := range doc.Blocks[start:] {
+	for i := start; i < len(doc.Blocks); i++ {
+		b := doc.Blocks[i]
 		var listNum int
 		counters, listNum = document.AdvanceListCounters(b, counters)
-		if shouldSkipMapBlock(b) || (m.headingsOnly && b.Kind != "heading") {
+		// A formula or quote can occupy the entire body of a list item.
+		// Its marker still owns the indented content in the map.
+		skip := shouldSkipMapBlock(b)
+		if skip && isList(b.Kind) && i+1 < len(doc.Blocks) && doc.Blocks[i+1].Indent > b.Indent {
+			skip = false
+		}
+		if skip || (m.headingsOnly && b.Kind != "heading") {
 			m.itemIndex[b.ID] = -2
 			m.ownerMap[b.ID] = lastVisible
 			if b.Kind == "paragraph" && b.Indent == 0 {

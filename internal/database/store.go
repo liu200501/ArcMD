@@ -912,6 +912,19 @@ func (s *Store) CreateRecord(title string, initialProps map[string]Value, body s
 		schemaSig: s.schemaSigLocked(),
 		record:    rec,
 	}
+	// Pin newly created file-backed records to the end of unsorted views so
+	// subsequent Refresh reloads never reshuffle them into the middle by filename.
+	if s.db != nil {
+		for vi := range s.db.Views {
+			v := &s.db.Views[vi]
+			if len(v.Sorts) > 0 {
+				continue
+			}
+			if s.db.Source.Type == SourceFolder || len(v.ManualOrder) > 0 {
+				v.ManualOrder = SpliceManualOrder(v.ManualOrder, s.records, rec.ID, "", "")
+			}
+		}
+	}
 	s.bumpRevisionLocked()
 	return rec, nil
 }
@@ -980,6 +993,15 @@ func (s *Store) DeleteRecord(recordID string) (backingPath string, err error) {
 	if backingPath != "" {
 		delete(s.byPath, backingPath)
 		delete(s.fileCache, backingPath)
+	}
+	if s.db != nil {
+		for vi := range s.db.Views {
+			if mo := s.db.Views[vi].ManualOrder; len(mo) > 0 {
+				s.db.Views[vi].ManualOrder = slices.DeleteFunc(slices.Clone(mo), func(id string) bool {
+					return id == recordID
+				})
+			}
+		}
 	}
 	s.bumpRevisionLocked()
 	return backingPath, nil

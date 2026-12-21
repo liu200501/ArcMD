@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -416,6 +419,111 @@ func TestClipAssetPathsDedupAndDatabaseCover(t *testing.T) {
 	recMD, err := readFile(sp, recPath)
 	if err != nil || !strings.Contains(recMD, "cover: assets/hero.png") {
 		t.Fatalf("database record frontmatter missing cover: err=%v\n%s", err, recMD)
+	}
+}
+
+// Regression test for issue #262: clip.ai over the live loopback agent IPC
+// endpoint must stream cleanly through real ChatCompletions and Responses
+// providers without panicking on nil onDelta callbacks.
+func TestClipAILiveIPCWithRealProviders(t *testing.T) {
+	replyJSON := `{"summary":"Concise summary.","tags":["#Go","clipper"],"custom":"done"}`
+
+	cases := []struct {
+		name     string
+		protocol string
+		path     string
+		sseBody  string
+	}{
+		{
+			name:     "chat_completions",
+			protocol: agent.ProtocolChat,
+			path:     "/chat/completions",
+			sseBody: strings.Join([]string{
+				`data: {"choices":[{"delta":{"reasoning_content":"analyzing article"}}]}`,
+				fmt.Sprintf(`data: {"choices":[{"delta":{"content":%q}}]}`, replyJSON[:24]),
+				fmt.Sprintf(`data: {"choices":[{"delta":{"content":%q},"finish_reason":"stop"}]}`, replyJSON[24:]),
+				`data: [DONE]`,
+				"",
+			}, "\n"),
+		},
+		{
+			name:     "responses",
+			protocol: agent.ProtocolResponses,
+			path:     "/responses",
+			sseBody: strings.Join([]string{
+				`data: {"type":"response.reasoning_summary_text.delta","delta":"analyzing"}`,
+				fmt.Sprintf(`data: {"type":"response.output_text.delta","delta":%q}`, replyJSON),
+				`data: {"type":"response.completed","response":{"status":"completed"}}`,
+				"",
+			}, "\n"),
+		},
+		{
+			name:     "anthropic",
+			protocol: agent.ProtocolAnthropic,
+			path:     "/v1/messages",
+			sseBody: strings.Join([]string{
+				`data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":5}}}`,
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"analyzing"}}`,
+				`data: {"type":"content_block_stop","index":0}`,
+				`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+				fmt.Sprintf(`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":%q}}`, replyJSON),
+				`data: {"type":"content_block_stop","index":1}`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}`,
+				`data: {"type":"message_stop"}`,
+				"",
+			}, "\n"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, tc.sseBody)
+			}))
+			defer srv.Close()
+
+			a, _ := newTestApp(t)
+			a.prefs.AI.Provider = "custom"
+			a.prefs.AI.BaseURL = srv.URL
+			a.prefs.AI.Model = "deepseek-flash"
+			a.prefs.AI.Protocol = tc.protocol
+			a.qa.keyRead = true
+			a.qa.key = "sk-test-live-ipc"
+			if err := a.startAgentIPC(); err != nil {
+				t.Fatalf("startAgentIPC: %v", err)
+			}
+			defer a.stopAgentIPC()
+
+			resAny, live, err := ExecuteControl(context.Background(), a.cfg, ControlRequest{
+				Action: "clip.ai",
+				Params: mustMarshalClipParams(t, map[string]any{
+					"title":   "T",
+					"content": "hello world",
+					"mode":    "both",
+				}),
+			})
+			if err != nil {
+				t.Fatalf("ExecuteControl(clip.ai): %v", err)
+			}
+			if !live {
+				t.Fatal("expected clip.ai to execute over live IPC")
+			}
+			if gotPath != tc.path {
+				t.Fatalf("provider hit %q, want %q", gotPath, tc.path)
+			}
+			res := resAny.(map[string]any)
+			if res["summary"] != "Concise summary." || res["custom"] != "done" || res["model"] != "deepseek-flash" {
+				t.Fatalf("unexpected clip.ai IPC result: %+v", res)
+			}
+			rawTags, ok := res["tags"].([]any)
+			if !ok || len(rawTags) != 2 || rawTags[0] != "Go" || rawTags[1] != "clipper" {
+				t.Fatalf("unexpected clip.ai IPC tags: %#v", res["tags"])
+			}
+		})
 	}
 }
 

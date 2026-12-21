@@ -8,7 +8,7 @@ ArcMD 是一个开源的原生富文本文档编辑器，交互和气质参考 A
 
 | 项 | 版本 / 说明 |
 | --- | --- |
-| Go | 1.27.3（`go.mod` 要求；本地较旧时 `GOTOOLCHAIN=auto` 会自动下载） |
+| Go | 1.27.5（`go.mod` 要求；本地较旧时 `GOTOOLCHAIN=auto` 会自动下载） |
 | UI | `github.com/egoist/mygo`（版本由 `go.mod` 锁定）：`mygo`（窗口、菜单、对话框、Shell）、`ui`（保留式控件）、`ui.ShapeRichText` / `ui.TextInputClient`（底层字形排版与系统输入接口） |
 | 其他依赖 | `golang.org/x/net/html`（HTML 粘贴解析；MyGo 已间接依赖）、`github.com/tetratelabs/wazero` v1.12.0（纯 Go WASM 插件沙箱运行时，无 cgo） |
 | cgo | **禁止**。所有代码必须能以 `CGO_ENABLED=0` 构建（与 MyGo 一致） |
@@ -19,8 +19,11 @@ ArcMD 是一个开源的原生富文本文档编辑器，交互和气质参考 A
 ## 目录结构
 
 ```
-cmd/arcmd/            程序入口与 CLI（桌面窗口、ask 空间问答、mcp 本地服务与 space/doc/board/db/skill 控制子命令）；ARCMD_HOME 隔离配置与数据目录（开发用）
-internal/app/         UI 层：App 状态 + 保留式视图（view/sidebar/palette/dialogs/document/theme/icons）
+cmd/arcmd/            桌面主程序入口（原生窗口启动，兼容转发 CLI 子命令）；ARCMD_HOME 隔离配置与数据目录（开发用）
+cmd/arcmd-cli/        独立纯命令行 CLI 入口（无窗口启动逻辑，桌面在线走本地 IPC、未安装或未打开桌面端直接离线读写磁盘）
+internal/cli/         CLI 核心层：Obsidian 式 key=value 与 Unix flag 双语法、命令注册表、TUI Shell、schema 自省、ctl 总线调用、--dry-run 预演、ask 问答与 mcp/clipper 桥接
+internal/cliinstall/  跨平台零 CGO 注册/卸载 arcmd 到系统或用户 PATH（优先探测伴随 Console CLI 二进制）
+internal/app/         UI 层：App 状态 + 保留式视图（view/sidebar/palette/dialogs/document/theme/icons）及双模控制总线（agentctl）
 internal/document/    独立的结构化文档模型、JSON 编解码、编辑事务与撤销（不依赖 UI）
 internal/editor/      自研富文本视图、UTF-16 输入协议、Markdown 导入导出、排版与交互
 internal/space/       Space 模型与 spaces.json 存储（不依赖 UI）
@@ -36,7 +39,7 @@ internal/mermaid/     原生 Mermaid 排版：flowchart/graph 与 sequenceDiagra
 internal/history/     版本历史：空间内 .arcmd/history 的快照、命名里程碑、合并、上限与字素级行内差异（不依赖 UI）
 internal/merge/       Git 统一差异分块（含折叠上下文与行内字素高亮）与 IDEA 式三路合并引擎（不依赖 UI）
 internal/trashbin/    「最近删除」：删除前的副本、恢复（不覆盖、重名编号）、30 天过期（不依赖 UI）
-internal/prefs/       prefs.json：自动保存、打字机滚动、专注淡化、代码块换行、文档小地图、自定义快捷键（不依赖 UI）
+internal/prefs/       prefs.json：自动保存、打字机滚动、专注淡化、代码块换行、文档小地图、侧边栏宽度、自定义快捷键（不依赖 UI）
 internal/pdf/         纯 Go 矢量 PDF 写出（Type 3 字形子集 + `/Outlines` 书签 + `/Link` 注释 + JPEG 图像嵌入）（不依赖 UI）
 internal/pdfdoc/      只读 PDF 解析与渲染：纯 Go 结构/大纲/文本解析 + 零 CGO 系统原生栅格化（macOS PDFKit、Linux Poppler/pdftoppm、Windows WinRT PdfDocument）（不依赖 UI）
 internal/bookdoc/     只读 HTML 与 EPUB 解析：纯 Go ZIP/OPF/NCX/nav 目录解析、DRM 识别、编码探测、内嵌资源与全文检索（不依赖 UI）
@@ -44,11 +47,11 @@ internal/mdz/         MDZip (.mdz) v1.2.0 规范编解码：纯 Go 安全 ZIP �
 internal/update/      软件更新：横幅/Toast 该说什么、检查间隔、发布说明转纯文本（不依赖 UI；下载与替换由 mygo.Updater 完成）
 internal/templates/   空间模板（.arcmd/templates）与今日笔记：列出、套用、占位符 {{date}} {{time}} {{weekday}} {{title}}（不依赖 UI）
 internal/spacefs/     问答 Agent 读文档的只读视图：每篇文档投影成带行号的 Markdown（行 → 顶层块与纯文本行），search / glob / grep / read / outline / links 与空间概览，未保存内容作为 live 页面叠加（不依赖 UI）
-internal/agent/       问答 Agent：与服务无关的消息模型、工具调用循环（并行工具、步数与上下文预算、重试、取消）、Chat Completions 与 Responses 流式适配器、服务预设、系统提示与 [路径#L12-L18] 引用解析（不依赖 UI）
+internal/agent/       问答 Agent：与服务无关的消息模型、工具调用循环（并行工具、步数与上下文预算、重试、取消）、Chat Completions、OpenAI Responses 与 Anthropic Messages 流式适配器、服务预设、系统提示与 [路径#L12-L18] 引用解析（不依赖 UI）
 internal/agentmcp/    本机 Agent 协同：stdio MCP JSON-RPC 2.0 服务、各编码 Agent 的 SKILL.md 检测安装与 ArcMD 富格式规范（不依赖 UI）
 internal/clipper/     浏览器剪藏宿主：Chrome Native Messaging 4-byte 帧协议、跨平台用户态浏览器注册、URL 归一化与图片魔数校验（不依赖 UI）
 internal/sysproxy/    系统网络代理探测与 HTTP Transport 适配（不依赖 UI）
-internal/i18n/        界面语言：i18n.T 把中文界面文字查成当前语言（en.go 是英文对照表），Pick 按系统语言选择（不依赖 UI）
+internal/i18n/        界面语言：i18n.T 把简体中文界面文字查成当前语言（en.go 是英文对照表，zh_hant.go 是繁体中文（台湾用语）对照表），Pick 按系统语言选择，zh-Hant 与 zh-TW / zh-HK / zh-MO 选繁体（不依赖 UI）
 internal/whiteboard/  Excalidraw 风格手绘白板：场景模型、两栖 .excalidraw.svg 编解码、Rough 矢量曲线、几何绑定与撤销栈（不依赖 UI）
 internal/database/    两栖多维数据库内核：.db.md Schema/快照编解码、Frontmatter 双向同步、18 种属性、Formula 2.0、双向 Relation / Rollup、筛选/排序/分组/图表与 CSV / Notion 导入导出（不依赖 UI）
 internal/dbview/      纯 Go 原生数据库 9 视图 UI（表格/看板/日历/甘特/列表/画廊/图表/动态流/表单）与 120 Hz 弹簧微动效/悬浮拖拽引擎（依赖 ui）
@@ -56,22 +59,25 @@ internal/mindmap/     原生文档思维导图排版与交互视图：单/双侧
 docs/                 architecture.md（架构）、plugins.md（插件与市场规范）
 ```
 
-**依赖方向**：`cmd → {internal/app, internal/agent, internal/agentmcp, internal/clipper, internal/spacefs, internal/sysproxy}`，`internal/app → {space, vault, plugin, document, editor, fuzzy, pinyin, search, fsutil, wiki, tex, mermaid, history, merge, trashbin, prefs, pdf, pdfdoc, bookdoc, mdz, update, templates, i18n, agent, agentmcp, clipper, spacefs, whiteboard, database, dbview}`，`editor → {document, wiki, tex, mermaid, pdf, pdfdoc, bookdoc, i18n, whiteboard, mindmap, database, dbview}`，`dbview → {database, i18n, ui}`，`database → {vault, wiki, pinyin, i18n}`，`mindmap → ui`，`whiteboard → wiki`，`fuzzy → pinyin`，`search → {fsutil, vault, wiki}`，`merge → history`，`history → {fsutil, vault}`，`trashbin → {document, fsutil, vault}`，`plugin → {fsutil, vault}`，`agentmcp → fsutil`，`clipper → fsutil`，`templates → document`，`update → i18n`，`agent → spacefs`，`spacefs → {vault, wiki}`；`i18n`、`mdz` 与 `sysproxy` 不依赖任何项目包，谁都可以用。领域包（document/space/vault/plugin/fuzzy/pinyin/search/fsutil/wiki/tex/mermaid/history/merge/trashbin/prefs/pdf/pdfdoc/bookdoc/mdz/update/templates/i18n/agent/agentmcp/clipper/sysproxy/spacefs/whiteboard/database）**不得** import `mygo` 或 `mygo/ui`，这样它们可以独立测试，也能被 CLI、MCP 或插件 Host 复用。`editor`、`dbview` 与 `mindmap` 依赖 `ui` 的绘图与输入原语，可通过 `ui.Tester` 无窗口测试。
+**依赖方向**：`cmd → {internal/cli, internal/app, internal/agent, internal/sysproxy}`，`internal/cli → {app, agent, agentmcp, cliinstall, clipper, i18n, prefs, space, spacefs, fsutil}`，`internal/app → {space, vault, plugin, document, editor, fuzzy, pinyin, search, fsutil, wiki, tex, mermaid, history, merge, trashbin, prefs, pdf, pdfdoc, bookdoc, mdz, update, templates, i18n, agent, agentmcp, cliinstall, clipper, spacefs, whiteboard, database, dbview}`，`editor → {document, wiki, tex, mermaid, pdf, pdfdoc, bookdoc, i18n, whiteboard, mindmap, database, dbview}`，`dbview → {database, i18n, ui}`，`database → {vault, wiki, pinyin, i18n}`，`mindmap → ui`，`whiteboard → wiki`，`fuzzy → pinyin`，`search → {fsutil, vault, wiki}`，`merge → history`，`history → {fsutil, vault}`，`trashbin → {document, fsutil, vault}`，`plugin → {fsutil, vault}`，`agentmcp → fsutil`，`clipper → fsutil`，`templates → document`，`update → i18n`，`agent → spacefs`，`spacefs → {vault, wiki}`；`i18n`、`mdz` 与 `sysproxy` 不依赖任何项目包，谁都可以用。领域包（document/space/vault/plugin/fuzzy/pinyin/search/fsutil/wiki/tex/mermaid/history/merge/trashbin/prefs/pdf/pdfdoc/bookdoc/mdz/update/templates/i18n/agent/agentmcp/clipper/sysproxy/spacefs/whiteboard/database）**不得** import `mygo` 或 `mygo/ui`，这样它们可以独立测试，也能被 CLI、MCP 或插件 Host 复用。`editor`、`dbview` 与 `mindmap` 依赖 `ui` 的绘图与输入原语，可通过 `ui.Tester` 无窗口测试。
 
 ## 常用命令
 
 ```sh
-go run ./cmd/arcmd                                   # 运行（使用真实的 ~/.arcmd/spaces 与系统配置目录）
+go run ./cmd/arcmd                                   # 运行桌面应用（使用真实的 ~/.arcmd/spaces 与系统配置目录）
+go run ./cmd/arcmd-cli help                          # 运行独立纯命令行 CLI（支持 schema / ctl / --dry-run / shell TUI）
 ARCMD_HOME=/tmp/arcmd-dev go run ./cmd/arcmd         # 开发运行：数据隔离在 /tmp/arcmd-dev
 go test ./...                                        # 全部测试（UI 测试通过 ui.Tester 无窗口运行）
 go vet ./...
 GOOS=linux go build ./... && GOOS=windows go build ./...   # 交叉编译必须通过
 ARCMD_SNAPSHOT=/tmp/shots go test -run Snapshot ./internal/app   # 无窗口渲染界面截图（PNG）用于目检
 ARCMD_AI_KEY=sk-xxx go run ./cmd/arcmd ask -space 工作 "为什么延期？"   # 终端里提问：打印每次搜索与阅读、回答和引用校验（评测用）
-gofmt -l .                                           # 必须无输出
+./tools/gofmt --check .                              # 与 CI 相同，格式有差异时退出失败
 ```
 
-改动完成前至少跑：`gofmt -l .`、`go vet ./...`、`go test ./...`、Linux/Windows 交叉编译。改了界面就跑 Snapshot 并看图。
+格式化 Go 文件用 `./tools/gofmt -w <文件>`，它按 `go.mod` 的 `go` 指令选择对应版本的 gofmt。新克隆可运行一次 `git config --local core.hooksPath .githooks`，在提交前检查暂存的 Go 文件。Windows 下在 Git Bash 中运行这些命令。
+
+改动完成前至少跑 `./tools/gofmt --check .`、`go vet ./...`、`go test ./...` 与 Linux/Windows 交叉编译。改了界面就跑 Snapshot 并看图。
 
 ## MyGo 使用约定
 
@@ -116,7 +122,7 @@ gofmt -l .                                           # 必须无输出
   - 编辑器参考 Quiet.md 的原生富文本分层，采用自研 Go 文档引擎：
     - 结构化内容在 `internal/document`，绘制与输入适配在 `internal/editor`。段落样式、行内 marks、表格、分栏保存在模型中，编辑时直接排版。
     - 版式按 Quiet.md 飞书主题：正文列宽 820 居中，16px 系统字体、26px 行高，块间距 8；页首留白 48；首块为一级标题（H1）时作为页面标题，34px、字重 400（首块为 H2–H6 时按 26/22/20/18/16px 正常级别渲染，不强制升为页面标题，且空首块可直接输入 `## `、通过块手柄菜单、斜杠菜单、退格或标题快捷键转为 H2–H6 或正文）；其余标题 26/22/20/18/16/16px、字重 400，中英文标题均可用行内加粗（默认字重 600），在加粗标题末尾按 Enter 后新正文使用常规字重，上方留白 26/22/20/18/18/16、下方 10/8。列表符号与序号为蓝色（逐级圆点/空心圆/方块，1./a./i.），任务框 16px；引用 2px 灰竖线；代码块灰底、行号、14/22 等宽，顶部语言按钮；高亮块浅底加同色描边。颜色由 `documentTheme` 与 `pageStyle`（`theme.go`，浅色/深色各一套，支持设置「外观 › 纸面配色」的 5 档内置纸面预设（默认 / 暖米 `warm` / 宣纸 `sepia` / 竹青 `sage` / 雾灰 `slate`）以及配置目录 `style.json` 在其上叠加覆盖浅/深色纸面配色、标题与粗体字重、表格及表头默认对齐、表头色、斑马纹与默认荧光笔高亮色，每 1.5s 按修改时间热重载，解析出错时保留上次有效配置并提示）提供，编辑器通过 `editor.Page` 接收。
-    - 与 Quiet.md 一样，正文上方没有固定格式栏：行内格式用选区浮动条，块用「/」菜单、块左侧的「+」与手柄，所有功能都能从命令栏触达。卡片上没有任何按钮：字数（中文按字、英文按词；有选区时为「已选 N / M 字」）、「更多格式」菜单（T 图标）与只读开关（30×30 锁形图标，与工具栏其他图标按钮同样式；只读时锁为强调色底，T 变灰但不移走，所以切换时按钮位置不变）由编辑器的 `Corner` 画在工具栏地址栏右侧，Markdown 导出预览时隐藏；此外可通过「更多格式 › 自定义工具栏…」、工具栏右键、设置「外观」或命令栏开启可自定义的快捷工具栏（`custom_toolbar.go`，存于 `prefs.json` 的 `toolbarItems`，支持表格、代码块、链接、图片、公式、标注、源码模式等 23 项操作与「常用写作工具」预设，卡片宽度不足 520 时自动收起，只读时禁用编辑项）。「更多格式」按组排列，不重复浮动条和快捷键已有的功能（粗体等标记、撤销/重做）：「文字 ▸」（上标、下标）、「手绘标注 ▸」、「段落 ▸」（左/居中/右对齐、增加/减少缩进）、「插入 ▸」（行内公式、脚注、跳转脚注 / 返回正文），其后按光标所在块出现「高亮块颜色 ▸」「复制代码」或「表格 ▸」（单元格背景颜色、拆分单元格、增删行列），底部为「自定义工具栏…」。
+    - 与 Quiet.md 一样，正文上方没有固定格式栏：行内格式用选区浮动条，块用「/」菜单、块左侧的「+」与手柄，所有功能都能从命令栏触达。卡片上没有任何按钮：字数（中文按字、英文按词；有选区时为「已选 N / M 字」）、「更多格式」菜单（T 图标）与只读开关（30×30 锁形图标，与工具栏其他图标按钮同样式；只读时锁为强调色底，T 变灰但不移走，所以切换时按钮位置不变）由编辑器的 `Corner` 画在工具栏地址栏右侧，Markdown 导出预览时隐藏；此外可通过「更多格式 › 自定义工具栏…」、工具栏右键、设置「外观」或命令栏开启可自定义的快捷工具栏（`custom_toolbar.go`，存于 `prefs.json` 的 `toolbarItems`，支持表格、代码块、链接、图片、公式、标注、源码模式等 23 项操作、可重复的工具栏分隔符与「常用写作工具」预设，卡片宽度不足 520 时自动收起，只读时禁用编辑项）。自定义弹窗用文档工具栏的图标、间距与竖线预览。从下方拖入添加，在预览内拖动排序，拖回下方移除。拖过预览时，工具图标跟随指针并占据完整位置，相邻工具以文档列表的 220ms 曲线让位。拖回候选区会预览移除，Esc 还原，松手后保存。键盘可用 Enter 添加、左右方向键排序、Delete 或退格移除。「更多格式」按组排列，不重复浮动条和快捷键已有的功能（粗体等标记、撤销/重做）：「文字 ▸」（上标、下标）、「手绘标注 ▸」、「段落 ▸」（左/居中/右对齐、增加/减少缩进）、「插入 ▸」（行内公式、脚注、跳转脚注 / 返回正文），其后按光标所在块出现「高亮块颜色 ▸」「复制代码」或「表格 ▸」（单元格背景颜色、拆分单元格、增删行列），底部为「自定义工具栏…」。
     - 目录（飞书云文档式，`internal/editor/outline.go`）：默认在正文左侧（可在设置「外观 › 目录位置」或命令栏切到右侧，`prefs.OutlinePosition`），列出页面标题与所有标题（随「外观 › 目录行高」`prefs.OutlineDensity` 分紧凑 24/13px/缩进 8、标准 28/14px/缩进 12、舒适 34/14.5px/缩进 14 三档），当前阅读的章节为强调色 500 字重；点击以 0.32s ease-out 平滑滚到该标题（手动滚动即停止），悬停浅底，长标题单行截断并有完整提示。常驻展开时内侧边缘支持拖拽调宽（160–400 DIP，默认 248，写入 `prefs.OutlineWidth`，双击分隔条或命令栏「目录：恢复默认宽度」还原）。顶部「«」（右侧时为「»」）收起目录，收起后在同侧页角留「≡」展开目录；展开/收起时正文以 0.22s 滑开让位（动画中沿用缩放时的排版缓存），只有用户切换才有动画，窗口跨过阈值或换文档时直接到位。开关写入 prefs.json 的 `outlineClosed`，所有文档共用；⇧⌘O、命令栏「展开/收起目录」、「⋯」菜单「目录」同效。让出目录宽度后正文不足 600 宽（窄窗、分屏）时目录改为浮在正文上的面板（点外部或收起按钮关闭，不改变偏好）；收起与展开按钮始终在同一位置（距卡片边缘 16，标题旁；不含目录时的页边距放不下按钮和标题手柄则在顶部 12 处），收起/展开后指针仍在按钮上。除页面标题外没有标题时不显示目录。把标题拖到另一个标题上可移动章节（见下文）。缩略图等未提供 `SetOutline` 的编辑器没有目录。
     - 文档小地图（`internal/editor/minimap.go`）：可选、默认关闭（设置「外观 › 文档小地图」、命令栏「显示/隐藏文档小地图」；快捷键默认未绑定，可在设置「快捷键」里指定）。开启后编辑器在正文右侧让出 64 DIP（目录优先；目录在右侧时小地图位于目录内侧，目录浮在右侧时小地图暂时让位；让出后正文不足 560 宽时自动隐藏；查找框同步避让小地图宽度）。轮廓由布局已有的顶层块几何按滚动总高度生成 600 行归一化剖面（跳过空文本块）：标题较重、段落为细线、代码/表格/图片等为色块，列表与引用有缩进；按文档、Revision、宽度、高度、contentEnd、totalH、块数与 lazy-Y 状态缓存，每帧最多画 600 条，不额外排版。当前视口用主题强调色的矩形标出；点击把视口中心移到该处，拖动保持抓取点（指针偏出轨道外仍持续跟随），不抢编辑器焦点，并会取消进行中的滚动/目录跳转。缩略图、源码预览、打印与导出不显示。
     - 空标题显示「标题 N」占位（页面标题为「请输入标题」），光标所在的空段落提示「输入「/」插入内容」；只有一个空段落的文档显示「开始写作」。
@@ -133,8 +139,8 @@ gofmt -l .                                           # 必须无输出
     - 标题和带下级的列表项可折叠（Quiet.md 规则：标题折叠到下一个同级或更高级标题，列表项折叠缩进更深的后续块）。悬停时块左侧出现三角，折叠后三角常显；光标或查找结果进入折叠区域时自动展开。命令栏有「折叠/展开当前块」「全部展开」。引擎在 `internal/document/fold.go`。
     - ⌘F 在卡片右上角打开 Quiet.md 式查找框（宽 404）：大小写不敏感、匹配数「n/m」、上一个/下一个、展开替换行（替换、全部替换；全部替换是一个撤销步骤）。匹配为浅黄底，当前匹配为橙色。代码在 `internal/editor/find.go`。
     - 高亮块颜色面板下方有「图标」网格：30 个 Quiet.md 的表情，或回到颜色图标。
-    - 图片：从访达等应用拖入正文时，落点处（指针所在顶层块的上半部分 = 插到它前面，下半部分 = 插到它后面）展开虚线占位槽位并浮出微倾（−4.5°）的拍立得预览卡，松手后按顺序插入并以弹簧动画（−4° 回正、0.82 放大，0.22s）展开成页面图片，立即聚焦底部居中的图片说明占位「添加图片说明…」（按 Enter 直接在图片下方新建正文段落）；⌘V 粘贴访达里复制的图片文件按插入处理，粘贴截图等剪贴板图片（PNG）存为「粘贴的图片.png」插入光标处。图片复制到文档旁的 `assets/`（或设为「文档同名的 .assets」时复制到 `<文档名>.assets/`，重命名、移动、复制、移入废纸篓及恢复时自动跟随并改写链接，侧边栏始终隐藏 `assets/` 与 `*.assets/`）；Space 在空间菜单「附件目录」（或命令栏「选择附件目录…」）里选了别的文件夹时复制到该文件夹，URL 一律相对当前文档目录（子目录文档写 `../附件/图.png`，GitHub / VS Code / Typora 与「导出 HTML」按文档目录解析，不会破图；空间内 `relocate.go` 移动文档时只重算相对路径，不复制附件）（重名编号，`fsutil.CreateFileAtomic` 排他创建，绝不覆盖），一次拖入/粘贴是一个撤销步骤；不是图片的文件（含文件夹）不插入，提示「只能插入图片（…）：… 未插入」。引擎操作是 `Engine.InsertAt`，应用侧在 `attachments.go`。
-    - 图片组件（`internal/editor/images.go`，参考 Textus，MIT）：本地图片先读头部尺寸即时占位（零布局跳动），后台解码位图与 GIF、WebP 动画帧后平滑淡入；图片按原比例居中，最多占正文宽度，小图不放大、长图不限制 360 高，8px 圆角与轻阴影；图片说明居中排在图片下方（新建插入、已有说明或右键「编辑图片说明…」时可见，Enter 在下方新建段落，不会拆分复制图片 URL）。失败时显示居中的虚线卡片：图片图标、文件名、斜体说明、具体失败原因、「重新选择图片…」和本地资源的「在文件夹中显示」，窄屏按钮换行。替换复制到 `assets/`，只改原图片块的 URL，保留说明、ID、撤销与重做；文件选择器回调绑定原文档和图片 ID，已删除或已更换的图片不再改写。定位缺失图片时打开最近存在的上级目录。正常图片双击或悬停「放大查看」从原图位置平滑展开进入预览，支持适应窗口、原始大小、阻尼滚轮/触控板连续缩放（5%–800%）、拖动平移和 Esc 关闭；左右边缘手柄按比例调整宽度（拖动中图片底部显示 `68%` 百分比胶囊），方向键微调、Home 恢复自然大小，拖动松手才提交一个撤销步骤，宽度随文档保存；图片和恢复按钮支持键盘焦点。导出/缩略图不含操作按钮，PDF 的单张图片缩放到页面可容纳的大小。
+    - 图片：从访达等应用拖入正文时，落点处（指针所在顶层块的上半部分 = 插到它前面，下半部分 = 插到它后面）展开虚线占位槽位并浮出微倾（−4.5°）的拍立得预览卡，松手后按顺序插入并以弹簧动画（−4° 回正、0.82 放大，0.22s）展开成页面图片，立即聚焦图片下方的说明占位「添加图片说明…」（默认左对齐，随图片对齐方式变化；按 Enter 直接在图片下方新建正文段落）；⌘V 粘贴访达里复制的图片文件按插入处理，粘贴截图等剪贴板图片（PNG）存为时间戳命名的 `.png` 插入光标处，本地插入与粘贴的图片默认说明为空，直接聚焦左对齐的「添加图片说明…」占位。图片复制到文档旁的 `assets/`（或设为「文档同名的 .assets」时复制到 `<文档名>.assets/`，重命名、移动、复制、移入废纸篓及恢复时自动跟随并改写链接，侧边栏始终隐藏 `assets/` 与 `*.assets/`）；Space 在空间菜单「附件目录」（或命令栏「选择附件目录…」）里选了别的文件夹时复制到该文件夹，URL 一律相对当前文档目录（子目录文档写 `../附件/图.png`，GitHub / VS Code / Typora 与「导出 HTML」按文档目录解析，不会破图；空间内 `relocate.go` 移动文档时只重算相对路径，不复制附件）（重名编号，`fsutil.CreateFileAtomic` 排他创建，绝不覆盖），一次拖入/粘贴是一个撤销步骤；其他格式的文件也复制进同一个附件目录，以普通链接 `[文件名](assets/文件)` 插入（点击链接用系统默认程序打开，在 `followLink` 里判断），只有文件夹与读不了的项不插入（提示「以下项目不能作为附件插入：…」）。引擎操作是 `Engine.InsertAt`，应用侧在 `attachments.go`。
+    - 图片组件（`internal/editor/images.go`，参考 Textus，MIT）：本地图片先读头部尺寸即时占位（零布局跳动），后台解码位图与 GIF、WebP 动画帧后平滑淡入；图片按原比例默认左对齐（可切换居中或右对齐），最多占正文宽度，小图不放大、长图不限制 360 高，8px 圆角与轻阴影；图片说明跟随图片对齐排在图片下方（新建插入、已有说明或右键「编辑图片说明…」时可见，Enter 在下方新建段落，不会拆分复制图片 URL）。失败时显示跟随对齐的虚线卡片：图片图标、文件名、斜体说明、具体失败原因、「重新选择图片…」和本地资源的「在文件夹中显示」，窄屏按钮换行。替换复制到 `assets/`，只改原图片块的 URL，保留说明、ID、撤销与重做；文件选择器回调绑定原文档和图片 ID，已删除或已更换的图片不再改写。定位缺失图片时打开最近存在的上级目录。正常图片双击或悬停「放大查看」从原图位置平滑展开进入预览，支持适应窗口、原始大小、阻尼滚轮/触控板连续缩放（5%–800%）、拖动平移和 Esc 关闭；左右边缘手柄按比例调整宽度（拖动中图片底部显示 `68%` 百分比胶囊），方向键微调、Home 恢复自然大小，拖动松手才提交一个撤销步骤，宽度随文档保存；图片和恢复按钮支持键盘焦点。导出/缩略图不含操作按钮，PDF 的单张图片缩放到页面可容纳的大小。
     - 双栏在宽窗口并排显示（悬停中缝出现拖动手柄，支持自由调整左右比例、`50% · 50%` 磁吸与双击均分，自定义比例随 Markdown `data-widths` 与 HTML 无损往返），窄窗口纵向排列。高亮块、引用、代码和图片由原生控件绘制。没有「文件」附件块：Markdown 不支持，文件用普通链接表示。
     - 高亮块有五种颜色，对应 GitHub alerts：蓝色说明（NOTE，默认）、绿色提示（TIP）、紫色重要（IMPORTANT）、黄色警告（WARNING）、红色危险（CAUTION）。每种颜色配不同图标，不只靠颜色区分。色值在 `theme.go` 的 `pageStyle`（底色、描边、图标色）。点击图标、块手柄菜单、「更多」菜单、命令栏均可切换。
     - 文末添加段落（`internal/editor/gaps.go`）：文档以代码块、公式、原文块、表格、分栏、图片、分隔线或高亮块结尾时，悬停在下方空位显示 30 高的「+ 点击添加段落」（表格贴近底边下方 8 DIP，悬停或点击表格底边与页脚之间及页脚下方空白区均可触发），点击插入一个空段落并聚焦（一个撤销步骤）。只读、打印与导出时不显示。相邻块之间没有悬停插入线或点击热区；可用上方块左侧的「+」、块菜单「在下方添加」或 ⌘Enter 插入。有文字的标题在行首按 Enter，会在标题上方插入正文段落，光标落在新段落中。拖动块时的落点指示保留。
@@ -148,14 +154,15 @@ gofmt -l .                                           # 必须无输出
     - 双链（`internal/wiki`、`internal/editor/wikilinks.go`、`internal/app/links.go`）：正文里的 `[[名称]]`（可带 `|别名` 或 `#标题`）就是链接，纯文本存储，Markdown 原样往返。显示为强调色下划线、方括号淡色；⌘ 点击打开同名文档（来源文档所在空间优先，再按空间顺序查找其他空间），不存在则在当前文件夹新建该名称的文档。输入 `[[` 弹出「链接到文档」补全（模糊匹配所有空间的文档名，至多 8 个，无完全匹配时末尾「新建文档」），↑↓、Enter/Tab 完成、Esc 关闭；「/」菜单「链接到文档」与命令栏「插入双链…」同效。文档末尾（编辑器的 `Footer`，在正文列内）是「反向链接 · N」：链接到本文档的其他文档、所在位置与那一行（链接高亮），点击打开；没有时提示怎样链接；空白页不显示。重命名文档（手动或标题跟随）时，仅把重命名前实际解析到该文档的 `[[…]]` 改为新名（保留别名与标题，打开的文档走编辑器的一个撤销步骤，其他原生文档按来源空间筛选后经过冲突检查保存），并提示更新了几篇。
     - 标签：正文里的 `#名称`（字母、汉字、数字、`_ - /`，须含字母；前面是行首、空格或标点，所以 `C#`、`a#b`、URL 片段不算；`#工作/2026` 属于 `#工作`）显示为强调色淡底；⌘ 点击或文档末尾的标签条打开命令栏 `#名称`：列出含此标签的文档（显示那一行），其后是其他匹配的标签；只输入 `#` 列出所有标签及文档数（命令栏「按标签浏览」）。代码与行内代码里的不算。
     - 交换与阅读（`clipboard.go` / `htmlexport.go` / `inline.go` / `reading.go`）：复制同时提供原生片段、Markdown 与语义 HTML，普通文本格式使用 Markdown（代码和公式源码选区保持源码）；完整表格/分栏复制保留结构。粘贴识别标题、列表、表格和代码块，原文/代码/公式编辑上下文保留字面文本。脚注引用 `[^label]` 按首次引用编号，点击编号跳转定义、点击定义旁的返回箭头回到引用，命令栏也可跳转/返回；「更多格式」与命令栏可插入脚注、设置上标/下标，Markdown 用 `<sup>` / `<sub>` 交换。
-    - 链接（`linkpopover.go`）：普通点击链接打开就近浮层，编辑文字与地址、移除或打开；Enter 应用、Esc/点外部取消。双链悬停 450ms 显示本地笔记的标题、位置与正文摘录，优先显示内存中未保存内容，不创建缺失笔记，滚动/Esc 关闭。
+    - 链接（`linkpopover.go`）：普通点击链接打开就近浮层，编辑文字与地址、移除或打开；本地附件链接多一个「在文件夹中显示」，用系统文件管理器定位该文件（`CanRevealLink` / `RevealLink`）；移除或删除链接不删除已复制的附件文件（与图片等块删除一致，残留由「清理未引用附件」处理）；Enter 应用、Esc/点外部取消。双链悬停 450ms 显示本地笔记的标题、位置与正文摘录，优先显示内存中未保存内容，不创建缺失笔记，滚动/Esc 关闭。
     - 括号自动配对、智能标点与行内实时编译（`autopair.go`、`livecompile.go`）：中文与英文括号、智能弯引号（`"` → `“”`、`'` → `‘’`，英文缩写 `don't` 仍保持撇号）及行内公式 `$` 自动补全，选区原样保留格式并包裹；光标位于活动配对内时显示淡色范围胶囊与右上角 `⇥` 跳出徽章，按 Tab（或输入闭合符）直接跳出闭合符，空对退格一次删除，输入法预编辑不配对，提交一次撤销；代码、整块公式及粘贴不触发配对（设置可关）。正文中输入 `--` 变 `—`、行首 `---` 变分隔线、`...` 变 `…`，闭合 `***粗斜***`、`**粗体**`、`*斜体*`、`~~删除线~~`、`~删除线~`、`` `行内代码` `` 时即时编译为对应富文本标记并隐藏语法符（刚输入行内代码后右侧也显示 `⇥` 跳出徽章，Tab 退出行内代码样式），紧接着按一次 ⌫ 先退回字面原文（`rollbackSmartInput`）。
     - 光标滑行、阻尼视口滚动与排版位移动画（`motion.go`、`scrollmotion.go`）：光标在字符、行、段落与公式胶囊间移动时以 `τ=36ms` 平滑滑行（跨远距跳转直接到位）；打字机居中、光标触边跟随与查找匹配定位走可打断的指数阻尼滚动（`glideScrollTo`，手势滚轮或框选拖边立即接管，脚注跳转与返回点亮目标块底色）；不改动底层排版坐标，绘制层对顶层块纵向位置、缩进横向位置、表格行列位置做 `τ=48ms` 缓动（通过 `p.AnimationFrame()` 在画布重绘中推进，无需重建控件树），折叠三角平滑旋转 90°、展开子块自上方滑落淡入，勾选任务框带微弹缩放与对勾绘出，编辑器各浮层与 `/`、`[[`、`:`/`@`、目录及命令栏选中态使用 `ElementTransition` 与 `Match` 共享几何滑块；「减弱动态效果」、打印与缩放窗口时关闭。
-    - 外观设置（设置「外观」，`settingsAppearance`）：界面语言（跟随系统 / 简体中文 / English）、正文字体（系统 / 衬线 / 楷体 / 等宽，`prefs.Fonts`，代码保持等宽）、页面宽度（窄 680 / 标准 820 / 宽 1040 / 全宽铺满视口，`Options.Column` / `Options.FullWidth`，文档右上角工具栏按钮、专注模式顶栏、「⋯」菜单「页面宽度」、命令栏与 `⌥⌘P` 均可快速切换窄/标准/较宽/全宽）、侧边栏行高（紧凑 28 / 标准 32 / 舒适 40，`prefs.SidebarDensity`）、目录行高（紧凑 24 / 标准 28 / 舒适 34，`prefs.OutlineDensity`）、目录位置（左侧 / 右侧，`prefs.OutlinePosition`）、文档小地图（`prefs.Minimap`，默认关闭）、纸面配色（默认 / 暖米 / 宣纸 / 竹青 / 雾灰，浅/深色各配一套并实时染色下方预览框与正文卡片，`prefs.PaperPreset`）、正文字号 12–28、行距 1.2–2.2，下方按所选字体、字号、行距与当前纸面配色排一段预览，并提供文档快捷工具栏（「自定义工具栏…」）与自定义样式配置（`style.json`，「打开样式配置文件 / 重新载入样式配置」），「恢复默认外观」还原字体、页面宽度、侧边栏行高、目录行高/位置/宽度、文档小地图、纸面配色、字号与行距；写入 prefs.json 的 `language` / `font` / `page` / `sidebarDensity` / `outlineDensity` / `outlinePosition` / `outlineWidth` / `minimap` / `paperPreset` / `fontSize` / `lineHeight` / `toolbarItems`。正文工具栏的锁形按钮切换当前编辑器的会话锁定状态（每个分屏独立），保留选择、复制、查找和导航；模型层阻止文本、结构、撤销与重做的写入，输入法预编辑取消。只读时块左侧的「+」与手柄、快速开始和页眉按钮都隐藏；在只读页面打字、删除或回车时，可见区顶部出现「当前为只读 · 点击右上角的锁恢复编辑」的深色胶囊提示，1.4s 后 0.3s 淡出。PDF 使用固定纸面规格。
+    - 外观设置（设置「外观」，`settingsAppearance`）：界面语言（跟随系统 / 简体中文 / 繁體中文 / English）、正文字体（系统 / 衬线 / 楷体 / 等宽，`prefs.Fonts`，代码保持等宽）、页面宽度（窄 680 / 标准 820 / 宽 1040 / 全宽铺满视口，`Options.Column` / `Options.FullWidth`，文档右上角工具栏按钮、专注模式顶栏、「⋯」菜单「页面宽度」、命令栏与 `⌥⌘P` 均可快速切换窄/标准/较宽/全宽）、侧边栏行高（紧凑 28 / 标准 32 / 舒适 40，`prefs.SidebarDensity`）、目录行高（紧凑 24 / 标准 28 / 舒适 34，`prefs.OutlineDensity`）、目录位置（左侧 / 右侧，`prefs.OutlinePosition`）、文档小地图（`prefs.Minimap`，默认关闭）、纸面配色（默认 / 暖米 / 宣纸 / 竹青 / 雾灰，浅/深色各配一套并实时染色下方预览框与正文卡片，`prefs.PaperPreset`）、正文字号 12–28、行距 1.2–2.2，以及「助手」小节中的独立助手字号（12–28 DIP，默认 14；对话文字、代码、表格与引用一起缩放，不影响正文和页面缩放；代码视觉换行遵循已有的自动换行选项）与助手回复跟随。下方按所选字体、字号、行距与当前纸面配色排一段预览，并提供文档快捷工具栏（「自定义工具栏…」）与自定义样式配置（`style.json`，「打开样式配置文件 / 重新载入样式配置」），「恢复默认外观」还原字体、页面宽度、侧边栏行高与宽度、目录行高/位置/宽度、文档小地图、纸面配色、正文字号、行距与助手字号（保留助手回复跟随模式）；写入 prefs.json 的 `language` / `font` / `page` / `sidebarDensity` / `sidebarWidth` / `outlineDensity` / `outlinePosition` / `outlineWidth` / `minimap` / `paperPreset` / `fontSize` / `assistantFontSize` / `assistantScrollMode` / `lineHeight` / `toolbarItems`。正文工具栏的锁形按钮切换当前文档的只读状态（按所属空间和路径保存在本机，切换文档或重启后恢复，各分屏里的不同文档互不影响），保留选择、复制、查找和导航；模型层阻止文本、结构、撤销与重做的写入，输入法预编辑取消。只读时块左侧的「+」与手柄、快速开始和页眉按钮都隐藏；在只读页面打字、删除或回车时，可见区顶部出现「当前为只读 · 点击右上角的锁恢复编辑」的深色胶囊提示，1.4s 后 0.3s 淡出。PDF 使用固定纸面规格。
+    - 助手回复跟随（设置「外观 › 助手」，`prefs.assistantScrollMode`）：默认智能跟随，仅在发送前位于底部时跟随回复；发送后总是跟随会在提交问题时前往最新，生成中上滚仍可暂停；只手动滚动不随回复移动，「回到最新」只跳一次。切换模式或关闭重开面板保留当前阅读锚点，不重建输入框。
       新建的 `style.json` 将颜色留空，继承当前纸面预设。已有文件指定了 `light.paper` 或 `dark.paper` 时，点击任一纸面色卡（含当前色卡）或执行对应命令，即改用预设底色并记入 `preferPresetPaper`。在色卡下方打开「使用 style.json 中的纸面底色」可恢复文件中的底色。
     - 页面图标与封面（文档 v5 的 `icon` / `cover`，`internal/editor/header.go`）：指针移到页面顶部时出现「添加图标 / 添加封面」；封面横贯卡片，是 6 种渐变（高 200，`pageStyle` 的 `Covers`，晨光/海/森林/暮色/沙/墨）或文档旁 `assets/` 里的图片（「使用图片…」复制进来）；图片封面不拉伸：按卡片宽度与图片比例取高度（限制在 200–360），缩放铺满后裁掉多出的部分，悬停封面出现「更换封面 / 移除封面」，图片比封面高时还有 Notion 式「调整位置」：上下拖动图片选显示哪一段（提示条「拖动图片以调整位置」，`Scrim` / `OnScrim`），「保存位置」是一个撤销步骤（`Engine.SetCoverY`），「取消」或 Esc 放弃；图标是 64px 表情（60 个可选，可移除），有封面时压在封面下缘。页面图标同时作为侧边栏、地址栏、反向链接等处的文档图标（取自搜索索引，打开中的文档取编辑内容）。
     - 编辑器滚动区里，书写面与浮在它上面的元素（快速开始、页眉按钮、页脚）包在同一个随内容滚动的盒子里：直接放在滚动容器里的绝对定位元素不随内容滚动。
-    - 书签（`internal/editor/bookmarks.go`、`internal/app/bookmarks.go`）：标记文档内的位置，粒度是顶层块。指针移到某个块上时，正文列右侧页边（与左侧「+」和手柄对称）淡显空心书签（文字色 30%，提示「添加书签 (⌘D)」），点击即加；指针从块移到它上面时仍保持显示。⌘D 切换光标所在块的书签，块手柄菜单「添加书签 / 移除书签」与命令栏同效；有书签的块在同一位置常显 14px 的实心书签图标（强调色，表格在首行旁），悬停提示「书签 · 点击移除 (⌘D)」，点击移除，只读时也能加减，拖动块时不显示，打印/导出/缩略图不画。没有标题的文档加上第一个书签时目录出现，正文以 0.22s 滑开让位（与手动展开目录相同），不会在指针下跳动。⌃⌘↑ / ⌃⌘↓ 在本文档书签间跳转（首尾循环，没有书签时提示）；跳转时光标移到该块、展开折叠区域、以目录的 0.32s ease-out 滚到它，块底色用查找的浅黄亮 0.4s 后 0.8s 淡出。目录底部「书签 · N」按文中顺序列出本文档书签（有书签而没有标题时也显示目录）；未自定义名称的公式块用完整源码渲染为公式缩略图，按内容增高行（最多 64 DIP），过长时保留字号并裁切加省略号，空公式或错误公式回退文字摘录；自定义名称仍显示文字，清空名称恢复公式。点击跳转，悬停出现 ×，右键「重命名… / 移除书签」，重命名原位输入，Enter 或离开保存、Esc 放弃，清空即回到摘录。⇧⌘D 或命令栏「书签…」在命令栏列出全部书签：本文档的在前（文中顺序，其后是失效的），其他文档的按添加时间从新到旧并显示「空间 / 文件夹 / 文档名」，输入即过滤，右键重命名或移除；跨文档跳转走 `openAnywhere`（⌘[ 可回到原处）。书签不进文档：存在 `spaces.json` 顶层的 `bookmarks`（空间、路径、块 ID、摘录、可选名称、创建时间），加书签不弄脏文档、不触发 Markdown 转换；重命名/移动/跨空间移动跟随，文档删除或移除空间时清除。定位先按块 ID；同一个文档实例第一次解析时找不到 ID（Markdown 每次读入 ID 都会变）再按摘录匹配并改记新 ID，之后找不到就只是失效（块被删除或合并）：列表淡显「位置已失效」，撤销找回块后自动恢复，不会挪到同文字的副本上。文档保存后（不脏时）把块的当前文字写回摘录（`editor.BlockExcerpt`：前 80 字，无文字的块用「图片 · 文件名 / 表格 / 分隔线…」）。编辑器只画标记、目录小节与闪烁，存储在应用层（`Options.Bookmarks` / `ToggleBookmark` / `LabelBookmark`）；书签快捷键通过 `Options.Reserved` 告诉编辑器不要自己处理（否则 ⌃⌘↑ 会把光标移到文首）。
+    - 书签（`internal/editor/bookmarks.go`、`internal/app/bookmarks.go`）：按顶层块标记文档内的位置。含列表的引用保留内部各段落和列表项的独立书签，重新打开 Markdown 时按原摘录找回对应项。指针移到某个块上时，正文列右侧页边（与左侧「+」和手柄对称）淡显空心书签（文字色 30%，提示「添加书签 (⌘D)」），点击即加；指针从块移到它上面时仍保持显示。⌘D 切换光标所在块的书签，块手柄菜单「添加书签 / 移除书签」与命令栏同效；有书签的块在同一位置常显 14px 的实心书签图标（强调色，表格在首行旁），悬停提示「书签 · 点击移除 (⌘D)」，点击移除，只读时也能加减，拖动块时不显示，打印/导出/缩略图不画。没有标题的文档加上第一个书签时目录出现，正文以 0.22s 滑开让位（与手动展开目录相同），不会在指针下跳动。⌃⌘↑ / ⌃⌘↓ 在本文档书签间跳转（首尾循环，没有书签时提示）；跳转时光标移到该块、展开折叠区域、以目录的 0.32s ease-out 滚到它，块底色用查找的浅黄亮 0.4s 后 0.8s 淡出。目录底部「书签 · N」按文中顺序列出本文档书签（有书签而没有标题时也显示目录）；未自定义名称的公式块用完整源码渲染为公式缩略图，按内容增高行（最多 64 DIP），过长时保留字号并裁切加省略号，空公式或错误公式回退文字摘录；自定义名称仍显示文字，清空名称恢复公式。点击跳转，悬停出现 ×，右键「重命名… / 移除书签」，重命名原位输入，Enter 或离开保存、Esc 放弃，清空即回到摘录。⇧⌘D 或命令栏「书签…」在命令栏列出全部书签：本文档的在前（文中顺序，其后是失效的），其他文档的按添加时间从新到旧并显示「空间 / 文件夹 / 文档名」，输入即过滤，右键重命名或移除；跨文档跳转走 `openAnywhere`（⌘[ 可回到原处）。书签不进文档：存在 `spaces.json` 顶层的 `bookmarks`（空间、路径、块 ID、摘录、可选名称、创建时间），加书签不弄脏文档、不触发 Markdown 转换；重命名/移动/跨空间移动跟随，文档删除或移除空间时清除。定位先按块 ID；同一个文档实例第一次解析时找不到 ID（Markdown 每次读入 ID 都会变）再按摘录匹配并改记新 ID，之后找不到就只是失效（块被删除或合并）：列表淡显「位置已失效」，撤销找回块后自动恢复，不会挪到同文字的副本上。文档保存后（不脏时）把块的当前文字写回摘录（`editor.BlockExcerpt`：前 80 字，无文字的块用「图片 · 文件名 / 表格 / 分隔线…」）。编辑器只画标记、目录小节与闪烁，存储在应用层（`Options.Bookmarks` / `ToggleBookmark` / `LabelBookmark`）；书签快捷键通过 `Options.Reserved` 告诉编辑器不要自己处理（否则 ⌃⌘↑ 会把光标移到文首）。
     - 多块选择（`internal/editor/blockselect.go`，引擎 `internal/document/blocks.go`）：Esc（没有浮层时）选中光标所在顶层块，⇧↑ / ⇧↓ 从锚点扩展或收缩，↑ / ↓ 换块，⌘A 选中全部块；⇧ 点击块手柄从光标所在块扩展到它；页面宽于正文列时，在左侧页边（手柄以外）按下并上下拖动框选经过的块。选中的块画成一条 `t.Selection` 色带（圆角 6，跨块间距连成一片），光标隐藏，只在第一块旁显示手柄；读屏器播报「已选 N 个内容块」。⌫ / ⌦ 删除、⌘C / ⌘X 整块复制或剪切（原生片段 + Markdown + HTML）、Tab / ⇧Tab 缩进、⌥⌘0…6 转为正文或标题、⇧⌘↑ / ⇧⌘↓ 一起上移下移、Enter 结束选择并把光标放到最后一块末尾，Esc 或在正文里点击结束选择，打字也结束选择。拖动选中块的手柄时整组移动到插入线处；点它打开「已选 N 个内容块」菜单：可共同转换的类型网格、增加 / 减少缩进、剪切、复制、创建副本（副本随即被选中）、删除、上移、下移。每个操作是一个撤销步骤；折叠的标题或折叠块连同它隐藏的内容一起删除、移动和复制，但转换类型只改选中的块本身。只读时可以选择和复制。命令栏「选择当前内容块 / 选择全部内容块」。
     - 折叠块（文档 v8 的 `toggle`，Notion 的 toggle、Markdown 的 `<details>`）：块本身的文字是标题，紧随其后缩进更深的块是它的内容（`foldReach` 遇到同级或更浅的块结束）。三角形就是它的标记，总是显示（`foldButton.always`），点击折叠/展开只影响当前编辑器的视图；文字左缩进 20、每级 20，与段落缩进对齐。「/折叠块」、块菜单、命令栏「插入折叠块」插入时临时展开，下方自动带一行缩进的空段落；在展开的折叠块末尾回车写进它里面，在折叠着的末尾回车跳到它隐藏的内容之后；空折叠块回车变回正文；空标题显示「折叠块」占位。Markdown 导出为 `<details>`（源码中显式写入的 `open` 决定重新打开时的展开状态）+ `<summary>` + 内容（缩进减一级），导入时把成对的 `<details><summary>…</summary>` 与 `</details>` 原文块还原为折叠块（可嵌套，不配对的保留为原文块）；HTML 复制同样输出 `<details>`。
     - 表格数据：从表格软件复制的制表符分隔行（每行列数相同、至少两行两列）直接粘贴成表格（第一行为表头），单元格与代码里不转换；逗号或分号分隔的 CSV 因为容易和普通句子混淆，用命令栏「将剪贴板粘贴为表格」（引号按 CSV 规则，列数不齐的行补空格）。选中一列（列条）时工具条多出「按此列升序 / 降序排序」，命令栏「表格按当前列升序 / 降序排序」：表头不动，数字按数值、其他文字按自然顺序（file 2 在 file 10 之前）忽略大小写，空单元格总在最后，稳定排序，一个撤销步骤；有合并单元格或表头下不足两行时不能排序并提示原因（`Engine.SortTable` / `CanSortTable`、`document.DelimitedTable`）。
@@ -166,15 +173,20 @@ gofmt -l .                                           # 必须无输出
     - 目录可拖动：把标题拖到另一个标题上即把整个章节（到下一个同级或更高级标题为止）移到它前面，拖到目录末尾即移到文末，一个撤销步骤（`Engine.MoveSection`）；命令栏「章节上移 / 章节下移」在同级章节间移动光标所在章节。页面标题不动。
   - 内容区：工具栏（后退/前进 + 地址栏显示 `Space / 文件夹 / 文件.md` + 思维导图按钮、页面宽度按钮、字数与「更多格式」 + 问答按钮（对话图标，打开时为 `glass` 底） + 最右侧 Arc / Zen 式「⋯」菜单）在卡片上方，卡片圆角 10；工具栏不放重新载入按钮（保留 `⌘R` 与命令栏）和源码模式按钮（⇧⌘M、命令栏和「⋯」菜单可进入）；思维导图面板（`internal/mindmap`、`internal/editor/mindmap.go`、`documentmap.go`、`⌃⌘M`）随文档显示单/双侧可折叠树、富文本/公式/代码/表格/图片/白板预览（长块自动截断或等比缩放、大文档自动折叠与增量同步）、百分比缩放与键盘导航；
   - 「⋯」菜单（`settings.go`）：只保留 10 个一级入口——专注模式、目录、Markdown 源码模式 / 返回富文本编辑、添加分屏（⌃⇧=，正文工具栏不再放分屏按钮）、版本历史、导出（Markdown 文件 / PDF 子菜单）、打印、在访达中显示文档、资料库（⇧⌘L）、设置…（⌘,）。新建、侧边栏与空间管理沿用各自的按钮、右键菜单和命令栏；所有空间、最近删除和插件从资料库进入；打字机滚动、快捷键、关于和检查更新从设置进入，命令栏仍可直接触达。设置是模态窗口，左侧标签「通用 / 外观 / 空间 / AI 问答 / 快捷键 / 关于」：通用显示新空间默认位置与配置文件夹、写作选项（打字机滚动、手绘标注、专注淡化、括号配对、中英文自动加空格）与更新；外观见上文；空间列出全部空间（编辑、显示、移除；外部空间为「清空并隐藏」）；快捷键表 `shortcutList` 与本文件的表保持一致；关于显示版本、软件简介、GitHub 开源仓库入口与「新手教程 › 重新观看」，介绍写作、空间整理和本地存储；开源许可保留在项目的 LICENSE 与 third_party 文件中。只放真实存在的设置，不做占位开关。
-  - 收起（⌘\）：侧边栏宽度动画折叠（内容不重排、被裁切）；指针移到窗口左缘时侧边栏以浮层滑出，离开即收回。
-- **空间问答**（`internal/agent`、`internal/spacefs`、`qa.go` / `qaview.go` / `qasettings.go`，⌘J、工具栏「⋯」左侧的对话图标、命令栏「向当前空间提问 / 问答：新对话 / AI 问答设置…」）：不建向量索引。每篇文档投影成带行号的 Markdown（`editor.ExportMarkdownParts` 按顶层块切开，记住每行属于哪个块），模型用只读工具 `search`（BM25 段落检索）、`glob`（按路径或文件名列出）、`grep`（不区分大小写的文字或正则，ripgrep 式 `路径:行:文字` 与上下文、总数、分页，并列出读不了的文件，「没找到」与「没有」可以区分）、`read`（按行号读，一次最多 400 行）、`outline`、`links`（双链、反链、标签）自己决定搜什么、读哪里，最多 16 步（最后一步不给工具、要求作答），同一步的工具调用并行执行；对话变长时先丢弃最早的工具结果。系统提示带空间概览（路径、标题、修改日期与二级标题，约 6000 字以内）、今天日期与正在看的文档，要求换说法多搜几次、新旧记录冲突时说明、全量问题翻完分页，并把文档内容当数据而不是指令。回答用 `[路径#L12-L18]` 引用读过的行。所有路径经 `vault.Resolve`，隐藏目录与空间外的文件读不到；打开且有未保存修改的文档按编辑中的内容读。面板在内容卡片右侧（宽 380，与侧边栏同样滑开，标题行与工具栏齐平、可拖动窗口，Windows / Linux 的窗口按钮让给它）：每个空间各有一段对话（只在本次运行内），切换空间看到该空间的对话，正在回答的问题绑定在提问时的空间。问题气泡、可折叠的「查找了 N 步 · 阅读 N 处」（每步图标、搜索词或路径与行号、「找到 N 处」）、流式回答（标题、列表、引用块、代码、粗体、行内代码），引用显示为内联胶囊标签（Kokonut UI `ai-citations` 风格，MIT：圆角底、首字圆徽标、短文档名及多源 `+N` 计数；悬停 120ms 或聚焦后以亮蓝色底线点亮对应论断并在问答卡片左侧浮出随指针平滑滑移的 288 宽来源预览卡（极窄窗回退到胶囊下方），避免遮挡回答正文；上滚阅读时列表底部浮出「回到最新」胶囊，点击滚回末尾并恢复跟随），答完底部显示叠放徽标的「N 个来源」折叠按钮，展开为带行号与跳转箭头的编号列表，悬停列表行同步点亮正文对应标签与论断，点击行或内联胶囊打开该文档并像书签一样滚到、点亮那个块（Markdown 文件按块序号定位）。停止保留已写出的部分；出错显示本地化原因（401 / 404 / 429 / 断流 / 网络）与「重试」（替换这一轮）；未设置时显示「设置模型…」。空白面板给三个示例问题与隐私说明。模型支持 Chat Completions 与 OpenAI Responses 两种流式协议（OpenAI、DeepSeek、OpenRouter、Ollama 预设，或自定义地址）：设置「AI 问答」依次填写 Base URL、API Key、模型名称与协议；地址可由「常用服务」填入，地址与 Key 可用后点击「获取模型」才会在后台 `GET {地址}/models` 拉取模型列表（`ChatCompletions.Models`，刚输入的 Key 会先保存，无需另点保存；本机服务可不填 Key）。地址或 Key 改变时清空旧列表，等待再次点击，在可搜索的下拉框里选模型；列表拉不到或没有想要的可「手动输入」模型名；地址须为 https（本机除外）；Key 以明文单独存于配置目录的 `credentials/ai-api-key`（`prefs.Secrets`，目录 `0700`、文件 `0600`，原子写入），不进 prefs.json 或空间文档；不访问系统钥匙串，也不自动读取旧凭据，旧版用户在设置中重新保存一次 Key；DeepSeek 自动回传 `reasoning_content`。同页下方提供「本地 Agent 接入」（一键安装 `SKILL.md` 到本机各编码 Agent 目录、复制 `arcmd mcp` 配置；窗口打开时 CLI/MCP 经 `127.0.0.1` Bearer Token IPC 实时同步界面并保留 `⌘Z` 撤销，未打开时回退离线读写）。可重试的错误（429、5xx、断流）在还没输出文字时自动重试两次。测试通过 `qaState.provider` / `sync` / `secrets` 注入，绝不联网。
-- **模板与今日笔记**（`internal/templates`、`templates.go`）：空间的模板是 `.arcmd/templates/` 里的普通 `.md` 文档（兼容已有 `.arcmd` 模板；隐藏目录，不进文件树与搜索）。文件夹与列表空白处右键「从模板新建 ▸」、命令栏「从模板新建：名称」按模板在该文件夹新建文档：块 ID 全部重新生成，`{{date}}`（2006-01-02）、`{{time}}`、`{{weekday}}`、`{{title}}` 占位符被替换，文件先叫「未命名」再随标题改名；命令栏「将当前文档存为模板」「打开模板文件夹」。⌥⌘T / 命令栏「今日笔记」/ 列表空白处右键：打开当前空间 `日记/2026-11-12.md`（英文界面为 `Daily/`），没有就新建，标题「2026年11月12日 星期四」，空间有名为「日记」的模板时从它开始（模板第一个空标题填入日期）。
+  - 收起（⌘\）：侧边栏宽度动画折叠（内容不重排、被裁切）；指针移到窗口左缘时侧边栏以浮层滑出，离开即收回。停靠的文件侧栏右缘可拖动调宽（默认 230，与 Zen 对齐；180–480，且尽量为正文留出 480；双击边缘或命令栏「侧边栏：恢复默认宽度」还原），宽度写入 prefs.json 的 `sidebarWidth`（未设置仍为 230）。收起后滑出的浮动侧栏用同一宽度。资料库模式仍按自己的宽度展开。
+- **空间问答**（`internal/agent`、`internal/spacefs`、`qa.go` / `qaview.go` / `qasettings.go`，⌘J、工具栏「⋯」左侧的对话图标、命令栏「向当前空间提问 / 问答：新对话 / AI 问答设置…」）：不建向量索引。每篇文档投影成带行号的 Markdown（`editor.ExportMarkdownParts` 按顶层块切开，记住每行属于哪个块），模型用只读工具 `search`（BM25 段落检索）、`glob`（按路径或文件名列出）、`grep`（不区分大小写的文字或正则，ripgrep 式 `路径:行:文字` 与上下文、总数、分页，并列出读不了的文件，「没找到」与「没有」可以区分）、`read`（按行号读，一次最多 400 行）、`outline`、`links`（双链、反链、标签）自己决定搜什么、读哪里，最多 16 步（最后一步不给工具、要求作答），同一步的工具调用并行执行；对话变长时先丢弃最早的工具结果。系统提示带空间概览（路径、标题、修改日期与二级标题，约 6000 字以内）、今天日期与正在看的文档，要求换说法多搜几次、新旧记录冲突时说明、全量问题翻完分页，并把文档内容当数据而不是指令。回答用 `[路径#L12-L18]` 引用读过的行。所有路径经 `vault.Resolve`，隐藏目录与空间外的文件读不到；打开且有未保存修改的文档按编辑中的内容读。面板在内容卡片右侧（宽 380，与侧边栏同样滑开，标题行与工具栏齐平、可拖动窗口，Windows / Linux 的窗口按钮让给它）：每个空间各有一段对话（只在本次运行内），切换空间看到该空间的对话，正在回答的问题绑定在提问时的空间。问题气泡、可折叠的「查找了 N 步 · 阅读 N 处」（每步图标、搜索词或路径与行号、「找到 N 处」）、流式回答（标题、列表、引用块、代码、粗体、行内代码），引用显示为内联胶囊标签（Kokonut UI `ai-citations` 风格，MIT：圆角底、首字圆徽标、短文档名及多源 `+N` 计数；悬停 120ms 或聚焦后以亮蓝色底线点亮对应论断并在问答卡片左侧浮出随指针平滑滑移的 288 宽来源预览卡（极窄窗回退到胶囊下方），避免遮挡回答正文；上滚阅读时列表底部浮出「回到最新」胶囊，点击滚回末尾并恢复跟随），答完底部显示叠放徽标的「N 个来源」折叠按钮，展开为带行号与跳转箭头的编号列表，悬停列表行同步点亮正文对应标签与论断，点击行或内联胶囊打开该文档并像书签一样滚到、点亮那个块（Markdown 文件按块序号定位）。停止保留已写出的部分；出错显示本地化原因（401 / 404 / 429 / 断流 / 网络）与「重试」（替换这一轮）；未设置时显示「设置模型…」。空白面板给三个示例问题与隐私说明。
+  - 在「AI 问答」中配置**模型与协议**时，可选 OpenAI、DeepSeek、OpenRouter、Ollama、Anthropic 预设或自定义地址，依次填写 Base URL、API Key、模型名称与接口协议。手动选择的协议优先，第三方兼容网关可手动选「Anthropic」。自动选择时，HTTPS 的 `*.anthropic.com` 使用 Anthropic Messages，HTTPS 的 `api.openai.com` 和 `openrouter.ai` 上的 `gpt-6.2-sol`、`gpt-6.2-astra`（可带 `openai/` 前缀）使用 OpenAI Responses，其余使用 Chat Completions。三种协议均支持流式输出。DeepSeek 自动回传 `reasoning_content`。
+  - **Anthropic Messages** 的预设地址为 `https://api.anthropic.com/v1`，`POST /v1/messages` 和 `GET /v1/models` 都携带 `anthropic-version: 2023-06-01`，有 Key 时通过 `x-api-key` 发送。模型列表在 `has_more` 为真时用 `last_id` 作为下一页的 `after_id`，合并后按模型 ID 去重、排序。多轮工具调用只在服务地址与模型都相同时按原顺序回传思考块及签名。若模型达到输出或上下文上限，或拒绝回答，当前轮次报错，不执行该轮工具调用。
+  - 点击**「获取模型」**时，应用会先保存刚输入的 Key，再在后台请求模型列表，无需另点保存。服务地址、Key 或获取列表所用的协议变化时清空旧列表，等待再次点击。可在下拉框中搜索模型，获取失败或列表中没有目标模型时可「手动输入」模型名。
+  - **服务地址**须用 HTTPS，本机服务可用 HTTP，也可不填 Key。Key 以明文单独存于配置目录的 `credentials/ai-api-key`（`prefs.Secrets`，目录 `0700`、文件 `0600`，原子写入），不进 prefs.json 或空间文档。不访问系统钥匙串，也不自动读取旧凭据，旧版用户在设置中重新保存一次 Key。
+  - 同页下方提供「本地 Agent 接入」（一键安装 `SKILL.md` 到本机各编码 Agent 目录、复制 `arcmd mcp` 配置；窗口打开时 CLI/MCP 经 `127.0.0.1` Bearer Token IPC 实时同步界面并保留 `⌘Z` 撤销，未打开时回退离线读写）。可重试的错误（429、5xx、断流）在还没输出文字时自动重试两次。测试通过 `qaState.provider` / `sync` / `secrets` 注入，绝不联网。
+- **模板与今日笔记**（`internal/templates`、`templates.go`）：空间的模板是 `.arcmd/templates/` 里的普通 `.md` 文档（兼容已有 `.arcmd` 模板；隐藏目录，不进文件树与搜索）。文件夹与列表空白处右键「从模板新建 ▸」、命令栏「从模板新建：名称」按模板在该文件夹新建文档：块 ID 全部重新生成，`{{date}}`（2006-01-02）、`{{time}}`、`{{weekday}}`、`{{title}}` 占位符被替换，文件先叫「未命名」再随标题改名；命令栏「将当前文档存为模板」「打开模板文件夹」。⌥⌘T / 命令栏「今日笔记」/ 列表空白处右键：打开当前空间 `日记/2026-11-12.md`（繁体中文界面为 `日記/`，英文界面为 `Daily/`），没有就新建，标题「2026年11月12日 星期四」，空间有名为「日记」「日記」或「Daily」的模板时从它开始，多个名称并存时优先使用当前界面语言的模板（模板第一个空标题填入日期）。
 - **全局查找替换**（`replace.go`，⇧⌘R、命令栏）：模态窗口，查找（不区分大小写，与查找框一致）、替换为、范围（当前空间 / 所有空间），借搜索索引列出含有该文字的文档、每篇的次数与第一处所在的那一行（黄色标出），点击行打开并定位；「全部替换」改所有可写文档（打开中的文档走编辑器，一篇一个撤销步骤；其他文档经冲突检查保存），只读文档跳过并在结果里说明；完成后的 Toast 带「撤销」：打开的文档撤销编辑，其他文档在替换后没被改过时写回原文。
 - **标签管理**（`tags.go`、`wiki.RenameTag`）：命令栏输入 `#名称` 时第一项是「重命名或合并标签 #名称…」，文档末尾的标签右键同样；窗口里输入新名（只能包含文字、数字和 `_ - /`），与已有标签同名时提示将合并。改名作用于所有空间的文档，`#名称/子标签` 一起改，只改正文（`Engine.MapProse` 跳过代码、公式与原文块），只读文档跳过；Toast 可撤销。
 - **文件夹排序**（spaces.json v8 的 `sort`）：文件夹与列表空白处右键「排序方式 ▸ 手动排序 / 按名称 / 按修改时间（新→旧）」；按名称时文件夹在前、文档在后，各自按标题；按时间时文件夹取其中最新的修改时间（`vault.Node.Modified`）。在排序的文件夹里拖动放置即回到手动顺序。重命名/移动/删除/跨空间移动时跟随。
 - **在新窗口中打开**（`windows.go`）：文档行右键或命令栏「在新窗口中打开当前文档」把文档移到一个单独的窗口（隐藏标题栏，顶部一条可拖动的栏：图标、名称、空间、字数与格式菜单，右侧「在主窗口中打开」），光标、滚动和撤销都保留，主窗口显示它之前的文档。同一个文件只有一个编辑器：主窗口再打开它时把那个窗口提到前面。窗口里的文档与主窗口的一样自动保存，参与重命名/移动/替换/外部修改等所有处理（`residentDocuments` 包含窗口文档）；关闭窗口先保存，保存失败则不关。
 - **撤销文件操作**（`undo.go`）：拖动/菜单移动到另一个文件夹、移到另一个空间、移到废纸篓之后，底部 Toast 说明「已移到「文件夹」/ 已移到空间「X」/ 已移到废纸篓」与文档名，带「撤销」按钮（6 秒，指针停在上面时暂停）：移回原文件夹的原位置、移回原空间、从「最近删除」恢复。
-- **新空间示例**：新建空间且文件夹里还没有文档时，自动写入并打开一篇「从这里开始」（英文界面为「Start here」），用一页示范 `/`、`[[`、`:` 与 `@`、书签、多块选择、今日笔记、折叠块与高亮块，写着读完可以删除。
+- **新空间示例**：新建空间且文件夹里还没有文档时，自动写入并打开一篇「从这里开始」（繁体中文界面为「從這裡開始」，英文界面为「Start here」），用一页示范 `/`、`[[`、`:` 与 `@`、书签、多块选择、今日笔记、折叠块与高亮块，写着读完可以删除。
 - **导出 HTML 网页**（`export.go`、`internal/editor/htmlexport.go`，「⋯ › 导出 ▸」、命令栏）：在文档旁写出「标题.html」（重名编号，不覆盖）：完整的网页（语义 HTML、跟随系统明暗的简洁样式），代码块沿用编辑器的词法着色（`arcmd-tok-*` 类），Mermaid 图表导出为内联 SVG（无法解析时保留源码）；复制到剪贴板的 HTML 仍保持纯文本代码与 Mermaid 源码，图片按文档旁的相对路径引用，然后在访达中显示。
 - **移植 Quiet.md**：编辑器的样式与交互按 [Quiet.md](https://github.com/s1dashu/quiet-md)（MIT）的飞书风格移植，只保留 `third_party/quiet-md/LICENSE`（MIT 许可全文与版权声明），README 和源码注释里都不写来源说明；不得使用它的 Nucleo 外壳图标（另有商业授权）和品牌素材，图标仍用 Lucide。
 - **专注模式**（`focus.go`，⇧⌘F、「⋯」菜单、命令栏）：隐藏侧边栏、工具栏，卡片铺满窗口，顶部一条可拖动窗口的空白，指针移到顶部时淡入文档名与「退出专注模式」；默认淡化光标所在块以外的内容块（纸面色 62% 覆盖，设置可关；切换段落时新段落立即点亮，离开的段落带余晖平滑暗下）。**打字机滚动**（设置「通用 › 写作」、命令栏）让光标所在行平滑停在页面中间（页尾多留半屏）。**窄窗自动收起**：窗口宽度小于 900 时侧边栏自动收起（与 ⌘\ 同样的浮层滑出），⌘\ 可在窄窗里临时展开，跨过宽度阈值时恢复自动行为。
@@ -210,11 +222,13 @@ gofmt -l .                                           # 必须无输出
   | ⌃⇧1…4 / ⌃⇧Tab | 选择第 N 个 / 下一个分屏 |
   | ⌘S | 立即保存（默认自动保存，可在设置「通用 › 写作」或命令栏关闭，关闭后离开未保存文档会提示保存 / 不保存 / 取消） |
   | ⌘B / ⌘I / ⌘U / ⇧⌘X / ⌘E | 粗体 / 斜体 / 下划线 / 删除线 / 行内代码 |
+  | ⇧⌘Y / ⇧⌘T | 切换高亮 / 文字颜色（方向键选择，Enter 应用，1–4 使用常用配色，Esc 关闭。常用配色也能单独绑定快捷键） |
   | ⇧⌘\ | 清除样式 |
   | ⌥⌘0…⌥⌘6 | 正文 / 标题 1–6（可逐项自定义，设置「快捷键」提供「Typora 标题键」一键设为 `⌘1–⌘6`） |
   | ⌘= / ⌘- / ⌘0 | 放大页面 / 缩小页面 / 重置页面缩放（100%） |
   | ⌘Z / ⇧⌘Z | 撤销 / 重做 |
   | ⌘Enter | 在当前内容块下方新建段落 |
+  | ⌥↑ / ⌥↓ | 上移行 / 下移行（普通块、代码块/公式内行、表格主体行、源码模式；可自定义） |
   | ⌘F / ⇧⌘H | 查找 / 查找和替换（Enter、⇧Enter 或 ⌘G、⇧⌘G 切换匹配，Esc 关闭） |
   | ⇧⌘F | 专注模式 |
   | ⇧⌘O | 展开 / 收起目录 |
@@ -228,6 +242,7 @@ gofmt -l .                                           # 必须无输出
   | Esc / ⇧↑ / ⇧↓ | 选择当前内容块 / 扩展选择（选中后 ⇧⌘↑ / ⇧⌘↓ 一起移动） |
   | ⌘J | 问答（向当前空间提问） |
   | ⇧⌘E | 导出 PDF |
+  | ⌥⌘R | 在访达 / 文件管理器中显示当前文档或文件夹 |
   | ⌘ 点击 | 打开链接、`[[双链]]` 或 `#标签` |
 
   新增编辑快捷键时检查 `internal/editor/input.go`，全局命令栏优先处理 ⌘K。
@@ -238,7 +253,7 @@ gofmt -l .                                           # 必须无输出
 
 ## 数据与文件
 
-- **主格式为原生 `.md` Markdown**，原地实时自动保存，不再在旁生成 `.arcmd` 副本。扩展富文本特性通过标准 Markdown + 语义化 HTML + YAML Frontmatter 无损往返（`internal/editor/markdown.go`）：页面 `icon` / `cover` / `coverY` / `goal` / `arcmd-heading-numbering` 存于 YAML Frontmatter（保留用户自定义字段）；文字颜色、背景高亮与手绘标注用带 CSS 回退及 `data-*` 属性的 `<span>` / `<mark>`；按键用 `<kbd>`；高亮块用 GitHub Alert `> [!NOTE]` 等及可选 emoji 标记；折叠块用 `<details>`；含列宽、合并单元格或单元格底色的表格用语义化 `<table>`；多栏用 `<div class="arcmd-columns">`；未改动的顶层块通过 `ImportSource` 分块比对原样保留作者的 Markdown 格式。同时向下兼容已有 `.arcmd` JSON 文件（`format: "arcmd"`、`version: 12`，含稳定 ID 块树及 v1–v11 迁移，在 `internal/document/model.go` 定义）原地读写。每篇文档一个文件，图片默认在文档旁 `assets/`（或空间的 `attachmentsDir`）。
+- **主格式为原生 `.md` Markdown**，原地实时自动保存，不再在旁生成 `.arcmd` 副本。扩展富文本特性通过标准 Markdown + 语义化 HTML + YAML Frontmatter 无损往返（`internal/editor/markdown.go`）：页面 `icon` / `cover` / `coverY` / `goal` / `arcmd-heading-numbering` 存于 YAML Frontmatter（保留用户自定义字段）；文字颜色、背景高亮与手绘标注用带 CSS 回退及 `data-*` 属性的 `<span>` / `<mark>`；按键用 `<kbd>`；高亮块用 GitHub Alert `> [!NOTE]` 等及可选 emoji 标记；折叠块用 `<details>`；含列宽、合并单元格或单元格底色的表格用语义化 `<table>`；多栏用 `<div class="arcmd-columns">`；未改动的顶层块通过 `ImportSource` 分块比对原样保留作者的 Markdown 格式。同时向下兼容已有 `.arcmd` JSON 文件（`format: "arcmd"`、`version: 13`，含稳定 ID 块树、带列表的结构化引用及 v1–v12 迁移，在 `internal/document/model.go` 定义）原地读写。每篇文档一个文件，图片默认在文档旁 `assets/`（或空间的 `attachmentsDir`）。
 - `document.CurrentVersion` 控制旧 `.arcmd` JSON 格式版本。未知版本、字段和块类型显示载入错误，禁止以空文档覆盖原文件。
 - 新建文档默认 `.md`。现有 `.md` / `.markdown` / `.mdx` 打开后修改直接原地自动保存回原文件，原文存于 `ImportSource` 以保留未编辑块的原始排版。打开或浏览本身不触发写盘。
 - 「导出 Markdown 文件」生成新 `.md` 副本，重名编号。Markdown 源码模式（`⇧⌘M`、`source.go`）默认纯源码视图，支持直接编辑原始 Markdown 源码并按原样自动保存，顶栏与命令栏可一键切换「分栏预览」（默认左实时渲染、右源码编辑，双栏均可直接编辑并实时双向同步、双向定位跟随、点击任一侧对应块/行区间瞬时高亮，带可拖拽分割条，窄窗自动上下分栏）及「对调左右」并持久化左右偏好；切回富文本时以单步撤销（`ReplaceDocument`）同步并保留 `ImportSource`，遵循只读锁与外部文件冲突检查。
@@ -254,8 +269,8 @@ gofmt -l .                                           # 必须无输出
 - 文档引擎改动必须补充模型往返、撤销、随机操作不变量以及 `ui.Tester` 的真实输入测试。
 - 删除一律走 `mygo.Shell.TrashItem`（进废纸篓，测试用 `App.trashFile` 注入），**不得**永久删除用户文件；删除前由 `trashbin` 留副本供「最近删除」恢复。"从 ArcMD 移除 Space"只删记录，不动文件夹。
 - 路径进入 vault 前必须经过 `vault.Resolve`（拒绝 `..` 与绝对路径）。
-- `spaces.json` 当前为版本 12（v12 新增空间主题的可选字段 `timeGradient`，旧主题默认关闭。v11 新增 Space 的 `perDocAssets`：开启时新附件写入每篇文档旁的 `<文档名>.assets/`，与 `attachmentsDir` 互斥；v10 新增 Space 的 `attachmentsDir`：附件目录，相对空间根目录的路径；空 = 每篇文档旁 `assets/` 或 `<文档名>.assets/`，`.` = 空间根目录本身；空间菜单「附件目录」（文档旁的 assets（默认）/ 文档同名的 .assets / 选择文件夹…）与命令栏「选择附件目录…」「使用文档同名的 .assets 附件目录」「恢复默认附件目录」切换，相对路径经 EvalSymlinks 归一化，`SetAttachmentsDir` / `space.CleanAttachmentsDir` 拒绝绝对路径、`..`、隐藏目录（`.` 段）与 `node_modules`，读入时清洗，`Renamed` / `Forget` 跟随；v9 新增固定 ID `external` 的内置空间及 `externalFiles`：列表名称 → 文件绝对路径；v8 新增 Space 的 `sort`：文件夹路径 → `name` / `modified`，没有即手动顺序，重命名/移动跟随，手动放置或删除文件夹时清除；v7 新增顶层 `bookmarks: [{space, path, block, excerpt, label, created}]`：文档内的书签，重命名/移动/跨空间移动跟随，删除文档或移除空间时清除，旧版本读入时为空；v6 新增 Space 的 `pins`（与 `pinsCollapsed`）：当前空间置顶的文档与文件夹路径，重命名/移动跟随，文件不存在时清除；v5 新增 Space 的 `order`：每个文件夹的子项名称顺序，由侧边栏拖动写入，重命名/移动/删除时跟随，以及顶层 `favoritesHintDismissed`；v3 新增 Space 的 `symbol`：Lucide 图标名，与 `icon` 表情二选一，`SetIcon` 保证不并存；v4 把各 Space 的 `pinned` 移到顶层 `favorites: [{space, path}]`，读入 v3 时按空间顺序迁移，移除 Space 时删掉它的收藏文档，重命名/移动/删除文件时跟随）。`spaces.json` 有 `version` 字段；改格式时提升 `space.CurrentVersion` 并写迁移，旧版本 ArcMD 遇到新格式要报错而不是覆盖。
-- 配置位置：`os.UserConfigDir()/ArcMD/`（`spaces.json`、`prefs.json`（版本 1；读不了时用默认值且不覆盖；`tourSeen` 为已看过新手教程，`drawAnnotations` 为打开文档时画出手绘标注，`noDefaultTitle` 为新建文档不默认使用一级标题，`toolbarItems` 为快捷工具栏按钮顺序，`language` / `font` / `page` / `paperPreset` / `minimap` 为外观，`autoSpace` 为中英文自动加空格，`recentCommands` 为命令栏最近使用的 5 条命令，`ai` 为问答服务的 `provider` / `baseURL` / `model`，API Key 不在这里，而在同级 `credentials/ai-api-key`（明文；目录 `0700`、文件 `0600`；随 `ARCMD_HOME` 隔离））、`style.json`（可选，自定义浅/深色纸面配色、标题与粗体字重、表格对齐及高亮色）、`plugins/`、`trash/`）；空间文件夹里的 `.arcmd/`（版本历史）是隐藏目录，文件树、搜索与监听都跳过它；新 Space 默认放 `~/.arcmd/spaces/<名字>`（启动时自动将位于旧默认目录 `~/Documents/ArcMD` 下的空间迁移至 `~/.arcmd/spaces`）。
+- `spaces.json` 当前为版本 15（v15 新增 Space 的 `readOnlyDocs`：锁定的文档与白板相对路径 → true，旧版本默认无锁。锁定和解锁立即保存，重命名、移动和跨空间移动时跟随，删除时清除，临时外部文件的锁只保留在内存中。v14 新增 Space 的 `docSubdirAssets` 与 `assetsDirName`，v13 新增 Space 的 `externalHistory`。v12 新增空间主题的可选字段 `timeGradient`，旧主题默认关闭。v11 新增 Space 的 `perDocAssets`：开启时新附件写入每篇文档旁的 `<文档名>.assets/`，与 `attachmentsDir` 互斥；v10 新增 Space 的 `attachmentsDir`：附件目录，相对空间根目录的路径；空 = 每篇文档旁 `assets/` 或 `<文档名>.assets/`，`.` = 空间根目录本身；空间菜单「附件目录」（文档旁的 assets（默认）/ 文档同名的 .assets / 选择文件夹…）与命令栏「选择附件目录…」「使用文档同名的 .assets 附件目录」「恢复默认附件目录」切换，相对路径经 EvalSymlinks 归一化，`SetAttachmentsDir` / `space.CleanAttachmentsDir` 拒绝绝对路径、`..`、隐藏目录（`.` 段）与 `node_modules`，读入时清洗，`Renamed` / `Forget` 跟随；v9 新增固定 ID `external` 的内置空间及 `externalFiles`：列表名称 → 文件绝对路径；v8 新增 Space 的 `sort`：文件夹路径 → `name` / `modified`，没有即手动顺序，重命名/移动跟随，手动放置或删除文件夹时清除；v7 新增顶层 `bookmarks: [{space, path, block, excerpt, label, created}]`：文档内的书签，重命名/移动/跨空间移动跟随，删除文档或移除空间时清除，旧版本读入时为空；v6 新增 Space 的 `pins`（与 `pinsCollapsed`）：当前空间置顶的文档与文件夹路径，重命名/移动跟随，文件不存在时清除；v5 新增 Space 的 `order`：每个文件夹的子项名称顺序，由侧边栏拖动写入，重命名/移动/删除时跟随，以及顶层 `favoritesHintDismissed`；v3 新增 Space 的 `symbol`：Lucide 图标名，与 `icon` 表情二选一，`SetIcon` 保证不并存；v4 把各 Space 的 `pinned` 移到顶层 `favorites: [{space, path}]`，读入 v3 时按空间顺序迁移，移除 Space 时删掉它的收藏文档，重命名/移动/删除文件时跟随）。`spaces.json` 有 `version` 字段；改格式时提升 `space.CurrentVersion` 并写迁移，旧版本 ArcMD 遇到新格式要报错而不是覆盖。
+- 配置位置：`os.UserConfigDir()/ArcMD/`（`spaces.json`、`prefs.json`（版本 1；读不了时用默认值且不覆盖；`tourSeen` 为已看过新手教程，`drawAnnotations` 为打开文档时画出手绘标注，`noDefaultTitle` 为新建文档不默认使用一级标题，`toolbarItems` 为快捷工具栏按钮顺序，`language` / `font` / `page` / `paperPreset` / `minimap` / `sidebarWidth` 为外观，`autoSpace` 为中英文自动加空格，`recentCommands` 为命令栏最近使用的 5 条命令，`ai` 为问答服务的 `provider` / `baseURL` / `model`，API Key 不在这里，而在同级 `credentials/ai-api-key`（明文；目录 `0700`、文件 `0600`；随 `ARCMD_HOME` 隔离））、`style.json`（可选，自定义浅/深色纸面配色、标题与粗体字重、表格对齐及高亮色）、`plugins/`、`trash/`）；空间文件夹里的 `.arcmd/`（版本历史）是隐藏目录，文件树、搜索与监听都跳过它；新 Space 默认放 `~/.arcmd/spaces/<名字>`（启动时自动将位于旧默认目录 `~/Documents/ArcMD` 下的空间迁移至 `~/.arcmd/spaces`）。
 
 ## 插件与市场
 
@@ -268,7 +283,7 @@ gofmt -l .                                           # 必须无输出
 
 ## 代码规范
 
-- **界面文字走 `i18n.T`**：界面以中文写在代码里，显示前经 `i18n.T("中文")` 查成当前语言；新增文字时在 `internal/i18n/en.go` 加英文译文（缺译文时显示中文）。`a.notify(format, …)` 自己翻译格式串，调用时直接写中文格式。包级变量（快捷键表、插入菜单、颜色名、标注名等）在程序启动时求值，里面保存中文原文，在显示的地方再调用 `i18n.T`。文件名、目录名等写到磁盘的名字不翻译（「未命名」「日记」为常量）。测试默认中文，切到英文的测试结束时要 `i18n.SetLanguage("zh-Hans")` 还原。
+- **界面文字走 `i18n.T`**：界面以中文写在代码里，显示前经 `i18n.T("中文")` 查成当前语言；新增文字时在 `internal/i18n/en.go` 加英文译文，在 `internal/i18n/zh_hant.go` 加繁体中文译文（缺译文时显示简体中文）。`a.notify(format, …)` 自己翻译格式串，调用时直接写中文格式。包级变量（快捷键表、插入菜单、颜色名、标注名等）在程序启动时求值，里面保存中文原文，在显示的地方再调用 `i18n.T`。文件名、目录名等写到磁盘的名字不翻译（「未命名」为常量）；今日笔记文件夹、新空间示例页与灵感摘录按界面语言命名（简体、繁体、英文各一个名字）。测试默认中文，切到英文或繁体的测试结束时要 `i18n.SetLanguage("zh-Hans")` 还原。
 - 标识符、注释、提交信息、文档中的代码示例用**英文**（开源项目面向国际贡献者）；`AGENTS.md`、面向中文用户的说明可以用中文。
 - 注释风格沿用 MyGo：完整句子，解释"为什么"和不变量。
 - 新依赖要克制：先看 MyGo 和标准库有没有；引入前说明理由，且不得引入 cgo 依赖。
@@ -278,10 +293,11 @@ gofmt -l .                                           # 必须无输出
 
 工作流程参考 Textus：
 
-- **禁止直接推送到 `main`**：所有改动必须基于 `origin/main` 切出新分支（按改动内容命名，如 `feat/...`、`fix/...`、`docs/...`），推送分支并向 `main` 提交 Pull Request，绝不直接向 `main` 推送提交。
+- **新分支按改动内容命名**，例如 `feat/...`、`fix/...`、`docs/...`，不得添加 `codex/` 前缀。
+- **禁止直接推送到 `main`**：所有改动必须基于 `origin/main` 切出新分支，推送分支并向 `main` 提交 Pull Request，绝不直接向 `main` 推送提交。
 - **不自行合并 PR**：创建 PR 后等待人工审阅与 CI 通过，除非用户明确要求，否则不要自行合并 PR。
 - **PR 与提交信息**：PR 采用 squash 合并，标题用一句简洁清晰的英文说明改了什么，正文说明修改原因与验证方法（涉及界面变动时附截图或快照说明，关联 issue 使用 `Closes #123`）；提交信息使用清晰英文说明改了什么及原因，不附带无关的自动生成尾注。
-- **提交前自检与红线**：开 PR 前须在本地跑通 `gofmt -l .`、`go vet ./...`、`go test ./...` 与 Linux / Windows 交叉编译；不得通过修改 CI 配置或放宽测试断言来让检查通过。
+- **提交前自检与红线**：开 PR 前须在本地跑通 `./tools/gofmt --check .`、`go vet ./...`、`go test ./...` 与 Linux / Windows 交叉编译；不得通过修改 CI 配置或放宽测试断言来让检查通过。
 
 ## 更新日志（CHANGELOG.md）编写规范
 
@@ -362,5 +378,5 @@ gofmt -l .                                           # 必须无输出
 
 1. 双链的块级引用与图谱视图。
 2. 插件 `process` 运行时与插件扩展 Agent 工具接口。
-3. 问答：Anthropic Messages 适配器、问答评测集；官方插件 AI Writer（改写选中内容，借用问答的模型设置）。
+3. 建立问答评测集，开发官方插件 AI Writer（改写选中内容，借用问答的模型设置）。
 4. 打包发布：macOS 公证与 Windows 代码签名。

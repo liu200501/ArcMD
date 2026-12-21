@@ -27,12 +27,19 @@ import (
 // and footnotes, version 7 hand-drawn text annotations, version 8 toggle
 // blocks and the word goal, version 9 keyboard key marks, version 10 ordered
 // list start numbers, version 11 inline images, image heights, and text block
-// backgrounds, and version 12 per-document heading numbering. Older documents
-// are read and migrated in memory, and written back only when edited.
-const CurrentVersion = 12
+// backgrounds, version 12 per-document heading numbering, version 13
+// blockquotes with structured children, version 14 hierarchical list
+// numbering, version 15 table cell vertical alignment, version 16 separate
+// text backgrounds from highlights, and version 17 table header row toggle,
+// explicit table pixel widths, and row heights. Older documents are read and
+// migrated in memory, and written back only when edited.
+const CurrentVersion = 17 // Version 17 adds table header toggle, explicit table width, and row heights.
 
 // HeadingNumberingKey stores the page's numbering preference in Markdown frontmatter.
 const HeadingNumberingKey = "arcmd-heading-numbering"
+
+// ListNumberingKey stores the page's ordered-list numbering style in Markdown.
+const ListNumberingKey = "arcmd-list-numbering"
 
 // CoverGradients are the covers drawn rather than pictured, as
 // "gradient:name" in Document.Cover.
@@ -102,8 +109,9 @@ type Style struct {
 	Link      string `json:"link,omitempty"`
 	// Color and Highlight name a text color and a highlight, one of
 	// TextColors and TextHighlights (version 3).
-	Color     string `json:"color,omitempty"`
-	Highlight string `json:"highlight,omitempty"`
+	Color      string `json:"color,omitempty"`
+	Highlight  string `json:"highlight,omitempty"`
+	Background string `json:"background,omitempty"` // Text background beneath the highlight.
 	// Annotation is a hand-drawn mark, one of Annotations, in
 	// AnnotationColor, one of TextColors, or its own color when ""
 	// (version 7).
@@ -174,7 +182,11 @@ type Block struct {
 	Language    string          `json:"language,omitempty"`
 	URL         string          `json:"url,omitempty"`
 	Align       string          `json:"align,omitempty"`
+	VAlign      string          `json:"valign,omitempty"`
 	Widths      []float32       `json:"widths,omitempty"`
+	TableWidth  float32         `json:"tableWidth,omitempty"` // Explicit table total width in DIP (version 17); 0 fits container.
+	NoHeader    bool            `json:"noHeader,omitempty"`   // Table first row is regular data, not a header (version 17).
+	RowHeight   float32         `json:"rowHeight,omitempty"`  // Custom minimum height of a table row in DIP (version 17); 0 is auto.
 	// Color is a callout's color, one of CalloutColors (version 2).
 	Color string `json:"color,omitempty"`
 	// Folded is the saved fold state. On a toggle it is the authored default.
@@ -207,6 +219,8 @@ type Document struct {
 	Goal int `json:"goal,omitempty"`
 	// HeadingNumbering enables generated section numbers in the editor.
 	HeadingNumbering bool `json:"headingNumbering,omitempty"`
+	// ListNumbering enables hierarchical decimal markers for ordered lists.
+	ListNumbering bool `json:"listNumbering,omitempty"`
 	// Frontmatter holds user YAML frontmatter keys preserved across Markdown
 	// round-trips outside ArcMD's own page metadata.
 	Frontmatter string `json:"frontmatter,omitempty"`
@@ -319,7 +333,47 @@ func Decode(text string) (*Document, error) {
 	if err := d.Validate(); err != nil {
 		return nil, err
 	}
+	d.RestoreLegacyChapterHeadings()
 	return &d, nil
+}
+
+// LegacyChapterHeading reads the standalone comment that older versions
+// wrote in place of a heading. Only top-level raw blocks used this format.
+func LegacyChapterHeading(raw string) (string, int, bool) {
+	payload, ok := strings.CutPrefix(strings.TrimSpace(raw), "<!-- arcmd:chapter")
+	if !ok {
+		return "", 0, false
+	}
+	payload, ok = strings.CutSuffix(payload, "-->")
+	if !ok || strings.ContainsAny(payload, "\r\n") || strings.Contains(payload, "-->") {
+		return "", 0, false
+	}
+	var marker struct {
+		ID, Title string
+		Level     int
+	}
+	if json.Unmarshal([]byte(payload), &marker) != nil || marker.ID == "" {
+		return "", 0, false
+	}
+	return marker.Title, min(6, max(1, marker.Level)), true
+}
+
+// RestoreLegacyChapterHeadings recovers ordinary headings in memory. When the
+// generator kept a leading page title it numbered the remaining H2s from one.
+func (d *Document) RestoreLegacyChapterHeadings() {
+	offset := 0
+	if d.HasPageTitle() {
+		offset = 1
+	}
+	for _, b := range d.Blocks {
+		if b.Kind != "raw" {
+			continue
+		}
+		if title, level, ok := LegacyChapterHeading(b.Text()); ok {
+			b.Kind, b.Level = "heading", min(6, level+offset)
+			b.Runs = []Run{{Text: title}}
+		}
+	}
 }
 
 // linkFiles turns the file blocks older documents may hold into
@@ -349,6 +403,26 @@ func (d *Document) linkFiles() {
 	walk(d.Blocks)
 }
 
+// unsupportedTextColors checks the same format boundary when loading an
+// older document and deciding whether an edit still fits its file format.
+func unsupportedTextColors(blocks []*Block, version int) bool {
+	for _, b := range blocks {
+		if b == nil {
+			continue
+		}
+		for _, r := range b.Runs {
+			if version < 3 && (r.Style.Color != "" || r.Style.Highlight != "") ||
+				version < 16 && r.Style.Background != "" {
+				return true
+			}
+		}
+		if unsupportedTextColors(b.Children, version) {
+			return true
+		}
+	}
+	return false
+}
+
 // migrate brings a document of an older version to CurrentVersion. A
 // version 1 document has no colors; one that claims them is refused rather
 // than guessed at.
@@ -358,7 +432,7 @@ func (d *Document) migrate() error {
 	}
 	// A field an older version did not have means the file is damaged, not
 	// newer: refuse it rather than guess.
-	var blockColor, textColor func([]*Block) bool
+	var blockColor func([]*Block) bool
 	blockColor = func(blocks []*Block) bool {
 		for _, b := range blocks {
 			if b != nil && (b.Color != "" || blockColor(b.Children)) {
@@ -367,27 +441,11 @@ func (d *Document) migrate() error {
 		}
 		return false
 	}
-	textColor = func(blocks []*Block) bool {
-		for _, b := range blocks {
-			if b == nil {
-				continue
-			}
-			for _, r := range b.Runs {
-				if r.Style.Color != "" || r.Style.Highlight != "" {
-					return true
-				}
-			}
-			if textColor(b.Children) {
-				return true
-			}
-		}
-		return false
-	}
 	if d.Version < 2 && blockColor(d.Blocks) {
 		return errors.New("document: version 1 has no block colors")
 	}
-	if d.Version < 3 && textColor(d.Blocks) {
-		return fmt.Errorf("document: version %d has no text colors", d.Version)
+	if unsupportedTextColors(d.Blocks, d.Version) {
+		return fmt.Errorf("document: unsupported text color in version %d", d.Version)
 	}
 	var newer func([]*Block) bool
 	newer = func(blocks []*Block) bool {
@@ -443,16 +501,7 @@ func (d *Document) migrate() error {
 	if d.Version < 7 && v7(d.Blocks) {
 		return errors.New("document: annotations require version 7")
 	}
-	var v8 func([]*Block) bool
-	v8 = func(blocks []*Block) bool {
-		for _, b := range blocks {
-			if b != nil && (b.Kind == "toggle" || v8(b.Children)) {
-				return true
-			}
-		}
-		return false
-	}
-	if d.Version < 8 && (v8(d.Blocks) || d.Goal != 0) {
+	if d.Version < 8 && (hasBlockKind(d.Blocks, "toggle") || d.Goal != 0) {
 		return errors.New("document: toggle blocks and word goals require version 8")
 	}
 	var v9 func([]*Block) bool
@@ -518,13 +567,96 @@ func (d *Document) migrate() error {
 	if d.Version < 11 && d.HeadingNumbering {
 		return errors.New("document: unsupported heading numbering in this document version")
 	}
+	if d.Version < 13 && hasBlockKind(d.Blocks, "blockquote") {
+		return errors.New("document: structured blockquotes require version 13")
+	}
+	if d.Version < 14 && d.ListNumbering {
+		return errors.New("document: hierarchical list numbering requires version 14")
+	}
+	var v15 func([]*Block) bool
+	v15 = func(blocks []*Block) bool {
+		for _, b := range blocks {
+			if b != nil && (b.VAlign != "" || v15(b.Children)) {
+				return true
+			}
+		}
+		return false
+	}
+	if d.Version < 15 && v15(d.Blocks) {
+		return errors.New("document: cell vertical alignment requires version 15")
+	}
+	if d.Version < 17 && hasV17TableFields(d.Blocks) {
+		return errors.New("document: table header toggle, explicit table width, and row heights require version 17")
+	}
 	d.Version = CurrentVersion
 	return nil
 }
 
+func hasV17TableFields(blocks []*Block) bool {
+	for _, b := range blocks {
+		if b != nil && (b.TableWidth != 0 || b.NoHeader || b.RowHeight != 0 || hasV17TableFields(b.Children)) {
+			return true
+		}
+	}
+	return false
+}
+
+// TableHasHeader reports whether b is a table whose first row is styled and
+// treated as a header row.
+func TableHasHeader(b *Block) bool {
+	return b != nil && b.Kind == "table" && !b.NoHeader
+}
+
+// TableHasCustomSize reports whether a table has custom column widths, an
+// explicit total width, or any custom row height.
+func TableHasCustomSize(b *Block) bool {
+	if b == nil || b.Kind != "table" {
+		return false
+	}
+	if len(b.Widths) > 0 || b.TableWidth > 0 {
+		return true
+	}
+	for _, row := range b.Children {
+		if row != nil && row.RowHeight > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBlockKind(blocks []*Block, kind string) bool {
+	for _, b := range blocks {
+		if b != nil && (b.Kind == kind || hasBlockKind(b.Children, kind)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Encode serializes the current in-memory format for document transfers.
 func (d *Document) Encode() (string, error) {
+	return d.encode(false)
+}
+
+// EncodeFile keeps .arcmd files readable by older clients until the document
+// actually uses a newer schema feature.
+func (d *Document) EncodeFile() (string, error) {
+	return d.encode(true)
+}
+
+func (d *Document) encode(file bool) (string, error) {
 	if err := d.Validate(); err != nil {
 		return "", err
+	}
+	if file && !hasV17TableFields(d.Blocks) {
+		// Saves can run concurrently with editing. Only change the copy's header.
+		wire := *d
+		if unsupportedTextColors(d.Blocks, 15) {
+			wire.Version = 16
+		} else {
+			wire.Version = 15
+		}
+		d = &wire
 	}
 	var out bytes.Buffer
 	encoder := json.NewEncoder(&out)
@@ -611,6 +743,7 @@ func (dh *docHasher) runs(runs []Run) {
 		dh.str(st.Link)
 		dh.str(st.Color)
 		dh.str(st.Highlight)
+		dh.str(st.Background)
 		dh.str(st.Annotation)
 		dh.str(st.AnnotationColor)
 		img := &r.Image
@@ -637,6 +770,7 @@ func (dh *docHasher) docHeader(d *Document) {
 	dh.float64(d.CoverY)
 	dh.uint64(uint64(d.Goal))
 	dh.bool(d.HeadingNumbering)
+	dh.bool(d.ListNumbering)
 	dh.str(d.Frontmatter)
 	dh.str(d.ImportSource)
 	dh.uint64(uint64(len(d.Blocks)))
@@ -677,10 +811,14 @@ func (dh *docHasher) block(b *Block, includeLeafRuns bool, leafOverrides map[str
 	dh.str(b.Language)
 	dh.str(b.URL)
 	dh.str(b.Align)
+	dh.str(b.VAlign)
 	dh.uint64(uint64(len(b.Widths)))
 	for _, w := range b.Widths {
 		dh.float32(w)
 	}
+	dh.float32(b.TableWidth)
+	dh.bool(b.NoHeader)
+	dh.float32(b.RowHeight)
 	dh.str(b.Color)
 	dh.bool(b.Folded)
 	dh.str(b.Background)
@@ -773,7 +911,7 @@ func SameDocument(a, b *Document) bool {
 	}
 	if a.Format != b.Format || a.Version != b.Version || a.Icon != b.Icon ||
 		a.Cover != b.Cover || a.CoverY != b.CoverY || a.Goal != b.Goal ||
-		a.HeadingNumbering != b.HeadingNumbering ||
+		a.HeadingNumbering != b.HeadingNumbering || a.ListNumbering != b.ListNumbering ||
 		a.Frontmatter != b.Frontmatter || a.ImportSource != b.ImportSource ||
 		len(a.Blocks) != len(b.Blocks) {
 		return false
@@ -798,7 +936,8 @@ func SameBlock(a, b *Block) bool {
 		a.ID != b.ID || a.Kind != b.Kind ||
 		a.Level != b.Level || a.Indent != b.Indent || a.Start != b.Start ||
 		a.Checked != b.Checked || a.Language != b.Language ||
-		a.URL != b.URL || a.Align != b.Align ||
+		a.URL != b.URL || a.Align != b.Align || a.VAlign != b.VAlign ||
+		a.TableWidth != b.TableWidth || a.NoHeader != b.NoHeader || a.RowHeight != b.RowHeight ||
 		a.Color != b.Color || a.Folded != b.Folded ||
 		a.Background != b.Background || a.ColSpan != b.ColSpan ||
 		a.RowSpan != b.RowSpan || a.Emoji != b.Emoji ||
@@ -879,6 +1018,14 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 		if b.Align != "" && b.Align != "left" && b.Align != "center" && b.Align != "right" {
 			return errors.New("document: invalid alignment")
 		}
+		if b.VAlign != "" {
+			if b.Kind != "cell" {
+				return errors.New("document: cell vertical alignment outside a cell")
+			}
+			if b.VAlign != "top" && b.VAlign != "middle" && b.VAlign != "bottom" {
+				return errors.New("document: invalid vertical alignment")
+			}
+		}
 		if b.Color != "" && (b.Kind != "callout" || !validCalloutColor(b.Color)) {
 			return errors.New("document: invalid block color")
 		}
@@ -908,6 +1055,15 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 		if !(b.ImageHeight >= 0 && b.ImageHeight <= 10000) || b.ImageHeight != 0 && b.Kind != "image" {
 			return errors.New("document: invalid image height")
 		}
+		if !(b.TableWidth >= 0 && b.TableWidth <= 10000) || b.TableWidth != 0 && b.Kind != "table" {
+			return errors.New("document: invalid table width")
+		}
+		if b.NoHeader && b.Kind != "table" {
+			return errors.New("document: header flag outside table")
+		}
+		if !(b.RowHeight >= 0 && b.RowHeight <= 10000) || b.RowHeight != 0 && b.Kind != "row" {
+			return errors.New("document: invalid table row height")
+		}
 		if b.Kind == "footnote" && (b.NoteLabel == "" || len(b.NoteLabel) > 1000 || strings.ContainsAny(b.NoteLabel, "[]\n\r\t ")) || b.Kind != "footnote" && b.NoteLabel != "" {
 			return errors.New("document: invalid footnote label")
 		}
@@ -921,7 +1077,8 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 			if r.Style.Script != "" && r.Style.Script != "sup" && r.Style.Script != "sub" {
 				return errors.New("document: invalid script")
 			}
-			if r.Style.Color != "" && !oneOf(r.Style.Color, TextColors) || r.Style.Highlight != "" && !oneOf(r.Style.Highlight, TextHighlights) {
+			if r.Style.Color != "" && !oneOf(r.Style.Color, TextColors) || r.Style.Highlight != "" && !oneOf(r.Style.Highlight, TextHighlights) ||
+				r.Style.Background != "" && !oneOf(r.Style.Background, TextHighlights) {
 				return errors.New("document: invalid text color")
 			}
 			if r.Style.Annotation != "" && !oneOf(r.Style.Annotation, Annotations) ||
@@ -999,6 +1156,10 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 			if parent != "columns" || len(b.Children) == 0 {
 				return errors.New("document: invalid column content")
 			}
+		case "blockquote":
+			if len(b.Children) == 0 || len(b.Runs) != 0 {
+				return errors.New("document: invalid blockquote content")
+			}
 		case "cell":
 			if parent != "row" {
 				return errors.New("document: cell outside row")
@@ -1007,7 +1168,7 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 		default:
 			return fmt.Errorf("document: unsupported block %q", b.Kind)
 		}
-		if b.Kind != "table" && b.Kind != "row" && b.Kind != "columns" && b.Kind != "column" && len(b.Children) != 0 {
+		if b.Kind != "table" && b.Kind != "row" && b.Kind != "columns" && b.Kind != "column" && b.Kind != "blockquote" && len(b.Children) != 0 {
 			return errors.New("document: text block contains children")
 		}
 		for _, child := range b.Children {
@@ -1032,7 +1193,7 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 // ListNesting is the number of ancestor list levels a block can continue.
 // A continuation paragraph or display formula sits one level below its marker.
 func (b *Block) ListNesting() int {
-	if isListKind(b.Kind) || b.Kind == "math" || b.Kind == "paragraph" {
+	if isListKind(b.Kind) || b.Kind == "math" || b.Kind == "paragraph" || b.Kind == "blockquote" {
 		return b.Indent
 	}
 	return 0

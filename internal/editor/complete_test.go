@@ -117,7 +117,7 @@ func TestWordGoalFromTheCount(t *testing.T) {
 
 		w := c.Size().Get().Width
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-			e.Corner()
+			e.Corner(e.SetReadOnly)
 			View(e, Options{Width: w, Theme: c.Theme(), ShowWordBadge: true})
 		})
 	}, 900, 650)

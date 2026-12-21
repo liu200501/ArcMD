@@ -12,6 +12,25 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestDefaultCenterAlignNewDocument(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Frame()
+
+	a.prefs.DefaultCenterAlign = true
+	a.savePrefs()
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Frame()
+
+	if a.doc == nil {
+		t.Fatal("new document did not open")
+	}
+	for i, b := range a.doc.ed.Doc.Blocks {
+		if b.Align != "center" {
+			t.Fatalf("block %d alignment = %q; want center", i, b.Align)
+		}
+	}
+}
+
 func TestNoDefaultTitleStartsBlankParagraphAndFollowsLaterHeading(t *testing.T) {
 	a, tt := newTestApp(t)
 	tt.Frame()

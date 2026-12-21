@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/egoist/mygo"
 )
 
 func TestKDEDesktop(t *testing.T) {
@@ -31,6 +33,49 @@ func TestKDEDesktop(t *testing.T) {
 			}
 			if got := hasAppWindowControls(); got != tc.want {
 				t.Fatalf("XDG_CURRENT_DESKTOP=%q: hasAppWindowControls() = %v, want %v", tc.desktop, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNiriWindowsUseTransparentSurfaces(t *testing.T) {
+	t.Setenv("GDK_BACKEND", "")
+	for _, tc := range []struct {
+		name        string
+		socket      string
+		transparent bool
+	}{
+		{name: "other compositor"},
+		{name: "Niri", socket: "/run/user/1000/niri.wayland-1.sock", transparent: true},
+		{name: "unset Niri socket", socket: " ", transparent: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NIRI_SOCKET", tc.socket)
+			opts := applyLinuxFrameOptions(mygo.WindowOptions{})
+			if opts.Transparent != tc.transparent {
+				t.Fatalf("NIRI_SOCKET=%q: Transparent = %v, want %v", tc.socket, opts.Transparent, tc.transparent)
+			}
+		})
+	}
+}
+
+func TestNiriCompositorRequiresWaylandBackend(t *testing.T) {
+	t.Setenv("NIRI_SOCKET", "/run/user/1000/niri.wayland-1.sock")
+	for _, tc := range []struct {
+		name    string
+		backend string
+		want    bool
+	}{
+		{name: "default", want: true},
+		{name: "wayland", backend: "wayland", want: true},
+		{name: "x11 only", backend: "x11", want: false},
+		{name: "x11 then wayland", backend: "x11,wayland", want: false},
+		{name: "wayland then x11", backend: "wayland,x11", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GDK_BACKEND", tc.backend)
+			if got := niriCompositor(); got != tc.want {
+				t.Fatalf("GDK_BACKEND=%q: niriCompositor() = %v, want %v", tc.backend, got, tc.want)
 			}
 		})
 	}

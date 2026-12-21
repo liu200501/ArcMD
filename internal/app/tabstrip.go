@@ -2,10 +2,12 @@ package app
 
 import (
 	"path"
+	"sort"
 
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -33,7 +35,7 @@ func (a *App) tabEntries() []tabEntry {
 			return
 		}
 		seen[key] = true
-		out = append(out, tabEntry{sp: sp, rel: rel, shown: shown, pinned: sp.IsPinned(rel)})
+		out = append(out, tabEntry{sp: sp, rel: rel, shown: shown, pinned: a.tabPinned(sp.ID, rel)})
 	}
 	if a.doc != nil && a.doc.space != nil {
 		add(a.doc.space, a.doc.rel, true)
@@ -49,6 +51,22 @@ func (a *App) tabEntries() []tabEntry {
 		if d != nil {
 			add(a.state.Get(p.space), p.rel, d == a.doc)
 		}
+	}
+	// A tab pinned and then closed stays in the strip, without reopening it.
+	var closed []place
+	for p := range a.tabPins {
+		if !seen[p.space+"\x00"+p.rel] {
+			closed = append(closed, p)
+		}
+	}
+	sort.Slice(closed, func(i, j int) bool {
+		if closed[i].space != closed[j].space {
+			return closed[i].space < closed[j].space
+		}
+		return closed[i].rel < closed[j].rel
+	})
+	for _, p := range closed {
+		add(a.state.Get(p.space), p.rel, false)
 	}
 	// Pinned tabs first, then the rest in insertion order.
 	pinned := out[:0:0]
@@ -81,6 +99,25 @@ func (a *App) tabLabel(rel string) string {
 	return name
 }
 
+// tabPinned reports whether the document is pinned in the tab strip. It is
+// independent of Space.Pins, which moves the row in the sidebar.
+func (a *App) tabPinned(spaceID, rel string) bool {
+	return a.tabPins[place{spaceID, rel}]
+}
+
+func (a *App) toggleTabPin(sp *space.Space, rel string) {
+	if sp == nil {
+		return
+	}
+	p := place{sp.ID, rel}
+	if a.tabPins[p] {
+		delete(a.tabPins, p)
+	} else {
+		a.tabPins[p] = true
+	}
+	a.modelChanged()
+}
+
 // tabStrip draws the Obsidian-style tab strip in the toolbar: one tab per open
 // document, the shown one highlighted, pinned tabs first and sized to their
 // names, a close button on hover, and a "+" to open the command bar.
@@ -99,6 +136,26 @@ func (a *App) tabStrip(usable float32) {
 		add.Style(style.Hover(style.Background(hoverFill(t))))
 		add.Children(func() { ui.Icon(iconPlus).Style(style.FontSize(15), style.TextColor(style.Palette.TextMuted)) })
 		add.OnClick(func() { a.openPalette() })
+	})
+	// A document dragged from the sidebar opens as a tab when dropped here.
+	dropOver := ui.NewSignal(false)
+	row.Style(style.Background(func() style.Color {
+		if dropOver.Get() {
+			return hoverFill(t)
+		}
+		return style.Color{}
+	}))
+	row.OnDragOver[dragged](func(d dragged, in bool) {
+		sp := a.state.Get(d.space)
+		dropOver.Set(in && sp != nil && vault.IsDocument(d.rel))
+	})
+	row.OnDrop[dragged](func(d dragged, _ ui.Point) {
+		dropOver.Set(false)
+		sp := a.state.Get(d.space)
+		if sp == nil || !vault.IsDocument(d.rel) {
+			return
+		}
+		a.openAnywhere(sp.ID, d.rel)
 	})
 }
 
@@ -149,9 +206,9 @@ func (a *App) tabItem(t *ui.Theme, e tabEntry) {
 	if a.prefs.TabsPinnable {
 		a.contextMenu(tab, func(m *editor.PopupMenu) {
 			if e.pinned {
-				menuItem(m, iconPinOff, i18n.T("取消固定标签")).OnClick(func() { a.togglePin(e.sp, e.rel) })
+				menuItem(m, iconPinOff, i18n.T("取消固定标签")).OnClick(func() { a.toggleTabPin(e.sp, e.rel) })
 			} else {
-				menuItem(m, iconPin, i18n.T("固定标签")).OnClick(func() { a.togglePin(e.sp, e.rel) })
+				menuItem(m, iconPin, i18n.T("固定标签")).OnClick(func() { a.toggleTabPin(e.sp, e.rel) })
 			}
 		})
 	}

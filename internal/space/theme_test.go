@@ -183,7 +183,7 @@ func TestVersion1FileLoads(t *testing.T) {
 		Spaces  []*Space
 	}
 	json.Unmarshal(b, &raw)
-	if raw.Version != CurrentVersion || raw.Spaces[0].Theme == nil || raw.Spaces[0].Color != "#F25E6B" {
+	if st.Version != CurrentVersion || raw.Version != 14 || raw.Spaces[0].Theme == nil || raw.Spaces[0].Color != "#F25E6B" {
 		t.Errorf("saved %s", b)
 	}
 }

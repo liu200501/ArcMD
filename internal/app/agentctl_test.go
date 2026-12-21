@@ -944,3 +944,92 @@ func TestAgentControlHeadlessCrossDatabaseRelationAndRollup(t *testing.T) {
 		t.Fatalf("expected headless cross-DB Rollup '总工时' == '13', got %v (%T) in %+v", fields["总工时"], fields["总工时"], fields)
 	}
 }
+
+func TestPruneIsolatedTrashAndMtimeRefresh(t *testing.T) {
+	base := t.TempDir()
+	trashDir := filepath.Join(base, "os-trash")
+	if err := os.MkdirAll(trashDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	seed := func(name string, age time.Duration) string {
+		t.Helper()
+		p := filepath.Join(trashDir, name)
+		if err := os.WriteFile(p, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	expired := seed("expired.md", 35*24*time.Hour)
+	oldKept := seed("old-within-age.md", 5*24*time.Hour)
+	midKept := seed("mid.md", 2*24*time.Hour)
+	newest := seed("newest.md", 1*time.Hour)
+
+	// Max age 30d removes expired.md; maxEntries 2 removes old-within-age.md and keeps mid + newest.
+	pruneIsolatedTrash(trashDir, now, 30*24*time.Hour, 2)
+
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("expected expired.md pruned, err=%v", err)
+	}
+	if _, err := os.Stat(oldKept); !os.IsNotExist(err) {
+		t.Fatalf("expected oldest excess item pruned, err=%v", err)
+	}
+	for _, want := range []string{midKept, newest} {
+		if _, err := os.Stat(want); err != nil {
+			t.Fatalf("expected %s retained, err=%v", filepath.Base(want), err)
+		}
+	}
+
+	// Trashing a 60-day-old file under ARCMD_HOME must refresh its mtime so it is NOT immediately pruned.
+	t.Setenv("ARCMD_HOME", base)
+	ancient := filepath.Join(base, "ancient.md")
+	if err := os.WriteFile(ancient, []byte("ancient"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ancientTime := now.Add(-60 * 24 * time.Hour)
+	if err := os.Chtimes(ancient, ancientTime, ancientTime); err != nil {
+		t.Fatal(err)
+	}
+	if handled, err := trashIsolatedHome(ancient); !handled || err != nil {
+		t.Fatalf("trashIsolatedHome(ancient) = (%v, %v)", handled, err)
+	}
+	if _, err := os.Stat(filepath.Join(trashDir, "ancient.md")); err != nil {
+		t.Fatalf("expected newly trashed ancient.md retained in os-trash: %v", err)
+	}
+}
+
+func TestRelinkDocRootMovePreservesSameTitleDisambiguation(t *testing.T) {
+	cfg := testControlConfig(t)
+	spRes, _ := mustControl(t, cfg, "space.create", map[string]any{"name": "Disambig", "switch": true})
+	root := spRes["root"].(string)
+
+	mustControl(t, cfg, "doc.create", map[string]any{"space": "Disambig", "path": "Ref.md", "content": "# Root Ref\n"})
+	mustControl(t, cfg, "doc.create", map[string]any{"space": "Disambig", "path": "Other/Ref.md", "content": "# Other Ref\n"})
+	mustControl(t, cfg, "doc.create", map[string]any{"space": "Disambig", "path": "Index.md", "content": "Bare [[Ref]] and explicit [[Ref.md]].\n"})
+
+	// Moving root Ref.md into Archive/Ref.md when Other/Ref.md also exists must NOT rewrite bare [[Ref]].
+	mustControl(t, cfg, "doc.organize", map[string]any{
+		"space": "Disambig",
+		"op":    "move",
+		"path":  "Ref.md",
+		"toDir": "Archive",
+	})
+
+	gotBytes, err := os.ReadFile(filepath.Join(root, "Index.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	if !strings.Contains(got, "Bare [[Ref]]") {
+		t.Fatalf("bare [[Ref]] should not be rewritten when same-title sibling exists, got:\n%s", got)
+	}
+	if !strings.Contains(got, "[[Archive/Ref.md]]") {
+		t.Fatalf("explicit [[Ref.md]] should be rewritten to [[Archive/Ref.md]], got:\n%s", got)
+	}
+}

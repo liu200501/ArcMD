@@ -1,6 +1,8 @@
 package editor
 
 import (
+	"fmt"
+	"iter"
 	"sort"
 	"strings"
 	"time"
@@ -11,18 +13,20 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/tex"
 	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
+	"github.com/Ciao1019/ArcMD/internal/wiki"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// Bookmarks mark top-level blocks the reader wants to come back to. The
+// Bookmarks mark reading positions in the document. The
 // host keeps them (Options.Bookmarks, ToggleBookmark, LabelBookmark); the
 // page shows a mark in its right margin beside each, the outline lists them
 // below the headings, and RevealBlock scrolls to one and flashes it.
 
 const (
-	// bookmarkMark is the size of the mark beside a bookmarked block.
-	bookmarkMark = 20
+	// bookmarkMark is the size of the mark beside a bookmarked block, matching
+	// the left margin edit controls (22x22, radius 6).
+	bookmarkMark = 22
 	// flashHold is how long a revealed block stays marked, and flashFade
 	// how long the mark then takes to go.
 	flashHold = 400 * time.Millisecond
@@ -56,13 +60,15 @@ type bookmarkState struct {
 	// quiet skips moving focus/flashing when syncing reading mode scroll;
 	// locate keeps already-visible blocks steady and optionally flashes;
 	// flash the block lit up since flashAt.
-	reveal      string
-	quiet       bool
-	locate      bool
-	locateFrac  float32
-	locateFlash bool
-	flash       string
-	flashAt     time.Time
+	reveal        string
+	quiet         bool
+	locate        bool
+	locateAnchor  SourceAnchor
+	locateFrac    float32
+	locateTargetY float32
+	locateFlash   bool
+	flash         string
+	flashAt       time.Time
 	// renaming is the outline entry whose label is being typed.
 	renaming, name string
 	focused        bool
@@ -70,8 +76,55 @@ type bookmarkState struct {
 
 // BlockExcerpt is what a block is called where its bookmark is listed: the
 // start of its text on one line, or what kind of block it is when it has
-// no text, as an image, a table without words or a rule.
+// no text, as a card embed, an image, a table without words or a rule.
 func BlockExcerpt(b *document.Block) string {
+	if isDatabaseBlock(b) {
+		if spec, _, ok := ParseDatabaseEmbed(b.Text()); ok && spec.Target != "" {
+			name := cleanEmbedName(spec.Target, ".db.md")
+			if name != "" {
+				return i18n.T("数据库 · ") + name
+			}
+		}
+		return i18n.T("数据库")
+	}
+	if b.Kind == "image" && strings.TrimSpace(b.Text()) == "" {
+		if target, ok := wiki.ParseCardRef(b.URL); ok {
+			if name := cleanEmbedName(target, ".md"); name != "" {
+				return i18n.T("卡片 · ") + name
+			}
+			return i18n.T("卡片")
+		}
+		if target, heading, ok := wiki.ParseSectionRef(b.URL); ok {
+			base := cleanEmbedName(target, ".md")
+			switch {
+			case base != "" && heading != "":
+				return base + " · " + heading
+			case heading != "":
+				return heading
+			case base != "":
+				return base
+			}
+		}
+		if isWhiteboardURL(b.URL) {
+			if name := cleanEmbedName(b.URL, ".excalidraw.svg"); name != "" {
+				return i18n.T("白板 · ") + name
+			}
+			return i18n.T("白板")
+		}
+	}
+	return basicBlockExcerpt(b)
+}
+
+// LegacyEmbedExcerpt recognizes bookmarks saved before embeds had their
+// own titles. Reopened Markdown documents do not retain their block IDs.
+func LegacyEmbedExcerpt(b *document.Block) string {
+	if isDatabaseBlock(b) || isNoteSectionEmbed(b) || (b.Kind == "image" && isWhiteboardURL(b.URL)) {
+		return basicBlockExcerpt(b)
+	}
+	return ""
+}
+
+func basicBlockExcerpt(b *document.Block) string {
 	var text strings.Builder
 	var walk func(*document.Block)
 	walk = func(b *document.Block) {
@@ -135,15 +188,97 @@ func BlockExcerpt(b *document.Block) string {
 	return i18n.T("空白段落")
 }
 
-// BookmarkTarget is the top-level block a bookmark at the caret marks.
+func cleanEmbedName(raw, suffix string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+	if i := strings.LastIndex(s, "/"); i >= 0 {
+		s = s[i+1:]
+	}
+	if suffix != "" && len(s) > len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		s = s[:len(s)-len(suffix)]
+	}
+	return strings.TrimSpace(s)
+}
+
+// BookmarkBlocks yields reading positions in document order. A quote shares
+// one margin line while its paragraphs and list items keep their own bookmarks.
+func BookmarkBlocks(blocks []*document.Block) iter.Seq[*document.Block] {
+	return func(yield func(*document.Block) bool) {
+		var walk func([]*document.Block) bool
+		walk = func(blocks []*document.Block) bool {
+			for _, b := range blocks {
+				if b.Kind == "blockquote" {
+					if !walk(b.Children) {
+						return false
+					}
+				} else if !yield(b) {
+					return false
+				}
+			}
+			return true
+		}
+		walk(blocks)
+	}
+}
+
+func firstBookmarkLeaf(b *document.Block) *document.Block {
+	for len(b.Children) > 0 {
+		b = b.Children[0]
+	}
+	return b
+}
+
+func firstBookmarkBlock(b *document.Block) *document.Block {
+	for b.Kind == "blockquote" {
+		b = b.Children[0]
+	}
+	return b
+}
+
+// BookmarkTarget is the block a bookmark at the caret marks.
 func (e *Editor) BookmarkTarget() *document.Block {
 	e.sync()
 	if len(e.blocks.ids) > 0 {
 		if b := e.blockByID(e.blocks.ids[0]); b != nil {
-			return b
+			return e.rowBookmarkTarget(firstBookmarkBlock(b))
 		}
 	}
-	return e.blockByID(e.Engine.LeafAt(e.Caret).Owner)
+	leaf := e.Engine.LeafAt(e.Caret)
+	owner := e.blockByID(leaf.Owner)
+	if owner != nil && owner.Kind == "blockquote" {
+		if leaf.Parent == &owner.Children {
+			return leaf.Block
+		}
+		for b := range BookmarkBlocks(owner.Children) {
+			if blockContainsID(b, leaf.Block.ID) {
+				return b
+			}
+		}
+	}
+	return e.rowBookmarkTarget(owner)
+}
+
+// The right margin represents the row, but bookmarks remain on the
+// individual blocks. Prefer the right bookmark when both exist.
+func (e *Editor) rowBookmarkTarget(b *document.Block) *document.Block {
+	if b == nil {
+		return nil
+	}
+	i := e.handleIndex(b.ID)
+	if i < 0 || e.handles[i].pairSide == 0 {
+		return b
+	}
+	if e.handles[i].pairSide < 0 {
+		i++
+	}
+	left, right := e.handles[i-1].id, e.handles[i].id
+	_, hasLeft := e.bookmarks.marks[left]
+	if _, hasRight := e.bookmarks.marks[right]; hasLeft && !hasRight {
+		right = left
+	}
+	if target := e.blockByID(right); target != nil {
+		return target
+	}
+	return b
 }
 
 // CaretBlock is the index among the top-level blocks of the caret's.
@@ -157,19 +292,23 @@ func (e *Editor) CaretBlock() int {
 	return 0
 }
 
-// RevealBlock puts the caret at the start of the top-level block, unfolds
+// RevealBlock puts the caret at the start of the block, unfolds
 // what hides it, scrolls to it and lights it up for a moment.
 func (e *Editor) RevealBlock(id string) {
 	defer e.invalidate()
-	if e.blockByID(id) == nil {
+	block := e.blockByID(id)
+	if block == nil {
 		return
 	}
+	leaf := firstBookmarkLeaf(block)
 	e.Engine.Reveal(id)
-	e.Engine.FocusBlock(id)
+	e.Engine.FocusBlock(leaf.ID)
 	e.sync()
 	e.bookmarks.reveal = id
 	e.bookmarks.quiet = false
 	e.bookmarks.locate = false
+	e.bookmarks.locateAnchor = SourceAnchor{}
+	e.bookmarks.locateTargetY = -1
 	e.bookmarks.locateFlash = false
 	e.Focus()
 }
@@ -184,6 +323,8 @@ func (e *Editor) ScrollToBlock(id string) {
 	e.bookmarks.reveal = id
 	e.bookmarks.quiet = true
 	e.bookmarks.locate = false
+	e.bookmarks.locateAnchor = SourceAnchor{}
+	e.bookmarks.locateTargetY = -1
 	e.bookmarks.locateFlash = false
 }
 
@@ -191,14 +332,35 @@ func (e *Editor) ScrollToBlock(id string) {
 // off-screen (without stealing selection or focus), keeping the scroll steady
 // when the block is already visible, and optionally flashes it briefly.
 func (e *Editor) LocateBlock(id string, relFrac float32, flash bool) {
+	e.locateBlockInternal(SourceAnchor{BlockID: id}, relFrac, -1, flash)
+}
+
+// LocateBlockAt aligns a top-level block to targetViewportY inside the editor
+// viewport once laid out (without stealing selection or focus), and optionally
+// flashes it briefly. A negative targetViewportY falls back to LocateBlock.
+func (e *Editor) LocateBlockAt(id string, relFrac, targetViewportY float32, flash bool) {
+	e.locateBlockInternal(SourceAnchor{BlockID: id}, relFrac, targetViewportY, flash)
+}
+
+// LocateAnchorAt aligns anchor (resolving to its exact leaf/caret line such as
+// a specific table row, code line, or heading text when available) to
+// targetViewportY inside the editor viewport once laid out, without stealing
+// selection or focus, and optionally flashes the owning top-level block.
+func (e *Editor) LocateAnchorAt(anchor SourceAnchor, relFrac, targetViewportY float32, flash bool) {
+	e.locateBlockInternal(anchor, relFrac, targetViewportY, flash)
+}
+
+func (e *Editor) locateBlockInternal(anchor SourceAnchor, relFrac, targetViewportY float32, flash bool) {
 	defer e.invalidate()
-	if id == "" || e.blockByID(id) == nil {
+	if anchor.BlockID == "" || e.blockByID(anchor.BlockID) == nil {
 		return
 	}
-	e.bookmarks.reveal = id
+	e.bookmarks.reveal = anchor.BlockID
 	e.bookmarks.quiet = true
 	e.bookmarks.locate = true
+	e.bookmarks.locateAnchor = anchor
 	e.bookmarks.locateFrac = min(max(relFrac, 0), 1)
+	e.bookmarks.locateTargetY = targetViewportY
 	e.bookmarks.locateFlash = flash
 }
 
@@ -209,8 +371,174 @@ func (e *Editor) LocateFrontmatter(flash bool) {
 	e.bookmarks.reveal = frontmatterFlashID
 	e.bookmarks.quiet = true
 	e.bookmarks.locate = true
+	e.bookmarks.locateAnchor = SourceAnchor{}
 	e.bookmarks.locateFrac = 0
+	e.bookmarks.locateTargetY = -1
 	e.bookmarks.locateFlash = flash
+}
+
+// ScrollMetrics returns the current vertical scroll geometry of the editor.
+func (e *Editor) ScrollMetrics() (scrollY, scrollMax, viewport, contentEnd, contentHeight float32) {
+	if e == nil {
+		return 0, 0, 0, 0, 0
+	}
+	scrollY = e.Scroll.Y()
+	scrollMax = max(0, e.outlineState.scrollMax)
+	viewport = e.viewport
+	contentEnd = e.contentEnd
+	contentHeight = max(e.height, viewport)
+	if scrollMax > 0 && viewport > 0 {
+		contentHeight = viewport + scrollMax
+	}
+	return scrollY, scrollMax, viewport, contentEnd, contentHeight
+}
+
+// BlockBand returns the laid-out vertical [top, bottom] range of top-level
+// block id in document content coordinates. When id is hidden under a folded
+// heading or toggle, it resolves to the nearest preceding visible block.
+func (e *Editor) BlockBand(id string) (top, bottom float32, ok bool) {
+	if e == nil || id == "" {
+		return 0, 0, false
+	}
+	hi, found := e.visibleHandleIndex(id)
+	if !found {
+		return 0, 0, false
+	}
+	h := e.indexedHandle(hi)
+	bottom = e.contentEnd
+	if hi+1 < len(e.handles) {
+		bottom = e.indexedHandle(hi + 1).top
+	}
+	if bottom < h.top {
+		bottom = h.top
+	}
+	return h.top, bottom, true
+}
+
+// FrontmatterBand returns the vertical [top, bottom] band of the rendered YAML
+// frontmatter card when visible.
+func (e *Editor) FrontmatterBand() (top, bottom float32, ok bool) {
+	if e == nil || e.Doc == nil || e.Doc.Frontmatter == "" || e.hideFrontmatter {
+		return 0, 0, false
+	}
+	r, ok := e.blockSpan(frontmatterFlashID)
+	if !ok {
+		return 0, 0, false
+	}
+	return r.Y, r.Y + r.H, true
+}
+
+func (e *Editor) leafContentY(leafID string, utf16Off int) (float32, bool) {
+	if e == nil || leafID == "" {
+		return 0, false
+	}
+	if _, hasRow := e.rowIDs[leafID]; !hasRow {
+		return 0, false
+	}
+	leaf, ok := e.Engine.LeafByID(leafID)
+	if !ok {
+		return 0, false
+	}
+	pos := min(max(leaf.Start+utf16Off, leaf.Start), leaf.End)
+	rect, _, ok := e.BoundsForRange(ui.TextInputRange{Start: pos, End: pos})
+	if !ok {
+		return 0, false
+	}
+	return rect.Y, true
+}
+
+// AnchorContentY returns the vertical content-space Y of anchor inside the
+// rendered editor, resolving to the exact leaf/caret line (such as a specific
+// table row, code line, heading text line, or nested block) when available,
+// and falling back to the top-level block or frontmatter band.
+func (e *Editor) AnchorContentY(anchor SourceAnchor) (float32, bool) {
+	if e == nil {
+		return 0, false
+	}
+	if anchor.BlockID == "" {
+		top, _, ok := e.FrontmatterBand()
+		return top, ok
+	}
+	if anchor.FromCaret && anchor.LeafID != "" {
+		if y, ok := e.leafContentY(anchor.LeafID, anchor.UTF16Off); ok {
+			return y, true
+		}
+	}
+	top, _, ok := e.BlockBand(anchor.BlockID)
+	return top, ok
+}
+
+// BlockAnchorY returns the top of a visible block for scroll synchronization.
+// A folded section contributes only its heading. Hidden blocks have no
+// position of their own, and resolving each one would rescan the document.
+func (e *Editor) BlockAnchorY(id string) (float32, bool) {
+	if e == nil || id == "" {
+		return 0, false
+	}
+	hi, visible := e.handleIDs[id]
+	if !visible {
+		return 0, false
+	}
+	if b := e.blockByID(id); b != nil && b.Kind == "heading" {
+		if ri, ok := e.rowIDs[id]; ok {
+			return e.indexedRow(ri).y, true
+		}
+	}
+	return e.indexedHandle(hi).top, true
+}
+
+// LeafTopY returns the laid-out content-space vertical top of leafID in O(1)
+// without forcing offscreen text shaping, or false when leafID has no visible row.
+func (e *Editor) LeafTopY(leafID string) (float32, bool) {
+	if e == nil || leafID == "" {
+		return 0, false
+	}
+	if ri, ok := e.rowIDs[leafID]; ok {
+		return e.indexedRow(ri).y, true
+	}
+	return 0, false
+}
+
+// SetScrollYImmediate sets the vertical scroll directly to y (clamped to
+// [0, scrollMax] once laid out) and cancels any active glide or pending reveal.
+func (e *Editor) SetScrollYImmediate(y float32) {
+	if e == nil {
+		return
+	}
+	if y < 0 {
+		y = 0
+	}
+	if e.viewport > 0 && y > e.outlineState.scrollMax {
+		y = e.outlineState.scrollMax
+	}
+	e.scrollGlide = scrollGlideState{}
+	e.outlineState.jump = outlineJump{}
+	e.bookmarks.reveal = ""
+	e.bookmarks.locate = false
+	e.bookmarks.locateAnchor = SourceAnchor{}
+	e.bookmarks.locateTargetY = -1
+	if abs32(e.Scroll.Y()-y) <= 0.5 {
+		return
+	}
+	e.Scroll.SetY(y)
+	e.updateAfter(0)
+}
+
+func (e *Editor) visibleHandleIndex(id string) (int, bool) {
+	if hi, ok := e.handleIDs[id]; ok {
+		return hi, true
+	}
+	for i, blk := range e.Doc.Blocks {
+		if blk.ID == id {
+			for k := i - 1; k >= 0; k-- {
+				if prev, has := e.handleIDs[e.Doc.Blocks[k].ID]; has {
+					return prev, true
+				}
+			}
+			break
+		}
+	}
+	return 0, false
 }
 
 // FlashingBlock returns the ID of the block currently highlighted by a flash
@@ -394,8 +722,8 @@ func (e *Editor) revealPending() {
 	if b.reveal == "" {
 		return
 	}
-	id, quiet, locate, locateFrac, locateFlash := b.reveal, b.quiet, b.locate, b.locateFrac, b.locateFlash
-	b.reveal, b.quiet, b.locate, b.locateFrac, b.locateFlash = "", false, false, 0, false
+	id, quiet, locate, locateAnchor, locateFrac, locateTargetY, locateFlash := b.reveal, b.quiet, b.locate, b.locateAnchor, b.locateFrac, b.locateTargetY, b.locateFlash
+	b.reveal, b.quiet, b.locate, b.locateAnchor, b.locateFrac, b.locateTargetY, b.locateFlash = "", false, false, SourceAnchor{}, 0, -1, false
 	if id == frontmatterFlashID {
 		if e.Scroll.Y() > 24 {
 			e.scrollGlide = scrollGlideState{}
@@ -410,19 +738,17 @@ func (e *Editor) revealPending() {
 		return
 	}
 	hi, ok := e.handleIDs[id]
+	if !ok && !quiet {
+		if r, found := e.blockSpan(id); found {
+			e.jumpTo(id, r.Y)
+			b.flash, b.flashAt = id, c.Now()
+			e.updateAfter(0)
+			return
+		}
+	}
 	if !ok && quiet {
 		// Hidden under a folded heading or toggle: scroll to the nearest preceding visible block.
-		for i, blk := range e.Doc.Blocks {
-			if blk.ID == id {
-				for k := i - 1; k >= 0; k-- {
-					if prev, has := e.handleIDs[e.Doc.Blocks[k].ID]; has {
-						hi, ok = prev, true
-						break
-					}
-				}
-				break
-			}
-		}
+		hi, ok = e.visibleHandleIndex(id)
 	}
 	if ok {
 		h := *e.indexedHandle(hi)
@@ -433,7 +759,24 @@ func (e *Editor) revealPending() {
 			}
 			bh := max(24, bottom-h.top)
 			vp := e.viewport
-			if vp <= 96 {
+			if locateTargetY >= 0 && vp > 96 {
+				targetY := h.top
+				if locateAnchor.FromCaret && locateAnchor.LeafID != "" {
+					if ay, hasLeaf := e.leafContentY(locateAnchor.LeafID, locateAnchor.UTF16Off); hasLeaf {
+						targetY = ay
+					}
+				} else if bh > 40 && locateFrac > 0 {
+					targetY = h.top + locateFrac*max(0, bh-26)
+				}
+				clampedTarget := min(max(locateTargetY, 0), vp-32)
+				want := min(e.outlineState.scrollMax, max(0, targetY-clampedTarget))
+				if abs32(e.Scroll.Y()-want) > 1.5 {
+					e.scrollGlide = scrollGlideState{}
+					e.outlineState.jump = outlineJump{}
+					e.Scroll.SetY(want)
+					e.updateAfter(0)
+				}
+			} else if vp <= 96 {
 				e.scrollGlide = scrollGlideState{}
 				e.outlineState.jump = outlineJump{}
 				e.Scroll.SetY(max(0, h.top-48))
@@ -504,6 +847,16 @@ func (e *Editor) blockSpan(id string) (ui.Rect, bool) {
 		}
 		return ui.Rect{X: bx - 8, Y: h.top - 4, W: bw + 16, H: bottom - h.top}, true
 	}
+	if b := e.blockByID(id); b != nil {
+		if i, ok := e.rowIDs[firstBookmarkLeaf(b).ID]; ok {
+			if r := e.indexedRow(i); r.quoteItem != nil && r.quoteItem.ID == id {
+				if d, found := e.tableDecoration(id); found {
+					return d.rect, true
+				}
+				return r.rect, true
+			}
+		}
+	}
 	return ui.Rect{}, false
 }
 
@@ -545,19 +898,37 @@ func (e *Editor) paintFlash(p *ui.Painter, bounds ui.Rect) {
 	p.RepaintNext()
 }
 
-// bookmarkMarks draws the mark beside each bookmarked block, right of the
-// text column: a click takes the bookmark away. The block under the pointer
-// shows a hollow mark in the same place, which adds one, as the + and the
-// grip show left of it. They are elements beside the surface, not painted
-// on it, for their tooltips, and so that they work in a read-only page too.
-func (e *Editor) bookmarkMarks() {
+type bookmarkButton struct {
+	id, target, label, tip string
+	x, y                   float32
+	marked                 bool
+}
+
+func (e *Editor) hoveredBookmarkID() string {
+	if e.bookmarks.toggle != nil {
+		if b := e.blockByID(e.hoverID); b != nil && b.Kind == "blockquote" {
+			if i := e.rowSpace.nearest(e.pointer); i >= 0 {
+				if r := &e.rows[i]; r.leaf.Owner == b.ID && r.quoteItem != nil {
+					return r.quoteItem.ID
+				}
+			}
+			return ""
+		}
+	}
+	if i := e.handleIndex(e.hoverID); i >= 0 && e.handles[i].pairSide < 0 {
+		return e.handles[i+1].id
+	}
+	return e.hoverID
+}
+
+func (e *Editor) visibleBookmarkButtons() []bookmarkButton {
 	b := &e.bookmarks
 	if b.toggle == nil {
 		b.ghost = ""
-		return
+		return nil
 	}
 	if len(b.marks) == 0 && e.hoverID == "" && b.ghost == "" {
-		return
+		return nil
 	}
 
 	x := e.width - e.rightPadding + 12
@@ -565,60 +936,117 @@ func (e *Editor) bookmarkMarks() {
 	winTop := scrollY - 1200
 	winBottom := scrollY + max(e.viewport, 900) + 64
 	hs, he := e.visibleHandleRange(winTop, winBottom)
-	for hi := hs; hi < he; hi++ {
-		h := *e.indexedHandle(hi)
-		_, marked := b.marks[h.id]
+	hoverID := e.hoveredBookmarkID()
+	var buttons []bookmarkButton
+	add := func(block *document.Block, handleY, blockTop float32) {
+		id := block.ID
+		target := e.rowBookmarkTarget(block).ID
+		_, marked := b.marks[target]
 		// The hollow mark stays while the pointer is on it, though the
 		// pointer has left the block for the margin.
-		hover := !marked && e.dragID == "" && (h.id == e.hoverID || h.id == b.ghost)
+		hover := !marked && e.dragID == "" && (id == hoverID || id == b.ghost)
 		if !marked && !hover {
-			continue
+			return
 		}
-		if h.rect.Y+bookmarkMark < scrollY-600 || h.rect.Y > scrollY+e.viewport+600 {
-			continue
+		if handleY+bookmarkMark < scrollY-600 || handleY > scrollY+e.viewport+600 {
+			return
 		}
-		id := h.id
-		top := h.rect.Y + 2
+		top := handleY
 		markX := x
-		if blk := e.blockByID(id); blk != nil && blk.Kind == "table" {
+		if block.Kind == "table" {
 			// A table's handle sits by its column bar; the mark goes by its
 			// first row.
-			top = h.top + 32
+			top = blockTop + 32
 			if d, ok := e.tableDecoration(id); ok {
+				top = d.rect.Y + 10
 				markX = max(markX, d.rect.X+d.rect.W+12)
 			}
 		}
-		label, tip, icon := i18n.T("移除书签"), e.bookmarkTip(i18n.T("书签 · 点击移除")), iconBookmarkFilled
-		color := style.Palette.Accent.Alpha(.75)
+		label, tip := i18n.T("移除书签"), e.bookmarkTip(i18n.T("书签 · 点击移除"))
 		if !marked {
-			label, tip, icon = i18n.T("添加书签"), e.bookmarkTip(i18n.T("添加书签")), iconBookmark
-			color = style.Palette.Text.Alpha(.3)
+			label, tip = i18n.T("添加书签"), e.bookmarkTip(i18n.T("添加书签"))
 		}
-		mark := ui.ButtonBase().Key("bookmark-mark:"+id).Style(style.Position(style.Absolute), style.Left(markX), style.Top(top), style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Style(style.Width(bookmarkMark), style.Height(bookmarkMark)).
-			Label(label).Tooltip(tip).KeepFocus()
+		buttons = append(buttons, bookmarkButton{id: id, target: target, label: label, tip: tip, x: markX, y: top, marked: marked})
+	}
+	for hi := hs; hi < he; hi++ {
+		h := e.indexedHandle(hi)
+		// Both cards share a scroll destination. Keep existing saved
+		// bookmarks intact, with one margin action at the right edge.
+		if h.pairSide < 0 {
+			continue
+		}
+		block := e.blockByID(h.id)
+		if block == nil {
+			continue
+		}
+		if block.Kind != "blockquote" {
+			add(block, h.rect.Y, h.top)
+			continue
+		}
+		bottom := scrollY + e.viewport + 600
+		if hi+1 < len(e.handles) {
+			bottom = min(bottom, e.indexedHandle(hi+1).top)
+		}
+		for i := range e.rowSpace.between(max(h.top, scrollY-600), bottom) {
+			r := e.indexedRow(i)
+			if r.leaf.Owner == block.ID && r.quoteItem != nil && r.leaf.Block.ID == firstBookmarkLeaf(r.quoteItem).ID {
+				add(r.quoteItem, e.blockHandleY(r.rect.Y, *r), r.rect.Y)
+			}
+		}
+	}
+	return buttons
+}
+
+// Keep each margin button mounted across layout refreshes so a release in
+// a later frame still reaches the button that received the press.
+func (e *Editor) bookmarkMarks(layoutUpdate, bookmarkScroll, sectionTick *ui.Signal[uint64]) {
+	ui.ForStore(func() []bookmarkButton {
+		layoutUpdate.Get()
+		bookmarkScroll.Get()
+		return e.visibleBookmarkButtons()
+	}, func(b bookmarkButton) string { return b.id }, func(button *ui.Store[bookmarkButton]) {
+		id := button.Peek().id
+		mark := ui.ButtonBase().Key("bookmark-mark:"+id).KeepFocus().
+			Label(func() string { return button.Get().label }).Tooltip(func() string { return button.Get().tip }).
+			Style(style.Position(style.Absolute), style.Left(func() float32 { return button.Get().x }), style.Top(func() float32 { return button.Get().y }),
+				style.Width(bookmarkMark), style.Height(bookmarkMark), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer))
+		mark.Style(ui.LivePose(func() style.Transform {
+			layoutUpdate.Get()
+			sectionTick.Get()
+			if i, ok := e.rowIDs[id]; ok && e.rows[i].noteSection != nil {
+				return style.Transform{Y: e.ownerVisualDY(id)}
+			}
+			return style.Transform{}
+		}))
 		markHover := hoverSignal(mark)
-		mark.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.06))))
+		mark.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.07))))
 		ui.Effect(func() {
-			if !marked {
-				if markHover.Get() {
-					b.ghost = id
-				} else if b.ghost == id {
-					b.ghost = ""
-				}
+			if markHover.Get() {
+				e.bookmarks.ghost = id
+			} else if e.bookmarks.ghost == id {
+				e.bookmarks.ghost = ""
 			}
 		})
 		mark.Children(func() {
-			ui.Icon(icon).Style(style.FontSize(14), style.TextColor(func() style.Color {
+			ui.Icon(func() *ui.SVG {
+				if button.Get().marked {
+					return iconBookmarkFilled
+				}
+				return iconBookmark
+			}).Style(style.FontSize(14), style.TextColor(func() style.Color {
 				if markHover.Get() {
 					return style.Palette.Accent
 				}
-				return color
+				if button.Get().marked {
+					return style.Palette.Accent.Alpha(.75)
+				}
+				return style.Palette.Text.Alpha(.3)
 			}))
 		})
 		mark.OnClick(func() {
-			b.toggle(id)
+			e.bookmarks.toggle(button.Peek().target)
 		})
-	}
+	})
 }
 
 // bookmarkTip is a mark's tooltip, with the key that does the same.
@@ -629,101 +1057,250 @@ func (e *Editor) bookmarkTip(tip string) string {
 	return tip
 }
 
+// blockPlainText extracts normalized single-line plain text from a block.
+func blockPlainText(b *document.Block) string {
+	if b == nil || isDatabaseBlock(b) {
+		return ""
+	}
+	var text strings.Builder
+	var walk func(*document.Block)
+	walk = func(n *document.Block) {
+		if n == nil {
+			return
+		}
+		if t := n.VisibleText(); t != "" {
+			if text.Len() > 0 {
+				text.WriteByte(' ')
+			}
+			text.WriteString(t)
+		}
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+	}
+	walk(b)
+	return strings.Join(strings.FieldsFunc(text.String(), unicode.IsSpace), " ")
+}
+
+// collectSummaryParagraphs collects up to maxParagraphs non-empty body snippets
+// from blocks and joins them cleanly for the 2-line bookmark preview.
+func collectSummaryParagraphs(blocks []*document.Block, maxParagraphs int) string {
+	var parts []string
+	for _, b := range blocks {
+		if len(parts) >= maxParagraphs {
+			break
+		}
+		if b == nil {
+			continue
+		}
+		if b.Kind == "rule" {
+			continue
+		}
+		if txt := blockPlainText(b); txt != "" {
+			parts = append(parts, txt)
+		}
+	}
+	joined := strings.Join(parts, " ")
+	if r := []rune(joined); len(r) > 140 {
+		return string(r[:140]) + "…"
+	}
+	return joined
+}
+
+// resolveBookmarkNoteSection looks up the cached or freshly loaded NoteSection
+// for a card or section embed block.
+func (e *Editor) resolveBookmarkNoteSection(ref string) (*CardEmbedMeta, *document.Document) {
+	if e == nil || ref == "" {
+		return nil, nil
+	}
+	for _, cached := range e.noteSections {
+		if cached != nil && cached.ref == ref {
+			var doc *document.Document
+			if cached.editor != nil {
+				doc = cached.editor.Doc
+			}
+			return cached.card, doc
+		}
+	}
+	if e.loadNoteSection != nil {
+		if sec, err := e.loadNoteSection(ref); err == nil {
+			return sec.Card, sec.Document
+		}
+	}
+	return nil, nil
+}
+
+// bookmarkDisplay returns the aligned title and 2-paragraph summary for a
+// bookmarked block in the outline, recognizing knowledge cards and other embeds.
+func (e *Editor) bookmarkDisplay(block *document.Block, customLabel string, sectionBody []*document.Block) (title, summary string) {
+	if block == nil {
+		return customLabel, ""
+	}
+	// 1. Knowledge card or section embed stored on an image block.
+	if block.Kind == "image" && isNoteSectionEmbed(block) {
+		card, secDoc := e.resolveBookmarkNoteSection(block.URL)
+		if customLabel != "" {
+			title = customLabel
+		} else if card != nil && strings.TrimSpace(card.Title) != "" {
+			title = strings.TrimSpace(card.Title)
+		} else if target, ok := wiki.ParseCardRef(block.URL); ok {
+			title = cleanEmbedName(target, ".md")
+		} else if target, heading, ok := wiki.ParseSectionRef(block.URL); ok {
+			if heading != "" {
+				title = heading
+			} else {
+				title = cleanEmbedName(target, ".md")
+			}
+		}
+		if title == "" {
+			title = BlockExcerpt(block)
+		}
+		if secDoc != nil {
+			summary = collectSummaryParagraphs(secDoc.Blocks, 2)
+		}
+		return title, summary
+	}
+
+	title = customLabel
+	if title == "" {
+		title = BlockExcerpt(block)
+	}
+	// Only a heading owns subsequent paragraphs. In particular, a rendered
+	// formula must never display the next formula's TeX as its summary.
+	if block.Kind == "heading" {
+		summary = collectSummaryParagraphs(sectionBody, 2)
+	} else if !literalBlock(block.Kind) || customLabel != "" {
+		summary = collectSummaryParagraphs([]*document.Block{block}, 1)
+		if summary == title {
+			summary = ""
+		}
+	}
+	return title, summary
+}
+
 // bookmarkSection lists the page's bookmarks below the outline's headings,
-// in the order of the page: a click goes to one, its × or its menu takes
-// it away, and its menu names it.
+// styled to match the related-cards section (icon + "书签 · N" header,
+// borderless card-style rows with title + 2-line body summary).
 func (e *Editor) bookmarkSection() {
 	c := ui.Current()
 	b := &e.bookmarks
 	if len(b.marks) == 0 {
 		return
 	}
-	var blocks []*document.Block
-	for _, block := range e.Doc.Blocks {
+	// Collect at most two paragraphs for each marked heading in the same
+	// pass that orders the bookmarks, including paragraphs inside quotes.
+	type entry struct {
+		block *document.Block
+		body  []*document.Block
+	}
+	var entries []entry
+	heading := -1
+	for block := range BookmarkBlocks(e.Doc.Blocks) {
+		if block.Kind == "heading" {
+			heading = -1
+		} else if heading >= 0 && !literalBlock(block.Kind) && strings.TrimSpace(block.VisibleText()) != "" {
+			item := &entries[heading]
+			item.body = append(item.body, block)
+			if len(item.body) == 2 {
+				heading = -1
+			}
+		}
 		if _, ok := b.marks[block.ID]; ok {
-			blocks = append(blocks, block)
+			if block.Kind == "heading" {
+				heading = len(entries)
+			}
+			entries = append(entries, entry{block: block})
 		}
 	}
-	if len(blocks) == 0 {
+	if len(entries) == 0 {
 		return
 	}
 	m := e.outlineMetrics()
 	t := c.Theme()
-	ui.Row().Key("outline-bookmarks").Style(style.Height(m.row), style.Padding(0, 8, 0, 8), style.Margin(12, 0, 0, 0), style.Align(style.Center)).Children(func() {
-		ui.Text(i18n.T("书签 · ")+itoa(len(blocks))).Style(style.FontSize(12), style.FontWeight(500), style.TextColor(style.Palette.Text.Alpha(.5)))
-	})
-	for _, block := range blocks {
-		id := block.ID
-		title := b.marks[id]
-		var formula *tex.Box
-		height := m.row
-		if title == "" {
-			title = BlockExcerpt(block)
-			if block.Kind == "math" && strings.TrimSpace(block.Text()) != "" {
+	ui.Column().Key("outline-bookmarks").Style(style.MarginTop(12), style.Gap(4)).Children(func() {
+		ui.Box().Style(style.Height(1), style.Background(style.Palette.Border.Alpha(0.6)), style.MarginBottom(6))
+		ui.Row().Style(style.Align(style.Center), style.Gap(5), style.Padding(0, 8, 2, 8)).Children(func() {
+			ui.Icon(iconBookmark).Style(style.FontSize(12), style.TextColor(style.Palette.Accent))
+			ui.Text(fmt.Sprintf("%s · %d", i18n.T("书签"), len(entries))).Style(style.FontSize(11.5), style.FontWeight(style.Semibold), style.TextColor(style.Palette.TextMuted))
+		})
+		for _, item := range entries {
+			block := item.block
+			id := block.ID
+			custom := b.marks[id]
+			title, summary := e.bookmarkDisplay(block, custom, item.body)
+			var formula *tex.Box
+			formulaH := m.row
+			if custom == "" && block.Kind == "math" && strings.TrimSpace(block.Text()) != "" {
 				// The excerpt is for searching and recovering the bookmark;
 				// render from the complete source, never its shortened text.
 				s := e.formulaWidth("bookmark:"+id, strings.TrimSpace(block.Text()), 0)
 				if s.err == nil && s.box.W > 0 {
 					formula = &s.box
-					height = max(height, min(64, (s.box.Ascent+s.box.Descent)*14/mathSize+8))
+					formulaH = max(formulaH, min(64, (s.box.Ascent+s.box.Descent)*14/mathSize+8))
 				}
 			}
-		}
-		if b.renaming == id {
-			finish := func() { b.renaming = ""; e.invalidate() }
-			input := uimenu.InlineInput(&b.name, func() { b.label(id, strings.TrimSpace(b.name)); finish() }, finish, nil)
-			input.Placeholder(BlockExcerpt(block)).AutoFocus().Label(i18n.T("书签名称")).Style(style.FontSize(14), style.Padding(4, 8))
-			continue
-		}
-		row := ui.ButtonBase().Key("outline-bookmark:"+id).Style(style.Height(height), style.Radius(m.radius), style.Padding(0, 4, 0, 8), style.Cursor(style.CursorPointer)).Label(i18n.T("跳到书签 ") + title).Tooltip(title).KeepFocus()
-		hovered := hoverSignal(row)
-		row.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.05))))
-		glassContextMenu(row, c.Theme(), e.page, func(m *PopupMenu) {
-			GlassMenuItem(m, iconPencil, i18n.T("重命名…")).OnClick(func() {
-				// A context menu on a floating outline lives in its own layer.
-				// Keep the outline visible while its inline field takes focus.
-				if e.outlineState.mode == outlineFloating {
-					e.outlineState.floating = true
-				}
-				b.renaming, b.name, b.focused = id, b.marks[id], false
-				e.invalidate()
-			})
-			GlassDangerMenuItem(m, iconTrash, i18n.T("移除书签")).OnClick(func() {
-				b.toggle(id)
-			})
-		})
-
-		row.Children(func() {
-			ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(8), style.Align(style.Center)).Children(func() {
-				ui.Icon(iconBookmark).Style(style.FontSize(13), style.TextColor(style.Palette.Accent.Alpha(.8)))
-				if formula != nil {
-					ui.Box().Key("bookmark-formula:"+id).Style(style.Height(height), style.MinWidth(0), style.Shrink(1), style.Grow(1)).
-						Draw(func(p *ui.Painter, r ui.Rect) { e.paintBookmarkFormula(p, r, *formula, t) })
-				} else {
-					ui.Text(title).Style(style.FontSize(m.fontSize), style.TextColor(style.Palette.Text.Alpha(.72)), style.SingleLine(true), style.MinWidth(0), style.Shrink(1), style.Grow(1))
-				}
-				ui.Show(hovered, func() {
-					x := ui.ButtonBase().Key("outline-bookmark-remove:"+id).Style(style.Width(20), style.Height(20)).Style(style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(i18n.T("移除书签")).Tooltip(i18n.T("移除书签")).KeepFocus()
-					hover := hoverSignal(x)
-					x.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.08))))
-					color := func() style.Color {
-						if hover.Get() {
-							return style.Palette.Text.Alpha(.85)
-						}
-						return style.Palette.Text.Alpha(.45)
+			if b.renaming == id {
+				finish := func() { b.renaming = ""; e.invalidate() }
+				input := uimenu.InlineInput(&b.name, func() { b.label(id, strings.TrimSpace(b.name)); finish() }, finish, nil)
+				input.Placeholder(title).AutoFocus().Label(i18n.T("书签名称")).Style(style.FontSize(13), style.Padding(4, 8))
+				continue
+			}
+			row := ui.ButtonBase().Key("outline-bookmark:"+id).
+				Style(style.Direction(style.Vertical), style.Align(style.Stretch), style.Padding(6, 8), style.Radius(6), style.Gap(2), style.Cursor(style.CursorPointer)).
+				FocusRingOffset(-1.5).Label(i18n.T("跳到书签 ") + title).Tooltip(title).KeepFocus()
+			hovered := hoverSignal(row)
+			row.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.05))))
+			glassContextMenu(row, c.Theme(), e.page, func(m *PopupMenu) {
+				GlassMenuItem(m, iconPencil, i18n.T("重命名…")).OnClick(func() {
+					// A context menu on a floating outline lives in its own layer.
+					// Keep the outline visible while its inline field takes focus.
+					if e.outlineState.mode == outlineFloating {
+						e.outlineState.floating = true
 					}
-					x.Children(func() {
-						ui.Icon(iconClose).Style(style.FontSize(12), style.TextColor(color))
-					})
-					x.OnClick(func() {
-						b.toggle(id)
-						e.invalidate()
-					})
+					b.renaming, b.name, b.focused = id, b.marks[id], false
+					e.invalidate()
+				})
+				GlassDangerMenuItem(m, iconTrash, i18n.T("移除书签")).OnClick(func() {
+					b.toggle(id)
 				})
 			})
-		})
-		row.OnClick(func() { e.RevealBlock(id); e.invalidate() })
-	}
+
+			row.Children(func() {
+				// Reserve a steady 20px title row height so showing the 18px remove
+				// button on hover never shifts the summary or sibling rows vertically.
+				ui.Row().Style(style.MinWidth(0), style.MinHeight(20), style.Gap(4), style.Align(style.Center)).Children(func() {
+					if formula != nil {
+						ui.Box().Key("bookmark-formula:"+id).Style(style.Height(formulaH), style.MinWidth(0), style.Shrink(1), style.Grow(1)).
+							Draw(func(p *ui.Painter, r ui.Rect) { e.paintBookmarkFormula(p, r, *formula, t) })
+					} else {
+						ui.Text(title).Style(style.FontSize(12.5), style.FontWeight(style.Medium), style.TextColor(style.Palette.Text.Alpha(.84)), style.SingleLine(true), style.MinWidth(0), style.Shrink(1), style.Grow(1))
+					}
+					ui.Show(hovered, func() {
+						x := ui.ButtonBase().Key("outline-bookmark-remove:"+id).Style(style.Width(18), style.Height(18), style.NoShrink(true)).Style(style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).FocusRingOffset(-1.5).Label(i18n.T("移除书签")).Tooltip(i18n.T("移除书签")).KeepFocus()
+						hover := hoverSignal(x)
+						x.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.08))))
+						color := func() style.Color {
+							if hover.Get() {
+								return style.Palette.Text.Alpha(.85)
+							}
+							return style.Palette.Text.Alpha(.45)
+						}
+						x.Children(func() {
+							ui.Icon(iconClose).Style(style.FontSize(11), style.TextColor(color))
+						})
+						x.OnClick(func() {
+							b.toggle(id)
+							e.invalidate()
+						})
+					})
+				})
+				if summary != "" {
+					ui.Text(summary).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.MaxLines(2))
+				}
+			})
+			row.OnClick(func() { e.RevealBlock(id); e.invalidate() })
+		}
+	})
 }
 
 // paintBookmarkFormula keeps the formula readable in the outline. Tall

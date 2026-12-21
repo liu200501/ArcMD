@@ -276,6 +276,14 @@ func TestBookViewNavigationSearchLinksAndSource(t *testing.T) {
 		if v.CurrentChapter != 1 {
 			t.Fatalf("expected BracketLeft -> chapter 2 (idx 1), got ch=%d", v.CurrentChapter)
 		}
+		tt.Key(0, ui.KeyBracketRight)
+		if v.CurrentChapter != 2 {
+			t.Fatalf("expected BracketRight -> chapter 3 (idx 2), got ch=%d", v.CurrentChapter)
+		}
+		tt.Key(0, ui.KeyBracketLeft)
+		if v.CurrentChapter != 1 {
+			t.Fatalf("expected BracketLeft to return to chapter 2, got ch=%d", v.CurrentChapter)
+		}
 		tt.Key(0, ui.KeyRight)
 		tt.Frame()
 		if v.CurrentChapter != 2 {
@@ -308,6 +316,10 @@ func TestBookViewNavigationSearchLinksAndSource(t *testing.T) {
 		tt.Frame()
 		if v.CurrentChapter != 2 {
 			t.Fatalf("KeyLeft while find bar is open must not change chapter, got ch=%d", v.CurrentChapter)
+		}
+		tt.Key(0, ui.KeyBracketLeft)
+		if v.CurrentChapter != 2 {
+			t.Fatalf("BracketLeft while searching changed chapter to %d", v.CurrentChapter)
 		}
 		tt.Key(0, ui.KeyEscape)
 		tt.Frame()

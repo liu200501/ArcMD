@@ -776,7 +776,7 @@ func (a *App) sponsorView() {
 		return
 	}
 
-	winW := c.Size().Get().Width
+	winW := c.Size().Peek().Width
 	narrow := winW < 680
 	look := a.look
 	sl := sponsorColors(c.Theme(), look)
@@ -831,7 +831,10 @@ func (a *App) whatsNewDocumentView(cardWidth float32) {
 		LineHeight:      a.prefs.ReadingLine(),
 		Zoom:            a.pageZoom(),
 		OnZoom:          a.setPageZoom,
-		FontFamily:      a.prefs.BodyFamily(),
+		FontFamily:      a.prefs.BodyBaseFamily(),
+		LatinFontFamily: a.prefs.BodyLatinFamily(),
+		CodeFontFamily:  a.prefs.CodeFamily(),
+		FontRevision:    a.fonts.revision,
 		DocTitle:        a.whatsNewTitle(),
 		HideFrontmatter: true,
 		Column:          a.prefs.Column(),
@@ -840,7 +843,7 @@ func (a *App) whatsNewDocumentView(cardWidth float32) {
 		CodeNoWrap:      a.prefs.CodeNoWrap,
 		CodeMaxHeight:   a.prefs.CodeMaxHeight,
 		ImageMaxHeight:  a.prefs.ImageMaxHeight,
-		Resizing:        a.qa.resizing || a.dockSliding,
+		Resizing:        a.qa.resizing || a.dockSliding || a.sidebarResize.dragging,
 		Width:           cardWidth,
 		Theme:           c.Theme(),
 		Page:            a.pageStyle(a.paperDark),
@@ -867,14 +870,17 @@ func (a *App) whatsNewDocumentView(cardWidth float32) {
 		}
 		ui.Watch(func() whatsNewConfig {
 			a.watchModel()
-			return whatsNewConfig{accentFill(a.look), a.optionsRevision, a.dockSliding || a.qa.resizing || a.splitResizing}
+			return whatsNewConfig{accentFill(a.look), a.optionsRevision, a.dockSliding || a.qa.resizing || a.splitResizing || a.sidebarResize.dragging}
 		}, func(next, prev whatsNewConfig) {
 			if next != prev {
 				updated := opts
 				updated.FontSize = a.prefs.ReadingSize()
 				updated.LineHeight = a.prefs.ReadingLine()
 				updated.Zoom = a.pageZoom()
-				updated.FontFamily = a.prefs.BodyFamily()
+				updated.FontFamily = a.prefs.BodyBaseFamily()
+				updated.LatinFontFamily = a.prefs.BodyLatinFamily()
+				updated.CodeFontFamily = a.prefs.CodeFamily()
+				updated.FontRevision = a.fonts.revision
 				updated.Column = a.prefs.Column()
 				updated.FullWidth = a.prefs.FullWidth()
 				updated.CopyPlainText = a.prefs.CopyPlainText

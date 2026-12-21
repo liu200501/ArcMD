@@ -177,7 +177,7 @@ func (a *App) splitPaneView(s *splitGroup, pane *splitPane, index int, width fun
 			}
 			if d != nil {
 				k.rel = d.rel
-				k.dirty = d.dirty()
+				k.dirty = d.hasUnsavedChanges()
 				k.saveErr = d.saveErr != nil
 				k.conflict = d.conflict
 				k.missing = d.missing
@@ -243,7 +243,7 @@ func (a *App) paneToolbar(s *splitGroup, pane *splitPane, index int, width, capt
 				}
 			}
 			ui.Text(name).Style(style.FontSize(12), style.SingleLine(true), style.Grow(1), style.MinWidth(0), style.TextColor(style.Palette.TextMuted))
-			if d != nil && (d.dirty() || d.saveErr != nil || d.conflict || d.missing) {
+			if d != nil && (d.hasUnsavedChanges() || d.saveErr != nil || d.conflict || d.missing) {
 				label := i18n.T("已修改")
 				if d.saveErr != nil {
 					label = i18n.T("保存失败")
@@ -414,13 +414,14 @@ func (a *App) splitDivider(s *splitGroup, index int, rect func() ui.Rect, sizes 
 	focus := ui.NewSignal(false)
 	handle.OnFocus(focus.Set)
 	alpha := ui.AnimateTo(func() float32 { return b2f(held.Get() || over.Get() || focus.Get()) }, ui.Animation{Duration: 120 * time.Millisecond})
-	snappedNow := func() bool { return held.Get() && s.dragSnapped }
+	snappedNow := func() bool { return held.Peek() && s.dragSnapped }
+	ui.Effect(func() { alpha.Get(); held.Get(); handle.Repaint() })
 	handle.Draw(func(p *ui.Painter, r ui.Rect) {
 		w, h := float32(4), float32(36)
 		if s.vertical {
 			w, h = h, w
 		}
-		gripCol := splitGrip(t).Alpha(alpha.Get())
+		gripCol := splitGrip(t).Alpha(alpha.Peek())
 		if snappedNow() {
 			gripCol = style.Palette.Accent
 		}
@@ -450,6 +451,7 @@ func (a *App) splitDivider(s *splitGroup, index int, rect func() ui.Rect, sizes 
 // This is a view operation; the document's file and sidebar position stay put.
 func (a *App) splitDropTarget(target ui.Element) { a.splitDropTargetFor(target, -1) }
 func (a *App) splitDropTargetFor(target ui.Element, index int) {
+	a.trackDragCard(target)
 	c := ui.Current()
 	apply := func(d dragged, at ui.Point, ok bool) {
 		var docRels []string

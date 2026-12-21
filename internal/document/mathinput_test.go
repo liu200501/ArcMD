@@ -35,6 +35,19 @@ func TestMathFencesAreTransactions(t *testing.T) {
 }
 
 func TestMathFencesDoNotConvertLiteralOrSelectedText(t *testing.T) {
+	for _, key := range []string{"Enter", "Space"} {
+		e := textEngine("$$")
+		e.Doc.Blocks[0].Runs[0].Style.NoMath = true
+		e.SetSelection(2, 2)
+		if key == "Enter" {
+			e.Enter(false)
+		} else {
+			e.Replace(2, 2, " ")
+		}
+		if b := e.Doc.Blocks[0]; b.Kind != "paragraph" || b.Runs[0].Text != "$$" {
+			t.Fatalf("%s converted a literal fence to %s %q", key, b.Kind, b.Text())
+		}
+	}
 	for _, kind := range []string{"code", "raw", "cell", "heading"} {
 		e := textEngine("$$")
 		e.Doc.Blocks[0].Kind = kind

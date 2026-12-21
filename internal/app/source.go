@@ -3,6 +3,8 @@ package app
 import (
 	"fmt"
 	"math"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -148,6 +150,16 @@ func findSourceMatches(text, query string) [][2]int {
 	return out
 }
 
+// openDocumentFind sends menu commands to the note's visible editing mode.
+func (a *App) openDocumentFind(d *document, replace bool) {
+	if d.source {
+		a.openSourceFind(d, replace)
+		a.modelChanged()
+		return
+	}
+	d.ed.OpenFind(replace)
+}
+
 func (a *App) openSourceFind(d *document, replace bool) {
 	if d == nil {
 		return
@@ -160,10 +172,8 @@ func (a *App) openSourceFind(d *document, replace bool) {
 	if sel := runeSlice(d.preview, d.sourceSelStart, d.sourceSelEnd); sel != "" && !strings.ContainsAny(sel, "\n\r") && utf8.RuneCountInString(sel) <= 80 {
 		f.query = sel
 	}
-	f.open = true
-	f.replace = replace || (f.replace && f.open)
+	f.open, f.replace = true, replace || (f.replace && f.open)
 	f.focusQuery = true
-	f.cacheQuery = ""
 	d.sourceActiveSide = sourceSideCode
 	f.refresh(d.preview)
 	if len(f.matches) > 0 {
@@ -193,7 +203,12 @@ func (a *App) toggleSourceSplit(d *document) {
 		return
 	}
 	d.sourceSplit = !d.sourceSplit
-	a.modelChanged()
+	if a.prefs != nil {
+		a.prefs.SourceSplit = d.sourceSplit
+		a.savePrefs()
+	} else {
+		a.modelChanged()
+	}
 	if !d.sourceSplit {
 		d.flushSourcePreviewEdits(true)
 		d.releaseSourcePreview()
@@ -246,7 +261,7 @@ func (a *App) sourceView(d *document, cardWidth float32) ui.Element {
 			})
 		}
 	})
-	box := ui.Column().Key("source-page:"+d.viewKey()).Style(s.Grow(1), s.MinHeight(0))
+	box := ui.Column().Key("source-page:"+d.viewKey()).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0))
 	size := box.Size()
 	width := func() float32 {
 		if w := size.Get().Width; w > 0 {
@@ -260,7 +275,10 @@ func (a *App) sourceView(d *document, cardWidth float32) ui.Element {
 			a.watchModel()
 			return [4]bool{d.sourceSplit, d.sourceFind.open, d.ed.ReadOnly, width() < 680}
 		}, func([4]bool) { a.sourceHeaderBar(d, pg, width()) })
-		ui.DynamicOn(func() [2]bool { a.watchModel(); return [2]bool{d.sourceFind.open, d.sourceFind.replace} }, func(state [2]bool) {
+		ui.DynamicOn(func() [3]bool {
+			a.watchModel()
+			return [3]bool{d.sourceFind.open, d.sourceFind.replace, d.ed.ReadOnly}
+		}, func(state [3]bool) {
 			if state[0] {
 				a.sourceFindBar(d, pg)
 			}
@@ -328,13 +346,7 @@ func (a *App) sourceHeaderBar(d *document, pg editor.Page, cardWidth float32) {
 		lockBtn := sourceBarIconBtn("source-lock-btn", lockIcon, lockLabel, lockLabel, d.ed.ReadOnly, pg)
 		lockBtn.OnClick(func() {
 			a.activateDocument(d)
-			d.ed.SetReadOnly(!d.ed.ReadOnly)
-			if d.sourcePreviewEd != nil {
-				d.sourcePreviewEd.SetReadOnly(d.ed.ReadOnly)
-			}
-			if d.ed.ReadOnly {
-				d.sourceFind.replace = false
-			}
+			a.setDocumentReadOnly(d, !d.ed.ReadOnly)
 		})
 
 		sourceBarTextBtn("source-export-btn", i18n.T("导出 Markdown 文件"), "", false, pg).OnClick(func() {
@@ -396,10 +408,10 @@ func (a *App) flushPendingCodeToPreview(d *document) {
 	d.sourcePreviewBlock = d.sourcePreviewEd.CaretSourceAnchor().BlockID
 }
 
-func (a *App) syncPreviewToCode(d *document) {
+func (a *App) syncPreviewToCode(d *document) (float32, float32, bool) {
 	c := ui.Current()
 	if !d.sourceSplit || d.sourcePreviewEd == nil {
-		return
+		return 0, 0, false
 	}
 	// If the user typed in source and immediately clicked over to the rendered
 	// pane before the 120ms debounce elapsed (without making a rich edit yet),
@@ -440,7 +452,7 @@ func (a *App) syncPreviewToCode(d *document) {
 	d.sourcePreviewBlock = curAnchor.BlockID
 
 	if !clicked && !richEdited && !caretMoved {
-		return
+		return 0, 0, false
 	}
 
 	anchor := curAnchor
@@ -463,17 +475,48 @@ func (a *App) syncPreviewToCode(d *document) {
 	d.sourceCaret = targetOff
 	d.sourceSelStart, d.sourceSelEnd = targetOff, targetOff
 	d.sourceCaretMoved = true
-	curLine, _ := lineColAtRune(activeSrc, targetOff)
+	curLine, column := lineColAtRune(activeSrc, targetOff)
 	d.sourcePreviewLine = curLine
-	if d.sourceLines.Count() > 0 {
-		lineIdx := max(0, min(curLine-1, d.sourceLines.Count()-1))
-		lineTop := d.sourceLines.Top(lineIdx)
-		lineBot := d.sourceLines.Top(lineIdx + 1)
-		if lineTop < d.previewScroll.Y()+16 || (d.sourceViewHeight > 0 && lineBot > d.previewScroll.Y()+d.sourceViewHeight-16) {
+	d.sourceScrollLeader = sourceScrollNone
+	aligned := false
+	var alignY, alignedTargetY float32
+	if d.sourceLines.Count() > 0 && curLine >= 1 {
+		rowTop, _ := sourceCaretRow(d.sourceLines, curLine, column)
+		prevScrollY, _, prevVP, _, _ := d.sourcePreviewEd.ScrollMetrics()
+		anchorY, ok := d.sourcePreviewEd.AnchorContentY(anchor)
+		if ok && prevVP > 96 {
+			anchorScreenY := anchorY - prevScrollY
+			if anchorScreenY >= -8 && anchorScreenY <= prevVP-16 {
+				maxTargetY := prevVP - 32
+				if srcVP := a.sourceViewportHeightFor(d); srcVP > 96 {
+					maxTargetY = min(maxTargetY, srcVP-32)
+				}
+				targetY := min(max(anchorScreenY, 12), maxTargetY)
+				wantSrcY := max(0, sourcePadTop+rowTop-targetY)
+				if maxSrc := a.sourceMaxScrollY(d); maxSrc >= 0 {
+					wantSrcY = min(wantSrcY, maxSrc)
+				}
+				if abs32Doc(d.previewScroll.Y()-wantSrcY) > 1.5 {
+					d.previewScroll.SetY(wantSrcY)
+				}
+				d.previewScrollCenterPending = false
+				alignY = wantSrcY
+				alignedTargetY = targetY
+				aligned = true
+			}
+		}
+	}
+	if !aligned {
+		if d.sourceLines.Count() > 0 {
+			lineIdx := max(0, min(curLine-1, d.sourceLines.Count()-1))
+			lineTop := d.sourceLines.Top(lineIdx)
+			lineBot := d.sourceLines.Top(lineIdx + 1)
+			if lineTop < d.previewScroll.Y()+16 || (d.sourceViewHeight > 0 && lineBot > d.previewScroll.Y()+d.sourceViewHeight-16) {
+				d.previewScrollCenterPending = true
+			}
+		} else if targetOff > 0 {
 			d.previewScrollCenterPending = true
 		}
-	} else if targetOff > 0 {
-		d.previewScrollCenterPending = true
 	}
 	if clicked {
 		if sLine, eLine, ok := d.sourcePreviewMap.SourceLineSpan(committed, anchor); ok {
@@ -481,6 +524,7 @@ func (a *App) syncPreviewToCode(d *document) {
 		}
 	}
 	c.After(0, a.modelChanged)
+	return alignY, alignedTargetY, aligned
 }
 
 func (a *App) syncCodeToPreview(d *document, created bool) {
@@ -513,20 +557,59 @@ func (a *App) syncCodeToPreview(d *document, created bool) {
 		d.sourcePreviewDirty = false
 	}
 
-	curLine, _ := lineColAtRune(d.preview, d.sourceCaret)
+	curLine, column := lineColAtRune(d.preview, d.sourceCaret)
 	if clicked || updated || (d.sourceActiveSide == sourceSideCode && curLine != d.sourcePreviewLine) {
 		d.sourcePreviewLine = curLine
-		if !clicked && (d.sourceCaret <= 0 || curLine <= 1) {
-			d.sourcePreviewEd.Scroll.SetY(0)
+		// Measuring newly revealed preview blocks can change the scroll
+		// extent. Keep the clicked source row fixed during that reflow.
+		if clicked {
+			d.sourceScrollLeader = sourceScrollCode
 		} else {
-			if d.sourcePreviewMap == nil {
-				d.sourcePreviewMap = editor.BuildMarkdownSourceMap(d.sourcePreviewText)
+			d.sourceScrollLeader = sourceScrollNone
+		}
+		if d.sourcePreviewMap == nil {
+			d.sourcePreviewMap = editor.BuildMarkdownSourceMap(d.sourcePreviewText)
+		}
+
+		// Compute the caret line's screen Y inside the source viewport so the
+		// rendered pane aligns the corresponding block to the exact same eye-line.
+		hasTargetY := false
+		var targetViewportY float32
+		vpH := a.sourceViewportHeightFor(d)
+		srcScrollY := d.previewScroll.Y()
+		if d.sourceLines.Count() > 0 && curLine >= 1 && vpH > 96 {
+			rowTop, _ := sourceCaretRow(d.sourceLines, curLine, column)
+			srcScreenY := sourcePadTop + rowTop - srcScrollY
+			if srcScreenY >= -8 && srcScreenY <= vpH-16 {
+				targetViewportY = min(max(srcScreenY, 12), vpH-32)
+				hasTargetY = true
 			}
-			id, first, frac := d.sourcePreviewMap.BlockAndFractionAtRuneOffset(d.sourcePreviewEd.Doc, d.sourceCaret)
+		}
+
+		if created && !hasTargetY && srcScrollY > 1 && d.sourceLines.Count() > 0 {
+			// Split preview opened while scrolled away from the caret: align
+			// directly to the visible top line of the source viewport.
+			visLine := max(0, min(d.sourceLines.At(max(0, srcScrollY-sourcePadTop)), d.sourceLines.Count()-1))
+			visOff := runeOffsetAtLine(d.sourcePreviewText, visLine)
+			anchor, first, frac := d.sourcePreviewMap.AnchorAtRuneOffset(d.sourcePreviewEd.Doc, visOff)
+			visScreenY := max(float32(0), sourcePadTop+d.sourceLines.Top(visLine)-srcScrollY)
+			if first && d.sourcePreviewEd.Doc.Frontmatter != "" {
+				d.sourcePreviewEd.LocateFrontmatter(false)
+			} else if anchor.BlockID != "" {
+				d.sourcePreviewEd.LocateAnchorAt(anchor, frac, visScreenY, false)
+			}
+		} else if !clicked && !created && (d.sourceCaret <= 0 || curLine <= 1) && srcScrollY <= 1 {
+			d.sourcePreviewEd.SetScrollYImmediate(0)
+		} else {
+			anchor, first, frac := d.sourcePreviewMap.AnchorAtRuneOffset(d.sourcePreviewEd.Doc, d.sourceCaret)
 			if first && d.sourcePreviewEd.Doc.Frontmatter != "" {
 				d.sourcePreviewEd.LocateFrontmatter(clicked)
-			} else if id != "" {
-				d.sourcePreviewEd.LocateBlock(id, frac, clicked)
+			} else if anchor.BlockID != "" {
+				if hasTargetY {
+					d.sourcePreviewEd.LocateAnchorAt(anchor, frac, targetViewportY, clicked)
+				} else {
+					d.sourcePreviewEd.LocateBlock(anchor.BlockID, frac, clicked)
+				}
 			}
 		}
 		if clicked {
@@ -535,8 +618,14 @@ func (a *App) syncCodeToPreview(d *document, created bool) {
 	}
 }
 
+func (d *document) beginPreviewScroll() {
+	d.splitReturn = nil
+	d.sourceScrollLeader = sourceScrollPreview
+}
+
 func (a *App) sourcePreviewOptions(d *document, width float32) editor.Options {
 	opts := a.editorOptionsFor(width, false, d)
+	opts.OnVirtualWheel = d.beginPreviewScroll
 	opts.Width = width
 	opts.Outline = false
 	opts.SetOutline = nil
@@ -565,10 +654,23 @@ func (a *App) sourceWorkspace(d *document, pg editor.Page, width func() float32)
 			return s.Horizontal
 		}), s.Reverse(swapped))
 	size := ws.Size()
+	sourceMetrics := ui.NewSignal(sourceScrollMetrics{})
+	splitReflowPending := false
+	ui.Watch(size.Get, func(cur, old ui.Size) {
+		if old.Width > 0 && (abs32Doc(cur.Width-old.Width) > 0.5 || abs32Doc(cur.Height-old.Height) > 0.5) {
+			d.sourceScrollLeader = sourceScrollNone
+			splitReflowPending = true
+		}
+	})
 	ws.Children(func() {
 		ui.Show(func() bool { a.watchModel(); return d.sourceSplit }, func() {
 			created := a.ensureSourcePreviewEditor(d)
 			a.syncCodeToPreview(d, created)
+			if created && d.previewScroll.view != nil {
+				// Opening a split rewraps an existing text area. Its visible
+				// line takes precedence over the new preview's estimates.
+				d.sourceScrollLeader = sourceScrollCode
+			}
 			if d.sourceSplitFrac == 0 {
 				d.sourceSplitFrac = .5
 			}
@@ -580,6 +682,9 @@ func (a *App) sourceWorkspace(d *document, pg editor.Page, width func() float32)
 				total, fraction := size.Get().Width, horiz.Get()
 				if vertical {
 					total, fraction = size.Get().Height, vert.Get()
+				}
+				if total <= 0 && !vertical {
+					total = width()
 				}
 				if swapped() {
 					fraction = 1 - fraction
@@ -599,16 +704,89 @@ func (a *App) sourceWorkspace(d *document, pg editor.Page, width func() float32)
 					}
 					return s.Fill
 				}))
+			pane.OnScroll(func(ui.ScrollEvent) bool {
+				d.beginPreviewScroll()
+				return false
+			})
 			pane.ObserveInput(func(ev ui.InputEvent) {
+				d.splitReturn = nil
 				switch ev.Kind {
 				case ui.InputPointerDown:
-					if ev.Button == 0 && ev.X < pane.LayoutBounds().W-14 {
-						d.sourceActiveSide = sourceSidePreview
-						d.previewClickPending = true
+					if ev.Button == 0 {
+						if ev.X >= pane.LayoutBounds().W-sourceScrollbarHitW {
+							d.beginPreviewScroll()
+						} else if ev.X < pane.LayoutBounds().W-14 {
+							d.sourceActiveSide = sourceSidePreview
+							d.previewClickPending = true
+							d.sourceScrollLeader = sourceScrollNone
+						}
 					}
-				case ui.InputKeyDown, ui.InputText, ui.InputCommand:
+				case ui.InputKeyDown:
+					d.sourceActiveSide = sourceSidePreview
+					if ev.Key == ui.KeyPageUp || ev.Key == ui.KeyPageDown || (ev.Key == ui.KeySpace && d.ed.ReadOnly) {
+						d.beginPreviewScroll()
+					}
+				case ui.InputText, ui.InputCommand:
 					d.sourceActiveSide = sourceSidePreview
 				}
+			})
+
+			// Only the pane receiving user input drives the other. A native
+			// scroll update on the follower must never reverse that direction.
+			ui.Watch(func() float32 { return d.sourcePreviewEd.Scroll.Track().Y() }, func(prevY, oldY float32) {
+				if !d.sourceSplit || d.sourcePreviewEd == nil {
+					return
+				}
+				if d.sourceScrollLeader != sourceScrollPreview || abs32Doc(prevY-oldY) <= 0.25 {
+					return
+				}
+				a.followPreviewScroll(d, prevY, 0.5)
+			})
+			ui.Watch(func() float32 { return sourceMetrics.Get().y }, func(srcY, oldY float32) {
+				if !d.sourceSplit || d.sourcePreviewEd == nil {
+					return
+				}
+				if d.sourceScrollLeader != sourceScrollCode || abs32Doc(srcY-oldY) <= 0.25 {
+					return
+				}
+				if d.restorePreviewPosition() {
+					return
+				}
+				if targetPrevY, ok := a.mapSourceScrollToPreview(d, srcY); ok {
+					if abs32Doc(d.sourcePreviewEd.Scroll.Y()-targetPrevY) > 0.5 {
+						d.sourcePreviewEd.SetScrollYImmediate(targetPrevY)
+					}
+				}
+			})
+			lastReflowText := d.preview
+			ui.Watch(func() [2]float32 {
+				return [2]float32{d.sourcePreviewEd.Scroll.Track().MaxY(), sourceMetrics.Get().maxY}
+			}, func(cur, old [2]float32) {
+				sameText := d.preview == lastReflowText
+				lastReflowText = d.preview
+				if !sameText || !d.source || !d.sourceSplit || d.sourcePreviewEd == nil {
+					return
+				}
+				if splitReflowPending {
+					d.splitReturn = nil
+				}
+				if d.restorePreviewPosition() {
+					return
+				}
+				if d.previewScrollCenterPending || d.sourceScrollLeader != sourceScrollNone || d.sourceClickPending || d.previewClickPending {
+					return
+				}
+				// Re-align after a layout-width or window reflow (detached window,
+				// resize, splitter drag, side-by-side <-> stacked), while leaving
+				// a freshly opened split preview (oldPrevMax == 0) and viewport-sized
+				// source height measurement updates untouched.
+				srcReflow := splitReflowPending && old[1] > 0.5 && cur[0] > 0.5 && abs32Doc(cur[1]-old[1]) > 1.5
+				reflowed := (old[0] > 0.5 && abs32Doc(cur[0]-old[0]) > 1.5) || srcReflow
+				if !reflowed {
+					return
+				}
+				splitReflowPending = false
+				a.alignSourceToPreview(d)
 			})
 
 			pane.Children(func() {
@@ -625,6 +803,8 @@ func (a *App) sourceWorkspace(d *document, pg editor.Page, width func() float32)
 					divider.Style(s.Width(7), s.Cursor(s.CursorResizeEW))
 				}
 				splitter(divider, vertical, func(delta float32) {
+					d.sourceScrollLeader = sourceScrollNone
+					splitReflowPending = true
 					total := size.Get().Width
 					if vertical {
 						total = size.Get().Height
@@ -632,10 +812,20 @@ func (a *App) sourceWorkspace(d *document, pg editor.Page, width func() float32)
 					total = max(1, total-7)
 					*value = snapSourceSplitFraction(min(float32(.75), max(float32(.25), *value+delta/total)), total)
 					sig.Set(*value)
-				}, func() { *value = .5; sig.Set(.5) })
+				}, func() {
+					d.sourceScrollLeader = sourceScrollNone
+					splitReflowPending = true
+					*value = .5
+					sig.Set(.5)
+				})
 			})
 		})
-		ui.Column().Key("source-editor-pane:"+d.viewKey()).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() { a.sourceEditorBody(d, pg) })
+		editorPane := ui.Column().Key("source-editor-pane:"+d.viewKey()).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.Overflow(s.Clip))
+		editorPane.OnScroll(func(ui.ScrollEvent) bool {
+			d.sourceScrollLeader = sourceScrollCode
+			return false
+		})
+		editorPane.Children(func() { a.sourceEditorBody(d, pg, sourceMetrics) })
 	})
 }
 
@@ -692,27 +882,20 @@ func sourceBarTextBtn(key, label, tip string, accent bool, pg editor.Page) ui.El
 func (a *App) sourceFindBar(d *document, pg editor.Page) {
 	f := &d.sourceFind
 	f.refresh(d.preview)
+	focusWith := f.replace && !f.focusQuery && f.query != ""
 
 	ui.Column().Key("source-find-bar").Style(s.Padding(8, 14), s.Gap(6), s.Background(s.Palette.Text.Alpha(0.025)), s.BorderColor(s.Palette.Border.Alpha(0.55)), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-			if !d.ed.ReadOnly {
-				chev := iconChevronRight
-				if f.replace {
-					chev = iconChevronDown
-				}
-				toggle := sourceBarIconBtn("source-find-replace-toggle", chev, i18n.T("展开替换"), i18n.T("展开替换"), f.replace, pg)
-				toggle.OnClick(func() {
-					f.replace = !f.replace
-				})
-			}
 			in := a.textInput(&f.query).Placeholder(i18n.T("在源码中查找…"))
-			in.Style(s.Width(240), s.Height(28), s.FontSize(12.5)).Label(i18n.T("查找"))
-			if f.focusQuery {
-				in.Focus()
-				f.focusQuery = false
-			}
+			in.Style(s.Width(240), s.MinWidth(0), s.Shrink(1), s.Height(28), s.FontSize(12.5)).Label(i18n.T("查找"))
+			ui.Effect(func() {
+				a.watchModel()
+				if f.focusQuery {
+					f.focusQuery = false
+					in.Focus()
+				}
+			})
 			in.OnChange(func() {
-				f.cacheQuery = ""
 				f.refresh(d.preview)
 				if len(f.matches) > 0 {
 					f.current = 0
@@ -756,15 +939,24 @@ func (a *App) sourceFindBar(d *document, pg editor.Page) {
 				f.step(1)
 			})
 			ui.Spacer()
+			if !d.ed.ReadOnly {
+				editor.FindReplaceToggle(f.replace, a.keyLabel("replace"), pg).OnClick(func() {
+					f.replace = !f.replace
+					f.focusQuery = !f.replace || f.query == ""
+					a.modelChanged()
+				})
+			}
 			sourceBarIconBtn("source-find-close", iconX, i18n.T("关闭查找"), i18n.T("关闭查找"), false, pg).OnClick(func() {
 				a.closeSourceFind(d)
 			})
 		})
 		if f.replace && !d.ed.ReadOnly {
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-				ui.Box().Style(s.Width(26))
 				rin := a.textInput(&f.with).Placeholder(i18n.T("替换为…"))
-				rin.Style(s.Width(240), s.Height(28), s.FontSize(12.5)).Label(i18n.T("替换为"))
+				rin.Style(s.Width(240), s.MinWidth(0), s.Shrink(1), s.Height(28), s.FontSize(12.5)).Label(i18n.T("替换为"))
+				if focusWith {
+					rin.Focus()
+				}
 				rin.OnSubmit(func() {
 					if len(f.matches) > 0 {
 						f.replaceOne = true
@@ -785,15 +977,16 @@ func (a *App) sourceFindBar(d *document, pg editor.Page) {
 	})
 }
 
-func (a *App) sourceEditorBody(d *document, pg editor.Page) {
+func (a *App) sourceEditorBody(d *document, pg editor.Page, metrics *ui.Signal[sourceScrollMetrics]) {
 	c := ui.Current()
 	fontSize := max(float32(12), a.prefs.ReadingSize()-2)
+	fontFamily := a.prefs.CodeFamily()
 	const (
 		lineHeightMult = float32(1.65)
-		padTop         = float32(14)
-		padRight       = float32(24)
-		padBottom      = float32(40)
-		padLeft        = float32(16)
+		padTop         = sourcePadTop
+		padRight       = sourcePadRight
+		padBottom      = sourcePadBottom
+		padLeft        = sourcePadLeft
 	)
 	totalLines := max(1, 1+strings.Count(d.preview, "\n"))
 	digits := max(2, len(strconv.Itoa(totalLines)))
@@ -819,8 +1012,8 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 			first := max(0, lines.At(max(0, scrollY-padTop))-1)
 			last := min(count-1, lines.At(max(0, scrollY-padTop+b.H))+1)
 			numSize := max(float32(11), fontSize-1.5)
-			numFont := textlayout.Font{Family: "monospace", Size: numSize, LineHeight: lineHeightMult}
-			activeFont := textlayout.Font{Family: "monospace", Size: numSize, Weight: 500, LineHeight: lineHeightMult}
+			numFont := textlayout.Font{Family: fontFamily, Size: numSize, LineHeight: lineHeightMult}
+			activeFont := textlayout.Font{Family: fontFamily, Size: numSize, Weight: 500, LineHeight: lineHeightMult}
 			lineH := fontSize * lineHeightMult
 			yOffset := (lineH - numSize*lineHeightMult) * 0.5
 			mutedColor := s.Palette.TextMuted.Alpha(0.6)
@@ -857,31 +1050,121 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 			}
 		})
 
-		// The viewport owns scrolling so the gutter, reading position and split
-		// preview can all seek the same pixel offset. TrackScroll on a text
-		// area itself only measures the enclosing widget's overflow.
-		viewport := ui.ScrollView().Key("source-scroll").Role(ui.RoleGroup).Label(i18n.T("Markdown 源码视口")).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).TrackScroll(d.previewScroll.Track())
+		d.sourceScrollLeader = sourceScrollNone
+		restoreY := d.previewScroll.Y()
+		pendingRestore := !d.previewScrollCenterPending && (restoreY > 0.5 || (d.sourceSplit && d.sourcePreviewEd != nil && d.sourcePreviewEd.Scroll.Y() > 0.5))
+		viewport := ui.Column().Key("source-scroll").Role(ui.RoleGroup).Label(i18n.T("Markdown 源码视口")).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.Overflow(s.Clip))
 		viewport.Children(func() {
 			draft := ui.NewSignal(d.preview)
 			ta := ui.TextAreaBase(draft)
+			if !d.previewCaretPending && (d.sourceSelStart > 0 || d.sourceSelEnd > 0 || d.sourceCaret > 0) {
+				maxR := utf8.RuneCountInString(d.preview)
+				selA := min(max(d.sourceSelStart, 0), maxR)
+				selB := min(max(d.sourceSelEnd, 0), maxR)
+				if selA == 0 && selB == 0 && d.sourceCaret > 0 {
+					selA = min(d.sourceCaret, maxR)
+					selB = selA
+				}
+				if selA < selB && d.sourceCaret == selA {
+					selA, selB = selB, selA
+				}
+				ta.SetTextSelection(selA, selB)
+			}
 			lines := ta.TrackLines()
+			wheel := a.bindSourceTextViewport(d, ta, gutter, size, metrics)
+			userInput := func() {
+				pendingRestore = false
+				d.splitReturn = nil
+				wheel.Stop()
+			}
+			if pendingRestore && restoreY > 0 {
+				d.previewScroll.SetY(restoreY)
+			}
 			ta.ReadOnly(func() bool { a.watchModel(); return d.ed.ReadOnly }).Key("source-editor:"+d.viewKey()).
-				Style(s.NoShrink(true), s.MinWidth(0), s.Height(func() float32 { return max(size.Get().Height, lines.Get().Height()+padTop+padBottom) }), s.Font("monospace"), s.FontSize(fontSize), s.LineHeight(lineHeightMult), s.TextColor(pg.CodeText), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(padTop, padRight, padBottom, padLeft)).FocusRing(false).Label(i18n.T("Markdown 源码编辑器"))
+				Style(s.Font(fontFamily), s.FontSize(fontSize), s.LineHeight(lineHeightMult), s.TextColor(pg.CodeText), s.Background(s.Transparent), s.BorderWidth(0)).FocusRing(false).Label(i18n.T("Markdown 源码编辑器"))
 			a.glassInput(ta.Element)
+			lastLinesH := d.sourceLines.Height()
+			lastLinesText := d.preview
+			widthReflowPending := false
+			var alignLine, alignCol int
+			var alignTargetY float32
+			var alignRefinePending bool
+			tryRestoreScroll := func() {
+				if !pendingRestore {
+					return
+				}
+				if !d.source || d.previewScrollCenterPending || d.sourceScrollLeader != sourceScrollNone || d.sourceClickPending || d.previewClickPending {
+					pendingRestore = false
+					return
+				}
+				if d.sourceLines.Count() <= 0 || d.sourceViewportH <= 0 {
+					return
+				}
+				pendingRestore = false
+				if !a.alignSourceToPreview(d) && restoreY > 0.5 {
+					target := restoreY
+					if limit := a.sourceMaxScrollY(d); limit > 0 {
+						target = min(target, limit)
+					}
+					if abs32Doc(d.previewScroll.Y()-target) > 1.5 {
+						d.previewScroll.SetY(target)
+					}
+				}
+				if d.sourceSplit {
+					// Re-check once on the next frame in case the paired
+					// rendered preview finished reflowing to a new window size
+					// after this text area's initial layout pass.
+					c.After(0, func() { a.alignSourceToPreview(d) })
+				}
+			}
 			ui.Watch(lines.Get, func(l, _ ui.TextLines) {
+				if l.Count() == 0 {
+					return
+				}
 				d.sourceLines = l
+				d.previewScroll.y = l.ScrollY
+				metrics.Set(sourceScrollMetrics{l.ScrollY, a.sourceMaxScrollY(d)})
 				gutter.Repaint()
+				heightChanged := abs32Doc(l.Height()-lastLinesH) > 1.5
+				sameText := d.preview == lastLinesText
+				lastLinesH, lastLinesText = l.Height(), d.preview
+				if alignRefinePending && alignLine >= 1 {
+					alignRefinePending = false
+					if d.sourceSplit && d.sourceScrollLeader == sourceScrollNone && !d.sourceClickPending && !d.previewClickPending {
+						rowTop, _ := sourceCaretRow(l, alignLine, alignCol)
+						wantSrcY := max(0, sourcePadTop+rowTop-alignTargetY)
+						if maxSrc := a.sourceMaxScrollY(d); maxSrc >= 0 {
+							wantSrcY = min(wantSrcY, maxSrc)
+						}
+						if abs32Doc(d.previewScroll.Y()-wantSrcY) > 1.5 {
+							d.previewScroll.SetY(wantSrcY)
+						}
+					}
+				}
+				if pendingRestore {
+					tryRestoreScroll()
+				} else if widthReflowPending && heightChanged && sameText && d.sourceSplit {
+					// Pane width changed (window resize or splitter drag) and
+					// re-wrapped source lines: keep source aligned with preview.
+					widthReflowPending = false
+					a.alignSourceToPreview(d)
+				}
 				if d.previewScrollCenterPending {
 					a.modelChanged()
 				}
 			})
-			ui.Watch(func() float32 { return size.Get().Height }, func(h, _ float32) {
-				d.sourceViewHeight = max(0, h-padTop-padBottom)
+			ui.Watch(size.Get, func(cur, old ui.Size) {
+				if old.Width > 0 && abs32Doc(cur.Width-old.Width) > 0.5 {
+					widthReflowPending = true
+				}
+				d.sourceViewportH = max(0, cur.Height)
+				d.sourceViewHeight = max(0, cur.Height-padTop-padBottom)
+				metrics.Set(sourceScrollMetrics{d.sourceLines.ScrollY, a.sourceMaxScrollY(d)})
+				tryRestoreScroll()
 				if d.previewScrollCenterPending {
 					a.modelChanged()
 				}
 			})
-			ui.Effect(func() { d.previewScroll.Track().Y(); gutter.Repaint() })
 			ui.Watch(draft.Get, func(text, _ string) {
 				if d.preview != text {
 					d.preview = text
@@ -892,16 +1175,27 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 			ta.ObserveInput(func(ev ui.InputEvent) {
 				switch ev.Kind {
 				case ui.InputPointerDown:
-					if ev.Button == 0 && ev.X < ta.LayoutBounds().W-14 {
-						d.sourceActiveSide = sourceSideCode
-						d.sourceClickPending = true
+					if ev.Button != 0 {
+						return
 					}
+					userInput()
+					alignRefinePending = false
+					d.sourceActiveSide = sourceSideCode
+					d.sourceClickPending = true
+					d.sourceScrollLeader = sourceScrollNone
 				case ui.InputText:
+					userInput()
+					alignRefinePending = false
 					d.sourceActiveSide = sourceSideCode
 					if !d.ed.ReadOnly && ev.Text != "" {
 						a.petOnActivity(editor.ActivityType)
 					}
 				case ui.InputKeyDown:
+					userInput()
+					if ev.Key == ui.KeyPageUp || ev.Key == ui.KeyPageDown {
+						d.sourceScrollLeader = sourceScrollCode
+					}
+					alignRefinePending = false
 					d.sourceActiveSide = sourceSideCode
 					if !d.ed.ReadOnly {
 						switch ev.Key {
@@ -912,6 +1206,8 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 						}
 					}
 				case ui.InputCommand:
+					userInput()
+					alignRefinePending = false
 					d.sourceActiveSide = sourceSideCode
 				}
 			})
@@ -926,8 +1222,8 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 				}
 				sLine := max(0, min(d.sourceFlash.startLine, count-1))
 				eLine := max(sLine, min(d.sourceFlash.endLine, count-1))
-				y0 := b.Y + padTop + d.sourceLines.Top(sLine) - 2
-				y1 := b.Y + padTop + d.sourceLines.Top(eLine+1) + 2
+				y0 := b.Y + padTop + d.sourceLines.Top(sLine) - d.sourceLines.ScrollY - 2
+				y1 := b.Y + padTop + d.sourceLines.Top(eLine+1) - d.sourceLines.ScrollY + 2
 				cy0 := max(b.Y, y0)
 				cy1 := min(b.Y+b.H, y1)
 				if cy1 > cy0 {
@@ -940,6 +1236,9 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 				p.RepaintNext()
 			})
 
+			// TextSelection reports sorted offsets. A move changes both ends,
+			// so remember the active end until the viewport catches up.
+			movedCaret := -1
 			ta.OnTextKey(func(k ui.TextKey) bool {
 				if d.ed.ReadOnly {
 					return false
@@ -956,12 +1255,34 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 					d.sourceFind.open = false
 					return true
 				}
+				if delta := a.sourceMoveLineDelta(k); delta != 0 {
+					start, end := ta.TextSelection()
+					if editStart, editEnd, rep, newStart, newEnd, ok := applySourceMoveLines(k.Text(), start, end, delta); ok {
+						if start < end && (movedCaret == start || movedCaret < 0 && d.sourceCaret == start) {
+							newStart, newEnd = newEnd, newStart
+						}
+						ta.ReplaceText(editStart, editEnd, rep)
+						d.preview = draft.Peek()
+						d.noteSourceText()
+						movedCaret = newEnd
+						ta.SetTextSelection(newStart, newEnd)
+						a.modelChanged()
+					}
+					return true
+				}
+				// After rebinding a move, keep its old shortcut from moving the
+				// caret to another paragraph in MyGo's macOS text area.
+				if k.Mods == ui.Alt && (k.Key == ui.KeyUp || k.Key == ui.KeyDown) {
+					return !slices.Contains(a.reservedKeys(), editor.Combo{Mods: k.Mods, Key: k.Key})
+				}
 				return false
 			})
 
 			ui.Watch(a.watchModel, func(uint64, uint64) {
+				var alignY, targetScreenY float32
+				var keepAlign bool
 				if d.sourceSplit {
-					a.syncPreviewToCode(d)
+					alignY, targetScreenY, keepAlign = a.syncPreviewToCode(d)
 				}
 				if d.sourceTabOp != 0 && !d.ed.ReadOnly {
 					op := d.sourceTabOp
@@ -975,13 +1296,18 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 					}
 				}
 
+				draftSynced := false
 				if d.sourceRichReplacePending {
 					rep := d.sourceRichReplaceText
 					d.sourceRichReplacePending = false
 					d.sourceRichReplaceText = ""
-					ta.ReplaceText(0, utf8.RuneCountInString(d.preview), rep)
+					ta.ReplaceText(0, utf8.RuneCountInString(draft.Peek()), rep)
 					d.preview = draft.Peek()
 					d.sourcePreviewText = d.preview
+				} else if draft.Peek() != d.preview {
+					draft.Set(d.preview)
+					draftSynced = true
+					c.After(0, a.modelChanged)
 				}
 
 				f := &d.sourceFind
@@ -994,7 +1320,6 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 							m := f.matches[f.current]
 							ta.ReplaceText(m[0], m[1], f.with)
 							d.preview = draft.Peek()
-							f.cacheText = ""
 							f.refresh(d.preview)
 							if len(f.matches) > 0 {
 								nextStart := m[0] + utf8.RuneCountInString(f.with)
@@ -1015,7 +1340,6 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 						if replaced, n := replaceFold(d.preview, f.query, f.with); n > 0 {
 							ta.ReplaceText(0, utf8.RuneCountInString(d.preview), replaced)
 							d.preview = draft.Peek()
-							f.cacheText = ""
 							f.refresh(d.preview)
 						}
 					}
@@ -1024,6 +1348,7 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 						d.sourceActiveSide = sourceSideCode
 						if len(f.matches) > 0 && f.current >= 0 && f.current < len(f.matches) {
 							m := f.matches[f.current]
+							userInput()
 							ta.SetTextSelection(m[0], m[1])
 						}
 					}
@@ -1035,80 +1360,117 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page) {
 				d.sourceComposing = ta.Composing()
 				d.noteSourceText()
 
-				if d.previewCaretPending {
-					d.previewCaretPending = false
-					ta.SetTextSelection(d.previewCaret, d.previewCaret)
-				}
-				if d.previewScrollCenterPending && d.sourceViewHeight > 0 && d.sourceLines.Count() > 0 {
-					d.previewScrollCenterPending = false
-					line, _ := lineColAtRune(d.preview, d.previewCaret)
-					i := max(0, min(line-1, d.sourceLines.Count()-1))
-					if d.sourceLines.Top(i+1)-d.sourceLines.Top(i) <= d.sourceViewHeight*.65 {
-						d.previewScroll.SetY(max(0, d.sourceLines.Top(i)-d.sourceViewHeight*.3))
+				if !draftSynced {
+					if d.previewCaretPending {
+						d.previewCaretPending = false
+						ta.SetTextSelection(d.previewCaret, d.previewCaret)
+						if keepAlign {
+							d.previewScroll.SetY(alignY)
+							alignLine, alignCol = lineColAtRune(d.preview, d.previewCaret)
+							alignTargetY = targetScreenY
+							alignRefinePending = true
+						} else if pendingRestore && restoreY > 0.5 {
+							d.previewScroll.SetY(restoreY)
+						}
 					}
-					d.previewEnteredY = d.previewScroll.Y()
-				} else if !d.previewScrollCenterPending && d.previewEnteredY < 0 {
-					d.previewEnteredY = d.previewScroll.Y()
-				}
-				if d.sourceFocusPending && !d.sourceFind.open {
-					d.sourceFocusPending = false
-					ta.Focus()
-				}
+					if d.previewScrollCenterPending && d.sourceViewHeight > 0 && d.sourceLines.Count() > 0 {
+						d.previewScrollCenterPending = false
+						if d.sourceSplit {
+							d.sourceScrollLeader = sourceScrollCode
+						}
+						target := d.sourceLines.ScrollY
+						if pos := d.sourceReturn; pos != nil && pos.caret == d.previewCaret && !d.sourceCaretMoved {
+							target = d.sourceLineScrollY(pos.line, pos.offset)
+						} else {
+							line, _ := lineColAtRune(d.preview, d.previewCaret)
+							i := max(0, min(line-1, d.sourceLines.Count()-1))
+							if d.sourceLines.Top(i+1)-d.sourceLines.Top(i) <= d.sourceViewHeight*.65 {
+								target = d.sourceLineScrollY(i, -d.sourceViewHeight*.3)
+							}
+						}
+						target = min(target, a.sourceMaxScrollY(d))
+						d.previewScroll.SetY(target)
+						d.sourceReturn = d.sourcePositionAt(target)
+					}
+					if d.sourceFocusPending && !d.sourceFind.open {
+						d.sourceFocusPending = false
+						ta.Focus()
+					}
 
-				selA, selB := ta.TextSelection()
-				caret := selB
-				if selA != selB && (selB == d.sourceSelEnd && selA != d.sourceSelStart || selA == d.sourceSelStart && selB == d.sourceSelEnd && d.sourceCaret == selA) {
-					caret = selA
-				}
-				// The source viewport is shared with the line gutter. Reveal a
-				// keyboard move or edit that takes the caret beyond either edge.
-				if caret != d.sourceCaret && d.sourceActiveSide == sourceSideCode && !d.previewScrollCenterPending && d.sourceViewHeight > 0 && d.sourceLines.Count() > 0 {
-					line, _ := lineColAtRune(d.preview, caret)
-					top := d.sourceLines.Top(line - 1)
-					bottom := d.sourceLines.Top(line)
-					y := d.previewScroll.Y()
-					if top < y {
-						d.previewScroll.SetY(top)
-					} else if bottom > y+d.sourceViewHeight {
-						d.previewScroll.SetY(bottom - d.sourceViewHeight)
+					selA, selB := ta.TextSelection()
+					caret := selB
+					if movedCaret == selA || movedCaret == selB {
+						caret = movedCaret
+					} else if selA != selB && (selB == d.sourceSelEnd && selA != d.sourceSelStart || selA == d.sourceSelStart && selB == d.sourceSelEnd && d.sourceCaret == selA) {
+						caret = selA
 					}
+					movedCaret = -1
+					if !d.previewScrollCenterPending && caret != d.sourceCaret {
+						d.sourceCaretMoved = true
+					}
+					d.sourceCaret = caret
+					d.sourceSelStart, d.sourceSelEnd = selA, selB
+				} else {
+					movedCaret = -1
 				}
-				if d.previewEnteredY >= 0 && caret != d.sourceCaret {
-					d.sourceCaretMoved = true
-				}
-				d.sourceCaret = caret
-				d.sourceSelStart, d.sourceSelEnd = selA, selB
 				if d.sourceSplit {
 					a.syncCodeToPreview(d, false)
 				}
 
+				if d.sourceFlash.active {
+					ta.Repaint()
+				}
 				gutter.Repaint()
-				ta.Repaint()
 			})
 			if d.sourceHighlight == nil {
 				d.sourceHighlight = &editor.SourceHighlightCache{}
 			}
-			ta.TextRanges(func() []ui.TextRange {
+			// Keep a small buffer of styled lines around the viewport so pixel
+			// scrolling inside it does not reinstall ranges on the native field.
+			window := ui.NewMemo(func() [2]int {
 				l := lines.Get()
 				top := max(float32(0), d.previewScroll.Y()-padTop)
-				return d.sourceHighlight.VisibleRanges(draft.Get(), pg, max(0, l.At(top)-12), l.At(top+c.Size().Get().Height)+12)
+				const group = 32
+				first, last := l.At(top), l.At(top+size.Get().Height)
+				return [2]int{max(0, first/group*group-1), (last/group + 1) * group}
 			})
-			ta.TextRanges(func() []ui.TextRange {
+			ta.TextRanges(ui.NewMemoFunc(func() []ui.TextRange {
+				visible := window.Get()
+				return d.sourceHighlight.VisibleRanges(draft.Get(), pg, visible[0], visible[1])
+			}, slices.Equal))
+			type findSelection struct {
+				text, query string
+				current     int
+			}
+			find := ui.NewMemo(func() findSelection {
 				a.watchModel()
 				f := &d.sourceFind
-				if !f.open {
+				if !f.open || len(f.matches) == 0 {
+					return findSelection{}
+				}
+				return findSelection{f.cacheText, f.cacheQuery, f.current}
+			})
+			ta.TextRanges(ui.NewMemoFunc(func() []ui.TextRange {
+				sel := find.Get()
+				if sel.query == "" {
 					return nil
 				}
+				visible := window.Get()
+				f := &d.sourceFind
+				start := runeOffsetAtLine(sel.text, visible[0])
+				end := runeOffsetAtLine(sel.text, visible[1]+1)
+				first := sort.Search(len(f.matches), func(i int) bool { return f.matches[i][1] > start })
 				var matches []ui.TextRange
-				for i, m := range f.matches {
+				for i := first; i < len(f.matches) && f.matches[i][0] < end; i++ {
+					m := f.matches[i]
 					weight := s.Weight(600)
-					if i == f.current {
+					if i == sel.current {
 						weight = 700
 					}
 					matches = append(matches, ui.TextRange{Start: m[0], End: m[1], Color: s.Palette.Accent, Weight: weight})
 				}
 				return matches
-			})
+			}, slices.Equal))
 		})
 	})
 }
@@ -1181,6 +1543,68 @@ func applySourceIndent(text string, start, end int, indent bool) (editStart, edi
 	newStart = max(lineStart, start+firstDelta)
 	newEnd = max(newStart, end+totalDelta)
 	return lineStart, lineEnd, rep, newStart, newEnd, true
+}
+
+func (a *App) sourceMoveLineDelta(k ui.TextKey) int {
+	got := editor.Combo{Mods: k.Mods, Key: k.Key}
+	for _, c := range a.combos("move-line-up") {
+		if c == got {
+			return -1
+		}
+	}
+	for _, c := range a.combos("move-line-down") {
+		if c == got {
+			return 1
+		}
+	}
+	return 0
+}
+
+func applySourceMoveLines(text string, start, end, delta int) (editStart, editEnd int, rep string, newStart, newEnd int, ok bool) {
+	if delta == 0 {
+		return 0, 0, "", start, end, false
+	}
+	runes := []rune(text)
+	n := len(runes)
+	start = max(0, min(start, n))
+	end = max(0, min(end, n))
+	if start > end {
+		start, end = end, start
+	}
+	lineStart := start
+	for lineStart > 0 && runes[lineStart-1] != '\n' {
+		lineStart--
+	}
+	endAnchor := end
+	if endAnchor > start && endAnchor > 0 && runes[endAnchor-1] == '\n' {
+		endAnchor--
+	}
+	lineEnd := endAnchor
+	for lineEnd < n && runes[lineEnd] != '\n' {
+		lineEnd++
+	}
+	if delta < 0 {
+		if lineStart == 0 {
+			return 0, 0, "", start, end, false
+		}
+		prevStart := lineStart - 1
+		for prevStart > 0 && runes[prevStart-1] != '\n' {
+			prevStart--
+		}
+		shift := -(lineStart - prevStart)
+		rep = string(runes[lineStart:lineEnd]) + "\n" + string(runes[prevStart:lineStart-1])
+		return prevStart, lineEnd, rep, start + shift, end + shift, true
+	}
+	if lineEnd >= n {
+		return 0, 0, "", start, end, false
+	}
+	nextEnd := lineEnd + 1
+	for nextEnd < n && runes[nextEnd] != '\n' {
+		nextEnd++
+	}
+	shift := nextEnd - lineEnd
+	rep = string(runes[lineEnd+1:nextEnd]) + "\n" + string(runes[lineStart:lineEnd])
+	return lineStart, nextEnd, rep, start + shift, min(n, end+shift), true
 }
 
 func lineColAtRune(text string, runeOff int) (line, col int) {

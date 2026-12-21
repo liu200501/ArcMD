@@ -60,7 +60,11 @@ func TestReadingFeaturesSnapshot(t *testing.T) {
 				}
 			}
 			if name == "read-only" {
-				a.doc.ed.SetReadOnly(true)
+				if err := tt.Click("编辑中，点击设为只读"); err != nil {
+					t.Fatal(err)
+				}
+				a.open("Welcome.md")
+				a.open("Reading.arcmd")
 				a.prefs.FontSize = 20
 				a.prefs.LineHeight = 1.8
 			}

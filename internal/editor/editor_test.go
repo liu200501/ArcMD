@@ -732,6 +732,46 @@ func TestSlashMenuGridAndSearch(t *testing.T) {
 	}
 }
 
+func TestBlockMenuMovesFoldedSectionsTogether(t *testing.T) {
+	for _, action := range []string{"下移", "上移", "shortcut"} {
+		t.Run(action, func(t *testing.T) {
+			e, tt := newTester("# A\n\nBody A\n\n# B\n\nBody B\n")
+			focus(e, tt)
+			a, b := e.Doc.Blocks[0].ID, e.Doc.Blocks[2].ID
+			e.Engine.ToggleFold(a)
+			e.Engine.ToggleFold(b)
+			e.SetSelection(0, 0)
+			tt.Frame()
+			if len(e.handles) != 2 {
+				t.Fatal("expected two collapsed headings")
+			}
+			before := dragBlockTexts(e)
+			if action == "shortcut" {
+				tt.Key(ui.Alt, ui.KeyDown)
+			} else {
+				id := a
+				if action == "上移" {
+					id = b
+				}
+				e.OpenBlockMenu(id, "")
+				tt.Frame()
+				tt.Advance(150 * time.Millisecond)
+				if err := tt.Click(action); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tt.Frame()
+			if got := dragBlockTexts(e); !reflect.DeepEqual(got, []string{"B", "Body B", "A", "Body A"}) {
+				t.Fatalf("moving a heading split the section: %q", got)
+			}
+			e.Engine.Undo()
+			if got := dragBlockTexts(e); !reflect.DeepEqual(got, before) {
+				t.Fatalf("one undo did not restore both sections: %q", got)
+			}
+		})
+	}
+}
+
 func TestBlockMenuTurnsIndentsAndDeletes(t *testing.T) {
 	e, tt := newTester("First\n\nSecond")
 	focus(e, tt)
@@ -784,17 +824,15 @@ func TestBlockMenuTurnsIndentsAndDeletes(t *testing.T) {
 func TestTextColorsAndExport(t *testing.T) {
 	e, tt := newTester("Hello world")
 	focus(e, tt)
-	// The selection bar has no color button: hand-drawn marks stand in for
-	// it, and colors stay in the command bar.
 	e.SetSelection(6, 11)
-	tt.Frame()
-	if tt.Click("文字颜色") == nil || tt.Click("应用颜色") == nil {
-		t.Fatal("selection bar still has a color button")
+	for _, label := range []string{"文字颜色", "字色：红色", "文字颜色", "背景色：浅蓝"} {
+		tt.Frame()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(label, err)
+		}
 	}
-	red, blue := "red", "light-blue"
-	e.Engine.SetTextColor(&red, &blue)
 	r := e.Doc.Blocks[0].Runs[1]
-	if r.Text != "world" || r.Style.Color != "red" || r.Style.Highlight != "light-blue" {
+	if r.Text != "world" || r.Style.Color != "red" || r.Style.Background != "light-blue" || r.Style.Highlight != "" {
 		t.Fatal("colors", e.Doc.Blocks[0].Runs)
 	}
 	// Colors preserve rich styles in Markdown without splitting outer marks.
@@ -807,13 +845,13 @@ func TestTextColorsAndExport(t *testing.T) {
 	round := ImportMarkdown(md)
 	if len(round.Blocks[0].Runs) != 2 || !round.Blocks[0].Runs[0].Style.Bold ||
 		!round.Blocks[0].Runs[1].Style.Bold || round.Blocks[0].Runs[1].Style.Color != "red" ||
-		round.Blocks[0].Runs[1].Style.Highlight != "light-blue" {
+		round.Blocks[0].Runs[1].Style.Background != "light-blue" || round.Blocks[0].Runs[1].Style.Highlight != "" {
 		t.Fatalf("roundtrip %+v", round.Blocks[0].Runs)
 	}
 	none := ""
 	e.Engine.SetTextColor(&none, &none)
 	for _, r := range e.Doc.Blocks[0].Runs {
-		if r.Style.Color != "" || r.Style.Highlight != "" {
+		if r.Style.Color != "" || r.Style.Background != "" || r.Style.Highlight != "" {
 			t.Fatal("reset", r.Style)
 		}
 	}
@@ -835,10 +873,12 @@ func TestFindAndReplace(t *testing.T) {
 	if e.find.current != 1 || !tt.HasText("2/3") {
 		t.Fatal("next", e.find.current)
 	}
-	tt.Click("切换替换 (⇧⌘H)")
-	tt.Frame()
-	if err := tt.Click("替换为"); err != nil {
+	if err := tt.Click("展开替换"); err != nil {
 		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.Focused("替换为") {
+		t.Fatal("expanding after a search should focus the replacement")
 	}
 	tt.Type("Pear")
 	if err := tt.Click("全部替换"); err != nil {
@@ -858,6 +898,83 @@ func TestFindAndReplace(t *testing.T) {
 	}
 	if got := findIn("aAa😀aa", "aa"); fmt.Sprint(got) != "[[0 2] [5 7]]" {
 		t.Fatal("findIn", got)
+	}
+}
+
+func TestReplaceCurrentSkipsInsertedMatches(t *testing.T) {
+	e, tt := newTester("🐈 cat and **CAT**")
+	focus(e, tt)
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyH)
+	tt.Type("cat")
+	if err := tt.Click("替换为"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("🐈cat")
+	tt.Key(0, ui.KeyEnter)
+	if e.Text() != "🐈 🐈cat and CAT" || !tt.HasExactText("2/2") {
+		t.Fatalf("did not advance past the inserted match: %q, match %d", e.Text(), e.find.current)
+	}
+	if err := tt.Click("替换"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ExportMarkdown(e.Doc); got != "🐈 🐈cat and **🐈cat**\n" || !tt.HasExactText("1/2") {
+		t.Fatalf("second replacement or wraparound failed: %q, match %d", got, e.find.current)
+	}
+}
+
+func TestReplaceAllUsesLiteralTextAndEachMatchStyle(t *testing.T) {
+	e, tt := newTester("cat one\n\n**cat** two\n\n[cat](https://example.com)")
+	original := e.Doc.Clone()
+	focus(e, tt)
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyH)
+	tt.Type("cat")
+	if err := tt.Click("替换为"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("# ")
+	if err := tt.Click("全部替换"); err != nil {
+		t.Fatal(err)
+	}
+	blocks := e.Doc.Blocks
+	if e.Text() != "#  one\n#  two\n# " || blocks[0].Kind != "paragraph" ||
+		blocks[0].Runs[0].Style != (document.Style{}) || !blocks[1].Runs[0].Style.Bold ||
+		blocks[2].Runs[0].Style.Link != "https://example.com" {
+		t.Fatalf("replacement changed formatting: %s", ExportMarkdown(e.Doc))
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Key(ui.Cmd, ui.KeyZ)
+	if !reflect.DeepEqual(e.Doc, original) {
+		t.Fatal("one undo should restore all text and formatting")
+	}
+}
+
+func TestFindReplaceFitsNarrowPaneAndTracksLock(t *testing.T) {
+	e, tt := newTester("word")
+	focus(e, tt)
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Resize(320, 500)
+	tt.Frame()
+	for _, name := range []string{"查找", "展开替换", "关闭查找 (Esc)"} {
+		r, ok := tt.Find(name)
+		if !ok || r.X < 0 || r.W < 18 || r.X+r.W > 320 {
+			t.Fatalf("%q outside the find bar: %+v", name, r)
+		}
+	}
+	e.SetReadOnly(true)
+	tt.Frame()
+	if tt.HasExactText("展开替换") || !tt.HasExactText("查找") {
+		t.Fatal("locking an open find bar should leave only search available")
+	}
+	e.SetReadOnly(false)
+	tt.Frame()
+	if err := tt.Click("展开替换"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("收起替换"); err != nil {
+		t.Fatal(err)
+	}
+	if tt.HasExactText("替换为") {
+		t.Fatal("collapsing replace should hide the replacement field")
 	}
 }
 

@@ -117,6 +117,7 @@ func (s *qaStream) step(text string, now time.Time, enabled bool, tailUnits int)
 }
 
 type qaFade struct {
+	details     qaDetailsState
 	births      []time.Time
 	blockBirth  time.Time
 	rawCount    int
@@ -211,6 +212,7 @@ func (t *qaTurn) displayAnswer() string {
 
 func (t *qaTurn) prepareStream(wake func(time.Duration)) {
 	c := ui.Current()
+	wasRevealing := t.revealing
 	if !t.stream.initialized && !t.revealing {
 		t.stream.sync(t.answer, c.Now())
 	}
@@ -227,6 +229,11 @@ func (t *qaTurn) prepareStream(wake func(time.Duration)) {
 	if t.revealing && !t.running {
 		wake(time.Second / 60)
 	}
+	if wasRevealing && !t.revealing {
+		// Other parts of the panel may already have read the old busy
+		// state in this frame. Publish the end of presentation once more.
+		wake(0)
+	}
 }
 
 func (t *qaTurn) animateAnswer() bool {
@@ -235,8 +242,16 @@ func (t *qaTurn) animateAnswer() bool {
 }
 
 func (v *qaTurnView) fading(now time.Time) bool {
-	for _, b := range v.blocks {
+	return qaBlocksFading(v.blocks, now)
+}
+
+func qaBlocksFading(blocks []qaBlock, now time.Time) bool {
+	for i := range blocks {
+		b := &blocks[i]
 		if b.fade != nil && b.fade.active(now) {
+			return true
+		}
+		if len(b.children) > 0 && qaBlocksFading(b.children, now) {
 			return true
 		}
 	}

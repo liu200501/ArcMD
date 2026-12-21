@@ -788,3 +788,218 @@ func TestIssue121CalloutWithNestedBlocksAndLayoutGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestIssue379BlockStyleSwitchingAndChineseTask(t *testing.T) {
+	t.Run("fullwidth-brackets-with-autopair-and-ime", func(t *testing.T) {
+		e, tt := newTester("")
+		focus(e, tt)
+
+		// 1. Typing 【 -> auto-pair 【|】, 】 -> skip closer, space -> unchecked task.
+		typeKeys(tt, "【】 ")
+		if b := e.Doc.Blocks[0]; b.Kind != "task" || b.Checked || b.Text() != "" {
+			t.Fatalf("【】 + space gave kind=%q checked=%v text=%q", b.Kind, b.Checked, b.Text())
+		}
+		tt.Type("买牛奶")
+		tt.Key(0, ui.KeyEnter)
+		tt.Key(0, ui.KeyEnter) // leave task back to paragraph
+
+		// 2. Typing 【 + space + 】 + space -> unchecked task.
+		typeKeys(tt, "【 】 ")
+		if b := e.Doc.Blocks[1]; b.Kind != "task" || b.Checked || b.Text() != "" {
+			t.Fatalf("【 】 + space gave kind=%q checked=%v text=%q", b.Kind, b.Checked, b.Text())
+		}
+		tt.Key(0, ui.KeyEnter) // leave empty task back to paragraph
+
+		// 3. Typing 【 + x + 】 + space -> checked task (also works with AutoSpace enabled).
+		e.autoSpace = true
+		typeKeys(tt, "【x】 ")
+		if b := e.Doc.Blocks[1]; b.Kind != "task" || !b.Checked || b.Text() != "" {
+			t.Fatalf("【x】 + space with autoSpace gave kind=%q checked=%v text=%q", b.Kind, b.Checked, b.Text())
+		}
+		tt.Key(0, ui.KeyEnter) // leave empty task back to paragraph
+
+		// 4. Typing 【 then Right arrow past auto-paired 】 then space -> task with no stale pairs.
+		typeKeys(tt, "【")
+		tt.Key(0, ui.KeyRight)
+		typeKeys(tt, " ")
+		if b := e.Doc.Blocks[1]; b.Kind != "task" || b.Checked || b.Text() != "" {
+			t.Fatalf("【 + Right + space gave kind=%q checked=%v text=%q", b.Kind, b.Checked, b.Text())
+		}
+		if len(e.pairs) != 0 {
+			t.Fatalf("expected stale autoPairs cleared after prefix autoformat, got %+v", e.pairs)
+		}
+		tt.Key(0, ui.KeyEnter) // leave empty task back to paragraph
+
+		// 5. IME committing full "【】" at once followed by space -> task.
+		tt.Type("【】")
+		tt.Type(" ")
+		if b := e.Doc.Blocks[1]; b.Kind != "task" || b.Checked || b.Text() != "" {
+			t.Fatalf("IME 【】 + space gave kind=%q checked=%v text=%q", b.Kind, b.Checked, b.Text())
+		}
+		tt.Key(0, ui.KeyEnter) // leave empty task back to paragraph
+
+		// 6. Normal Chinese bracketed prose must NOT convert to a task.
+		typeKeys(tt, "【重要】会议纪要")
+		if b := e.Doc.Blocks[1]; b.Kind != "paragraph" || b.Text() != "【重要】会议纪要" {
+			t.Fatalf("normal Chinese brackets converted unexpectedly: kind=%q text=%q", b.Kind, b.Text())
+		}
+	})
+
+	t.Run("chained-block-style-switching-and-undo", func(t *testing.T) {
+		e, tt := newTester("待办正文")
+		focus(e, tt)
+		e.SetSelection(0, 0)
+		tt.Frame()
+
+		steps := []struct {
+			input     string
+			wantKind  string
+			wantLevel int
+			wantCheck bool
+		}{
+			{input: "- ", wantKind: "bullet"},
+			{input: "[] ", wantKind: "task"},
+			{input: "- ", wantKind: "bullet"},
+			{input: "【x】 ", wantKind: "task", wantCheck: true},
+			{input: "1. ", wantKind: "numbered"},
+			{input: "> ", wantKind: "quote"},
+			{input: "## ", wantKind: "heading", wantLevel: 2},
+			{input: "- ", wantKind: "bullet"},
+		}
+		for _, st := range steps {
+			typeKeys(tt, st.input)
+			b := e.Doc.Blocks[0]
+			if b.Kind != st.wantKind || b.Level != st.wantLevel || b.Checked != st.wantCheck || b.Text() != "待办正文" || e.Caret != 0 {
+				t.Fatalf("after %q: kind=%q level=%d checked=%v text=%q caret=%d; want kind=%q level=%d checked=%v text=%q caret=0",
+					st.input, b.Kind, b.Level, b.Checked, b.Text(), e.Caret,
+					st.wantKind, st.wantLevel, st.wantCheck, "待办正文")
+			}
+		}
+
+		// Undo reverses the final heading -> bullet switch cleanly, and Redo restores it.
+		tt.Key(ui.Cmd, ui.KeyZ)
+		if b := e.Doc.Blocks[0]; b.Kind != "heading" || b.Level != 2 || b.Text() != "-待办正文" {
+			t.Fatalf("undo heading -> bullet gave kind=%q level=%d text=%q", b.Kind, b.Level, b.Text())
+		}
+		tt.Key(ui.Cmd|ui.Shift, ui.KeyZ)
+		if b := e.Doc.Blocks[0]; b.Kind != "bullet" || b.Level != 0 || b.Text() != "待办正文" {
+			t.Fatalf("redo heading -> bullet gave kind=%q level=%d text=%q", b.Kind, b.Level, b.Text())
+		}
+	})
+}
+
+func TestIssue390QuoteAutoPairNoTripleQuotes(t *testing.T) {
+	t.Run("cjk-ime-desynced-double-quotes-after-tab-out", func(t *testing.T) {
+		e, tt := newTester("")
+		focus(e, tt)
+
+		// First pair using opening curly quote, then Tab out so the IME toggle
+		// still thinks the next quote key is a closing quote ("”").
+		tt.Type("“")
+		if e.Text() != "“”" || e.Caret != 1 {
+			t.Fatalf("first “ gave text=%q caret=%d", e.Text(), e.Caret)
+		}
+		tt.Key(0, ui.KeyTab)
+		tt.Key(0, ui.KeyEnter)
+
+		// Typing desynced "”" on a new line must immediately pair as "“|”", and the
+		// following "“" (IME's next parity flip) must jump out to "“”|" instead of
+		// producing three quotes.
+		tt.Type("”")
+		if e.Text() != "“”\n“”" || e.Caret != 4 {
+			t.Fatalf("desynced ” gave text=%q caret=%d", e.Text(), e.Caret)
+		}
+		tt.Type("“")
+		if e.Text() != "“”\n“”" || e.Caret != 5 {
+			t.Fatalf("following “ produced triple/extra quotes: text=%q caret=%d", e.Text(), e.Caret)
+		}
+	})
+
+	t.Run("cjk-ime-desynced-double-quotes-after-backspace", func(t *testing.T) {
+		e, tt := newTester("")
+		focus(e, tt)
+
+		tt.Type("“")
+		tt.Key(0, ui.KeyBackspace)
+		if e.Text() != "" || e.Caret != 0 {
+			t.Fatalf("backspace did not delete empty pair: text=%q caret=%d", e.Text(), e.Caret)
+		}
+
+		tt.Type("”")
+		if e.Text() != "“”" || e.Caret != 1 {
+			t.Fatalf("desynced ” after backspace gave text=%q caret=%d", e.Text(), e.Caret)
+		}
+		tt.Type("“")
+		if e.Text() != "“”" || e.Caret != 2 {
+			t.Fatalf("second quote after backspace gave text=%q caret=%d", e.Text(), e.Caret)
+		}
+	})
+
+	t.Run("cjk-ime-desynced-single-quotes", func(t *testing.T) {
+		e, tt := newTester("")
+		focus(e, tt)
+
+		tt.Type("‘")
+		tt.Key(0, ui.KeyTab)
+		tt.Type("’")
+		if e.Text() != "‘’‘’" || e.Caret != 3 {
+			t.Fatalf("desynced ’ gave text=%q caret=%d", e.Text(), e.Caret)
+		}
+		tt.Type("‘")
+		if e.Text() != "‘’‘’" || e.Caret != 4 {
+			t.Fatalf("following ‘ gave text=%q caret=%d", e.Text(), e.Caret)
+		}
+	})
+
+	t.Run("literal-closing-quote-when-unclosed-opener-exists", func(t *testing.T) {
+		e, tt := newTester("“未闭合")
+		focus(e, tt)
+		e.SetSelection(e.Len(), e.Len())
+
+		tt.Type("”")
+		if e.Text() != "“未闭合”" || e.Caret != 5 {
+			t.Fatalf("expected literal closer after unclosed opener, got text=%q caret=%d", e.Text(), e.Caret)
+		}
+	})
+
+	t.Run("ascii-quotes-adjacent-to-han-characters", func(t *testing.T) {
+		e, tt := newTester("他说")
+		focus(e, tt)
+		e.SetSelection(e.Len(), e.Len())
+
+		tt.Type(`"`)
+		if e.Text() != "他说“”" || e.Caret != 3 {
+			t.Fatalf("quote after Han gave text=%q caret=%d", e.Text(), e.Caret)
+		}
+		tt.Type(`"`)
+		if e.Text() != "他说“”" || e.Caret != 4 {
+			t.Fatalf("second ASCII quote after Han gave text=%q caret=%d", e.Text(), e.Caret)
+		}
+
+		e2, tt2 := newTester("你好")
+		focus(e2, tt2)
+		e2.SetSelection(0, 0)
+		tt2.Type(`"`)
+		if e2.Text() != "“”你好" || e2.Caret != 1 {
+			t.Fatalf("quote before Han gave text=%q caret=%d", e2.Text(), e2.Caret)
+		}
+	})
+
+	t.Run("english-contractions-and-measurements-stay-literal", func(t *testing.T) {
+		e, tt := newTester("")
+		focus(e, tt)
+
+		typeKeys(tt, "don't ")
+		if e.Text() != "don't " {
+			t.Fatalf("don't gave %q", e.Text())
+		}
+		typeKeys(tt, "don’t ")
+		if e.Text() != "don't don’t " {
+			t.Fatalf("don’t gave %q", e.Text())
+		}
+		typeKeys(tt, `5"`)
+		if e.Text() != `don't don’t 5"` {
+			t.Fatalf(`5" gave %q`, e.Text())
+		}
+	})
+}

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/uitest"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
@@ -74,15 +75,19 @@ func TestDocumentInItsOwnWindow(t *testing.T) {
 }
 
 type fakeMainWindow struct {
-	shown, hidden, focused int
-	fullScreen             bool
+	shown, hidden, focused, restored int
+	minimized, fullScreen            bool
 }
 
-func (w *fakeMainWindow) Show()                { w.shown++ }
-func (w *fakeMainWindow) Hide()                { w.hidden++ }
-func (w *fakeMainWindow) Focus()               { w.focused++ }
-func (w *fakeMainWindow) IsFullScreen() bool   { return w.fullScreen }
-func (w *fakeMainWindow) SetFullScreen(v bool) { w.fullScreen = v }
+func (w *fakeMainWindow) Show()              { w.shown++ }
+func (w *fakeMainWindow) Hide()              { w.hidden++ }
+func (w *fakeMainWindow) Focus()             { w.focused++ }
+func (w *fakeMainWindow) Restore()           { w.restored++; w.minimized = false }
+func (w *fakeMainWindow) IsMinimized() bool  { return w.minimized }
+func (w *fakeMainWindow) IsFullScreen() bool { return w.fullScreen }
+func (w *fakeMainWindow) SetFullScreen(v bool) {
+	w.fullScreen = v
+}
 
 func TestMacOSMainWindowCloseHidesInsteadOfQuitting(t *testing.T) {
 	a, tt := newTestApp(t)
@@ -118,9 +123,10 @@ func TestMacOSMainWindowCloseHidesInsteadOfQuitting(t *testing.T) {
 		t.Fatalf("expected full-screen exit before hide: fullScreen=%v hideAfter=%v hidden=%d", mw.fullScreen, a.hideAfterFullScreen, mw.hidden)
 	}
 
-	// 4. Explicit quit (⌘Q) on macOS or normal close on Windows/Linux allows window destruction.
+	// 4. Explicit quit (⌘Q) on macOS or CloseBehaviorQuit on Windows/Linux allows window destruction.
+	a.prefs.CloseBehavior = prefs.CloseBehaviorQuit
 	if !a.closeMain(mw, "windows") {
-		t.Fatal("expected Windows closeMain to allow window close")
+		t.Fatal("expected Windows closeMain with CloseBehaviorQuit to allow window close")
 	}
 	a.quitting = true
 	if !a.closeMain(mw, "darwin") {
@@ -168,5 +174,115 @@ func TestWindowViewReactivityAndMainTimers(t *testing.T) {
 	tt.Frame()
 	if a.modelRevision.Peek() == revBefore {
 		t.Fatalf("expected main window wakeModelAfter timer to advance modelRevision after secondary window closed (stayed %d)", revBefore)
+	}
+}
+
+func TestDetachedWindowFileDrop(t *testing.T) {
+	for _, choice := range []string{"already open", "external", "取消", "保存", "不保存", "conflict"} {
+		t.Run(choice, func(t *testing.T) {
+			a, tt := dropApp(t)
+			a.newWindow = func(title string, view func(), close func() bool) windowHandle {
+				return &fakeWindow{title: title, view: view, close: close}
+			}
+			sp := a.state.ActiveSpace()
+			file := writeExternalFile(t, sp.Root, "Open.md", []byte("original\n"))
+			a.refreshTree()
+			a.open("Open.md")
+			main := a.doc
+			a.openInWindow(sp, "Journal/Ideas.md")
+			w := a.windows[0]
+			wt := ui.NewTester(w.win.(*fakeWindow).view, 900, 700)
+			settle(wt)
+			old := w.doc
+			if choice != "external" {
+				a.prefs.NoAutosave = true
+				main.ed.ReplaceText(nil, "main draft ")
+				old.ed.ReplaceText(nil, "window draft ")
+			}
+			if choice != "already open" {
+				file = externalFile(t, "Solo.md", "external file\n")
+			}
+			r, ok := wt.Find("文档")
+			if !ok || !wt.DropFiles(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}, file) {
+				t.Fatal("could not drop a file in the second window")
+			}
+			settle(wt)
+			if choice != "already open" && choice != "external" {
+				if !a.unsaved.open || len(a.unsaved.docs) != 1 || a.unsaved.docs[0] != old || w.doc != old {
+					t.Fatal("expected a save decision for the detached document alone")
+				}
+				button := choice
+				if choice == "conflict" {
+					writeElsewhere(t, a, old.rel, "changed on disk\n")
+					button = "保存"
+				}
+				if err := wt.Click(button); err != nil {
+					t.Fatal(err)
+				}
+				settle(wt)
+			}
+			tt.Frame()
+			if a.doc != main || a.state.ActiveSpace() != sp || a.unsaved.open {
+				t.Fatal("drop changed the main document, space or pending save decision")
+			}
+			if choice != "external" && !main.dirty() {
+				t.Fatal("the main window's draft was unexpectedly saved or discarded")
+			}
+			if choice == "conflict" && (!old.conflict || w.win.(*fakeWindow).focused == 0) {
+				t.Fatal("a save conflict must stay in the receiving window")
+			}
+			if choice == "already open" || choice == "取消" || choice == "conflict" {
+				if w.doc != old || !old.dirty() || len(a.residentDocuments()) != 2 {
+					t.Fatal("a focus-only or cancelled drop replaced a document")
+				}
+				return
+			}
+			if !w.doc.space.IsExternal() || w.doc.rel != "Solo.md" || !wt.HasText("Solo") || !old.closed.Load() {
+				t.Fatal("the receiving window did not switch to the external file")
+			}
+			got, err := vault.Read(sp.Root, old.rel)
+			if err != nil || strings.Contains(got, "window draft") != (choice == "保存") {
+				t.Fatalf("wrong save decision for the detached editor: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestWindowCommandsFollowExternalReload(t *testing.T) {
+	a, _ := newTestApp(t)
+	a.prefs.NoAutosave = true
+	const rel = "Window.md"
+	if err := vault.Write(root(a), rel, "Before\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.newWindow = func(title string, view func(), close func() bool) windowHandle {
+		return &fakeWindow{title: title, view: view, close: close}
+	}
+	a.openInWindow(a.state.ActiveSpace(), rel)
+	w := a.windows[0]
+	tt := ui.NewTester(w.win.(*fakeWindow).view, 960, 720)
+	settle(tt)
+	old := w.doc
+	if err := vault.Write(root(a), rel, "After\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.withDocument(old, a.checkDisk)
+	a.modelChanged()
+	settle(tt)
+	if w.doc == old || w.doc.ed.Text() != "After" {
+		t.Fatal("window did not reload the changed file")
+	}
+	w.doc.ed.SetSelection(w.doc.ed.Len(), w.doc.ed.Len())
+	w.doc.ed.ReplaceText(nil, " edit")
+	tt.Key(ui.Cmd, ui.KeyS)
+	settle(tt)
+	if saved, err := vault.Read(root(a), rel); err != nil || strings.TrimSpace(saved) != "After edit" {
+		t.Errorf("save after reload: %q, %v", saved, err)
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	settle(tt)
+	if !w.doc.source || old.source {
+		t.Errorf("source mode applied to wrong document: new=%t old=%t", w.doc.source, old.source)
 	}
 }

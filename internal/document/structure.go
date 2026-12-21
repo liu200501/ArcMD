@@ -61,6 +61,17 @@ func (e *Engine) removeLeaf(leaf Leaf, backward bool) {
 		e.removeTop(i, backward)
 		return
 	}
+	if cols, _, colIdx, _ := e.findBlockInColumns(leaf.Block.ID); cols != nil && IsImageRow(cols) {
+		if _, unwrappedAt, _, ok := e.detachBlockForMove(leaf.Block.ID); ok {
+			if unwrappedAt >= 0 {
+				e.FocusBlock(e.Doc.Blocks[unwrappedAt].ID)
+				return
+			}
+			nextCol := min(colIdx, len(cols.Children)-1)
+			e.FocusBlock(cols.Children[nextCol].Children[0].ID)
+			return
+		}
+	}
 	parent, index := e.find(leaf.Block.ID)
 	if parent == nil {
 		return
@@ -140,6 +151,12 @@ func (e *Engine) Join(backward bool) bool {
 		case len(owner.Children) > 0 && Empty(owner):
 			// An emptied table or column layout goes as a whole.
 			e.removeTop(e.topIndex(owner.ID), backward)
+		case here.Block.Kind == "paragraph" && here.Block.Text() == "" && here.Block.Align != "" && len(here.Block.Children) == 0:
+			// Deleting at the edge of an empty aligned paragraph clears the
+			// alignment instead of merging, so the centered layout that a line
+			// inherits from the one above can be undone with Backspace/Delete.
+			here.Block.Align = ""
+			e.Anchor, e.Caret = here.Start, here.Start
 		case isRule(here.Block) || isMedia(here.Block) && here.Block.Text() == "":
 			e.removeLeaf(here, backward)
 		case backward && here.Block.Kind != "paragraph" && here.Block.Kind != "cell" && !isMedia(here.Block) && !(isVerbatim(here.Block) && here.Block.Text() != ""):

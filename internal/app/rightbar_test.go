@@ -8,6 +8,33 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/vault"
 )
 
+// The toolbar keeps a reachable right-panel button in both address and tab
+// strip modes, so the panel can always be opened and hidden from it.
+func TestToolbarRightbarButtonVisibleAndToggles(t *testing.T) {
+	for _, mode := range []string{"", "tabs"} {
+		a, tt := newTestApp(t)
+		settle(tt)
+		a.prefs.TopBarMode = mode
+		settle(tt)
+
+		el, ok := tt.AccessNamed("右侧栏")
+		if !ok {
+			t.Fatalf("mode %q: toolbar right-panel button missing; texts=%q", mode, tt.Texts())
+		}
+		if el.Bounds.W < 10 || el.Bounds.H < 10 {
+			t.Fatalf("mode %q: right-panel button too small: %+v", mode, el.Bounds)
+		}
+		before := a.rightbar.open
+		if err := tt.Click("右侧栏"); err != nil {
+			t.Fatalf("mode %q: click right-panel button: %v", mode, err)
+		}
+		settle(tt)
+		if a.rightbar.open == before {
+			t.Fatalf("mode %q: toolbar button did not toggle the panel", mode)
+		}
+	}
+}
+
 // The right-side panel opens on search, switches tabs, and closes, and its
 // tabs are reachable from the command bar.
 func TestRightbarOpensTabsAndCloses(t *testing.T) {

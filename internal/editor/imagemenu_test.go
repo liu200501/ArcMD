@@ -79,12 +79,12 @@ func TestBlockImageContextMenuLocalRemoteBrokenAndReadOnly(t *testing.T) {
 			t.Fatalf("local image menu missing %q; got %v", want, menu)
 		}
 	}
-	if err := choosePopoverItem(tt, "大小与对齐", "左对齐"); err != nil {
-		t.Fatalf("choose 左对齐: %v", err)
+	if err := choosePopoverItem(tt, "大小与对齐", "居中"); err != nil {
+		t.Fatalf("choose 居中: %v", err)
 	}
 	tt.Frame()
-	if e.Doc.Blocks[0].Align != "left" {
-		t.Fatalf("expected align=left, got %q", e.Doc.Blocks[0].Align)
+	if e.Doc.Blocks[0].Align != "center" {
+		t.Fatalf("expected align=center, got %q", e.Doc.Blocks[0].Align)
 	}
 
 	localPic, _ = tt.Find("查看图片：pic.png")
@@ -113,8 +113,27 @@ func TestBlockImageContextMenuLocalRemoteBrokenAndReadOnly(t *testing.T) {
 		t.Fatalf("choose 复制 Markdown: %v", err)
 	}
 	tt.Frame()
-	if got := tt.Clipboard(); !strings.Contains(got, `src="assets/pic.png"`) || !strings.Contains(got, `align="left"`) {
+	if got := tt.Clipboard(); !strings.Contains(got, `src="assets/pic.png"`) || !strings.Contains(got, `align="center"`) {
 		t.Fatalf("clipboard markdown = %q", got)
+	}
+
+	localPic, _ = tt.Find("查看图片：pic.png")
+	tt.RightClickAt(ui.Point{X: localPic.X + localPic.W/2, Y: localPic.Y + localPic.H/2})
+	if err := choosePopoverItem(tt, "大小与对齐", "左对齐"); err != nil {
+		t.Fatalf("choose 左对齐: %v", err)
+	}
+	tt.Frame()
+	if e.Doc.Blocks[0].Align != "" {
+		t.Fatalf("expected default left align empty, got %q", e.Doc.Blocks[0].Align)
+	}
+	localPic, _ = tt.Find("查看图片：pic.png")
+	tt.RightClickAt(ui.Point{X: localPic.X + localPic.W/2, Y: localPic.Y + localPic.H/2})
+	if err := choosePopoverItem(tt, "复制更多", "复制 Markdown"); err != nil {
+		t.Fatalf("choose 复制 Markdown after left: %v", err)
+	}
+	tt.Frame()
+	if got := tt.Clipboard(); !strings.Contains(got, `src="assets/pic.png"`) || strings.Contains(got, `align=`) {
+		t.Fatalf("left-aligned clipboard markdown should omit align, got %q", got)
 	}
 
 	localPic, _ = tt.Find("查看图片：pic.png")

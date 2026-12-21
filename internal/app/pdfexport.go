@@ -8,12 +8,15 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/bookdoc"
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/dbview"
 	"github.com/Ciao1019/ArcMD/internal/editor"
+	"github.com/Ciao1019/ArcMD/internal/fontlib"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pdf"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
@@ -25,16 +28,20 @@ import (
 )
 
 type pdfExport struct {
-	source                          *document
-	outputRoot, outputDir           string
-	title                           string
-	ed                              *editor.Editor
-	opts                            editor.Options
-	tops                            []float32
-	file                            *os.File
-	writer                          *pdf.Writer
-	page                            int
-	open, printing, busy, cancelled bool
+	source                                      *document
+	outputRoot, outputDir                       string
+	title                                       string
+	ed                                          *editor.Editor
+	opts                                        editor.Options
+	tops                                        []float32
+	file                                        *os.File
+	writer                                      *pdf.Writer
+	page                                        int
+	open, printing, busy, cancelled             bool
+	fontsReady                                  bool
+	fontFamily, latinFontFamily, codeFontFamily string
+	bodyFamily, latinFamily, codeFamily         string
+	fontSize, lineHeight                        float32
 }
 
 func (a *App) exportPDF() { a.startPDF(false) }
@@ -88,7 +95,9 @@ func (a *App) startPDF(printing bool) {
 	editor.RegisterMathPDFFonts(w)
 	a.pdfExport = &pdfExport{source: source, outputRoot: root, outputDir: outDir, title: d.title(),
 		ed: editor.FromDocument(d.committedForRead()), file: file, writer: w,
-		open: true, printing: printing}
+		open: true, printing: printing, fontFamily: a.prefs.FontFamily, latinFontFamily: a.prefs.LatinFontFamily, codeFontFamily: a.prefs.CodeFontFamily,
+		bodyFamily: a.prefs.BodyBaseFamily(), latinFamily: a.prefs.BodyLatinFamily(), codeFamily: a.prefs.CodeFamily(),
+		fontSize: a.prefs.ReadingSize(), lineHeight: a.prefs.ReadingLine()}
 	a.modelChanged()
 }
 
@@ -152,18 +161,90 @@ func (a *App) advancePDF(c *ui.Context, job *pdfExport) {
 	if job.busy {
 		return
 	}
+	if !job.fontsReady {
+		job.busy = true
+		assets := slices.Clone(a.fonts.assets)
+		latin, body, code := job.latinFontFamily, job.fontFamily, job.codeFontFamily
+		if strings.EqualFold(latin, body) {
+			latin = ""
+		}
+		var families []string
+		seen := map[string]struct{}{}
+		for _, name := range []string{latin, body, code} {
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			imported := false
+			for _, asset := range assets {
+				for _, family := range asset.Families() {
+					imported = imported || family == name
+				}
+			}
+			if !imported {
+				families = append(families, name)
+			}
+		}
+		cacheDir := filepath.Join(a.cfg.ConfigDir, "font-cache")
+		a.fontTask(func() func() {
+			faces, err := fontlib.FindSystemFaces(families, cacheDir)
+			return func() {
+				job.busy, job.fontsReady = false, true
+				if job.cancelled || a.pdfExport != job {
+					a.discardPDF(job)
+					return
+				}
+				if err != nil {
+					a.notify("PDF 字体读取失败，将使用默认字体。%v", err)
+				}
+				for _, selected := range []struct {
+					name string
+					kind pdf.FontFamily
+				}{{latin, pdf.FontBodyLatin}, {body, pdf.FontBody}, {code, pdf.FontCode}} {
+					if selected.name == "" {
+						continue
+					}
+					for _, asset := range assets {
+						for _, face := range asset.Faces {
+							if face.Family == selected.name {
+								job.writer.RegisterFontFace(selected.kind, face.Bold, face.Italic, asset.Data, face.Index)
+							}
+						}
+					}
+					for _, face := range faces {
+						if face.Family == selected.name {
+							job.writer.RegisterFontFile(selected.kind, face.Bold, face.Italic, face.File, face.Index)
+						}
+					}
+				}
+				c.After(time.Millisecond, func() { a.advancePDF(c, job) })
+			}
+		})
+		return
+	}
 
 	if job.tops == nil {
 		job.opts = editor.Options{
-			Width:           paperWidth,
-			Theme:           documentTheme(false),
-			Page:            pageStyle(false),
-			LoadImage:       func(url string) editor.ImageResource { return a.pdfImageResource(job.source, url) },
-			LoadRawImage:    func(url string) image.Image { return a.pdfRawImage(job.source, url) },
-			LoadNoteSection: func(ref string) (editor.NoteSection, error) { return a.loadNoteSectionForPDF(job.source, ref) },
-			LoadWhiteboard:  func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(job.source, url) },
-			LoadPDF:         func(url string) (*pdfdoc.Document, uint64, error) { return a.loadPDFFor(job.source, url) },
-			LoadBook:        func(url string) (*bookdoc.Document, uint64, error) { return a.loadBookFor(job.source, url) },
+			Width:            paperWidth,
+			Theme:            documentTheme(false),
+			Page:             pageStyle(false),
+			FontSize:         job.fontSize,
+			LineHeight:       job.lineHeight,
+			FontFamily:       job.bodyFamily,
+			LatinFontFamily:  job.latinFamily,
+			CodeFontFamily:   job.codeFamily,
+			PDFBodyFont:      job.fontFamily != "",
+			PDFBodyLatinFont: job.latinFamily != "",
+			PDFCodeFont:      job.codeFontFamily != "",
+			LoadImage:        func(url string) editor.ImageResource { return a.pdfImageResource(job.source, url) },
+			LoadRawImage:     func(url string) image.Image { return a.pdfRawImage(job.source, url) },
+			LoadNoteSection:  func(ref string) (editor.NoteSection, error) { return a.loadNoteSectionForPDF(job.source, ref) },
+			LoadWhiteboard:   func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(job.source, url) },
+			LoadPDF:          func(url string) (*pdfdoc.Document, uint64, error) { return a.loadPDFFor(job.source, url) },
+			LoadBook:         func(url string) (*bookdoc.Document, uint64, error) { return a.loadBookFor(job.source, url) },
 			LoadDatabase: func(target string) (*database.Store, dbview.Options, uint64, error) {
 				return a.loadDatabaseFor(job.source, target)
 			},

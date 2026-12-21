@@ -169,6 +169,45 @@ func TestOrder(t *testing.T) {
 	}
 }
 
+func TestReadOnlyDocsFollowMovesAndForget(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "spaces.json"))
+	if err := os.WriteFile(store.Path(), []byte(`{"version":14,"spaces":[{"id":"a","name":"A","root":"/a"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := st.Get("a"), st.Add("B", "/b")
+	if a.IsReadOnly("dir/note.md") {
+		t.Fatal("older spaces should start unlocked")
+	}
+	a.SetReadOnly("dir/note.md", true)
+	a.SetReadOnly("dir2/note.md", true)
+	if b.IsReadOnly("dir/note.md") {
+		t.Fatal("lock leaked across spaces")
+	}
+	st.Renamed(a.ID, "dir/note.md", "dir/new.md")
+	st.Renamed(a.ID, "dir", "archive")
+	st.MovedAcross(a.ID, "archive", b.ID, "import")
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	st, err = store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b = st.Get(a.ID), st.Get(b.ID)
+	if len(a.ReadOnlyDocs) != 1 || !a.IsReadOnly("dir2/note.md") || !b.IsReadOnly("import/new.md") {
+		t.Fatalf("locks after move: %v, %v", a.ReadOnlyDocs, b.ReadOnlyDocs)
+	}
+	st.Forget(b.ID, "import")
+	a.SetReadOnly("dir2/note.md", false)
+	if len(a.ReadOnlyDocs) != 0 || len(b.ReadOnlyDocs) != 0 {
+		t.Fatal("unlocking and deleting should remove all lock metadata")
+	}
+}
+
 func TestPins(t *testing.T) {
 	s := &Space{}
 	s.Pin("a.md", 0)

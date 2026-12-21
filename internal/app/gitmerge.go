@@ -21,6 +21,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/merge"
 	"github.com/Ciao1019/ArcMD/internal/plugin"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/uistate"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	uiglass "github.com/egoist/mygo/plugins/glass"
@@ -448,7 +449,7 @@ func (a *App) refreshGitChanges() {
 
 	// 1. Open editor external-disk conflicts (watch.go d.conflict).
 	for _, d := range a.residentDocuments() {
-		if d.space == nil || !d.conflict || d.isWhiteboard() || d.isDatabase() {
+		if d.space == nil || !d.conflict || !d.supportsThreeWayMerge() {
 			continue
 		}
 		key := "disk-conflict:" + d.space.ID + ":" + d.rel
@@ -761,7 +762,7 @@ func (a *App) openMergeForConflict(cf persistedConflict) {
 }
 
 func (a *App) openMergeForDiskConflict(d *document) {
-	if d == nil || d.space == nil || !d.conflict {
+	if d == nil || d.space == nil || !d.conflict || !d.supportsThreeWayMerge() {
 		return
 	}
 	a.openThreeWayMerge(
@@ -794,6 +795,10 @@ func (a *App) commitThreeWayMerge() {
 	// Case 1: External disk conflict on a live document.
 	if ms.diskConflictDoc != nil {
 		d := ms.diskConflictDoc
+		if !d.supportsThreeWayMerge() {
+			ms.open = false
+			return
+		}
 		a.activateDocument(d)
 		if !d.isWhiteboard() && !d.isDatabase() && d.ed != nil {
 			doc := editor.ImportMarkdown(mergedText)
@@ -942,11 +947,12 @@ func (a *App) spaceModalWithDismiss(key string, open *bool, dismiss func(), fn f
 	mt := spaceModalTheme(base, look)
 	shadow := settingsColors(base, look).shadow
 
-	w, h := c.Size().Get().Width, c.Size().Get().Height
+	size := c.Size()
 	const radius float32 = 16
 	a.dialog(key, open, dismiss, func(backdrop, panel ui.Element) {
 		styleModalBackdrop(backdrop, base, look)
-		panel.Style(s.Padding(20)).Style(s.Gap(12)).Style(s.Radius(radius)).Style(s.MaxWidth(w - 40)).Style(s.MaxHeight(h - 40)).
+		panel.Style(s.Padding(20)).Style(s.Gap(12)).Style(s.Radius(radius)).
+			Style(s.MaxWidth(func() float32 { return size.Get().Width - 40 }), s.MaxHeight(func() float32 { return size.Get().Height - 40 })).
 			Style(s.Background(s.Transparent)).
 			Material(uiglass.Blur{Radius: 22}).
 			Style(s.BorderWidth(1)).
@@ -1114,7 +1120,7 @@ func (a *App) gitChangesView() {
 
 	a.spaceModal("git-changes-modal", &gc.open, func(t *ui.Theme) {
 		ui.DynamicOn(func() uint64 { a.watchModel(); return gc.revision }, func(uint64) {
-			winW, winH := c.Size().Get().Width, c.Size().Get().Height
+			winW, winH := c.Size().Peek().Width, c.Size().Peek().Height
 
 			conflictCount, changeCount, totalAdd, totalDel := 0, 0, 0, 0
 			for _, it := range gc.items {
@@ -1200,7 +1206,9 @@ func (a *App) gitChangesView() {
 
 				scrollWrap := ui.Box().Key("git-cards-wrap").Style(s.Grow(1), s.MinHeight(0))
 				scrollWrap.Children(func() {
-					ui.ScrollView().Key("git-cards-scroll").Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(2, 4, 14, 0), s.Gap(12)).TrackScroll(gc.scroll.Track()).Children(func() {
+					sv := ui.ScrollView().Key("git-cards-scroll").Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(2, uiscroll.Gutter+2, 14, 2), s.Gap(12))
+					uiscroll.Attach(sv, uiscroll.Options{Vertical: true, Track: gc.scroll.Track()})
+					sv.Children(func() {
 						for idx := range gc.items {
 							a.gitCollapsibleDiffCard(idx, dl)
 						}
@@ -1513,7 +1521,7 @@ func (a *App) mergeView() {
 			mode, line int
 		}
 		ui.DynamicOn(func() display { a.watchModel(); return display{ms.revision, ms.editMode, ms.editingLine} }, func(display) {
-			winW, winH := c.Size().Get().Width, c.Size().Get().Height
+			winW, winH := c.Size().Peek().Width, c.Size().Peek().Height
 			sess := ms.session
 			unresolved := sess.UnresolvedConflicts()
 			pending := sess.PendingChanges()
@@ -1699,7 +1707,7 @@ func (a *App) mergeThreePanesView(ml mergeLook) {
 	sess := ms.session
 	t := c.Theme()
 
-	winH := c.Size().Get().Height
+	winH := c.Size().Peek().Height
 
 	maxLines := max(len(sess.LeftLines), max(len(sess.ResultLines), len(sess.RightLines)))
 	modalH := min(700, winH-t.Space(12))
@@ -1724,7 +1732,12 @@ func (a *App) mergeThreePanesView(ml mergeLook) {
 		ui.Box().Style(s.Height(1), s.Background(ml.border))
 
 		// Synchronized 3-pane + 2 Bezier-gutter scroll body
-		ui.ScrollView().Key("merge-panes-scroll").Style(s.Grow(1), s.MinHeight(0)).TrackScroll(ms.scroll.Track()).Children(func() {
+		var mergeScroll ui.Element
+		ui.Column().Key("merge-panes-scroll-wrap").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			mergeScroll = ui.ScrollView().Key("merge-panes-scroll").Style(s.Grow(1), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter))
+			uiscroll.Attach(mergeScroll, uiscroll.Options{Vertical: true, Track: ms.scroll.Track()})
+		})
+		mergeScroll.Children(func() {
 			ui.Row().Key("merge-panes-row").Style(s.Height(contentH), s.Align(s.Stretch)).Children(func() {
 				// 1. LEFT PANE (Yours)
 				leftCol := ui.Column().Key("pane-left").Style(s.Grow(1), s.MinWidth(0), s.Background(ml.paneBg), s.Overflow(s.Clip))

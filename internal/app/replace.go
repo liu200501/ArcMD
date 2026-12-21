@@ -18,6 +18,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/search"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -141,7 +142,7 @@ func (a *App) replaceEverywhere() {
 			n += k
 			return out
 		}
-		if vault.IsPDF(h.Path) || vault.IsBook(h.Path) || vault.IsMDZ(h.Path) {
+		if sp.IsReadOnly(h.Path) || vault.IsPDF(h.Path) || vault.IsBook(h.Path) || vault.IsMDZ(h.Path) {
 			skipped++
 			continue
 		}
@@ -242,7 +243,7 @@ func (a *App) undoReplace(files []replacedFile, edited []*document) {
 	kept := 0
 	for _, f := range files {
 		sp := a.state.Get(f.space)
-		if sp == nil {
+		if sp == nil || sp.IsReadOnly(f.rel) {
 			kept++
 			continue
 		}
@@ -269,7 +270,7 @@ func (a *App) replaceView() {
 		return
 	}
 
-	w, h := c.Size().Get().Width, c.Size().Get().Height
+	w, h := c.Size().Peek().Width, c.Size().Peek().Height
 	a.spaceModal("replace-all", &r.open, func(t *ui.Theme) {
 		ui.Column().Key("replace-body").Style(style.Width(min(620, w-t.Space(20))), style.Height(min(520, h-t.Space(20)))).Style(style.Gap(12)).Children(func() {
 			ui.Text(i18n.T("在所有文档中查找和替换")).Style(style.FontSize(16), style.FontWeight(600))
@@ -308,7 +309,12 @@ func (a *App) replaceView() {
 				for _, hit := range hits {
 					total += hit.Count
 				}
-				ui.ScrollView().Key("replace-hits").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+				var hitsScroll ui.Element
+				ui.Column().Key("replace-hits-wrap").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+					hitsScroll = ui.ScrollView().Key("replace-hits").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, uiscroll.Gutter, 2, 2))
+					uiscroll.Attach(hitsScroll, uiscroll.Options{Vertical: true})
+				})
+				hitsScroll.Children(func() {
 					ui.Column().Style(style.Gap(2)).Children(func() {
 						switch {
 						case !search.Worth(r.find):

@@ -55,18 +55,20 @@ type HTMLWebView interface {
 
 // BookOptions configures BookView rendering and host callbacks.
 type BookOptions struct {
-	Theme      *ui.Theme
-	Page       Page
-	Title      string
-	Compact    bool
-	Async      bool
-	FontSize   float32
-	LineHeight float32
-	FontFamily string
-	Column     float32
-	FullWidth  bool
-	Zoom       float32
-	OnZoom     func(float32)
+	Theme           *ui.Theme
+	Page            Page
+	Title           string
+	Compact         bool
+	Async           bool
+	FontSize        float32
+	LineHeight      float32
+	FontFamily      string
+	LatinFontFamily string
+	Column          float32
+	FullWidth       bool
+	Zoom            float32
+	ZoomFunc        func() float32
+	OnZoom          func(float32)
 
 	PinnedChapter int // 1-based pinned chapter for EPUB embeds when > 0
 	PinChapter    func(ch1Based int)
@@ -80,6 +82,11 @@ type BookOptions struct {
 	OpenExternalURL   func(url string)
 	LoadExternalImage func(src string) ImageResource
 	WebView           func() HTMLWebView
+	// Knowledge Card integration callbacks.
+	CreateCard      func(text, locator, label string)
+	RelatedCards    func() []RelatedCardItem
+	OpenRelatedCard func(item RelatedCardItem)
+	CardGeneration  uint64
 }
 
 // BookViewer holds immediate-mode UI state, chapter editor LRU cache, and
@@ -94,6 +101,7 @@ type BookViewer struct {
 
 	CurrentChapter int // 0-based
 	SidebarOpen    bool
+	SidebarTab     int  // 0 = TOC, 1 = related cards
 	ShowSource     bool // HTML raw source toggle
 
 	FindOpen      bool
@@ -542,6 +550,7 @@ func (v *BookViewer) chapterEntry(chIdx int) *bookChapterEntry {
 		res = ImportHTMLDocument(markup, HTMLImportOptions{EmbedImages: true})
 	}
 	ed := FromOwnedDocument(res.Doc)
+	ed.hideImageCaptions = true
 	ed.SetReadOnly(true)
 
 	v.chapterSeq++
@@ -931,9 +940,21 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 	root.OnShortcut(ui.Cmd, ui.KeyG, func() { findNext(1) })
 	root.OnShortcut(ui.Cmd|ui.Shift, ui.KeyG, func() { findNext(-1) })
 	root.OnKey(func(ev ui.KeyEvent) bool {
-		if ev.Key == ui.KeyEscape && ev.Mods == 0 && v.FindOpen {
+		if ev.Mods == 0 && ev.Key == ui.KeyEscape && v.FindOpen {
 			v.closeFind()
 			return true
+		}
+		// MyGo leaves printable shortcuts to the chapter's read-only text
+		// client. Handle brackets here, but let the find field type them.
+		if ev.Mods == 0 && !v.FindOpen && v.IsEPUB() && v.ChapterCount() > 1 {
+			switch ev.Key {
+			case ui.KeyBracketLeft:
+				v.StepChapter(-1)
+				return true
+			case ui.KeyBracketRight:
+				v.StepChapter(1)
+				return true
+			}
 		}
 		return false
 	})
@@ -946,10 +967,8 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 	}
 	navigate(0, ui.KeyLeft, -1)
 	navigate(ui.Alt, ui.KeyLeft, -1)
-	navigate(0, ui.KeyBracketLeft, -1)
 	navigate(0, ui.KeyRight, 1)
 	navigate(ui.Alt, ui.KeyRight, 1)
-	navigate(0, ui.KeyBracketRight, 1)
 	for _, key := range []ui.Key{ui.KeyUp, ui.KeyDown, ui.KeyPageUp, ui.KeyPageDown} {
 		root.OnShortcut(0, key, func() {
 			if v.FindOpen || v.ShowSource || v.activeWebView != nil {
@@ -970,16 +989,18 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 	root.Style(s.Background(t.Background))
 	root.Children(func() {
 		type sidebarKey struct {
-			open   bool
-			ch     int
-			anchor string
+			open    bool
+			tab     int
+			ch      int
+			anchor  string
+			cardGen uint64
 		}
 		ui.DynamicOn(func() sidebarKey {
 			v.observe()
-			return sidebarKey{v.SidebarOpen && !opts.Compact, v.CurrentChapter, v.activeAnchor}
+			return sidebarKey{v.SidebarOpen && !opts.Compact, v.SidebarTab, v.CurrentChapter, v.activeAnchor, opts.CardGeneration}
 		}, func(k sidebarKey) {
 			if k.open {
-				v.sidebarView(t, pg)
+				v.sidebarView(t, pg, opts)
 			}
 		})
 		stage := ui.Column().Key("book-stage").Style(s.Grow(1), s.Width(s.Percent(100)), s.Height(s.Percent(100)), s.MinWidth(0), s.MinHeight(0), s.Background(t.Background))
@@ -1066,6 +1087,9 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 					}
 
 					zoom := opts.Zoom
+					if opts.ZoomFunc != nil {
+						zoom = ui.Untrack(opts.ZoomFunc)
+					}
 					onZoom := opts.OnZoom
 					if opts.Compact || v.ShowSource {
 						zoom = 0
@@ -1088,13 +1112,35 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 							)
 						}
 					}
-					View(ed, Options{
+					var createCardFn func(text, imageURL, blockID string)
+					if opts.CreateCard != nil {
+						curCh := ch
+						createCardFn = func(text, _, _ string) {
+							loc := fmt.Sprintf("chapter=%d", curCh+1)
+							if v.activeAnchor != "" {
+								loc += "#" + v.activeAnchor
+							}
+							chTitle := ""
+							if curCh >= 0 && curCh < v.Doc.ChapterCount() {
+								chTitle = strings.TrimSpace(v.Doc.Chapter(curCh).Title)
+							}
+							label := v.Doc.Title()
+							if chTitle != "" {
+								label = fmt.Sprintf("《%s》· %s", label, chTitle)
+							} else if v.IsEPUB() {
+								label = fmt.Sprintf("《%s》· %s", label, fmt.Sprintf(i18n.T("第 %d 章"), curCh+1))
+							}
+							opts.CreateCard(text, loc, label)
+						}
+					}
+					edOpts := Options{
 						Width:              availW,
 						Theme:              t,
 						Page:               pg,
 						FontSize:           fs,
 						LineHeight:         lh,
 						FontFamily:         opts.FontFamily,
+						LatinFontFamily:    opts.LatinFontFamily,
 						Column:             col,
 						FullWidth:          fullW,
 						Zoom:               zoom,
@@ -1105,6 +1151,7 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 						DisableFind:        true,
 						HideReadOnlyNotice: true,
 						Reserved:           reserved,
+						CreateCard:         createCardFn,
 						LoadImage: func(src string) ImageResource {
 							return v.loadBookImage(ch, src, opts.LoadExternalImage)
 						},
@@ -1124,7 +1171,17 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 							}
 						},
 						Footer: footerFn,
-					}).Key(edKey)
+					}
+					View(ed, edOpts).Key(edKey)
+					if opts.ZoomFunc != nil && !opts.Compact && !v.ShowSource {
+						ui.Watch(opts.ZoomFunc, func(next, prev float32) {
+							if next != prev {
+								updated := edOpts
+								updated.Zoom = next
+								ed.SetOptions(updated)
+							}
+						})
+					}
 				}
 
 			})
@@ -1190,7 +1247,11 @@ func (v *BookViewer) chapterFooterView(t *ui.Theme, pg Page, extraBottomSpace bo
 	}
 }
 
-func (v *BookViewer) sidebarView(t *ui.Theme, pg Page) {
+func (v *BookViewer) sidebarView(t *ui.Theme, pg Page, opts BookOptions) {
+	var related []RelatedCardItem
+	if opts.RelatedCards != nil {
+		related = opts.RelatedCards()
+	}
 	rail := ui.Column().Key("book-sidebar").Style(s.Width(bookSidebarW), s.Height(s.Percent(100)), s.NoShrink(true), s.MinHeight(0), s.Background(t.Background), s.BorderColor(pg.TableLine), s.BorderWidth(0, 1, 0, 0))
 	rail.Children(func() {
 		if v.IsEPUB() {
@@ -1239,6 +1300,44 @@ func (v *BookViewer) sidebarView(t *ui.Theme, pg Page) {
 					v.changed()
 				})
 			})
+		}
+
+		if opts.RelatedCards != nil {
+			cardTabLabel := i18n.T("卡片")
+			if len(related) > 0 {
+				cardTabLabel = fmt.Sprintf("%s %d", cardTabLabel, len(related))
+			}
+			tabs := ui.Row().Key("book-side-tabs").Style(s.Height(34), s.Padding(4, 10), s.Gap(4), s.Align(s.Center), s.BorderColor(pg.TableLine), s.BorderWidth(0, 0, 1, 0))
+			tabs.Children(func() {
+				for idx, name := range []string{i18n.T("目录"), cardTabLabel} {
+					idx := idx
+					active := v.SidebarTab == idx
+					tab := ui.ButtonBase().Key(fmt.Sprintf("book-tab:%d", idx)).Style(s.Height(24), s.Padding(0, 10), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).Label(name)
+					if active {
+						tab.Style(s.Background(t.Accent.Alpha(0.14)))
+					} else {
+						tab.Style(s.Hover(s.Background(pg.Hover)))
+					}
+					fg := t.TextMuted
+					weight := 450
+					if active {
+						fg = t.Accent
+						weight = 600
+					}
+					tab.Children(func() {
+						ui.Text(name).Style(s.FontSize(12), s.FontWeight(s.Weight(weight)), s.TextColor(fg))
+					})
+					tab.OnClick(func() {
+						v.SidebarTab = idx
+						v.changed()
+					})
+				}
+			})
+		}
+
+		if opts.RelatedCards != nil && v.SidebarTab == 1 {
+			v.relatedCardsListView(t, pg, related, opts)
+			return
 		}
 
 		if len(v.tocFlat) == 0 {

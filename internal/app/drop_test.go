@@ -63,6 +63,19 @@ func blockList(a *App) []string {
 	return out
 }
 
+// attachmentLinkURL is the last attachment link in the open document.
+func attachmentLinkURL(a *App) string {
+	last := ""
+	for _, b := range a.doc.ed.Doc.Blocks {
+		for _, r := range b.Runs {
+			if r.Style.Link != "" {
+				last = r.Style.Link
+			}
+		}
+	}
+	return last
+}
+
 // dropAt drops files from Finder on the line holding text.
 func dropAt(t *testing.T, a *App, tt *ui.Tester, text string, files ...string) {
 	t.Helper()
@@ -103,6 +116,9 @@ func TestDropImagesWhereTheyFall(t *testing.T) {
 	if got := blockList(a); !slices.Equal(got, want) {
 		t.Fatalf("blocks = %q, want %q", got, want)
 	}
+	if alt := a.doc.ed.Doc.Blocks[2].Text(); alt != "" {
+		t.Fatalf("inserted image should start with empty caption alt, got %q", alt)
+	}
 	stored, err := os.ReadFile(filepath.Join(root(a), "assets", "one.png"))
 	if err != nil || !bytes.Equal(stored, data) {
 		t.Fatal("picture not copied", err)
@@ -121,8 +137,9 @@ func TestDropImagesWhereTheyFall(t *testing.T) {
 	}
 }
 
-// Files that are neither pictures nor PDFs are left out, with a notice naming them.
-func TestDropSkipsOtherFiles(t *testing.T) {
+// Files that are neither pictures nor PDFs attach as links, and folders are
+// left out with a notice naming them.
+func TestDropAttachesOtherFiles(t *testing.T) {
 	a, tt := dropApp(t)
 	pic, _ := pngFile(t, "pic.png")
 	archive := filepath.Join(t.TempDir(), "archive.zip")
@@ -134,17 +151,25 @@ func TestDropSkipsOtherFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	dropAt(t, a, tt, "gamma", archive, pic, folder)
-	if got := blockList(a); !slices.Equal(got, []string{"Drop", "alpha", "beta", "image:assets/pic.png", "gamma"}) {
+	if got := blockList(a); !slices.Equal(got, []string{"Drop", "alpha", "beta", "archive.zip", "image:assets/pic.png", "gamma"}) {
 		t.Fatalf("blocks = %q", got)
 	}
-	if !tt.HasText("archive.zip、photos.png 未插入") {
+	if !tt.HasText("以下项目不能作为附件插入：photos.png") {
 		t.Errorf("no notice: %q", tt.Texts())
 	}
-	// Unsupported files alone: nothing changes.
-	before := a.doc.ed.Revision()
+	if got := attachmentLinkURL(a); got != "assets/archive.zip" {
+		t.Fatalf("attachment link = %q", got)
+	}
+	if stored, err := os.ReadFile(filepath.Join(root(a), "assets", "archive.zip")); err != nil || string(stored) != "PK" {
+		t.Fatalf("archive not copied: %v", err)
+	}
+	// A second file of the same name is numbered, still as an attachment.
 	dropAt(t, a, tt, "gamma", archive)
-	if a.doc.ed.Revision() != before {
-		t.Errorf("revision %d→%d", before, a.doc.ed.Revision())
+	if got := attachmentLinkURL(a); got != "assets/archive-2.zip" {
+		t.Fatalf("second attachment link = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(root(a), "assets", "archive-2.zip")); err != nil {
+		t.Fatalf("second archive not copied: %v", err)
 	}
 }
 
@@ -166,6 +191,9 @@ func TestPasteImages(t *testing.T) {
 	want := []string{"Drop", "alpha", "beta", "gamma", "image:assets/20261206-192503.png"}
 	if got := blockList(a); !slices.Equal(got, want) {
 		t.Fatalf("pasted PNG: %q", got)
+	}
+	if alt := ed.Doc.Blocks[len(ed.Doc.Blocks)-1].Text(); alt != "" {
+		t.Fatalf("pasted image should start with empty caption alt, got %q", alt)
 	}
 	stored, err := os.ReadFile(filepath.Join(root(a), "assets", "20261206-192503.png"))
 	if err != nil || !bytes.Equal(stored, data) {

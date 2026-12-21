@@ -34,7 +34,7 @@ func (e *Editor) insertItemAfter(prepare func(), item insertion) {
 			e.Engine.Insert(document.Columns())
 		case "rule":
 			e.Engine.Insert(document.NewBlock("rule", ""))
-		case "image", "pdf", "epub", "html", "db-link", "db-new":
+		case "image", "pdf", "epub", "html", "db-link", "db-new", "card":
 			// The host or inline picker completes the insertion after slash cleanup.
 		case "wiki":
 			e.Engine.Replace(e.Caret, e.Caret, "[[")
@@ -85,13 +85,16 @@ func (e *Editor) insertItemAfter(prepare func(), item insertion) {
 			e.InsertDatabaseEmbed(targetRel, viewID, snapMD, dbDefaultInlineH)
 		}
 	}
+	if item.kind == "card" && e.pickCard != nil {
+		e.pickCard()
+	}
 }
 
 // Corner holds the word count and the format menu, which the host draws
 // in its toolbar beside the address. The page has no format bar: text is
 // formatted from the bar over a selection, blocks from "/", the "+" and the
 // handle beside each block, and everything from the command bar.
-func (e *Editor) Corner() {
+func (e *Editor) Corner(setReadOnly func(bool)) {
 	ui.Row().Key("page-corner").Style(mygostyle.Gap(2), mygostyle.Align(mygostyle.Center)).Children(func() {
 		// The lock and the format menu keep their places in both modes, so
 		// the toolbar never shifts under the pointer: read-only dims the
@@ -106,7 +109,7 @@ func (e *Editor) Corner() {
 			icon, tip = iconLocked, i18n.T("只读，点击恢复编辑")
 		}
 		toolButton("reading-lock", icon, tip, e.ReadOnly).OnClick(func() {
-			e.SetReadOnly(!e.ReadOnly)
+			setReadOnly(!e.ReadOnly)
 		})
 	})
 }
@@ -119,11 +122,19 @@ func (e *Editor) moreMenu() {
 	c := ui.Current()
 	parts := ui.MenuBase(ui.NewSignal(false))
 	styleToolButton(parts.Trigger, "more", iconFormat, i18n.T("更多格式"), false)
-	opts := GlassPopoverMenuButtonOptions(c.Theme(), e.page, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideBottom, Align: mygostyle.End, Offset: 4}})
+	opts := GlassPopoverMenuButtonOptions(ui.Untrack(func() *ui.Theme { return c.Theme() }), e.page, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideBottom, Align: mygostyle.End, Offset: 4}})
 	GlassPopup(parts, opts, func() mygostyle.Color { return e.page.MenuAccent }, func(m *PopupMenu) {
 		leaf := e.Engine.LeafAt(e.Caret)
 		style := e.Engine.CurrentStyle()
 		GlassSubmenuItem(m, iconType, i18n.T("文字"), func(sub *PopupMenu) {
+			GlassChoiceItem(sub, i18n.T("高亮"), style.Highlight != "").OnClick(func() {
+				e.Wrap("==")
+			})
+			colors := GlassMenuItem(sub, iconPalette, i18n.T("文字颜色"))
+			if c := e.binding("inline-color"); c.Valid() {
+				colors.Shortcut(c.Mods, c.Key)
+			}
+			colors.OnClick(e.OpenInlineColors)
 			GlassChoiceItem(sub, i18n.T("上标"), style.Script == "sup").OnClick(func() {
 				e.SetScript("sup")
 			})
@@ -236,8 +247,26 @@ func (e *Editor) moreMenu() {
 			}
 		case "cell":
 			m.Separator()
+			if cols, rows := document.Span(leaf.Block); cols > 1 || rows > 1 {
+				GlassMenuItem(m, iconSplit, i18n.T("取消合并单元格")).OnClick(func() {
+					e.Engine.SplitCell(leaf.Block.ID)
+					e.sync()
+					e.Focus()
+				})
+			}
 			GlassSubmenuItem(m, iconTable, i18n.T("表格"), func(sub *PopupMenu) {
 				if table, row, col, ok := e.Engine.CellAt(leaf.Block.ID); ok {
+					cellRange := document.CellRange{Row0: row, Col0: col, Row1: row, Col1: col}
+					GlassMenuItem(sub, iconTable, i18n.T("选中单元格")).OnClick(func() {
+						e.SelectTableCell(table.ID, leaf.Block.ID)
+						e.Focus()
+					})
+					GlassCheckMenuItem(sub, iconTableHeader, i18n.T("标题行"), document.TableHasHeader(table)).OnClick(func() {
+						e.Engine.SetTableHeader(table.ID, table.NoHeader)
+						e.sync()
+						e.Focus()
+					})
+					sub.Separator()
 					GlassSubmenuItem(sub, iconPaintBucket, i18n.T("单元格背景颜色"), func(fill *PopupMenu) {
 						for _, name := range append([]string{""}, document.TextHighlights...) {
 							label := i18n.T("无")
@@ -245,13 +274,55 @@ func (e *Editor) moreMenu() {
 								label = ColorName(name, true)
 							}
 							GlassColorMenuItem(fill, e.highlightDotColor(name), name == "", label, leaf.Block.Background == name).OnClick(func() {
-								e.Engine.SetCellBackground(table.ID, document.CellRange{Row0: row, Col0: col, Row1: row, Col1: col}, name)
+								e.Engine.SetCellBackground(table.ID, cellRange, name)
+							})
+						}
+					})
+					GlassSubmenuItem(sub, iconAlignLeft, i18n.T("水平对齐"), func(ha *PopupMenu) {
+						for _, item := range []struct {
+							icon       *ui.SVG
+							label, val string
+						}{
+							{iconAlignLeft, i18n.T("左对齐"), "left"},
+							{iconAlignCenter, i18n.T("居中对齐"), "center"},
+							{iconAlignRight, i18n.T("右对齐"), "right"},
+						} {
+							checked := leaf.Block.Align == item.val || (item.val == "left" && leaf.Block.Align == "")
+							GlassCheckMenuItem(ha, item.icon, item.label, checked).OnClick(func() {
+								e.Engine.SetCellAlign(table.ID, cellRange, item.val)
+								e.sync()
+								e.Focus()
+							})
+						}
+					})
+					GlassSubmenuItem(sub, iconAlignMiddle, i18n.T("垂直对齐"), func(va *PopupMenu) {
+						for _, item := range []struct {
+							icon       *ui.SVG
+							label, val string
+						}{
+							{iconAlignTop, i18n.T("顶部对齐"), ""},
+							{iconAlignMiddle, i18n.T("垂直居中"), "middle"},
+							{iconAlignBottom, i18n.T("底部对齐"), "bottom"},
+						} {
+							GlassCheckMenuItem(va, item.icon, item.label, normCellVAlign(leaf.Block.VAlign) == item.val).OnClick(func() {
+								e.Engine.SetCellVAlign(table.ID, cellRange, item.val)
+								e.sync()
+								e.Focus()
 							})
 						}
 					})
 					if cols, rows := document.Span(leaf.Block); cols > 1 || rows > 1 {
 						GlassMenuItem(sub, iconSplit, i18n.T("拆分单元格")).OnClick(func() {
 							e.Engine.SplitCell(leaf.Block.ID)
+							e.sync()
+							e.Focus()
+						})
+					}
+					if document.TableHasCustomSize(table) {
+						GlassMenuItem(sub, iconRotateCcw, tableResetSizeLabel(table)).OnClick(func() {
+							e.Engine.ResetTableSize(table.ID)
+							e.sync()
+							e.Focus()
 						})
 					}
 					sub.Separator()
@@ -647,6 +718,16 @@ func (e *Editor) dismissInlineMenusOnPaste(startID string) {
 	}
 }
 
+// insertableBlockKind reports whether the "/" insertion menu may open in a
+// block: plain text blocks and list items, including a task made by "- [ ]".
+func insertableBlockKind(kind string) bool {
+	switch kind {
+	case "paragraph", "heading", "bullet", "numbered", "task", "quote", "toggle":
+		return true
+	}
+	return false
+}
+
 func (e *Editor) watchSlash() {
 	wasOpen := e.slashOpen
 	leaf := e.Engine.LeafAt(e.Caret)
@@ -654,7 +735,8 @@ func (e *Editor) watchSlash() {
 	if e.isSlashDismissed(leaf.Block.ID) && !strings.HasPrefix(text, "/") {
 		e.clearSlashDismissed(leaf.Block.ID)
 	}
-	show := !e.ReadOnly && !e.isSlashDismissed(leaf.Block.ID) && e.Anchor == e.Caret && e.Caret > leaf.Start && (leaf.Block.Kind == "paragraph" || leaf.Block.Kind == "heading") && strings.HasPrefix(text, "/") && !strings.Contains(text, "\n")
+	show := !e.ReadOnly && !e.isSlashDismissed(leaf.Block.ID) && e.Anchor == e.Caret && e.Caret > leaf.Start &&
+		insertableBlockKind(leaf.Block.Kind) && strings.HasPrefix(text, "/") && !strings.Contains(text, "\n")
 	if !show {
 		e.slashOpen = false
 		e.resetSlashSub()
@@ -674,6 +756,7 @@ func (e *Editor) popups(surface ui.Element) {
 	c := ui.Current()
 	e.slashMenu(surface)
 	e.selectionBar(surface)
+	e.inlineColorMenu(surface)
 	e.markBar(surface)
 	if e.colorOpen && e.colorID != "" {
 		bounds := e.surfaceBounds(surface)
@@ -700,7 +783,6 @@ func (e *Editor) popups(surface ui.Element) {
 			})
 		})
 	}
-	e.tableToolbar(surface)
 }
 
 func (e *Editor) cellTab(back bool) bool {
@@ -803,7 +885,7 @@ func (e *Editor) wordCornerBadge(rightOffset float32) {
 			}
 		})
 	})
-	opts := GlassPopoverMenuButtonOptions(c.Theme(), e.page, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideTop, Align: mygostyle.End}})
+	opts := GlassPopoverMenuButtonOptions(ui.Untrack(func() *ui.Theme { return c.Theme() }), e.page, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideTop, Align: mygostyle.End}})
 	GlassPopupPage(parts, opts, func() Page { return e.page }, nil, nil, func(m *PopupMenu) {
 		e.sync()
 		GlassMenuItem(m, iconClock, fmt.Sprintf(i18n.T("约 %d 分钟读完"), e.readingMinutes())).Disabled(true)

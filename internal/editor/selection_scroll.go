@@ -8,18 +8,26 @@ import (
 )
 
 type selectionDrag struct {
-	inlineMath bool
-	moved      bool
-	manual     bool
-	edge       int
-	scrollY    float32
-	at         time.Time
+	inlineMath  bool
+	moved       bool
+	manual      bool
+	edge        int
+	scrollY     float32
+	at          time.Time
+	startCellID string
+	crossedCell bool
 }
 
 func (e *Editor) startTextSelection(ev canvasinput.Event, at int) {
 	e.blurStage = blurIdle
 	e.dragging, e.reveal, e.vertical = true, false, false
-	e.selectionDrag = selectionDrag{scrollY: e.Scroll.Y(), at: ev.Time}
+	startCellID := ""
+	if !e.ReadOnly && ev.Mods == 0 && ev.Clicks == 1 {
+		if leaf := e.Engine.LeafAt(at); leaf.Block != nil && leaf.Block.Kind == "cell" {
+			startCellID = leaf.Block.ID
+		}
+	}
+	e.selectionDrag = selectionDrag{scrollY: e.Scroll.Y(), at: ev.Time, startCellID: startCellID}
 	e.outlineState.jump = outlineJump{}
 	if ev.Mods&ui.Shift != 0 {
 		e.SetSelection(e.Anchor, at)
@@ -40,6 +48,11 @@ func (e *Editor) extendSelection(x, y float32) {
 		if at > e.Anchor {
 			if leaf := e.Engine.LeafAt(at); e.isAtomicOrHiddenImage(leaf.Block) {
 				at = leaf.End
+			}
+		}
+		if e.selectionDrag.startCellID != "" {
+			if leaf := e.Engine.LeafAt(at); leaf.Block == nil || leaf.Block.ID != e.selectionDrag.startCellID {
+				e.selectionDrag.crossedCell = true
 			}
 		}
 		e.SetSelection(e.Anchor, at)

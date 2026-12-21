@@ -4,13 +4,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 	"unicode"
+	"unsafe"
+	"weak"
 
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/search"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/templates"
 	"github.com/Ciao1019/ArcMD/internal/vault"
@@ -244,6 +248,202 @@ func TestSpaceHomeActionMorphLifecycle(t *testing.T) {
 	tt.Frame()
 	if !a.qa.open || !strings.Contains(a.qa.input, "最近写了哪些架构想法？") {
 		t.Fatalf("expected QA panel open with prefilled input, open=%v input=%q", a.qa.open, a.qa.input)
+	}
+}
+
+func TestSpaceHomeComposerChoiceSelectionUpdatesImmediately(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Resize(1360, 860)
+	a.openSpaceHome()
+	tt.Frame()
+
+	tt.Key(0, ui.KeyN)
+	settle(tt)
+
+	choiceChecked := func(name string) bool {
+		t.Helper()
+		info, ok := tt.AccessNamed(name)
+		if !ok {
+			t.Fatalf("missing composer choice %q", name)
+		}
+		return info.Checked
+	}
+
+	if !choiceChecked("今日笔记") || choiceChecked("灵感摘录") {
+		t.Fatalf("expected initial choice 今日笔记 checked, got 今日笔记=%v 灵感摘录=%v", choiceChecked("今日笔记"), choiceChecked("灵感摘录"))
+	}
+
+	if err := tt.Click("灵感摘录"); err != nil {
+		t.Fatalf("click 灵感摘录: %v", err)
+	}
+	tt.Frame()
+
+	spID := a.state.ActiveSpace().ID
+	if got := a.session(spID).morphDrafts[homeActNote].choice; got != 1 {
+		t.Fatalf("expected draft.choice=1, got %d", got)
+	}
+	if choiceChecked("今日笔记") || !choiceChecked("灵感摘录") {
+		t.Fatalf("choice checked state did not update immediately after click: 今日笔记=%v 灵感摘录=%v", choiceChecked("今日笔记"), choiceChecked("灵感摘录"))
+	}
+
+	tt.Type("灵光一现")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+
+	saved, err := vault.Read(root(a), "灵感摘录.md")
+	if err != nil {
+		t.Fatalf("expected 灵感摘录.md created: %v", err)
+	}
+	if !strings.Contains(saved, "灵光一现") {
+		t.Fatalf("expected captured text in 灵感摘录.md, got %q", saved)
+	}
+}
+
+func TestSpaceHomeActionMorphMenuHighlightUpdatesOnHoverAndKeys(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Resize(1360, 860)
+	a.openSpaceHome()
+	tt.Frame()
+
+	if err := tt.Click("记一笔"); err != nil {
+		t.Fatalf("click FAB: %v", err)
+	}
+	settle(tt)
+
+	if a.home.morphView != homeMorphMenu || a.home.morphMenuIdx != 0 {
+		t.Fatalf("expected menu open at idx=0, got view=%v idx=%d", a.home.morphView, a.home.morphMenuIdx)
+	}
+
+	labels := []string{"随手速记", "新建文档", "新建白板", "问问空间"}
+	kbdLabels := []string{"N", "D", "B", "A"}
+	rowRects := make([]ui.Rect, len(labels))
+	kbdRects := make([]ui.Rect, len(kbdLabels))
+	for i := range labels {
+		r, ok := tt.Find(labels[i])
+		if !ok {
+			t.Fatalf("missing menu item %q", labels[i])
+		}
+		rowRects[i] = r
+		kr, ok := tt.Find(kbdLabels[i])
+		if !ok {
+			t.Fatalf("missing menu shortcut badge %q", kbdLabels[i])
+		}
+		kbdRects[i] = kr
+	}
+
+	pillPt := func(i int) (int, int) {
+		r := rowRects[i]
+		// Top 4px margin is clear of the 34px-tall centered icon, text, and badge.
+		return int(r.X + r.W/2), int(r.Y + 4)
+	}
+	kbdPt := func(i int) (int, int) {
+		kr := kbdRects[i]
+		// Left 7px padding inside the badge box is clear of the shortcut glyph.
+		return int(kr.X - 3), int(kr.Y + kr.H/2)
+	}
+
+	img0 := tt.Image()
+	row0Active := img0.RGBAAt(pillPt(0))
+	row1Idle := img0.RGBAAt(pillPt(1))
+	row2Idle := img0.RGBAAt(pillPt(2))
+	row3Idle := img0.RGBAAt(pillPt(3))
+	kbd0Active := img0.RGBAAt(kbdPt(0))
+	kbd1Idle := img0.RGBAAt(kbdPt(1))
+	kbd2Idle := img0.RGBAAt(kbdPt(2))
+	kbd3Idle := img0.RGBAAt(kbdPt(3))
+
+	// Hovering row 1 updates the local highlight and repaints immediately
+	// without triggering a global modelChanged() broadcast.
+	revBefore := a.modelRevision.Peek()
+	tt.MoveTo(rowRects[1].Center())
+	if a.home.morphMenuIdx != 1 {
+		t.Fatalf("expected hover to set morphMenuIdx=1, got %d", a.home.morphMenuIdx)
+	}
+	if a.modelRevision.Peek() != revBefore {
+		t.Fatalf("expected hover not to bump global modelRevision (%d -> %d)", revBefore, a.modelRevision.Peek())
+	}
+
+	tt.Advance(24 * time.Millisecond)
+	imgMid := tt.Image()
+	if got := imgMid.RGBAAt(pillPt(0)); got == row0Active {
+		t.Fatalf("expected pill to start leaving row 0 within 24ms without external redraw (pixel stayed %+v)", got)
+	}
+	if got := imgMid.RGBAAt(kbdPt(0)); got == kbd0Active {
+		t.Fatalf("expected row 0 shortcut badge to deactivate immediately on hover (pixel stayed %+v)", got)
+	}
+	if got := imgMid.RGBAAt(kbdPt(1)); got == kbd1Idle {
+		t.Fatalf("expected row 1 shortcut badge to activate immediately on hover (pixel stayed %+v)", got)
+	}
+
+	settle(tt)
+	img1 := tt.Image()
+	row0Idle := img1.RGBAAt(pillPt(0))
+	row1Active := img1.RGBAAt(pillPt(1))
+	kbd0Idle := img1.RGBAAt(kbdPt(0))
+	kbd1Active := img1.RGBAAt(kbdPt(1))
+	if row0Idle == row0Active {
+		t.Fatalf("expected row 0 pill background to clear after hover to row 1 (%+v)", row0Idle)
+	}
+	if row1Active == row1Idle {
+		t.Fatalf("expected row 1 pill background to highlight after hover (%+v)", row1Active)
+	}
+	if kbd0Idle == kbd0Active || kbd1Active == kbd1Idle {
+		t.Fatalf("expected shortcut badge swap on hover: kbd0 %+v->%+v, kbd1 %+v->%+v", kbd0Active, kbd0Idle, kbd1Idle, kbd1Active)
+	}
+
+	// Keyboard navigation updates both highlight pill and shortcut badges.
+	tt.Key(0, ui.KeyDown)
+	settle(tt)
+	if a.home.morphMenuIdx != 2 {
+		t.Fatalf("expected KeyDown to move to idx=2, got %d", a.home.morphMenuIdx)
+	}
+	img2 := tt.Image()
+	if got := img2.RGBAAt(pillPt(1)); got != row1Idle {
+		t.Fatalf("expected row 1 pill cleared on KeyDown, got %+v want %+v", got, row1Idle)
+	}
+	if got := img2.RGBAAt(pillPt(2)); got == row2Idle {
+		t.Fatalf("expected row 2 pill highlighted on KeyDown, stayed %+v", got)
+	}
+	if got := img2.RGBAAt(kbdPt(1)); got != kbd1Idle {
+		t.Fatalf("expected row 1 badge deactivated on KeyDown, got %+v want %+v", got, kbd1Idle)
+	}
+	if got := img2.RGBAAt(kbdPt(2)); got == kbd2Idle {
+		t.Fatalf("expected row 2 badge activated on KeyDown, stayed %+v", got)
+	}
+
+	tt.Key(0, ui.KeyEnd)
+	settle(tt)
+	if a.home.morphMenuIdx != 3 {
+		t.Fatalf("expected KeyEnd to move to idx=3, got %d", a.home.morphMenuIdx)
+	}
+	img3 := tt.Image()
+	if got := img3.RGBAAt(pillPt(2)); got != row2Idle {
+		t.Fatalf("expected row 2 pill cleared on KeyEnd, got %+v want %+v", got, row2Idle)
+	}
+	if got := img3.RGBAAt(pillPt(3)); got == row3Idle {
+		t.Fatalf("expected row 3 pill highlighted on KeyEnd, stayed %+v", got)
+	}
+	if got := img3.RGBAAt(kbdPt(3)); got == kbd3Idle {
+		t.Fatalf("expected row 3 badge activated on KeyEnd, stayed %+v", got)
+	}
+
+	tt.Key(0, ui.KeyHome)
+	settle(tt)
+	if a.home.morphMenuIdx != 0 {
+		t.Fatalf("expected KeyHome to move to idx=0, got %d", a.home.morphMenuIdx)
+	}
+	imgHome := tt.Image()
+	if got := imgHome.RGBAAt(pillPt(0)); got != row0Active {
+		t.Fatalf("expected row 0 pill restored on KeyHome, got %+v want %+v", got, row0Active)
+	}
+	if got := imgHome.RGBAAt(pillPt(3)); got != row3Idle {
+		t.Fatalf("expected row 3 pill cleared on KeyHome, got %+v want %+v", got, row3Idle)
+	}
+	if got := imgHome.RGBAAt(kbdPt(0)); got != kbd0Active {
+		t.Fatalf("expected row 0 badge restored on KeyHome, got %+v want %+v", got, kbd0Active)
+	}
+	if got := imgHome.RGBAAt(kbdPt(3)); got != kbd3Idle {
+		t.Fatalf("expected row 3 badge cleared on KeyHome, got %+v want %+v", got, kbd3Idle)
 	}
 }
 
@@ -1214,6 +1414,34 @@ func TestSpaceHomeBackgroundResultsFollowNavigation(t *testing.T) {
 	}
 }
 
+func TestSpaceHomeCacheReleasesIndexedText(t *testing.T) {
+	sp := &space.Space{ID: "notes", Root: t.TempDir()}
+	if err := vault.Write(sp.Root, "entry.md", "#Topic [[Missing]]\n\n"+strings.Repeat("note ", 8000)); err != nil {
+		t.Fatal(err)
+	}
+	var a App
+	a.search.index = search.Refresh(nil, []search.Root{{Space: sp.ID, Path: sp.Root}}, extractText)
+	previous := weak.Make(a.liveIndex())
+	text, ok := a.search.index.TextOf(sp.ID, "entry.md")
+	data := a.ensureSpaceHomeData(sp, today())
+	if !ok || len(data.tags) != 1 || data.tags[0].Name != "Topic" || len(data.unlinked) != 1 || data.unlinked[0] != "Missing" {
+		t.Fatalf("expected cached tag and missing link, got %v, %v", data.tags, data.unlinked)
+	}
+	// Use an inline index so we can compare the underlying text allocation.
+	// With disk-backed indexes each TextOf call creates a new page buffer.
+	for _, name := range []string{data.tags[0].Name, data.unlinked[0]} {
+		if at := strings.Index(text, name); at < 0 || unsafe.StringData(name) == unsafe.StringData(text[at:]) {
+			t.Fatalf("%q was not detached from the indexed page", name)
+		}
+	}
+	a.search = searchState{}
+	runGC()
+	if previous.Value() != nil {
+		t.Fatal("space home cache retained the previous search index")
+	}
+	runtime.KeepAlive(&a)
+}
+
 func TestSpaceHomeDatabasePreviewReadsOnlySnapshot(t *testing.T) {
 	const source = "| Unrelated | Table |\n| --- | --- |\n| Other | Other |\n\n" +
 		"<!-- arcmd-db:snapshot:start -->\n| Book | Status |\n| --- | --- |\n" +
@@ -1288,5 +1516,184 @@ func TestSpaceHomeSingleFolderKeepsGridColumnWidth(t *testing.T) {
 	settle(tt)
 	if a.home.openFolder != "Journal" || !tt.HasText("Ideas") {
 		t.Fatalf("expected Journal drawer opened cleanly, openFolder=%q texts=%v", a.home.openFolder, tt.Texts())
+	}
+}
+
+func TestSpaceHomeShortcutsDoNotSwallowTyping(t *testing.T) {
+	dir := t.TempDir()
+	a, err := New(Config{ConfigDir: filepath.Join(dir, "config"), DocumentsDir: filepath.Join(dir, "docs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.tour = tour{}
+	a.tourSeen()
+	if sp := a.state.ActiveSpace(); sp != nil && sp.Theme != nil {
+		sp.Theme.TimeGradient = false
+		sp.Theme.Noise = 0
+	}
+	if a.prefs != nil {
+		a.prefs.PetHidden = true
+	}
+	a.pluginsUI.sync = true
+	t.Cleanup(a.closePlugins)
+
+	// Register fallback single-key shortcuts BEFORE a.View(). MyGo checks
+	// shortcuts from last-mounted to first-mounted, so these canaries fire if
+	// and only if spaceHomeView did NOT claim the bare letter key.
+	passed := map[ui.Key]int{}
+	tt := ui.NewTester(func() {
+		for _, k := range []ui.Key{ui.KeyN, ui.KeyC, ui.KeyD, ui.KeyB, ui.KeyA} {
+			key := k
+			ui.Shortcut(0, key, func() { passed[key]++ })
+		}
+		a.View()
+	}, 1200, 760)
+	tt.SetLocale("zh-Hans")
+	tt.SetTitleBar(ui.TitleBar{Height: 46, Left: 78})
+
+	a.openSpaceHome()
+	tt.Frame()
+
+	// 1. Resting FAB: bare N opens the Quick-Note composer and is claimed by Space Home.
+	tt.Key(0, ui.KeyN)
+	tt.Frame()
+	if a.home.morphView != homeMorphComposer || a.home.morphAction != homeActNote {
+		t.Fatalf("bare N did not open quick-note composer: view=%v act=%v", a.home.morphView, a.home.morphAction)
+	}
+	if passed[ui.KeyN] != 0 {
+		t.Fatalf("expected Space Home to claim N in resting FAB, canary=%d", passed[ui.KeyN])
+	}
+
+	// 2. Inside every morph composer (Note, Doc, Board, Ask), bare n and c must
+	// not be claimed by Space Home's window shortcuts (Issue #292). MyGo's
+	// FocusTakesText also suppresses window shortcuts while the composer input
+	// takes text, so verify both that the input stays active and receives typed
+	// letters without changing Space Home's morph state.
+	for _, act := range []homeMorphAction{homeActNote, homeActDoc, homeActBoard, homeActAsk} {
+		a.setMorphView(homeMorphComposer, act)
+		a.modelChanged()
+		tt.Frame()
+		if !tt.TextInputState().Active {
+			t.Fatalf("composer action=%v did not focus its text input", act)
+		}
+		tt.Key(0, ui.KeyN)
+		tt.Key(0, ui.KeyC)
+		tt.Type("nc")
+		tt.Frame()
+		if a.home.morphView != homeMorphComposer || a.home.morphAction != act {
+			t.Fatalf("typing n/c changed composer state: view=%v act=%v", a.home.morphView, a.home.morphAction)
+		}
+		gotText := a.session(a.state.ActiveSpace().ID).morphDrafts[act].text
+		if !strings.Contains(gotText, "nc") {
+			t.Fatalf("composer action=%v did not receive typed n/c: draft=%q", act, gotText)
+		}
+	}
+
+	// 3. Back to resting FAB: bare C opens the action menu, then N picks Quick Note.
+	a.setMorphView(homeMorphFAB, homeActNote)
+	a.modelChanged()
+	tt.Frame()
+	beforeC := passed[ui.KeyC]
+	tt.Key(0, ui.KeyC)
+	tt.Frame()
+	if a.home.morphView != homeMorphMenu || passed[ui.KeyC] != beforeC {
+		t.Fatalf("bare C in resting FAB: view=%v passedC=%d->%d", a.home.morphView, beforeC, passed[ui.KeyC])
+	}
+	beforeN := passed[ui.KeyN]
+	tt.Key(0, ui.KeyN)
+	tt.Frame()
+	if a.home.morphView != homeMorphComposer || a.home.morphAction != homeActNote || passed[ui.KeyN] != beforeN {
+		t.Fatalf("bare N in action menu: view=%v act=%v passedN=%d->%d", a.home.morphView, a.home.morphAction, beforeN, passed[ui.KeyN])
+	}
+
+	// 4. Opening AI Assistant beside Space Home focuses the QA input; immediate
+	// bare n and c must not be swallowed, and blurring back to Space Home
+	// restores N shortcut.
+	a.setMorphView(homeMorphFAB, homeActNote)
+	a.modelChanged()
+	tt.Frame()
+	a.toggleQA()
+	tt.Frame()
+	beforeN = passed[ui.KeyN]
+	tt.Key(0, ui.KeyN)
+	tt.Frame()
+	if !tt.TextInputState().Active {
+		t.Fatal("opening QA beside Space Home did not focus the QA input")
+	}
+	if a.home.morphView != homeMorphFAB || passed[ui.KeyN] != beforeN+1 {
+		t.Fatalf("QA input beside Space Home had immediate n swallowed: passedN=%d->%d view=%v",
+			beforeN, passed[ui.KeyN], a.home.morphView)
+	}
+	tt.Key(0, ui.KeyC)
+	tt.Type("nc")
+	tt.Frame()
+	if a.home.morphView != homeMorphFAB || !strings.Contains(a.qa.input, "nc") {
+		t.Fatalf("QA input beside Space Home did not receive typed n/c: view=%v qaInput=%q", a.home.morphView, a.qa.input)
+	}
+
+	// 5. Even if homeMorphMenu is open while QA input has focus, N/D/B/A must not hijack typing.
+	a.home.morphView = homeMorphMenu
+	a.modelChanged()
+	tt.Frame()
+	for _, k := range []ui.Key{ui.KeyN, ui.KeyD, ui.KeyB, ui.KeyA} {
+		tt.Key(0, k)
+		tt.Frame()
+		if a.home.morphView != homeMorphMenu {
+			t.Fatalf("homeMorphMenu hijacked key %v while QA input focused: view=%v", k, a.home.morphView)
+		}
+	}
+	tt.Type("ndba")
+	tt.Frame()
+	if a.home.morphView != homeMorphMenu || !strings.Contains(a.qa.input, "ndba") {
+		t.Fatalf("homeMorphMenu prevented typing ndba into QA input: view=%v qaInput=%q", a.home.morphView, a.qa.input)
+	}
+
+	// Closing QA returns focus away from text input so resting N works again.
+	a.home.morphView = homeMorphFAB
+	a.toggleQA()
+	tt.Frame()
+	tt.Advance(time.Second)
+	tt.Frame()
+	beforeN = passed[ui.KeyN]
+	tt.Key(0, ui.KeyN)
+	tt.Frame()
+	if a.home.morphView != homeMorphComposer || passed[ui.KeyN] != beforeN {
+		t.Fatalf("bare N after closing QA did not restore Space Home shortcut: view=%v passedN=%d->%d",
+			a.home.morphView, beforeN, passed[ui.KeyN])
+	}
+
+	// 6. Space Home Esc does not shadow global Esc when no folder/footprint is open,
+	// yet still dismisses footprint when open.
+	a.setMorphView(homeMorphFAB, homeActNote)
+	a.picks = map[string]bool{"Welcome.md": true}
+	a.picksSpace = a.state.ActiveSpace().ID
+	a.modelChanged()
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if len(a.picks) != 0 {
+		t.Fatalf("Space Home shadowed global Escape when no drawer/footprint was open: picks=%v", a.picks)
+	}
+	a.home.footprintOpen = true
+	a.modelChanged()
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.home.footprintOpen {
+		t.Fatal("Escape did not close Space Home footprint panel")
+	}
+
+	// 7. Arrow navigation + Enter in homeMorphMenu confirms the highlighted action.
+	a.setMorphView(homeMorphMenu, homeActNote)
+	a.home.morphMenuIdx = 0
+	a.modelChanged()
+	tt.Frame()
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.home.morphView != homeMorphComposer || a.home.morphAction != homeActDoc {
+		t.Fatalf("Enter in homeMorphMenu did not open highlighted action: view=%v action=%v",
+			a.home.morphView, a.home.morphAction)
 	}
 }
