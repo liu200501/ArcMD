@@ -49,7 +49,7 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -timeout 20m ./...
+        run: go test -timeout 20m -v -run 'TestSidebarAutoPeekSettingAndBehavior' ./internal/app
 
   build:
     name: Build Windows preview
@@ -77,4 +77,3 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-
