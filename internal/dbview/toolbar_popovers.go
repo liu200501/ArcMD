@@ -10,6 +10,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -580,6 +581,29 @@ func groupPopover(
 					})
 				})
 			}
+
+			if grp != nil && grp.PropertyID != "" {
+				ui.Box().Style(s.Height(1), s.Background(pal.Border))
+				clearBtn := ui.Row().Key("g-clear").Style(
+					s.Height(28), s.Padding(0, 10), s.Radius(6), s.Gap(6), s.Align(s.Center), s.Justify(s.Center),
+					s.Background(pal.Surface), s.Cursor(s.CursorPointer),
+					ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}),
+				).Focusable().Role(ui.RoleButton).Label(i18n.T("取消分组"))
+				clearBtn.Style(s.Hover(s.Background(pal.RowHover)))
+				applyPressSpring(clearBtn, false)
+				clearBtn.Children(func() {
+					ui.Icon(iconX).Style(s.FontSize(12), s.TextColor(pal.Accent))
+					ui.Text(i18n.T("取消分组")).Style(s.FontSize(12.5), s.FontWeight(500), s.TextColor(pal.Text), s.SingleLine(true))
+				})
+				clearBtn.OnClick(func() {
+					view.Group = nil
+					st.GroupOpen.Set(false)
+					saveViewAndNotify(st, view, opts)
+					if view.Type == database.ViewTable && st.FocusRow >= 0 {
+						st.ReturnFocusToTable()
+					}
+				})
+			}
 		})
 	})
 }
@@ -596,7 +620,12 @@ func propertiesPopover(
 		ordered := orderedViewProperties(db, &view)
 		ui.Column().Key("props-box").Style(s.Width(260), s.Gap(6), s.Padding(6)).Children(func() {
 			ui.Text(i18n.T("显示属性")).Style(s.FontSize(13), s.FontWeight(600), s.TextColor(pal.Text))
-			ui.ScrollView().Key("props-scroll").Style(s.MaxHeight(260)).Children(func() {
+			var propsScroll ui.Element
+			ui.Column().Key("props-scroll-wrap").Style(s.MaxHeight(260)).Children(func() {
+				propsScroll = ui.ScrollView().Key("props-scroll").Style(s.Grow(1), s.MinHeight(0), s.Padding(2, uiscroll.Gutter, 2, 2))
+				uiscroll.Attach(propsScroll, uiscroll.Options{Vertical: true})
+			})
+			propsScroll.Children(func() {
 				ui.Column().Style(s.Gap(2)).Children(func() {
 					for i, item := range ordered {
 						idx := i

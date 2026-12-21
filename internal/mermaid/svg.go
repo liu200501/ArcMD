@@ -47,6 +47,14 @@ const svgPadding = 4
 // order matches the editor: containers behind edges, edges behind nodes,
 // labels on top. Every Palette field is a CSS color and must be set.
 func ExportSVG(d Diagram, pal Palette, alt string) string {
+	return ExportSVGWith(d, pal, alt, nil)
+}
+
+// ExportSVGWith matches ExportSVG, letting callers optionally override how
+// individual labels (for example, labels containing rendered TeX math) emit
+// SVG markup. When renderLabel returns handled=false, the default text label
+// renderer is used.
+func ExportSVGWith(d Diagram, pal Palette, alt string, renderLabel func(l LabelOp, pal Palette) (svg string, handled bool)) string {
 	w, h := d.W, d.H
 	if w <= 0 {
 		w = 1
@@ -78,6 +86,12 @@ func ExportSVG(d Diagram, pal Palette, alt string) string {
 		}
 	}
 	for _, l := range d.Labels {
+		if renderLabel != nil {
+			if custom, handled := renderLabel(l, pal); handled {
+				b.WriteString(custom)
+				continue
+			}
+		}
 		writeLabel(&b, l, pal)
 	}
 	b.WriteString("</g></svg>")

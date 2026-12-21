@@ -9,6 +9,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -66,7 +67,7 @@ func optionCellPopover(
 			st.setCellAndNotify(rec.ID, prop.ID, database.ListValue(cur...), opts)
 		} else {
 			st.setCellAndNotify(rec.ID, prop.ID, database.TextValue(name), opts)
-			st.EditPopoverOpen.Set(false)
+			st.CloseCellPopoverToTable()
 		}
 	}
 
@@ -123,12 +124,16 @@ func optionCellPopover(
 			}
 		}
 
-		listBox := ui.ScrollView().Key("opt-scroll").Style(style.MaxHeight(240), style.MinWidth(0))
+		var listBox ui.Element
+		ui.Column().Key("opt-scroll-wrap").Style(style.MaxHeight(240), style.MinWidth(0)).Children(func() {
+			listBox = ui.ScrollView().Key("opt-scroll").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, uiscroll.Gutter, 2, 2))
+			uiscroll.Attach(listBox, uiscroll.Options{Vertical: true})
+		})
 		listBox.Children(func() {
 			ui.Column().Style(style.Gap(2)).Children(func() {
 				renderOptionRow := func(opt database.SelectOption, idx int) {
 					picked := selectedMap[strings.ToLower(opt.Name)]
-					row := ui.Row().Key(fmt.Sprintf("opt:%s:%d", opt.ID, idx)).
+					row := ui.Row().Key("opt:"+opt.ID).
 						Style(style.Height(30), style.Padding(0, 6), style.Radius(6), style.Gap(6), style.Align(style.Center), style.Cursor(style.CursorPointer))
 					row.Style(style.Hover(style.Background(pal.RowHover)))
 					row.Children(func() {
@@ -259,7 +264,7 @@ func optionCellPopover(
 			})
 			clearRow.OnClick(func() {
 				st.setCellAndNotify(rec.ID, prop.ID, database.EmptyValue(), opts)
-				st.EditPopoverOpen.Set(false)
+				st.CloseCellPopoverToTable()
 			})
 		}
 	})
@@ -383,7 +388,7 @@ func dateCellPopover(
 				st.EditDateEnd = ""
 				st.EditDateHasEnd = false
 				commitDate()
-				st.EditPopoverOpen.Set(false)
+				st.CloseCellPopoverToTable()
 			})
 		})
 	})
@@ -482,11 +487,13 @@ func relationCellPopover(
 		var next []string
 		if limitOne {
 			next = []string{ref}
-			st.EditPopoverOpen.Set(false)
 		} else {
 			next = append(slices.Clone(items), ref)
 		}
 		st.setCellAndNotify(rec.ID, prop.ID, database.ListValue(next...), opts)
+		if limitOne {
+			st.CloseCellPopoverToTable()
+		}
 	}
 
 	candTitle := func(ref string) string {
@@ -580,7 +587,12 @@ func relationCellPopover(
 
 		ui.DynamicOn(st.RelationQuery.Get, func(query string) {
 			filtered := matches(query)
-			ui.ScrollView().Key("rel-cand-scroll").Style(style.MaxHeight(196), style.MinWidth(0)).Children(func() {
+			var relScroll ui.Element
+			ui.Column().Key("rel-cand-scroll-wrap").Style(style.MaxHeight(196), style.MinWidth(0)).Children(func() {
+				relScroll = ui.ScrollView().Key("rel-cand-scroll").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, uiscroll.Gutter, 2, 2))
+				uiscroll.Attach(relScroll, uiscroll.Options{Vertical: true})
+			})
+			relScroll.Children(func() {
 				ui.Column().Style(style.Gap(2)).Children(func() {
 					if len(filtered) == 0 {
 

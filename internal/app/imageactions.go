@@ -555,14 +555,16 @@ func (a *App) trashImageFile(d *document, src string) bool {
 		return false
 	}
 	relSlash := filepath.ToSlash(relToRoot)
-	kept, ok := a.keepDeleted(d.space.ID, d.space.Name, d.space.Root, relSlash)
-	if err := a.trashItem(resolved); err != nil {
+	kept, ok := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
+	itemTrashPath, err := a.trashItemResult(resolved)
+	if err != nil {
 		if ok {
 			a.bin.Forget(kept)
 		}
 		a.notify("移至废纸篓失败。%v", err)
 		return false
 	}
+	a.recordOSTrashPaths(&kept, ok, itemTrashPath, "")
 	a.invalidateResolvedImages()
 	d.clearImageCache(src)
 	a.refreshTree()
@@ -636,7 +638,7 @@ func (a *App) writeMutatedImage(d *document, id string, inlineAt int, expected, 
 					a.notify(failTpl, encErr)
 					return false
 				}
-				kept, keptOK := a.keepDeleted(d.space.ID, d.space.Name, d.space.Root, relSlash)
+				kept, keptOK := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
 				if terr := a.trashItem(safeFull); terr != nil {
 					if keptOK {
 						a.bin.Forget(kept)
@@ -683,7 +685,7 @@ func (a *App) writeMutatedImage(d *document, id string, inlineAt int, expected, 
 						ok = active.ReplaceImage(id, expected, rel)
 					}
 					if ok {
-						kept, keptOK := a.keepDeleted(d.space.ID, d.space.Name, d.space.Root, relSlash)
+						kept, keptOK := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
 						if terr := a.trashItem(safeFull); terr != nil && keptOK {
 							a.bin.Forget(kept)
 						}

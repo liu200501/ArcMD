@@ -138,7 +138,7 @@ func invokeImageHostUpload(ctx context.Context, inst plugin.Instance, item pendi
 // uploadImagesViaHost uploads pasted or dropped images through the active
 // image-host plugin without writing anything inside the Space folder, and
 // inserts remote image URLs into d (falling back locally only if configured).
-func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
+func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int, done func()) {
 	if d == nil || d.loadErr != nil || d.activeRichEditor() == nil || d.ed.ReadOnly || len(items) == 0 {
 		return
 	}
@@ -175,6 +175,9 @@ func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
 	if err != nil {
 		st.err = err.Error()
 		finishLocalFallback(err)
+		if done != nil {
+			done()
+		}
 		return
 	}
 
@@ -223,6 +226,9 @@ func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
 			a.notify("图床上传失败，已回退保存到本地：%v", lastErr)
 		case lastErr != nil:
 			st.err = lastErr.Error()
+		}
+		if done != nil {
+			done()
 		}
 	}
 
@@ -393,13 +399,15 @@ func (a *App) uploadCurrentDocumentImages(p *plugin.Installed) {
 					continue
 				}
 				relSlash := filepath.ToSlash(relToRoot)
-				kept, ok := a.keepDeleted(d.space.ID, d.space.Name, d.space.Root, relSlash)
-				if terr := a.trashItem(m.item.fullPath); terr != nil {
+				kept, ok := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
+				itemTrashPath, terr := a.trashItemResult(m.item.fullPath)
+				if terr != nil {
 					if ok {
 						a.bin.Forget(kept)
 					}
 					continue
 				}
+				a.recordOSTrashPaths(&kept, ok, itemTrashPath, "")
 				trashedSet[targetEval] = true
 				trashed++
 			}
@@ -530,9 +538,11 @@ func (a *App) uploadSingleImageToHost(d *document, id string, inlineAt int, src 
 			if a.countLocalImageReferences(d.space, targetEval) == 0 {
 				if relToRoot, relErr := filepath.Rel(rootEval, targetEval); relErr == nil && filepath.IsLocal(relToRoot) {
 					relSlash := filepath.ToSlash(relToRoot)
-					kept, ok := a.keepDeleted(d.space.ID, d.space.Name, d.space.Root, relSlash)
-					if terr := a.trashItem(full); terr != nil && ok {
+					kept, ok := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
+					if itemTrashPath, terr := a.trashItemResult(full); terr != nil && ok {
 						a.bin.Forget(kept)
+					} else if terr == nil {
+						a.recordOSTrashPaths(&kept, ok, itemTrashPath, "")
 					}
 				}
 			}

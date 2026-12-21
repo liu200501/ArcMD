@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"errors"
 	"image"
-	"image/draw"
 	_ "image/png"
 	"math"
 	"runtime"
@@ -14,6 +13,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/image/draw"
 	"golang.org/x/sys/windows"
 )
 
@@ -394,6 +394,19 @@ func resizeNearestRGBA(src *image.RGBA, w, h int) *image.RGBA {
 	return dst
 }
 
+// WinRT can apply display scaling to the requested dimensions, or return
+// the default page size when render options are unavailable. Normalize the
+// full page to the requested pixel grid before rotating it.
+func winPagePixels(img image.Image, width, height int) *image.RGBA {
+	dst := image.Rect(0, 0, width, height)
+	if rgba, ok := img.(*image.RGBA); ok && rgba.Bounds() == dst {
+		return rgba
+	}
+	rgba := image.NewRGBA(dst)
+	draw.ApproxBiLinear.Scale(rgba, dst, img, img.Bounds(), draw.Src, nil)
+	return rgba
+}
+
 func (w *winPDF) renderPagePNGOnWorker(page int, baseW, baseH int) ([]byte, error) {
 	if w.doc == 0 {
 		return nil, errors.New("pdfdoc: document closed")
@@ -423,7 +436,7 @@ func (w *winPDF) renderPagePNGOnWorker(page int, baseW, baseH int) ([]byte, erro
 	}
 	defer comRelease(memRAS)
 
-	// Optional IPdfPageRenderOptions for exact pixel dimensions.
+	// Request the target size even though WinRT may apply a display scale.
 	var renderAsync uintptr
 	hsOpt, optErr := makeHString("Windows.Data.Pdf.PdfPageRenderOptions")
 	if optErr == nil {

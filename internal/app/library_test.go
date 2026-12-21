@@ -1,7 +1,10 @@
 package app
 
 import (
+	"fmt"
+	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -165,6 +168,78 @@ func TestLibraryTrash(t *testing.T) {
 	}
 }
 
+// Restoring a trashed document (from Recently Deleted or Undo) removes the
+// duplicate copy placed in the OS trash/recycle bin, while forgetting from the
+// list leaves the OS trash untouched.
+func TestRestoreDeletedCleansOSTrash(t *testing.T) {
+	a, tt := newTestApp(t)
+	osTrashDir := t.TempDir()
+	seq := 0
+	a.trashFileResult = func(p string) (string, error) {
+		seq++
+		dst := filepath.Join(osTrashDir, filepath.Base(p)+"-"+string(rune('a'+seq)))
+		if err := os.Rename(p, dst); err != nil {
+			return "", err
+		}
+		return dst, nil
+	}
+
+	// 1. Trash Welcome.md and restore from Recently Deleted -> OS trash copy removed.
+	a.trash("Welcome.md")
+	entries, err := os.ReadDir(osTrashDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 OS trash item after trash, got %d, %v", len(entries), err)
+	}
+	trashedPath := filepath.Join(osTrashDir, entries[0].Name())
+	a.undos = nil
+	a.openTrash()
+	settle(tt)
+	if err := tt.Click("恢复 Welcome.md"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if _, err := os.Lstat(trashedPath); !os.IsNotExist(err) {
+		t.Fatalf("restoring from Recently Deleted left OS trash copy %q: %v", trashedPath, err)
+	}
+	if items, _ := a.bin.List(time.Now()); len(items) != 0 {
+		t.Fatalf("expected empty ArcMD trashbin after restore, got %d", len(items))
+	}
+
+	// 2. Trash Welcome.md again and restore via Undo -> OS trash copy removed.
+	a.trash("Welcome.md")
+	tt.Frame()
+	entries, err = os.ReadDir(osTrashDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 OS trash item after second trash, got %d, %v", len(entries), err)
+	}
+	trashedUndoPath := filepath.Join(osTrashDir, entries[0].Name())
+	if err := tt.Click("撤销"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if _, err := os.Lstat(trashedUndoPath); !os.IsNotExist(err) {
+		t.Fatalf("restoring via undo left OS trash copy %q: %v", trashedUndoPath, err)
+	}
+
+	// 3. Trash Welcome.md and Forget from Recently Deleted -> OS trash copy preserved.
+	a.trash("Welcome.md")
+	entries, err = os.ReadDir(osTrashDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 OS trash item after third trash, got %d, %v", len(entries), err)
+	}
+	trashedForgetPath := filepath.Join(osTrashDir, entries[0].Name())
+	a.undos = nil
+	a.openTrash()
+	settle(tt)
+	if err := tt.Click("从列表移除 Welcome.md"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if _, err := os.Lstat(trashedForgetPath); err != nil {
+		t.Fatalf("forgetting from Recently Deleted must keep OS trash copy %q: %v", trashedForgetPath, err)
+	}
+}
+
 func TestDayLabel(t *testing.T) {
 	now := time.Date(2026, 11, 9, 15, 0, 0, 0, time.Local)
 	for at, want := range map[time.Time]string{
@@ -182,9 +257,18 @@ func TestDayLabel(t *testing.T) {
 // TestLibrarySnapshot renders the library's pages, for review.
 func TestLibrarySnapshot(t *testing.T) {
 	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render the library")
+	pages := []struct {
+		page libraryPage
+		name string
+	}{
+		{libSpaces, "library-spaces"},
+		{libCards, "library-cards"},
+		{libPlugins, "library-plugins"},
+		{libTrash, "library-trash"},
+	}
 	for _, dark := range []bool{false, true} {
-		for _, page := range []libraryPage{libSpaces, libPlugins, libTrash} {
-			name := []string{"library-spaces", "library-plugins", "library-trash"}[page]
+		for _, snapshot := range pages {
+			page, name := snapshot.page, snapshot.name
 			if dark {
 				name += "-dark"
 			}
@@ -643,5 +727,299 @@ func TestLibraryDragAcrossSpaces(t *testing.T) {
 	settle(tt)
 	if !exists(work, "Work Plan.md") {
 		t.Fatal("external space accepted a drop")
+	}
+}
+
+func TestLibrarySpacesSwitchDoesNotCollapseCards(t *testing.T) {
+	a, tt := libraryApp(t)
+	tt.Resize(1200, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+
+	personal, work := a.state.Spaces[0], a.state.Spaces[1]
+	for i, appearance := range []string{space.AppearanceDark, space.AppearanceLight} {
+		th := space.ThemeOf(a.state.Spaces[i])
+		th.Appearance = appearance
+		a.state.Spaces[i].SetTheme(th)
+	}
+	a.modelChanged()
+	tt.Frame()
+
+	cardBounds := func(name string) ui.Rect {
+		t.Helper()
+		for _, el := range tt.AccessAll() {
+			if el.Role == ui.RoleGroup && el.Name == name {
+				return el.Bounds
+			}
+		}
+		t.Fatalf("missing space card %q", name)
+		return ui.Rect{}
+	}
+
+	a.openLibrary(libSpaces)
+	tt.Frame()
+
+	// On the opening frame, dock is still animating open from sidebarWidth (230px),
+	// so Work (X > 230) is horizontally clipped by dock, while Personal is visible
+	// and must already have full height instead of collapsing to 64px.
+	minFirstH := float32(760 - 2*libraryInset - 2)
+	if r := cardBounds("Personal"); r.H < minFirstH {
+		t.Fatalf("first frame Personal card collapsed: rect=%+v (want H >= %.1f)", r, minFirstH)
+	}
+
+	settle(tt)
+	basePersonal := cardBounds("Personal")
+	baseWork := cardBounds("Work")
+	if baseWork.H < minFirstH {
+		t.Fatalf("settled Work card collapsed: rect=%+v (want H >= %.1f)", baseWork, minFirstH)
+	}
+
+	assertStableFrames := func(dir string) {
+		t.Helper()
+		sawMoving := false
+		for frame := range 40 {
+			tt.Advance(time.Second / 60)
+			tt.Frame()
+			if a.pager.moving() {
+				sawMoving = true
+			}
+			for name, base := range map[string]ui.Rect{"Personal": basePersonal, "Work": baseWork} {
+				got := cardBounds(name)
+				if math.Abs(float64(got.H-base.H)) > 1 || math.Abs(float64(got.Y-base.Y)) > 1 {
+					t.Fatalf("%s frame %d: %s card jumped/collapsed: got=%+v base=%+v", dir, frame, name, got, base)
+				}
+			}
+		}
+		if !sawMoving {
+			t.Fatalf("%s: expected pager spring animation to run", dir)
+		}
+	}
+
+	// Simulate macOS two-finger swipe forward to Work (dark -> light).
+	tt.Key(0, ui.KeyForward)
+	tt.Frame()
+	assertStableFrames("forward")
+	settle(tt)
+	if a.state.ActiveSpace() != work {
+		t.Fatalf("after KeyForward: active=%s, want Work", a.state.ActiveSpace().Name)
+	}
+
+	// Active card click should keep the library open after in-place switch.
+	wx, wy := cardBlankPoint(t, tt, "Work")
+	tt.ClickAt(ui.Point{X: wx, Y: wy})
+	settle(tt)
+	if !a.library.open || a.state.ActiveSpace() != work {
+		t.Fatalf("clicking active Work card after switch: open=%v active=%s", a.library.open, a.state.ActiveSpace().Name)
+	}
+
+	// Simulate macOS two-finger swipe back to Personal (light -> dark).
+	tt.Key(0, ui.KeyBack)
+	tt.Frame()
+	assertStableFrames("back")
+	settle(tt)
+	if a.state.ActiveSpace() != personal {
+		t.Fatalf("after KeyBack: active=%s, want Personal", a.state.ActiveSpace().Name)
+	}
+
+	// Now-inactive Work card click should switch to Work and close the library.
+	wx, wy = cardBlankPoint(t, tt, "Work")
+	tt.ClickAt(ui.Point{X: wx, Y: wy})
+	settle(tt)
+	if a.library.open || a.state.ActiveSpace() != work {
+		t.Fatalf("clicking inactive Work card after switch back: open=%v active=%s", a.library.open, a.state.ActiveSpace().Name)
+	}
+}
+
+func TestLibrarySpacesUpdatesCardOnTimeGradientAndMetadataChange(t *testing.T) {
+	origToday := today
+	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.Local)
+	today = func() time.Time { return now }
+	t.Cleanup(func() { today = origToday })
+
+	a, tt := libraryApp(t)
+	tt.Resize(1200, 760)
+	tt.SetDark(false)
+
+	personal, work := a.state.Spaces[0], a.state.Spaces[1]
+	personal.SetTheme(space.Theme{TimeGradient: true, Appearance: space.AppearanceAuto})
+	work.SetTheme(space.Theme{Colors: []string{"#F29BBB"}, Intensity: 0.4, Appearance: space.AppearanceAuto})
+	a.modelChanged()
+	a.openLibrary(libSpaces)
+	settle(tt)
+
+	lumaAt := func(x, y float32) int {
+		img := tt.Image()
+		sx := float32(img.Bounds().Dx()) / 1200
+		sy := float32(img.Bounds().Dy()) / 760
+		c := color.NRGBAModel.Convert(img.At(int(x*sx), int(y*sy))).(color.NRGBA)
+		return int(c.R) + int(c.G) + int(c.B)
+	}
+
+	px, py := cardBlankPoint(t, tt, "Personal")
+	wx, wy := cardBlankPoint(t, tt, "Work")
+	dayLuma := lumaAt(px, py)
+	if dayLuma < 350 {
+		t.Fatalf("expected bright afternoon TimeGradient on Personal card, got luma=%d", dayLuma)
+	}
+
+	// Cross from afternoon to night while the library stays open.
+	// Active card draws a 22% white highlight overlay on top of the dark night sky,
+	// so verify the large luminance drop from afternoon (726 -> ~388) rather than near-black.
+	now = time.Date(2026, 6, 15, 23, 0, 0, 0, time.Local)
+	a.modelChanged()
+	tt.Frame()
+	nightLuma := lumaAt(px, py)
+	if !a.library.open || dayLuma-nightLuma < 200 || nightLuma >= 450 {
+		t.Fatalf("expected dark night TimeGradient on Personal card while library stays open: open=%v luma=%d (day=%d)", a.library.open, nightLuma, dayLuma)
+	}
+
+	// Mutate space name and theme directly (as CLI / MCP updates do) while library stays open.
+	personal.Name = "RenamedPersonal"
+	personal.SetTheme(space.Theme{Colors: []string{"#F8D558"}, Intensity: 0.5, Appearance: space.AppearanceLight})
+	a.modelChanged()
+	tt.Frame()
+	if !tt.HasText("RenamedPersonal") {
+		t.Fatalf("expected renamed space card text without reopening library, texts=%q", tt.Texts())
+	}
+	lightLuma := lumaAt(px, py)
+	if lightLuma < 400 {
+		t.Fatalf("expected updated light theme on RenamedPersonal card, got luma=%d", lightLuma)
+	}
+
+	// Toggle OS dark mode while active space has fixed light appearance and Work uses AppearanceAuto.
+	workLightLuma := lumaAt(wx, wy)
+	tt.SetDark(true)
+	tt.Frame()
+	workDarkLuma := lumaAt(wx, wy)
+	if !a.library.open || workLightLuma < 350 || workDarkLuma >= 240 {
+		t.Fatalf("expected auto-appearance Work card to follow OS dark mode: open=%v light=%d dark=%d", a.library.open, workLightLuma, workDarkLuma)
+	}
+}
+
+func TestLibrarySpacesNoOpModelUpdatesDoNotRepaint(t *testing.T) {
+	a, tt := libraryApp(t)
+	tt.Resize(1200, 760)
+	a.openLibrary(libSpaces)
+	settle(tt)
+	tt.Advance(time.Second)
+	tt.Frame()
+
+	before := tt.Stats()
+	for range 20 {
+		a.modelChanged()
+		tt.Frame()
+	}
+	after := tt.Stats()
+	if after.Frames != before.Frames || after.Painted != before.Painted {
+		t.Fatalf("no-op model updates repainted library: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestLibrarySpacesTimeGradientTickPreservesDragAndScroll(t *testing.T) {
+	origToday := today
+	now := time.Date(2026, 6, 15, 16, 30, 0, 0, time.Local)
+	today = func() time.Time { return now }
+	t.Cleanup(func() { today = origToday })
+
+	a, tt := libraryApp(t)
+	tt.Resize(1200, 760)
+	personal := a.state.Spaces[0]
+	personal.SetTheme(space.Theme{TimeGradient: true, Appearance: space.AppearanceAuto})
+	for i := 1; i <= 25; i++ {
+		if err := os.WriteFile(filepath.Join(personal.Root, fmt.Sprintf("Doc%02d.md", i)), []byte("# Doc\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.refreshTree()
+	a.openLibrary(libSpaces)
+	settle(tt)
+
+	doc01Before, ok := tt.Find("Doc01")
+	if !ok {
+		t.Fatalf("missing Doc01 in Personal card: %q", tt.Texts())
+	}
+	tt.Scroll(ui.Point{X: doc01Before.X + 20, Y: doc01Before.Y + 40}, 0, 260)
+	tt.Frame()
+	doc01After, ok := tt.Find("Doc01")
+	if ok && doc01After.Y >= doc01Before.Y-50 {
+		t.Fatalf("expected Personal card list to scroll down: beforeY=%.1f afterY=%.1f", doc01Before.Y, doc01After.Y)
+	}
+	doc15, ok := tt.Find("Doc15")
+	if !ok || doc15.H == 0 {
+		t.Fatalf("expected scrolled Doc15 visible: ok=%v rect=%+v", ok, doc15)
+	}
+	scrolledY := doc15.Y
+
+	// Per-minute TimeGradient tick (16:30 -> 16:31) must preserve scroll offset.
+	now = time.Date(2026, 6, 15, 16, 31, 0, 0, time.Local)
+	a.modelChanged()
+	tt.Frame()
+	doc15AfterTick, ok := tt.Find("Doc15")
+	if !ok || math.Abs(float64(doc15AfterTick.Y-scrolledY)) > 1 {
+		t.Fatalf("16:30 -> 16:31 TimeGradient tick reset scroll: want Y=%.1f got ok=%v rect=%+v", scrolledY, ok, doc15AfterTick)
+	}
+
+	// Crossing into night (23:00, changing Dark) must also keep outer ScrollView offset.
+	now = time.Date(2026, 6, 15, 23, 0, 0, 0, time.Local)
+	a.modelChanged()
+	tt.Frame()
+	doc15Night, ok := tt.Find("Doc15")
+	if !ok || math.Abs(float64(doc15Night.Y-scrolledY)) > 1 {
+		t.Fatalf("23:00 TimeGradient dark flip reset scroll: want Y=%.1f got ok=%v rect=%+v", scrolledY, ok, doc15Night)
+	}
+
+	// Mid-drag TimeGradient tick (16:30 -> 16:31) must not break card grip capture or drop saving.
+	now = time.Date(2026, 6, 15, 16, 30, 0, 0, time.Local)
+	a.modelChanged()
+	tt.Frame()
+
+	grip, ok := tt.Find("移动空间 Personal")
+	if !ok {
+		t.Fatalf("missing grip: %q", tt.Texts())
+	}
+	gx, gy := grip.X+grip.W/2, grip.Y+grip.H/2
+	tt.Press(ui.Point{X: gx, Y: gy}, 0)
+	tt.Frame()
+	dragX := gx + cardStride + 10
+	tt.MoveTo(ui.Point{X: dragX, Y: gy})
+	tt.Frame()
+	if a.library.move == nil || a.library.move.settling {
+		t.Fatal("grip did not start dragging Personal card")
+	}
+
+	now = time.Date(2026, 6, 15, 16, 31, 0, 0, time.Local)
+	a.modelChanged()
+	tt.Frame()
+
+	tt.Release(ui.Point{X: dragX, Y: gy})
+	settle(tt)
+	if a.library.move != nil {
+		t.Fatalf("dragged card stayed stuck floating after release: move=%+v", a.library.move)
+	}
+	if a.state.Spaces[1].ID != personal.ID {
+		t.Fatalf("reordered order not applied: spaces[1]=%s, want Personal", a.state.Spaces[1].Name)
+	}
+	st, err := a.store.Load()
+	if err != nil || st.Spaces[1].ID != personal.ID {
+		t.Fatalf("reordered order not saved to disk: err=%v spaces=%+v", err, st)
+	}
+}
+
+// All four Library pages share a consistent 75% width so the document peek on
+// the right stays fixed at 25% without stretching back and forth across tabs.
+func TestLibraryFixed25PercentDocumentPeekAcrossPages(t *testing.T) {
+	a, tt := libraryApp(t)
+	tt.Resize(1400, 800)
+	tt.Frame()
+
+	const winW = float32(1400)
+	want := winW * 0.75 // 1050px library, 350px (25%) document peek
+
+	for _, page := range []libraryPage{libSpaces, libCards, libPlugins, libTrash} {
+		a.openLibrary(page)
+		tt.Frame()
+		got := a.libraryWidth(winW)
+		if math.Abs(float64(got-want)) > 1 {
+			t.Fatalf("page %d: libraryWidth(%.0f) = %.1f, want %.1f (leaving 25%% peek)", page, winW, got, want)
+		}
 	}
 }

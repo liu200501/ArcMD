@@ -22,13 +22,13 @@ type Preset struct {
 	Example string
 }
 
-// Presets are the services offered, then Custom for any other speaking
-// the Chat Completions format.
+// Presets lists the built-in services followed by Custom for other API roots.
 var Presets = []Preset{
 	{ID: "openai", Name: "OpenAI", BaseURL: "https://api.openai.com/v1"},
 	{ID: "deepseek", Name: "DeepSeek", BaseURL: "https://api.deepseek.com", Example: "deepseek-v4-pro"},
 	{ID: "openrouter", Name: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1"},
 	{ID: "ollama", Name: "Ollama", BaseURL: "http://localhost:11434/v1", Local: true},
+	{ID: "anthropic", Name: "Anthropic", BaseURL: "https://api.anthropic.com/v1", Example: "claude-opus-5-5"},
 	{ID: Custom, Name: "自定义"},
 }
 
@@ -119,6 +119,7 @@ func (s Settings) CheckService() error {
 const (
 	ProtocolChat      = "chat-completions"
 	ProtocolResponses = "responses"
+	ProtocolAnthropic = "anthropic"
 )
 
 func responsesReasoner(model string) bool {
@@ -129,14 +130,27 @@ func responsesReasoner(model string) bool {
 	return false
 }
 
+func isAnthropicHost(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "api.anthropic.com" || strings.HasSuffix(host, ".anthropic.com")
+}
+
 func (s Settings) EffectiveProtocol() string {
 	switch s.Protocol {
-	case ProtocolChat, ProtocolResponses:
+	case ProtocolChat, ProtocolResponses, ProtocolAnthropic:
 		return s.Protocol
 	}
 	u, err := url.Parse(strings.TrimSpace(s.BaseURL))
-	if err == nil && u.Scheme == "https" && responsesReasoner(s.Model) && (strings.EqualFold(u.Hostname(), "api.openai.com") || strings.EqualFold(u.Hostname(), "openrouter.ai")) {
-		return ProtocolResponses
+	if err == nil && u.Scheme == "https" {
+		if isAnthropicHost(u) {
+			return ProtocolAnthropic
+		}
+		if responsesReasoner(s.Model) && (strings.EqualFold(u.Hostname(), "api.openai.com") || strings.EqualFold(u.Hostname(), "openrouter.ai")) {
+			return ProtocolResponses
+		}
 	}
 	return ProtocolChat
 }
@@ -147,16 +161,29 @@ type ModelService interface {
 }
 
 func (s Settings) Provider() ModelService {
-	u, _ := url.Parse(strings.TrimSpace(s.BaseURL))
-	replay := u != nil && (u.Hostname() == "api.deepseek.com" || strings.HasSuffix(u.Hostname(), ".deepseek.com"))
-	chat := ChatCompletions{BaseURL: strings.TrimSpace(s.BaseURL), Model: strings.TrimSpace(s.Model), APIKey: strings.TrimSpace(s.APIKey), ReplayReasoning: replay}
+	baseURL := strings.TrimSpace(s.BaseURL)
+	model := strings.TrimSpace(s.Model)
+	key := strings.TrimSpace(s.APIKey)
+	u, _ := url.Parse(baseURL)
+	session := ""
 	if u != nil && isOpenCode(u) {
-		chat.Session = s.Session
-		if chat.Session == "" {
-			chat.Session = NewSessionID()
+		session = s.Session
+		if session == "" {
+			session = NewSessionID()
 		}
 	}
-	if s.EffectiveProtocol() == ProtocolResponses {
+	protocol := s.EffectiveProtocol()
+	if protocol == ProtocolAnthropic {
+		return &Anthropic{BaseURL: baseURL, Model: model, APIKey: key, Session: session}
+	}
+	chat := ChatCompletions{
+		BaseURL:         baseURL,
+		Model:           model,
+		APIKey:          key,
+		Session:         session,
+		ReplayReasoning: u != nil && strings.HasSuffix(u.Hostname(), ".deepseek.com"),
+	}
+	if protocol == ProtocolResponses {
 		return &Responses{chat}
 	}
 	return &chat

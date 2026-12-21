@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/sfnt"
@@ -27,6 +28,9 @@ const (
 	FontMath
 	FontMathItalic
 	FontMathAMS
+	FontBody
+	FontBodyLatin
+	FontCode
 )
 
 // TextStyle controls Type 3 / Base-14 font lookup for PDF vector text.
@@ -67,7 +71,7 @@ func (fe *faceEntry) getFont() (*sfnt.Font, error) {
 			ra = f
 		}
 		ext := strings.ToLower(filepath.Ext(fe.path))
-		if ext == ".ttc" || ext == ".otc" {
+		if ext == ".ttc" || ext == ".otc" || len(fe.data) >= 4 && string(fe.data[:4]) == "ttcf" {
 			col, err := sfnt.ParseCollectionReaderAt(ra)
 			if err != nil {
 				fe.loadEr = err
@@ -299,21 +303,52 @@ func (fm *fontManager) registerFont(family FontFamily, bold, italic bool, data [
 	})
 }
 
+func isPDFBodyLatinRune(r rune) bool {
+	if r <= 0x007F {
+		return r >= 0x0020 && r <= 0x007E
+	}
+	if r >= 0xFF00 && r <= 0xFFEF {
+		return false
+	}
+	return unicode.Is(unicode.Latin, r)
+}
+
 func (fm *fontManager) candidatesFor(style TextStyle) []*faceEntry {
+	return fm.candidatesForRune(style, 'A')
+}
+
+func (fm *fontManager) candidatesForRune(style TextStyle, r rune) []*faceEntry {
 	var out []*faceEntry
 	// Keep the requested weight first within each embedded family. As on
 	// screen, a missing math italic glyph falls back to upright math (Main,
 	// AMS and the size faces) before consulting any installed fonts.
 	appendFamily := func(family FontFamily) {
 		for _, bold := range [...]bool{style.Bold, !style.Bold} {
-			for _, fe := range fm.regFaces {
-				if fe.family == family && fe.bold == bold {
-					out = append(out, fe)
+			for _, italic := range [...]bool{style.Italic, !style.Italic} {
+				for _, fe := range fm.regFaces {
+					if fe.family == family && fe.bold == bold && fe.italic == italic {
+						out = append(out, fe)
+					}
 				}
 			}
 		}
 	}
-	appendFamily(style.Family)
+	deferLatinLast := false
+	switch style.Family {
+	case FontBodyLatin:
+		appendFamily(FontBodyLatin)
+		appendFamily(FontBody)
+	case FontBody:
+		if isPDFBodyLatinRune(r) {
+			appendFamily(FontBodyLatin)
+			appendFamily(FontBody)
+		} else {
+			appendFamily(FontBody)
+			deferLatinLast = true
+		}
+	default:
+		appendFamily(style.Family)
+	}
 	if style.Family == FontMathItalic || style.Family == FontMathAMS {
 		appendFamily(FontMath)
 	}
@@ -323,9 +358,15 @@ func (fm *fontManager) candidatesFor(style TextStyle) []*faceEntry {
 		s  int
 	}
 	var list []scored
+	fallbackFamily := style.Family
+	if fallbackFamily == FontBody || fallbackFamily == FontBodyLatin {
+		fallbackFamily = FontSans
+	} else if fallbackFamily == FontCode {
+		fallbackFamily = FontMono
+	}
 	for _, fe := range fm.sysFaces {
 		s := fe.score
-		if fe.family == style.Family {
+		if fe.family == fallbackFamily {
 			s += 200
 		} else if style.Family == FontMathItalic && fe.family == FontSerif {
 			s += 120
@@ -346,12 +387,15 @@ func (fm *fontManager) candidatesFor(style TextStyle) []*faceEntry {
 	for _, it := range list {
 		out = append(out, it.fe)
 	}
+	if deferLatinLast {
+		appendFamily(FontBodyLatin)
+	}
 	return out
 }
 
 // resolveRune writes a Type 3 glyph with the outline of glyph and maps it to r.
 func (fm *fontManager) resolveRune(r, glyph rune, style TextStyle, allocID func() int) (glyphRef, bool) {
-	cands := fm.candidatesFor(style)
+	cands := fm.candidatesForRune(style, r)
 	for _, fe := range cands {
 		f, err := fe.getFont()
 		if err != nil || f == nil {
@@ -420,7 +464,7 @@ func (fm *fontManager) appendGlyph(key type3GlyphKey, uni string, width float64,
 
 func (fm *fontManager) base14For(style TextStyle, allocID func() int) (alias, pdfName string, objID int) {
 	switch style.Family {
-	case FontMono:
+	case FontMono, FontCode:
 		switch {
 		case style.Bold && style.Italic:
 			pdfName = "Courier-BoldOblique"

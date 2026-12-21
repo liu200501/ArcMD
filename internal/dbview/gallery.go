@@ -7,6 +7,7 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -32,7 +33,11 @@ func galleryView(
 	}
 	minCardW, coverH := galleryCardDimensions(gcfg.CardSize)
 
-	scroller := ui.ScrollView().Key("gallery-scroll").TrackScroll(st.GalleryScroll).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0))
+	var scroller ui.Element
+	ui.Column().Key("gallery-scroll-wrap").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+		scroller = ui.ScrollView().Key("gallery-scroll").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter))
+		uiscroll.Attach(scroller, uiscroll.Options{Vertical: true, Track: st.GalleryScroll})
+	})
 	padX := float32(22)
 	gap := float32(14)
 	props := visibleNonTitleProps(db, &view)

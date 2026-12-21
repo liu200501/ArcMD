@@ -272,7 +272,7 @@ func TestCornerCountsTheSelection(t *testing.T) {
 
 		w := c.Size().Get().Width
 		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-			e.Corner()
+			e.Corner(e.SetReadOnly)
 			View(e, Options{Width: w, Theme: c.Theme(), ShowWordBadge: true})
 		})
 	}, 600, 400)

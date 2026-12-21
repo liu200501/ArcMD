@@ -82,7 +82,7 @@ func (a *App) documentMapWorkspace(d *document, width float32) {
 		}
 	}
 	if d.mindMap == nil {
-		if store, _, _, _ := a.owningDatabaseFor(d); store != nil {
+		if store, _, _ := a.owningDatabaseFor(d); store != nil {
 			ui.Column().Key(d.viewKey()+":propswrap").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
 				a.pagePropertiesHeader(d)
 				a.documentEditor(d, width, false)

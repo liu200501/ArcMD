@@ -1,5 +1,240 @@
 # Changelog
 
+## 0.9.5
+<!-- arcmd-release: icon=📎 cover=gradient:forest -->
+
+> [!IMPORTANT]
+> <span data-emoji="📎"></span>现在可以把文件拖进正文作为<mark>本地附件</mark>，也可以为常读的文档设置<mark>只读锁</mark>。
+> 切换源码与富文本视图时，ArcMD 会记住阅读位置。文字底色和高亮也能分开设置了。
+
+<div class="arcmd-columns" data-widths="50,50" style="display:flex;gap:24px">
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 让附件跟着文档走
+
+把压缩包等文件拖入正文，ArcMD 会把它们存入附件目录，并插入 Markdown 链接。用 ArcMD 移动或复制文档时，链接会随新位置调整。[#394](https://github.com/Ciao1019/ArcMD/pull/394)
+
+</div>
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 锁住常读的文档
+
+点击工具栏的只读按钮，切换文档或重启后仍会保持只读。要继续写作，再点一次即可。只读状态保存在本机，不会改动正文。[#403](https://github.com/Ciao1019/ArcMD/pull/403)
+
+</div>
+
+</div>
+
+### 写作与阅读
+
+- **文字配色**　可以分别设置字色、底色和高亮。取消高亮会露出原来的底色，还可以保存四组常用配色，并为每组绑定快捷键。[#420](https://github.com/Ciao1019/ArcMD/pull/420)
+- **源码与富文本**　长文滚动更平滑，切换视图时能回到刚才读到的地方。在成对的 Markdown 标记中输入即可应用格式，按 <kbd>Tab</kbd> 或 <kbd>→</kbd> 继续输入普通文字。关闭括号自动配对后，手动输入标记依然有效。[#410](https://github.com/Ciao1019/ArcMD/pull/410) [#409](https://github.com/Ciao1019/ArcMD/pull/409) [#432](https://github.com/Ciao1019/ArcMD/pull/432)
+- **书签与标题**　书签预览会显示对应内容的摘要，能区分嵌入的白板、数据库和卡片。悬停标题可查看层级，点击折叠标题末尾的省略号即可展开。滚动条会在滚动或悬停时显示。[#423](https://github.com/Ciao1019/ArcMD/pull/423) [#434](https://github.com/Ciao1019/ArcMD/pull/434)
+- **图片与表格**　独立图片和图注默认左对齐。多列表格中的文字会在正文宽度内换行。[#399](https://github.com/Ciao1019/ArcMD/pull/399) [#429](https://github.com/Ciao1019/ArcMD/pull/429)
+- **文件定位**　按 <kbd>⌘⌥R</kbd>（Windows 和 Linux 用 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd>）在系统文件管理器中定位文档或文件夹。可在「设置 › 快捷键」中修改，已有的按键分配会保留。[#431](https://github.com/Ciao1019/ArcMD/pull/431)
+- **代码与图表**　代码块和源码模式新增 Verilog、SystemVerilog 与 UVM 语法高亮。Mermaid 流程图连向子图时，连线会落在子图边框上。[#408](https://github.com/Ciao1019/ArcMD/pull/408) [#406](https://github.com/Ciao1019/ArcMD/pull/406)
+
+### 数据库、问答与同步
+
+- **数据库表格**　用方向键移动选区，按 <kbd>Enter</kbd> 编辑，按 <kbd>Tab</kbd> 前往下一格。取消分组后，焦点会跟随原记录。属性弹窗也会留在打开它的视图中。[#433](https://github.com/Ciao1019/ArcMD/pull/433) [#404](https://github.com/Ciao1019/ArcMD/pull/404)
+- **空间问答**　回答中的数学公式和引用可以直接查看，宽表格在窄面板内也能横向滚动。[#437](https://github.com/Ciao1019/ArcMD/pull/437)
+- **云同步**　配合新版云同步插件，空间改名后仍能识别原来的云端目录，避免把同一空间重复导入。[#436](https://github.com/Ciao1019/ArcMD/pull/436)
+
+### 修复与兼容性
+
+- **Markdown 保存**　修复空任务重开后丢失复选框、自动保存后删除空列表项仍残留标记，以及作为普通文本输入的方括号和行首空白在保存后发生变化的问题。[#411](https://github.com/Ciao1019/ArcMD/pull/411) [#416](https://github.com/Ciao1019/ArcMD/pull/416) [#407](https://github.com/Ciao1019/ArcMD/pull/407)
+- **字体与平台**　正文英文字体不再覆盖中日韩文字，PDF 和 HTML 导出也会区分中英文字体。修复 macOS 离线搜索 PDF 时的崩溃，以及 Linux Niri 窗口动画结束后透明度异常的问题。[#422](https://github.com/Ciao1019/ArcMD/pull/422) [#405](https://github.com/Ciao1019/ArcMD/pull/405) [#428](https://github.com/Ciao1019/ArcMD/pull/428)
+- **Homebrew**　桌面版和独立 CLI 会一起跟进正式版。两者在 Mac 上都需要 macOS 13 或更高版本，独立 CLI 也支持 Linux。[#439](https://github.com/Ciao1019/ArcMD/pull/439)
+
+> [!TIP]
+> <span data-emoji="💛"></span>感谢 `@hup2c`、`@tajiaoyezi`、`@stoprain`、`@Apologzie2U`、`@DevilGenius`、`@zhoustack`、`@galaxypluto`、`@slowbyte-run` 和 `@zjc1772665101-source` 为本版贡献代码。
+
+<details>
+<summary>下载、安装与回退到 0.9.4</summary>
+
+可在应用内检查更新，或从 [GitHub Releases](https://github.com/Ciao1019/ArcMD/releases/tag/v0.9.5) 下载 macOS、Windows、Linux 和 Android 安装包。
+
+如果要退回 0.9.4，请先在新版中解除所有文档的只读锁，让 `spaces.json` 恢复为旧版可读的格式。首次因锁定文档而升级已有空间配置时，ArcMD 会在同一目录保留 `spaces.json.pre-v15.bak`。这份备份只包含当时的空间设置。[#438](https://github.com/Ciao1019/ArcMD/pull/438)
+
+旧格式的 `.arcmd` 文档如果使用了新版文字底色，请先清除底色并保存，或先导出 Markdown，再用旧版打开。[#434](https://github.com/Ciao1019/ArcMD/pull/434)
+
+</details>
+
+## 0.9.4
+<!-- arcmd-release: icon=✨ cover=gradient:sea -->
+
+本次版本新增**独立界面字体与正文英文字体设置**、**外部文档临时打开与同目录文件树**、**桌面端启动参数 / CLI 视图模式指定**、**隐藏底部反向链接**与 **Homebrew 一键安装发布支持**，并集中修复了 Windows 关闭系统透明效果菜单透字、全角任务括号与跨块切换、Markdown 行首转义往返变形、引号自动配对错位及分栏预览富文本同步等问题。
+
+### 新增功能
+
+- **独立界面字体与正文英文字体设置（[#368](https://github.com/Ciao1019/ArcMD/issues/368) · [#381](https://github.com/Ciao1019/ArcMD/issues/381)）**：在「设置 › 外观」中支持分别为界面文字与正文英文/数字指定独立字体；矢量 PDF 嵌入与 Word（`.docx`）导出同步应用正文西文字体配置。
+- **外部文档临时打开与同目录文档树（[#376](https://github.com/Ciao1019/ArcMD/issues/376) · [#377](https://github.com/Ciao1019/ArcMD/issues/377)）**：从系统打开外部文件默认以临时模式打开（不污染持久化的外部空间、收藏与分屏），支持一键「保留到外部空间」或关闭清理；可选开启左侧「同目录文档」树形浏览，在不加入搜索索引和外部集合的前提下切换同目录支持的文档，并支持一键「作为空间打开」。
+- **桌面端启动参数与 CLI 指定视图模式（[#192](https://github.com/Ciao1019/ArcMD/issues/192) · [#385](https://github.com/Ciao1019/ArcMD/pull/385)）**：桌面端启动及单实例转发支持 `--mode=rich|source|split`、`--rich`、`--source`、`--split` / `--preview` 标志，不覆盖持久化偏好设置；`doc.organize(open)` 与 `arcmd open` 同步支持视图模式参数。
+- **底部反向链接可选隐藏（[#161](https://github.com/Ciao1019/ArcMD/issues/161)）**：在「设置 › 通用 › 外观」新增开关，可按需隐藏文档底部的反向链接区，保持纯净阅读与写作视野。
+- **Homebrew 安装与自动发布工作流（[#311](https://github.com/Ciao1019/ArcMD/issues/311)）**：支持通过 `brew install --cask ciao1019/tap/arcmd` 安装桌面版或 `brew install ciao1019/tap/arcmd-cli` 安装独立命令行版，并由 CI 在正式版发布时自动更新 tap。
+
+### 修复与体验优化
+
+- **降低透明度下玻璃菜单不透明（[#375](https://github.com/Ciao1019/ArcMD/issues/375) · [#380](https://github.com/Ciao1019/ArcMD/pull/380)）**：修复 Windows 关闭「透明效果」或 macOS 开启「降低透明度」后，右键菜单、`/` 菜单、数据库列菜单等玻璃面板出现半透明透字的问题。
+- **中文全角任务括号与跨块样式切换（[#379](https://github.com/Ciao1019/ArcMD/issues/379) · [#382](https://github.com/Ciao1019/ArcMD/pull/382)）**：支持 `【】 `、`【 】 `、`【x】 `、`【X】 ` 全角括号触发任务列表，并允许在段落、列表、任务、引用与标题块开头输入 Markdown 前缀直接跨类型切换块样式，保留正文内容、行内格式与列表缩进。
+- **Markdown 行首方括号与块级前缀往返修复（[#383](https://github.com/Ciao1019/ArcMD/issues/383) · [#389](https://github.com/Ciao1019/ArcMD/pull/389)）**：防止行首转义方括号（如 `\[重要]`）在保存重载时被误判为块级公式吞噬后续段落，同时在导出时转义正文行首字面 `- ` / `> ` / `# ` / `1. ` / `~~~` / `$$` 与 4 空格缩进，完整保留有效 LaTeX 公式、`ImportSource` 偏移与行内删除线。
+- **引号自动配对防错位三引号（[#390](https://github.com/Ciao1019/ArcMD/issues/390)）**：修复中文输入法在 Tab 跳出或退格删空引号对后因奇偶状态错位导致输入两个引号出现三个引号的问题，同时支持在汉字前后直接配对 ASCII 引号且不误伤 `don't` / `5"`。
+- **源码分栏预览富文本连续编辑同步（[#386](https://github.com/Ciao1019/ArcMD/issues/386)）**：修复分栏实时预览中在富文本侧连续输入或新增段落时，源码编辑器视图未刷新且切回源码输入可能覆盖富文本改动的问题。
+- **表格宽度、选区高亮与数据库标题重命名修复（[#369](https://github.com/Ciao1019/ArcMD/issues/369) · [#370](https://github.com/Ciao1019/ArcMD/issues/370) · [#371](https://github.com/Ciao1019/ArcMD/issues/371)）**：修复多单元格选区叠加绘制文字选区背景的问题，表格工具栏支持一键「恢复自动列宽」，数据库页内修改标题实时同步到侧边栏文件名且不再抢占输入框焦点。
+
+> [!TIP]
+> <span data-emoji="💛"></span>感谢 `@tajiaoyezi`、`@gnehzh`、`@JIeJ-bao`、`@milu2026`、`@hfMartin`、`@Apologzie2U`、`@Toum1n`、`@MurlocTaco`、`@siriusun`、`@welthy` 和 `@wrsz01` 贡献本版本的功能、修复与问题反馈。
+
+## 0.9.3
+<!-- arcmd-release: icon=🚀 cover=gradient:dusk -->
+
+本次版本新增**独立双模命令行 `arcmd-cli`**、**行内数学计算器预览胶囊**、**`==highlight==` 高亮语法**、**表格单元格垂直对齐与多格复制粘贴**，以及**侧边栏与源码分屏预览状态记忆**；同时大幅优化了多文档切换的内存回收、空闲动画功耗与资料库空间过渡稳定性。
+
+### 新增功能
+
+- **独立双模命令行 `arcmd-cli`（[#358](https://github.com/Ciao1019/ArcMD/pull/358)）**：
+  - 新增零窗口依赖的纯命令行二进制 `arcmd-cli`：桌面端在线时自动走本机 IPC 实时同步已打开编辑器并保留撤销栈，桌面端未启动或无图形环境时直接离线读写空间磁盘。
+  - 新增 `schema` 命令自省、`ctl` 控制总线直调与全局 `--dry-run` 变更预演，方便脚本与本地编码 Agent 安全编排；`cliinstall` 优先探测并注册伴随 Console CLI 二进制。
+- **行内数学计算器预览胶囊（[#332](https://github.com/Ciao1019/ArcMD/issues/332)）**：在正文中输入算术表达式（如 `3.14*2.5+(144)^0.5` 或 `128*3=`，支持隐式乘法、百分数、阶乘、千分位、全角符号及 `sqrt`/`round`/`min`/`max`/`pow` 等常见函数）时，光标下方自动浮现毛玻璃结果胶囊；支持 `Enter`/`Tab` 填入、`Shift+Tab` 替换为纯结果与一键复制，在表格单元格与自动配对符号内自动让位 `Tab` 键。
+- **`==highlight==` 高亮语法与菜单快捷键（[#355](https://github.com/Ciao1019/ArcMD/pull/355)）**：支持输入 `==文字==` 实时编译为文字高亮，完整支持 Markdown 导入导出、源码模式语法着色与自动配对，并在菜单栏与快捷键设置中新增高亮切换快捷键（`⇧⌘H` / `Ctrl+Shift+H`）。
+- **表格垂直对齐、矩形批量样式与多格复制粘贴**：
+  - 支持单元格顶部 / 垂直居中 / 底部对齐，合并单元格光标处悬浮一键「取消合并」与垂直对齐/底色快捷栏，跨表头合并行导出 HTML 保持单一 `<tbody>` 防止浏览器截断。
+  - 支持矩形多单元格选区与整行/整列的批量对齐、行内格式快捷键切换与清除样式；跨多格复制粘贴完整保留网格结构、样式与底色，并自动按需扩展目标表格。
+- **侧边栏收起与源码分屏预览跨启动记忆（[#356](https://github.com/Ciao1019/ArcMD/issues/356) · [#361](https://github.com/Ciao1019/ArcMD/issues/361)）**：自动记住左侧边栏折叠状态，以及源码模式分栏实时预览开关与左右对调状态，下次启动原样恢复。
+
+### 修复与体验优化
+
+- **文档导航内存回收与空闲动画功耗优化（[#353](https://github.com/Ciao1019/ArcMD/pull/353)）**：切换文档后及时释放已关闭编辑器实例，常驻文档在视图卸载后同步挂起排版与位图缓存（保留滚动位置、光标与撤销栈）并限制单文档位图内存预算；光标与桌宠静止 15 秒后进入零重绘稳态休眠，灯箱支持异步连按跳图与平滑过渡。
+- **资料库空间卡片切空间防塌缩抖动（[#366](https://github.com/Ciao1019/ArcMD/issues/366) · [#367](https://github.com/Ciao1019/ArcMD/pull/367)）**：修复在资料库「空间」页滑动切换深浅色空间时，空间卡片每帧重挂载导致高度塌缩闪烁的问题。
+- **批注筛选、公式 `\mathrm`、废纸篓恢复与书签复制修复（[#357](https://github.com/Ciao1019/ArcMD/issues/357) · [#359](https://github.com/Ciao1019/ArcMD/issues/359) · [#360](https://github.com/Ciao1019/ArcMD/issues/360) · [#363](https://github.com/Ciao1019/ArcMD/issues/363)）**：修复批注面板切换到「已解决」标签时列表与空态未刷新的问题；修复 LaTeX 公式 `\mathrm{...}` 内上下标与运算符渲染错误；从应用「最近删除」恢复文档时同步清理系统废纸篓同名副本；复制文档到其他位置时完整保留书签锚点。
+
+> [!TIP]
+> <span data-emoji="💛"></span>感谢 `@tajiaoyezi`、`@loveRyujin`、`@Lightcode-devi`、`@gnehzh`、`@vs-vss` 和 `@JIeJ-bao` 贡献本版本的功能、修复与问题反馈。
+
+## 0.9.2
+<!-- arcmd-release: icon=✨ cover=gradient:dawn -->
+
+本次版本新增**系统字体搜索与本地字体导入**、**文档级多级有序列表编号**与**粘贴网址可选解码 Unicode 链接文字**，并集中修复了行内背景选区分层、正文表格宽度、数据库预览实时同步、侧边栏原地展开动画及多项 MyGo 响应性与安全细节。
+
+### 新增功能
+
+- **系统字体搜索与本地字体导入（[#322](https://github.com/Ciao1019/ArcMD/pull/322)）**：
+  - 在「设置 › 外观」新增可搜索的原生字体选择器，兼容「微软雅黑」等常见中文别名，支持方向键与 Enter 选择并实时预览；正文与 Markdown 源码/代码块可分别指定字体。
+  - 支持批量导入 TTF、OTF、TTC、OTC 本地字体，校验内容并按 SHA-256 去重后保存于配置目录；原生阅读、嵌入章节、长图与矢量 PDF 导出均同步应用所选字体。
+- **文档级多级有序列表编号（[#330](https://github.com/Ciao1019/ArcMD/pull/330)）**：支持按文档开启多级编号（如 `2.1`、`2.2`、`2.2.1`），沿用标准 Markdown 语法与矢量 PDF 导出，配置独立存于文档元数据。
+- **粘贴网址可选解码 Unicode 链接文字（[#348](https://github.com/Ciao1019/ArcMD/pull/348)）**：在「设置 › 通用 › 写作」新增「粘贴网址时解码链接文字」（默认关闭），仅解码路径/查询/锚点中的安全 Unicode 字符并保持链接地址不变，同时防护主机名欺骗与不可见混淆字符。
+
+### 修复与体验优化
+
+- **侧边栏原地展开/收起动画与 MyGo 响应性优化**：将侧边栏常规列表重构为持久父容器 + `ui.For` 原地增删行，恢复丝滑的文件夹展开/收起进出场与位移动画；补齐 Space Home、分屏手柄、新建文档槽、新手引导、问答目录与灯箱等处的 `Draw` 重绘订阅，减少新建面板与命令栏的列表重建，清理运行期未追踪读取告警。
+- **行内背景分层与 `#标签` 选区桥接（[#328](https://github.com/Ciao1019/ArcMD/pull/328)）**：将行内代码、文字高亮与 `#标签` 底色绘制在文本选区与批注下方，桥接标签内边距缝隙并同步用于页内查找高亮。
+- **正文表格宽度对齐（[#335](https://github.com/Ciao1019/ArcMD/pull/335)）**：1–4 列常规正文表格与正文栏位对齐并补偿表头估算宽度，5 列及以上宽表或超宽行内公式按需扩展。
+- **数据库预览实时同步与 URL 单元格防抖动（[#339](https://github.com/Ciao1019/ArcMD/pull/339) · [#341](https://github.com/Ciao1019/ArcMD/pull/341)）**：Side/Center Peek 标题、属性面板与内联正文随数据库变更自动同步，编辑或弹窗期间冻结重建不打断输入；URL 单元格预留打开按钮槽位消除悬停换行抖动，并补齐外部链接协议安全校验。
+- **Space Home 快捷新建菜单高亮修复（[#347](https://github.com/Ciao1019/ArcMD/pull/347)）**：修复悬停与键盘导航时高亮胶囊与快捷键徽标不同步的问题，并支持 `Enter` 确认打开。
+
+> [!TIP]
+> <span data-emoji="💛"></span>感谢 `@CyrilPeng`、`@tajiaoyezi`、`@f0rest-1`、`@expoli`、`@loveRyujin` 和 `@wdsjxj8451` 贡献本版本的功能与修复。
+
+## 0.9.1
+<!-- arcmd-release: icon=🛠️ cover=gradient:sea -->
+
+> [!IMPORTANT]
+> <span data-emoji="☁️"></span>修复了 macOS 版 ArcMD 0.9.0 运行插件时的闪退问题。
+> **请将 ArcMD 主程序升级至 0.9.1**，无需重装插件或重新配置同步。
+
+### 修复
+
+- **云端同步**的手动同步、保存后同步和定时同步均已恢复，**图床上传**也可正常使用。macOS 版改用解释器运行 WASM 插件，保留 Hardened Runtime 安全保护。（[#337](https://github.com/Ciao1019/ArcMD/issues/337) · [#344](https://github.com/Ciao1019/ArcMD/pull/344)）
+- 修复了**双链预览**中点击「打开笔记」偶尔无响应的问题。（[#336](https://github.com/Ciao1019/ArcMD/issues/336) · [#342](https://github.com/Ciao1019/ArcMD/pull/342)）
+
+> [!TIP]
+> <span data-emoji="💛"></span>感谢 `@XGrin`、`@tajiaoyezi` 和 `@yuhoocom` 帮助定位和修复这些问题。
+
+## 0.9.0
+<!-- arcmd-release: icon=🚀 cover=gradient:dawn -->
+
+本次版本带来 **macOS 正式 Developer ID 签名与 Apple 公证**、**Android ARM64 安装包与移动端触控界面**、**Notion 风格行内文档批注与 MCP 协同**、**图片多图同行并排排版**以及 **Linux x64 / ARM64 AppImage 正式发行**，同时全面升级了工具栏自定义、每篇文档阅读位置记忆、AI 助手输入体验与插件扩展能力。
+
+### 重点更新
+
+#### macOS 正式签名公证、Android 安装包与 Linux AppImage
+
+- **macOS Developer ID 签名与 Apple 公证**：macOS 正式发布包启用 Developer ID Application 签名（Hardened Runtime 与安全时间戳）及 Apple 公证与票据写入（staple），从浏览器下载安装不再弹出「已损坏」警告；CI 同步增加签名、Gatekeeper（`spctl`）与 `stapler` 自动验收。
+- **Android ARM64 安装包与移动端触控适配（#318）**：CI 新增 `android-arm64` APK 自动构建与发布签名；持续打磨移动端主页、编辑器、资料库、空间图标与弹层触控交互并补充单元测试。
+- **Linux AppImage 正式发布（#319 / #320）**：新增 Linux x64 与 ARM64 AppImage 自动构建、自检与 SHA-256 清单发布，无需系统安装包即可直接运行。
+
+#### 行内文档批注与图片同行并排
+
+- **Notion 风格行内文档批注与 MCP 协同（#281 / #326）**：支持划词批注、回复、解决与重开讨论，并在右侧批注栏与悬浮面板中双向查看；UTF-16 选区锚点随编辑、输入法组合、撤销重做与段落拆分合并保持稳定，外置存储于空间内不污染导出 Markdown，支持跨空间迁移与 MCP `doc_comments` 工具协同。
+- **图片多图同行并排与拖拽排版（#324）**：支持在文档同一行内并排放置多张图片（最多 5 列），可将图片拖到另一张图片左右两侧自动并排成行，支持行内拖动换位、拖出恢复独立图片以及分栏宽度调整。
+
+#### 编辑器、工具栏、阅读记忆与 AI 助手升级
+
+- **自定义文档工具栏（#272 / #275）**：支持在文档顶部工具栏直接拖动工具按钮与分隔线自定义排列。
+- **独立缩放与阅读位置记忆（#303 / #317，感谢 @zjc1772665101-source）**：为每篇文档分别记忆缩放比例与阅读滚动位置；PDF 阅读器同步保留阅读位置，并在文档重载后重新绑定窗口命令。
+- **块移动快捷键与即时高亮（#287 / #279，感谢 @tajiaoyezi）**：富文本编辑器与 Markdown 源码模式新增 `Alt+Up` / `Alt+Down` 快速上下移动行与块；输入闭合反引号即时高亮行内代码。
+- **AI 助手多行输入与字号调节（#305 / #264 / #284，感谢 @zjc1772665101-source）**：支持多行草稿输入与可配置发送快捷键，并支持独立调节助手字号与三模式回复跟随滚动。
+- **插件菜单与富文本编辑能力（#310 / #309 / #316，感谢 @tajiaoyezi）**：插件可通过 `contributes.menus` 注册正文右键菜单命令，读取当前选区文本（`document.selectionText`）并在单次撤销步骤内应用保留富文本结构的编辑结果。
+
+#### 侧边栏、外部文件、公式与稳定性修复
+
+- **侧边栏自然排序与交互控制（#307 / #308 / #271 / #286，感谢 @tajiaoyezi）**：含数字编号的笔记与文件夹按自然数值顺序排列；新增设置开关以关闭折叠侧边栏时的鼠标悬停自动弹出。
+- **外部与子目录 Markdown 原位打开（#253 / #277 / #280 / #283，感谢 @tajiaoyezi）**：拖入空间子文件夹或外部目录下的 Markdown 文件时改为原位打开，正确解析相对路径图片与文档超链接，不再误复制到根目录。
+- **拖拽与界面稳定性修复**：修复多块向下拖拽落点偏移（#314 / #315，感谢 @tajiaoyezi）、块移动动画中表格单元格与选区错位（#312 / #313，感谢 @tajiaoyezi）、混合拖拽顺序与未绑定快捷键提示（#291）、折叠段落拖拽拆分（#316）；修复看板记录抽屉粘贴图片不显示（#288 / #290，感谢 @hup2c）、空间主页速记单键吞字与选项不刷新（#292 / #304 / #293 / #235，感谢 @tajiaoyezi、@XGrin）、无背景模糊时菜单面板透明穿底（#273 / #274，感谢 @expoli）以及流式读取与 `clip.ai` 空回调 panic（#262 / #265，感谢 @tajiaoyezi）。
+- **知识卡片与 TeX 公式增强**：知识卡片支持保留并渲染数学公式（#276，感谢 @maplejyz99-droid）；公式引擎支持 `\because` / `\therefore`（#259 / #266）、作用域 `\rm`、矩阵序关系与花体大写字母（#260，感谢 @maplejyz99-droid），并修复 PDF 公式换行与字距拟合（#270）。
+- **致谢墙入口**：应用内新增赞赏按钮并链接至致谢墙（#278）。
+
+<details>
+<summary>下载与安装说明</summary>
+
+提供 macOS（Apple Silicon / Intel，Developer ID 签名与 Apple 公证 `.dmg`）、Windows x64（`.exe` 安装程序与 `.zip` 便携包）、Linux（x64 与 ARM64 `.AppImage` / `.deb` / `.tar.gz` 及 Arch Linux `.pkg.tar.zst`）与 Android（ARM64 `.apk`）原生安装包，可使用 `SHA256SUMS.txt` 校验完整性。macOS `.dmg`、Windows `.exe`/`.zip` 与 Linux `.tar.gz` 便携安装支持应用内签名自动更新；Linux `.deb` 与 Arch Linux `.pkg.tar.zst` 由系统包管理器管理，请通过 `dpkg`/`apt` 或 `pacman` 升级。官方插件可在应用「设置 › 插件」按需从 [`Ciao1019/arcmd-plugins`](https://github.com/Ciao1019/arcmd-plugins) 下载或更新。
+
+</details>
+
+## 0.8.4
+<!-- arcmd-release: icon=✨ cover=gradient:dawn -->
+
+本次版本带来全新的**知识卡片与 PDF/EPUB/HTML 阅读器摘录系统**、**Linux / Windows 系统托盘与后台驻留**、**繁体中文（台湾用语）界面**、**插件更新检查与可配置自动更新**、**可拖拽调宽的左侧文件侧边栏**以及**富文本/源码双模式查找替换**，同时集中修复了公式排版、源码分栏对齐、引用块列表与数据库右侧抽屉等多项体验问题。
+
+### 重点更新
+
+#### 知识卡片系统与阅读器摘录
+
+- **纯 Go 原生知识卡片库（`卡片/` 目录标准 Markdown 存储）**：新增独立的 `internal/cards` 领域包，每张卡片以标准 Markdown + YAML frontmatter 存储在空间 `卡片/` 目录下，支持文字、摘录、图片、图文、链接五种类型，透明复用全文搜索、问答 Agent、版本历史与云端同步。
+- **资料库「卡片」瀑布流与相册视图**：在资料库新增「卡片」页，支持跨空间检索、按类型/标签/来源多维筛选、图片卡片按标签分组相册展示以及右侧滑出详情编辑面板。
+- **正文一键建卡与跨空间卡片内嵌**：在正文选区浮动栏、正文右键菜单、图片右键菜单、命令栏与 `/` 斜杠菜单支持快速创建或嵌入知识卡片（`![[卡片/...]]`），跨空间嵌入时自动拷贝关联图片资源，并在文档底部与阅读器侧栏联动展示相关卡片。
+- **PDF 框选摘录与 EPUB/HTML 选字建卡**：PDF 阅读器底部工具栏新增「框选摘录」模式，支持框选页面区域生成高清截图并自动提取区域内文字生成知识卡片；EPUB 与 HTML 阅读器支持选中文本右键直接建卡，并在侧栏点击卡片回跳对应页码或章节锚点。
+- **侧边栏拖拽平滑过渡与旧版章节兼容**：重构侧边栏节点拖拽定位与兄弟行平滑滑移（`sidebarRowMatch`），同时确保旧版 `<!-- arcmd:chapter ... -->` 文档打开与保存时平稳还原为标准 Markdown 标题大纲。
+
+#### Linux / Windows 系统托盘与后台驻留（#254 / #256，感谢 @expoli）
+
+- **托盘图标与快捷菜单**：在 Linux 与 Windows 桌面端支持创建系统托盘图标，左键点击唤出并聚焦主窗口，右键菜单提供显示/隐藏窗口、新建文档、设置与退出入口。
+- **关窗最小化到托盘与偏好开关**：默认点击主窗口关闭按钮时隐藏至托盘（保持 `agentIPC`、文件监听与插件运行；若桌面环境无法创建托盘则自动降级为直接退出），并在「设置 › 通用」提供「显示系统托盘图标」与「关闭主窗口时最小化到托盘」开关。
+
+#### 繁体中文界面与插件自动更新
+
+- **繁体中文（台湾用语）支持（#215 / #249，感谢 @Hank076）**：新增 `zh-Hant` 完整界面对照表与原生菜单/对话框本地化，跟随系统 `zh-Hant` / `zh-TW` / `zh-HK` / `zh-MO` 自动启用或可在设置手动切换；新建空间欢迎文档、日记目录与 HTML/Word 导出语言标签同步适配。
+- **插件更新检查、CLI `plugin:update` 与自动更新策略（#247 / #248 / #241，感谢 @expoli）**：在「设置 › 插件」对比本地与官方目录版本并高亮可更新卡片，保留插件数据与凭据原地升级；CLI 新增 `arcmd plugin:update` 命令；支持开启「自动更新官方插件」，并在新版本新增敏感权限时拦截提示确认。
+
+#### 侧边栏交互、查找替换与编辑器全面打磨
+
+- **左侧文件侧边栏支持拖拽调宽（#221 / #249 / #216 / #261，感谢 @jilin1005）**：固定侧边栏右缘支持鼠标拖动自由调整宽度并持久化保存，悬浮模式同步沿用该宽度；按修改时间排序时文件夹默认排在文件前（#232 / #228），修复拖拽重排后空白行与跨空间拖拽卡顿（#231 / #229），修复外部空间文件行焦点移开后路径提示残留（#244 / #233，感谢 @tajiaoyezi）。
+- **双模式查找替换与长篇源码性能（#246 / #227 / #255）**：让文档查找与替换在富文本与源码模式下均清晰可达；长篇 Markdown 源码模式改为按视口裁剪文本编辑区并复用词法状态，大幅提升长文档源码输入与滚动响应。
+- **源码分栏、引用块与公式/附件修复**：
+  - 源码与富文本分栏预览保持滚动比例、折行选区与点击锚点对齐（#243 / #245 / #172，感谢 @tajiaoyezi）。
+  - 修复 Markdown 引用块内嵌套列表及任务列表显示，并修复 Windows 页边书签图标点击无效问题（#257 / #251 / #252）。
+  - 修复有序列表嵌套 `$$...$$` 块级公式导致编号重置（#225 / #223）、LaTeX 撇号简写上标排版（#226 / #224）、TeX 区间渲染/间距与 Markdown 图片粘贴（#239 / #234）、块级公式源码默认左对齐（#242 / #237）、Mermaid 代码块 `Tab` 缩进（#238 / #217）以及 HTML 代码块字面 `<` 卡死（#236）。
+  - 支持动图 WebP 附件预览（#230 / #218）；优化数据库看板标题重命名、侧边/居中抽屉默认展开属性与行内 Markdown 正文编辑体验（#258，感谢 @expoli）。
+
+<details>
+<summary>下载与安装说明</summary>
+
+提供 macOS（Apple Silicon / Intel）、Windows x64 与 Linux（x64 `.deb` / `.tar.gz` / Arch Linux `.pkg.tar.zst`，ARM64 `.deb` / `.tar.gz`）原生安装包，可使用 `SHA256SUMS.txt` 校验完整性。macOS `.dmg`、Windows `.exe`/`.zip` 与 Linux `.tar.gz` 便携安装支持应用内签名自动更新；Linux `.deb` 与 Arch Linux `.pkg.tar.zst` 由系统包管理器管理，请通过 `dpkg`/`apt` 或 `pacman` 升级。官方插件可在应用「设置 › 插件」按需从 [`Ciao1019/arcmd-plugins`](https://github.com/Ciao1019/arcmd-plugins) 下载或更新。
+
+</details>
+
 ## 0.8.3
 <!-- arcmd-release: icon=⚡ cover=gradient:sea -->
 

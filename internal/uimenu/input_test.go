@@ -106,3 +106,50 @@ func TestInlineInputUnfocusedRightClickReturnsFocusAndCommits(t *testing.T) {
 		t.Fatalf("expected blur commit after moving focus away, commits=%d", commits)
 	}
 }
+
+func TestCellInputSubmitVsBlur(t *testing.T) {
+	t.Run("enter calls submit only", func(t *testing.T) {
+		draft := "init"
+		var submits, blurs, cancels int
+		tt := ui.NewTester(func() {
+			ui.Column().Children(func() {
+				CellInput(&draft, func() { submits++ }, func() { blurs++ }, func() { cancels++ }, func(int) {}).Label("Cell")
+				ui.Button("Other")
+			})
+		}, 350, 260)
+		tt.Frame()
+		if err := tt.Focus("Cell"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Type("!")
+		tt.Key(0, ui.KeyEnter)
+		if err := tt.Focus("Other"); err != nil {
+			t.Fatal(err)
+		}
+		if submits != 1 || blurs != 0 || cancels != 0 {
+			t.Fatalf("got submits=%d blurs=%d cancels=%d, want 1/0/0", submits, blurs, cancels)
+		}
+	})
+
+	t.Run("outside focus calls blur only", func(t *testing.T) {
+		draft := "init"
+		var submits, blurs, cancels int
+		tt := ui.NewTester(func() {
+			ui.Column().Children(func() {
+				CellInput(&draft, func() { submits++ }, func() { blurs++ }, func() { cancels++ }, func(int) {}).Label("Cell")
+				ui.Button("Other")
+			})
+		}, 350, 260)
+		tt.Frame()
+		if err := tt.Focus("Cell"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Type("!")
+		if err := tt.Focus("Other"); err != nil {
+			t.Fatal(err)
+		}
+		if submits != 0 || blurs != 1 || cancels != 0 {
+			t.Fatalf("got submits=%d blurs=%d cancels=%d, want 0/1/0", submits, blurs, cancels)
+		}
+	})
+}

@@ -1062,7 +1062,7 @@ func (a *App) refreshQASpaceAfterMutation(spaceID string, activeFS *spacefs.FS, 
 				continue
 			}
 			if raw, err := readDocSource(sp, rel); err == nil {
-				if page, pErr := QAPage(rel, raw); pErr == nil && page != nil {
+				if page, pErr := qaPage(rel, raw, a.isLiveWindow()); pErr == nil && page != nil {
 					live[rel] = page
 				}
 			}
@@ -1566,6 +1566,7 @@ func (a *App) detachQASession(s *qaSession) {
 		t.stream.sync(t.answer, a.now)
 	}
 	a.setQASessionAllowsWrites(s, false)
+	s.cancelWheel()
 	clearQATOCState(s)
 	s.preview = qaPreviewState{}
 }

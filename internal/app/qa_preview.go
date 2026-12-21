@@ -11,7 +11,6 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/mermaid"
-	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	"github.com/egoist/mygo/style"
@@ -23,7 +22,6 @@ const (
 	qaMermaidMinHeight = float32(88)
 	qaMermaidMaxHeight = float32(340)
 	qaMermaidCacheMax  = 64
-	qaMermaidLayoutMax = 2048
 )
 
 type qaMermaidCacheEntry struct {
@@ -36,9 +34,6 @@ var (
 	qaMermaidCache   = map[string]qaMermaidCacheEntry{}
 	qaMermaidHits    uint64
 	qaMermaidMisses  uint64
-
-	qaMermaidLayoutMu sync.Mutex
-	qaMermaidLayouts  = map[string]*textlayout.TextLayout{}
 )
 
 func isQAMermaidLang(lang string) bool {
@@ -84,49 +79,8 @@ func qaMermaidFenceOpen(raw string) bool {
 	return strings.Trim(lastLine[closeLen:], " \t\r") != ""
 }
 
-func qaMermaidTextLayout(text string, size float32, bold bool, align int, maxW float32) *textlayout.TextLayout {
-	weight := 400
-	if bold {
-		weight = 600
-	}
-	key := fmt.Sprintf("%s|%g|%d|%d|%g", text, size, weight, align, maxW)
-
-	qaMermaidLayoutMu.Lock()
-	if l, ok := qaMermaidLayouts[key]; ok {
-		qaMermaidLayoutMu.Unlock()
-		return l
-	}
-	qaMermaidLayoutMu.Unlock()
-
-	var shapeAlign style.Alignment
-	switch {
-	case align < 0:
-		shapeAlign = style.Start
-	case align > 0:
-		shapeAlign = style.End
-	default:
-		shapeAlign = style.Center
-	}
-	l := textlayout.ShapeRichTextWith(
-		[]ui.Span{{Text: text, Style: style.Of(style.FontSize(size), style.FontWeight(style.Weight(weight)))}},
-		style.Of(style.Font("system-ui"), style.FontSize(size), style.FontWeight(weight)),
-		ui.TextShape{Width: maxW, Align: shapeAlign},
-	)
-
-	qaMermaidLayoutMu.Lock()
-	if len(qaMermaidLayouts) >= qaMermaidLayoutMax {
-		clear(qaMermaidLayouts)
-	}
-	qaMermaidLayouts[key] = l
-	qaMermaidLayoutMu.Unlock()
-	return l
-}
-
 func qaMermaidMeasure(text string, size float32, bold bool) (w, h float32) {
-	if text == "" {
-		return 0, size * 1.3
-	}
-	return qaMermaidTextLayout(text, size, bold, 0, 0).Size()
+	return editor.MeasureMermaidLabel(text, size, bold)
 }
 
 // qaParseMermaid parses and lays out Mermaid source with a bounded in-memory
@@ -204,13 +158,13 @@ func (a *App) qaMermaidCard(turn *qaTurn, b *qaBlock) {
 	// fenced block is still open during streaming.
 	c := ui.Current()
 	if turn != nil && (turn.running || turn.revealing || turn.view.streaming) && qaMermaidFenceOpen(b.raw) {
-		qaMarkdownCode(b)
+		qaMarkdownCode(b, a.qaReadingStyle())
 		return
 	}
 
 	diag, err := qaParseMermaid(b.text)
 	if err != nil {
-		qaMarkdownCode(b)
+		qaMarkdownCode(b, a.qaReadingStyle())
 		return
 	}
 
@@ -280,9 +234,7 @@ func (a *App) qaMermaidCard(turn *qaTurn, b *qaBlock) {
 			// Body: native vector diagram preview or highlighted Mermaid source.
 			if state.showSource {
 				spans := editor.CodeSpansFor("mermaid", b.text, pg)
-				ui.ScrollView().Style(style.Direction(style.Horizontal), style.Overflow(style.ScrollX)).Key("scroll").Children(func() {
-					ui.Spans(spans).Key("code").Style(style.Font("monospace"), style.FontSize(12.5), style.LineHeight(1.62), style.NoWrap(true), style.Padding(10, 14, 12, 14)).Selectable()
-				})
+				qaCodeText(spans, a.qaReadingStyle())
 			} else {
 				estW := float32(320)
 				if state.canvasW > 40 {
@@ -555,10 +507,7 @@ func paintQAMermaidDiagram(p *ui.Painter, diag mermaid.Diagram, ox, oy float32, 
 			pill := ui.Rect{X: lx - 4, Y: ly - 1, W: lb.W + 8, H: lb.H + 2}
 			p.Fill(pill, t.Background.Alpha(0.92), 4)
 		}
-		tl := qaMermaidTextLayout(lb.Text, lb.Size, lb.Bold, lb.Align, max(8, lb.W))
-		_, th := tl.Size()
-		drawY := ly + (lb.H-th)/2
-		tl.Draw(p, lx, drawY, fg)
+		editor.PaintMermaidLabel(p, lb, ox, oy, fg, t.Danger)
 	}
 }
 

@@ -588,7 +588,7 @@ func TestPaperPresetSwitchWithCustomPaper(t *testing.T) {
 	if err := tt.Click("使用 style.json 中的纸面底色"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
+	settle(tt)
 	assertPaperPixel("预览", s.Hex("#121212"))
 }
 

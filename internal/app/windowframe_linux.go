@@ -20,6 +20,7 @@ func kdeDesktop() bool {
 }
 
 func newAppWindow(opts mygo.WindowOptions, view func()) *mygo.Window {
+	opts = applyLinuxFrameOptions(opts)
 	if !kdeDesktop() {
 		opts.Content = ui.View(view)
 		return mygo.NewWindow(opts)
@@ -54,6 +55,14 @@ func newAppWindow(opts mygo.WindowOptions, view func()) *mygo.Window {
 	win.OnEnterFullScreen(updateFrame)
 	win.OnLeaveFullScreen(updateFrame)
 	return win
+}
+
+func applyLinuxFrameOptions(opts mygo.WindowOptions) mygo.WindowOptions {
+	// Niri applies opacity to each Wayland surface. Keep GTK's toplevel
+	// backing surface transparent so its offloaded content surface does not
+	// composite over an already faded copy of the window background.
+	opts.Transparent = opts.Transparent || niriCompositor()
+	return opts
 }
 
 func hasAppWindowControls() bool {

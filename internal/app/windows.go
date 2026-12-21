@@ -9,6 +9,7 @@ package app
 // do, follows renames and moves, and closing the window saves it.
 
 import (
+	"os"
 	"reflect"
 
 	"github.com/Ciao1019/ArcMD/internal/dbview"
@@ -58,9 +59,21 @@ func (a *App) openInWindow(sp *space.Space, rel string) {
 	if a.autosaveEnabled() && !a.flush() {
 		return
 	}
+	d := a.documentForWindow(sp, rel)
+	if d == nil {
+		return
+	}
+	w := &docWindow{doc: d}
+	w.win = a.makeWindow(docName(d.title()), func() { a.windowView(w) }, func() bool { return a.closeWindow(w) })
+	a.windows = append(a.windows, w)
+}
+
+// documentForWindow transfers an existing editor or loads a new one. The
+// caller installs it in the receiving window before retiring the old editor.
+func (a *App) documentForWindow(sp *space.Space, rel string) *document {
 	d := a.residentDocument(sp.ID, rel)
 	if d != nil {
-		// Keep d marked resident while moving it out of the main window into w.
+		// Keep d marked resident while detaching it from its previous owner.
 		a.movingDoc = d
 		defer func() { a.movingDoc = nil }()
 		// It leaves the main window, which shows what it showed before.
@@ -81,17 +94,62 @@ func (a *App) openInWindow(sp *space.Space, rel string) {
 		text, err := readDocSource(sp, rel)
 		if err != nil {
 			if a.noteMissingExternal(sp, rel, err) {
-				return
+				return nil
 			}
 			a.notify("无法打开 %s。%v", vault.Title(rel), err)
-			return
+			return nil
 		}
 		d = a.openDoc(sp, rel, text, false)
 		a.restoreReadingPosition(d)
 	}
-	w := &docWindow{doc: d}
-	w.win = a.makeWindow(docName(d.title()), func() { a.windowView(w) }, func() bool { return a.closeWindow(w) })
-	a.windows = append(a.windows, w)
+	return d
+}
+
+// A focus-only drop should not ask to discard either draft. Match the actual
+// file even if the space root uses a different spelling or a symlink.
+func (a *App) focusVisibleFile(info os.FileInfo) bool {
+	matches := func(d *document) bool {
+		if d == nil {
+			return false
+		}
+		open, err := os.Stat(d.fullPath())
+		return err == nil && os.SameFile(open, info)
+	}
+	for _, w := range a.windows {
+		if matches(w.doc) {
+			w.win.Focus()
+			return true
+		}
+	}
+	for _, d := range a.visibleDocuments() {
+		if matches(d) {
+			a.activateDocument(d)
+			a.showMainWindow()
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) openDroppedInWindow(w *docWindow, sp *space.Space, rel string) {
+	// A batch may select a document only after importing the other entries.
+	if other := a.windowOf(sp.ID, rel); other != nil {
+		other.win.Focus()
+		return
+	}
+	if d := a.residentDocument(sp.ID, rel); d != nil && (a.activateDocument(d) || a.dbPeek.open && a.dbPeek.doc == d) {
+		a.showMainWindow()
+		return
+	}
+	d := a.documentForWindow(sp, rel)
+	if d == nil {
+		return
+	}
+	old := w.doc
+	a.rememberReadingPosition(old)
+	w.doc = d
+	a.retireClosedDocuments(old)
+	a.modelChanged()
 }
 
 // makeWindow opens a system window titled title that shows view; closing
@@ -173,17 +231,9 @@ func (a *App) windowView(w *docWindow) {
 	c := ui.Current()
 	a.bindWindowModel(c, false)
 	c.SetMenuPresentation(ui.PopoverMenus)
-	d := w.doc
-	if d == nil {
-		paper := a.documentTheme(a.paperDark)
-		c.SetTheme(paper)
-		c.Root().Style(s.Background(paper.Background))
-		ui.Text(i18n.T("文档已关闭")).Style(s.TextColor(s.Palette.TextMuted), s.Padding(80, 24))
-		return
-	}
 	paperFor := func(base *ui.Theme) *ui.Theme {
 		dark := a.paperDark
-		if d.space != nil {
+		if d := w.doc; d != nil && d.space != nil {
 			th := space.ThemeOf(d.space)
 			if f := &a.spaceForm; f.open && f.id == d.space.ID {
 				th = f.theme
@@ -207,6 +257,19 @@ func (a *App) windowView(w *docWindow) {
 		}
 	})
 	c.Root().Style(s.Background(func() s.Color { return paperTheme.Get().Background }))
+	// A file watch can replace the document without closing its window. Rebind
+	// shortcuts, title and unsaved prompts along with the editor in that case.
+	ui.DynamicOn(func() *document { a.watchModel(); return w.doc }, func(d *document) {
+		if d == nil {
+			ui.Text(i18n.T("文档已关闭")).Style(s.TextColor(s.Palette.TextMuted), s.Padding(80, 24))
+			return
+		}
+		a.windowDocument(w, d, paperTheme)
+	})
+}
+
+func (a *App) windowDocument(w *docWindow, d *document, paperTheme *ui.Signal[*ui.Theme]) {
+	c := ui.Current()
 	if w.win != nil {
 		w.win.SetTitle(docName(d.title()))
 	}
@@ -219,6 +282,11 @@ func (a *App) windowView(w *docWindow) {
 	ui.Themed(paperTheme).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.DynamicOn(a.shortcutGeneration, func(uint64) {
 			a.commandShortcut("save", func() { a.withDocument(d, func() { a.flushCurrent() }) })
+			a.commandShortcut("reveal", func() {
+				if !a.modalBlocksLibraryEsc() {
+					a.revealDocument(d)
+				}
+			})
 			a.commandShortcut("source", func() { a.withDocument(d, a.toggleSource) })
 			a.commandShortcut("minimap", a.toggleMinimap)
 			a.commandShortcut("full-width", func() {
@@ -229,13 +297,11 @@ func (a *App) windowView(w *docWindow) {
 			for id, delta := range map[string]int{"zoom-in": 1, "zoom-out": -1, "zoom-reset": 0} {
 				a.commandShortcut(id, func() {
 					if a.canZoomPage(d) {
-						a.withDocument(d, func() {
-							if delta == 0 {
-								a.resetPageZoom()
-							} else {
-								a.stepPageZoom(delta)
-							}
-						})
+						if delta == 0 {
+							a.resetPageZoomFor(d)
+						} else {
+							a.stepPageZoomFor(d, delta)
+						}
 					}
 				})
 			}
@@ -292,9 +358,9 @@ func (a *App) windowView(w *docWindow) {
 				dark bool
 			}
 			ui.DynamicOn(func() winDocState {
-				pres := a.pagePresentation(w.doc)
+				pres := a.pagePresentation(d)
 				var width float32
-				if pres.doc != nil && (pres.doc.isMDZ() || pres.doc.isDatabase() || pres.source || pres.mapView != nil) {
+				if pres.doc != nil && (pres.doc.isMDZ() || pres.doc.isDatabase() || pres.mapView != nil) {
 					width = c.Size().Get().Width
 				}
 				return winDocState{pres, width, paperTheme.Get().Dark}
@@ -328,7 +394,7 @@ func (a *App) windowView(w *docWindow) {
 					return
 				}
 				if d.source {
-					a.sourceView(d, state.w)
+					a.sourceView(d, c.Size().Peek().Width)
 					return
 				}
 				a.documentMapWorkspace(d, state.w)

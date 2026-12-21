@@ -135,17 +135,22 @@ func (a *App) bookOptionsFor(d *document) editor.BookOptions {
 		}
 	}
 	return editor.BookOptions{
-		Theme:          c.Theme(),
-		Page:           a.withMenuAccent(pageStyle(a.paperDark)),
-		Title:          d.title(),
-		Async:          a.win != nil,
-		FontSize:       a.prefs.ReadingSize(),
-		LineHeight:     a.prefs.ReadingLine(),
-		FontFamily:     a.prefs.BodyFamily(),
-		Column:         a.prefs.Column(),
-		FullWidth:      a.prefs.FullWidth(),
-		Zoom:           a.pageZoom(),
-		OnZoom:         a.setPageZoom,
+		Theme:           c.Theme(),
+		Page:            a.withMenuAccent(pageStyle(a.paperDark)),
+		Title:           d.title(),
+		Async:           a.win != nil,
+		FontSize:        a.prefs.ReadingSize(),
+		LineHeight:      a.prefs.ReadingLine(),
+		FontFamily:      a.prefs.BodyBaseFamily(),
+		LatinFontFamily: a.prefs.BodyLatinFamily(),
+		Column:          a.prefs.Column(),
+		FullWidth:       a.prefs.FullWidth(),
+		Zoom:            a.pageZoomFor(d),
+		ZoomFunc: func() float32 {
+			a.watchModel()
+			return a.pageZoomFor(d)
+		},
+		OnZoom:         func(z float32) { a.setPageZoomFor(d, z) },
 		RevealFile:     revealFn,
 		OpenInBrowser:  browserFn,
 		SaveAsMarkdown: saveMDFn,
@@ -156,6 +161,12 @@ func (a *App) bookOptionsFor(d *document) editor.BookOptions {
 		},
 		LoadExternalImage: loadExtImg,
 		WebView:           webViewFn,
+		CreateCard: func(text, locator, label string) {
+			a.openCreateCardFromBook(d, text, locator, label)
+		},
+		RelatedCards:    func() []editor.RelatedCardItem { return a.relatedCardItemsForDoc(d) },
+		OpenRelatedCard: a.openRelatedCard,
+		CardGeneration:  a.cardGen,
 	}
 }
 
@@ -327,12 +338,12 @@ func (a *App) openBookFrom(d *document, rawURL string, split bool) {
 		}
 	}
 	if sp == nil && full != "" {
-		extSp, err := a.externalSpace()
+		extSp, err := a.ensureExternalSpace(!a.rememberExternal())
 		if err != nil {
 			a.notify("无法打开文档。%v", err)
 			return
 		}
-		name := extSp.AddExternal(full)
+		name := a.registerExternalFile(extSp, full)
 		a.saveState()
 		sp, rel = extSp, name
 	}

@@ -32,8 +32,12 @@ type qaRow struct {
 func (r qaRow) gap() float32 {
 	switch r.kind {
 	case qaAnswerRow:
-		if r.turn.view.blocks[r.index].kind == qaTableRow {
-			return 0
+		blocks := r.turn.view.blocks
+		if r.index >= 0 && r.index < len(blocks) && blocks[r.index].kind == qaTableRow {
+			if r.index+1 < len(blocks) && blocks[r.index+1].kind == qaTableRow && blocks[r.index+1].tableKey == blocks[r.index].tableKey {
+				return 0
+			}
+			return 7
 		}
 		return 7
 	case qaNarrativeRow:
@@ -55,25 +59,39 @@ const (
 	qaRule
 	qaCodeBlock
 	qaTableRow
+	qaWideTable
+	qaMathBlock
+	qaAlert
+	qaDetails
+	qaFootnoteDef
 )
 
 type qaBlock struct {
-	kind       qaBlockKind
-	text       string
-	raw        string
-	marker     string
-	indent     int
-	size       float32
-	start, end int
-	revision   uint32
-	language   string
-	runs       []qaRun
-	cells      []qaCell
-	header     bool
-	fade       *qaFade
-	partBase   int
-	partCount  int
-	reused     bool
+	kind        qaBlockKind
+	text        string
+	raw         string
+	marker      string
+	indent      int
+	quoteDepth  int
+	listCont    bool
+	size        float32
+	start, end  int
+	revision    uint32
+	language    string
+	alert       parser.Alert
+	open        bool
+	summary     string
+	detailsOpen bool
+	label       string
+	tableKey    int
+	runs        []qaRun
+	cells       []qaCell
+	children    []qaBlock
+	header      bool
+	fade        *qaFade
+	partBase    int
+	partCount   int
+	reused      bool
 }
 
 type qaTurnView struct {
@@ -85,6 +103,7 @@ type qaTurnView struct {
 	byNum                      map[int]citeRef
 	numbers                    map[string]int
 	chipWidths                 map[string]float32
+	chipScale                  float32
 	doc                        *parser.Document
 	streaming                  bool
 	tailUnits                  int

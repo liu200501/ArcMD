@@ -145,14 +145,15 @@ func (a *App) settingsAI(pal settingsLook) {
 	})
 
 	sep()
-	protocols := []string{"", agent.ProtocolChat, agent.ProtocolResponses}
-	names := []string{i18n.T("自动选择"), "Chat Completions", "Responses"}
+	protocols := []string{"", agent.ProtocolChat, agent.ProtocolResponses, agent.ProtocolAnthropic}
+	names := []string{i18n.T("自动选择"), "Chat Completions", "Responses", "Anthropic"}
 	modelView(a, func() [2]string { return [2]string{ai.Protocol, a.qaSettings().EffectiveProtocol()} }, func() {
 		effective := names[slices.Index(protocols, a.qaSettings().EffectiveProtocol())]
 		row("protocol", i18n.T("接口协议"), fmt.Sprintf(i18n.T("当前使用 %s，流式输出"), effective), func() {
 			at := max(0, slices.Index(protocols, ai.Protocol))
 			settingsSegmented(pal, "choice", i18n.T("接口协议"), &at, names...).OnChange(func() {
 				ai.Protocol = protocols[at]
+				a.dropStaleModels()
 				a.savePrefs()
 			})
 		})
@@ -177,6 +178,37 @@ func (a *App) settingsAI(pal settingsLook) {
 					ai.WritePolicy = prefs.AIWriteAuto
 					a.savePrefs()
 				})
+			})
+		})
+	})
+
+	sep()
+	modelView(a, func() prefs.AISendShortcut { return ai.EffectiveSendShortcut() }, func() {
+		current := ai.EffectiveSendShortcut()
+		mod := qaSendModName()
+		choices := []struct {
+			mode  prefs.AISendShortcut
+			label string
+		}{
+			{prefs.AISendEnter, "Enter"},
+			{prefs.AISendCmdEnterMultiline, fmt.Sprintf(i18n.T("%s + Enter 发送多行提示词"), mod)},
+			{prefs.AISendCmdEnter, fmt.Sprintf(i18n.T("始终 %s + Enter"), mod)},
+		}
+		selected := choices[0].label
+		for _, ch := range choices {
+			if ch.mode == current {
+				selected = ch.label
+				break
+			}
+		}
+		row("send-shortcut", i18n.T("发送快捷键"), i18n.T("选择 Enter 是发送提示词还是插入换行"), func() {
+			a.settingsMenuBtn(pal, "shortcut", selected, func(m *editor.PopupMenu) {
+				for _, ch := range choices {
+					menuChoiceItem(m, ch.label, ch.mode == current).OnClick(func() {
+						ai.SendShortcut = ch.mode
+						a.savePrefs()
+					})
+				}
 			})
 		})
 	})

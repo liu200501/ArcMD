@@ -9,6 +9,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -37,7 +38,11 @@ func feedView(
 	}
 	cardProps := visibleNonTitleProps(db, &view, excludeIDs...)
 
-	scroller := ui.ScrollView().Key("feed-scroll").TrackScroll(st.FeedScroll).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0))
+	var scroller ui.Element
+	ui.Column().Key("feed-scroll-wrap").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+		scroller = ui.ScrollView().Key("feed-scroll").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter))
+		uiscroll.Attach(scroller, uiscroll.Options{Vertical: true, Track: st.FeedScroll})
+	})
 	scroller.Children(func() {
 		ui.Column().Key("feed-center").Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(16, 20, 28, 20)).Children(func() {
 			ui.Column().Key("feed-stream").Style(s.Width(720), s.MaxWidth(s.Percent(100)), s.Gap(12)).Children(func() {

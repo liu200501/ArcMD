@@ -13,6 +13,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/templates"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/uistate"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
@@ -460,14 +461,16 @@ func (a *App) runAttachmentCleanup() {
 		if !it.selected {
 			continue
 		}
-		kept, ok := a.keepDeleted(sp.ID, sp.Name, sp.Root, it.rel)
-		if err := a.trashItem(it.full); err != nil {
+		kept, ok := a.keepDeletedAsset(sp.ID, sp.Name, sp.Root, it.rel)
+		itemTrashPath, err := a.trashItemResult(it.full)
+		if err != nil {
 			if ok {
 				a.bin.Forget(kept)
 			}
 			failed++
 			continue
 		}
+		a.recordOSTrashPaths(&kept, ok, itemTrashPath, "")
 		trashed++
 		freed += it.size
 		addCleanableAttachmentAncestors(sp, it.rel, dirCandidates)
@@ -559,7 +562,12 @@ func (a *App) attachmentCleanupView() {
 					Style(s.FontSize(12), s.TextColor(t.TextMuted))
 			})
 
-			ui.ScrollView().Key("cleanup-list").Style(s.MaxHeight(300)).TrackScroll(m.scroll.Track()).Children(func() {
+			var cleanupScroll ui.Element
+			ui.Column().Key("cleanup-list-wrap").Style(s.MaxHeight(300)).Children(func() {
+				cleanupScroll = ui.ScrollView().Key("cleanup-list").Style(s.Grow(1), s.MinHeight(0), s.Padding(2, uiscroll.Gutter, 2, 2))
+				uiscroll.Attach(cleanupScroll, uiscroll.Options{Vertical: true, Track: m.scroll.Track()})
+			})
+			cleanupScroll.Children(func() {
 				ui.Column().Style(s.Gap(4)).Children(func() {
 					for i := range m.items {
 						it := &m.items[i]

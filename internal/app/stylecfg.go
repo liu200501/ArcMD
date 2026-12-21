@@ -39,6 +39,7 @@ type styleConfigState struct {
 	mergedValid  bool
 	themeValid   [2]bool
 	cachedTheme  [2]*ui.Theme
+	cachedAccent [2]s.Color
 	pageValid    [2]bool
 	cachedPage   [2]editor.Page
 	// openFile substitutes for the platform file opener in tests.
@@ -228,8 +229,17 @@ func (a *App) documentTheme(dark bool) *ui.Theme {
 	if dark {
 		idx = 1
 	}
-	if !a.styleCfg.themeValid[idx] {
-		a.styleCfg.cachedTheme[idx] = documentThemeWith(dark, cfg)
+	uiFont := a.prefs.UIFamily()
+	if uiFont == "" {
+		uiFont = "system-ui"
+	}
+	acc := accentFill(a.look)
+	if !a.styleCfg.themeValid[idx] || a.styleCfg.cachedTheme[idx].Font != uiFont || a.styleCfg.cachedAccent[idx] != acc {
+		th := documentThemeWith(dark, cfg)
+		th.Font = uiFont
+		applySpaceScrollbar(th, acc, true)
+		a.styleCfg.cachedTheme[idx] = th
+		a.styleCfg.cachedAccent[idx] = acc
 		a.styleCfg.themeValid[idx] = true
 	}
 	return a.styleCfg.cachedTheme[idx]

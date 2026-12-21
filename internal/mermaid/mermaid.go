@@ -219,14 +219,84 @@ func extractFrontmatterTitle(fm string) string {
 func cleanDiagramLines(src string) []string {
 	rawLines := strings.Split(src, "\n")
 	var out []string
-	for _, ln := range rawLines {
+	for i := 0; i < len(rawLines); i++ {
 		// Strip trailing %% comments when not inside quotes.
-		clean := strings.TrimSpace(stripLineComment(ln))
+		clean := strings.TrimSpace(stripLineComment(rawLines[i]))
+		if clean == "" {
+			continue
+		}
+		if needsLineContinuation(clean) {
+			joined := clean
+			foundClose := false
+			for j := i + 1; j < len(rawLines); j++ {
+				part := strings.TrimSpace(rawLines[j])
+				joined += "\n" + part
+				if !needsLineContinuation(joined) {
+					joined = strings.TrimSpace(stripLineComment(joined))
+					i = j
+					foundClose = true
+					break
+				}
+			}
+			if foundClose {
+				clean = joined
+			}
+		}
 		if clean != "" {
 			out = append(out, clean)
 		}
 	}
 	return out
+}
+
+func needsLineContinuation(s string) bool {
+	inQuote := false
+	inMath := false
+	for i := 0; i < len(s); {
+		c := s[i]
+		if inQuote {
+			if c == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if c == '"' {
+				inQuote = false
+			}
+			i++
+			continue
+		}
+		if inMath {
+			if c == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if c == '$' && i+1 < len(s) && s[i+1] == '$' {
+				inMath = false
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			i++
+			continue
+		}
+		if c == '$' && i+1 < len(s) && s[i+1] == '$' {
+			if i+2 < len(s) && s[i+2] == '$' {
+				for i < len(s) && s[i] == '$' {
+					i++
+				}
+				continue
+			}
+			inMath = true
+			i += 2
+			continue
+		}
+		i++
+	}
+	return inQuote || inMath
 }
 
 func splitStatementLines(cleanLines []string) []string {
@@ -289,6 +359,12 @@ func splitSemicolons(s string) []string {
 			inQuote = c
 			continue
 		}
+		if c == '$' {
+			if end := mathSpanEndAt(s, i); end > i {
+				i = end - 1
+				continue
+			}
+		}
 		switch c {
 		case '[', '(', '{':
 			depth++
@@ -312,6 +388,27 @@ func normalizeLabel(s string) string {
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		s = s[1 : len(s)-1]
 	}
+	spans := ScanMathSpans(s)
+	if len(spans) == 0 {
+		return replaceLabelBreaks(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for _, sp := range spans {
+		if sp.Start > pos {
+			b.WriteString(replaceLabelBreaks(s[pos:sp.Start]))
+		}
+		b.WriteString(s[sp.Start:sp.End])
+		pos = sp.End
+	}
+	if pos < len(s) {
+		b.WriteString(replaceLabelBreaks(s[pos:]))
+	}
+	return b.String()
+}
+
+func replaceLabelBreaks(s string) string {
 	for _, br := range []string{"<br/>", "<br />", "<br>", "<BR/>", "<BR>", `\n`} {
 		s = strings.ReplaceAll(s, br, "\n")
 	}

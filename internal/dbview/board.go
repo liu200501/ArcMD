@@ -8,6 +8,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -179,7 +180,11 @@ func renderBoardColumns(
 	opts Options,
 	pal Palette,
 ) {
-	scroller := ui.ScrollView().Style(style.Direction(style.Horizontal), style.Overflow(style.ScrollX), style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Align(style.Stretch)).Key("board-x").TrackScroll(st.BoardScrollX)
+	var scroller ui.Element
+	ui.Column().Key("board-x-wrap").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+		scroller = ui.ScrollView().Style(style.Direction(style.Horizontal), style.Overflow(style.ScrollX), style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Align(style.Stretch), style.PaddingBottom(uiscroll.Gutter)).Key("board-x")
+		uiscroll.Attach(scroller, uiscroll.Options{Horizontal: true, Track: st.BoardScrollX})
+	})
 
 	scroller.Children(func() {
 		ui.Row().Key("board-row").Style(style.Padding(12, 18, 18, 18), style.Gap(12), style.Align(style.Stretch), style.MinHeight(style.Percent(100))).Children(func() {
@@ -436,7 +441,12 @@ func renderExpandedBoardColumn(
 		}
 
 		// Cards Scroll Body.
-		ui.ScrollView().Key("bcol-sc:"+g.Key).Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+		var colScroll ui.Element
+		ui.Column().Key("bcol-sc-wrap:"+g.Key).Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+			colScroll = ui.ScrollView().Key("bcol-sc:"+g.Key).Style(style.Grow(1), style.MinHeight(0), style.PaddingEnd(uiscroll.Gutter))
+			uiscroll.Attach(colScroll, uiscroll.Options{Vertical: true})
+		})
+		colScroll.Children(func() {
 			ui.Column().Key("bcards:"+g.Key).Style(style.Padding(2, 8, 10, 8), style.Gap(8)).Children(func() {
 				var ids []string
 				for _, rec := range rows {
@@ -964,7 +974,7 @@ func renderAddBoardGroupSlot(
 			in := uimenu.TextInput(&st.NewGroupName)
 			in.
 				Placeholder(i18n.T("分组名称…")).Label(i18n.T("分组名称")).
-				Style(style.Height(30), style.Padding(4, 8), style.Radius(6), style.Background(pal.Paper), style.TextColor(pal.Text)).AutoFocus()
+				Style(style.Height(30), style.Padding(4, 8), style.Radius(6), style.Background(pal.Paper), style.TextColor(pal.Text))
 			if st.NewGroupFocusPending {
 				in.Focus()
 				st.NewGroupFocusPending = false

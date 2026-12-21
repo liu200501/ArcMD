@@ -7,6 +7,8 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/dbview"
+	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/uitest"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -100,6 +102,16 @@ func TestTableRenderAndBrowse(t *testing.T) {
 	// Default footer displays total count "共 3 条".
 	if !tt.HasText("共 3 条") {
 		t.Fatalf("expected row count badge in header, got texts=%v", tt.Texts())
+	}
+}
+
+func TestTraditionalTableRecordCount(t *testing.T) {
+	lang := i18n.Language()
+	t.Cleanup(func() { i18n.SetLanguage(lang) })
+	i18n.SetLanguage("zh-Hant")
+	_, tt, _, _, _ := makeTester(t, buildTestStore(t))
+	if !tt.HasText("3 筆資料") {
+		t.Fatalf("table record count is missing: %v", tt.Texts())
 	}
 }
 
@@ -332,7 +344,7 @@ func TestNewRecordOpenPeekAndPageProperties(t *testing.T) {
 	pt := ui.NewTester(func() {
 		c := ui.Current()
 		c.SetTheme(ui.LightTheme())
-		dbview.PagePropertiesView(st, targetRec.ID, state, &collapsed, dbview.Options{})
+		dbview.PagePropertiesView(st, targetRec.ID, &collapsed, dbview.Options{})
 	}, 480, 400)
 	pt.SetLocale("zh-Hans")
 	pt.Frame()
@@ -362,8 +374,8 @@ func TestBeuiTableSortSelectHandlesAndInsert(t *testing.T) {
 	}
 
 	// 1. Meta row count & header sort cycling (none -> asc -> desc -> none).
-	if !tt.HasText("3 行") {
-		t.Fatalf("expected '3 行' in table meta strip, texts=%v", tt.Texts())
+	if !tt.HasText("3 条记录") {
+		t.Fatalf("expected '3 条记录' in table meta strip, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("负责人"); err != nil {
 		t.Fatalf("click 负责人 header sort (asc) failed: %v", err)
@@ -484,8 +496,8 @@ func TestBeuiTableSortSelectHandlesAndInsert(t *testing.T) {
 	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
 
-	if len(st.Records()) != 4 || !tt.HasText("新插行") || !tt.HasText("4 行") {
-		t.Fatalf("expected inserted row 新插行 and '4 行', count=%d texts=%v", len(st.Records()), tt.Texts())
+	if len(st.Records()) != 4 || !tt.HasText("新插行") || !tt.HasText("4 条记录") {
+		t.Fatalf("expected inserted row 新插行 and '4 条记录', count=%d texts=%v", len(st.Records()), tt.Texts())
 	}
 	res := st.Query(state.ActiveViewID(), database.QueryOptions{Now: time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)})
 	planRowIdx, newRowIdx := -1, -1
@@ -520,5 +532,125 @@ func TestBeuiTableSortSelectHandlesAndInsert(t *testing.T) {
 	tt.Frame()
 	if len(st.Records()) != 3 || tt.HasText("新插行") {
 		t.Fatalf("expected 新插行 deleted, count=%d texts=%v", len(st.Records()), tt.Texts())
+	}
+}
+
+func TestPagePropertiesViewUpdatesOnStoreRevision(t *testing.T) {
+	st := buildTestStore(t)
+	rec := st.RecordByPath("产品路线图/plan.md")
+	if rec == nil {
+		t.Fatal("missing plan.md record")
+	}
+
+	collapsed := false
+	pt := ui.NewTester(func() {
+		c := ui.Current()
+		c.SetTheme(ui.LightTheme())
+		dbview.PagePropertiesView(st, rec.ID, &collapsed, dbview.Options{})
+	}, 480, 400)
+	pt.SetLocale("zh-Hans")
+	pt.Frame()
+
+	if !pt.HasText("进行中") || pt.HasText("已阻断") {
+		t.Fatalf("expected initial status 进行中, texts=%v", pt.Texts())
+	}
+
+	if _, err := st.SetCell(rec.ID, "prop_status", database.TextValue("已阻断")); err != nil {
+		t.Fatal(err)
+	}
+	pt.Frame()
+	pt.Frame()
+
+	if !pt.HasText("已阻断") || pt.HasText("进行中") {
+		t.Fatalf("expected PagePropertiesView to update status to 已阻断, texts=%v", pt.Texts())
+	}
+}
+
+func TestPagePropertiesConfigureNewRelation(t *testing.T) {
+	store := buildTestStore(t)
+	rec := store.RecordByPath("产品路线图/plan.md")
+	tt := ui.NewTester(func() {
+		dbview.PagePropertiesView(store, rec.ID, nil, dbview.Options{})
+	}, 560, 800)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+
+	for _, label := range []string{"添加属性", "属性类型"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(300 * time.Millisecond)
+	}
+	if err := uitest.ChooseMenuItem(tt, "关联"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("创建"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasExactText("双向关联") || tt.HasExactText("属性名称") {
+		t.Fatalf("expected the new relation's settings in the record sheet, got %v", tt.Texts())
+	}
+}
+
+func TestPagePropertiesURLHoverDoesNotJitterLayout(t *testing.T) {
+	st := buildTestStore(t)
+	if err := st.AddProperty(database.Property{
+		ID:   "prop_source",
+		Key:  "source",
+		Name: "来源",
+		Type: database.PropURL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	longURL := "https://ci-example.invalid:8443/job/sample-org/job/pipeline/job/verify-build/117/console"
+	rec := st.RecordByPath("产品路线图/plan.md")
+	if rec == nil {
+		t.Fatal("missing plan.md record")
+	}
+	if _, err := st.SetCell(rec.ID, "prop_source", database.TextValue(longURL)); err != nil {
+		t.Fatal(err)
+	}
+
+	collapsed := false
+	pt := ui.NewTester(func() {
+		c := ui.Current()
+		c.SetTheme(ui.LightTheme())
+		dbview.PagePropertiesView(st, rec.ID, &collapsed, dbview.Options{})
+	}, 440, 480)
+	pt.SetLocale("zh-Hans")
+	pt.Frame()
+
+	urlRectBefore, ok := pt.Find(longURL)
+	if !ok {
+		t.Fatalf("missing URL text, texts=%v", pt.Texts())
+	}
+	addRectBefore, ok := pt.Find("添加属性")
+	if !ok {
+		t.Fatalf("missing 添加属性 button, texts=%v", pt.Texts())
+	}
+	if _, ok := pt.Find("打开链接"); ok {
+		t.Fatal("did not expect 打开链接 button visible before hover")
+	}
+
+	pt.MoveTo(ui.Point{X: urlRectBefore.X + 8, Y: urlRectBefore.Y + urlRectBefore.H/2})
+	pt.Frame()
+
+	if _, ok := pt.Find("打开链接"); !ok {
+		t.Fatal("expected 打开链接 button visible on URL hover")
+	}
+	urlRectAfter, ok := pt.Find(longURL)
+	if !ok {
+		t.Fatalf("missing URL text after hover, texts=%v", pt.Texts())
+	}
+	addRectAfter, ok := pt.Find("添加属性")
+	if !ok {
+		t.Fatalf("missing 添加属性 after hover, texts=%v", pt.Texts())
+	}
+	if urlRectAfter != urlRectBefore {
+		t.Fatalf("expected URL bounds unchanged on hover, before=%+v after=%+v", urlRectBefore, urlRectAfter)
+	}
+	if addRectAfter != addRectBefore {
+		t.Fatalf("expected following rows unchanged on hover, before=%+v after=%+v", addRectBefore, addRectAfter)
 	}
 }

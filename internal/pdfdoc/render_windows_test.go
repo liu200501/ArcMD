@@ -4,6 +4,9 @@ package pdfdoc
 
 import (
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +14,26 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func TestWinPagePixelsNormalizesDisplayScale(t *testing.T) {
+	// Exercise 150% output even on a CI desktop set to 100%. Both edges
+	// must survive scaling, including after a clockwise quarter turn.
+	const width, height = 400, 566
+	red := color.RGBA{R: 255, A: 255}
+	blue := color.RGBA{B: 255, A: 255}
+	for _, size := range []image.Point{{400, 566}, {600, 849}, {300, 424}} {
+		src := image.NewRGBA(image.Rectangle{Max: size})
+		draw.Draw(src, image.Rect(0, 0, size.X, 12), image.NewUniform(red), image.Point{}, draw.Src)
+		draw.Draw(src, image.Rect(0, size.Y-12, size.X, size.Y), image.NewUniform(blue), image.Point{}, draw.Src)
+		got := rotateRGBA(winPagePixels(src, width, height), 90)
+		if got.Bounds() != image.Rect(0, 0, height, width) {
+			t.Fatalf("source %v: rotated bounds %v", size, got.Bounds())
+		}
+		if got.RGBAAt(2, width/2) != blue || got.RGBAAt(height-3, width/2) != red {
+			t.Fatalf("source %v: lost page edges after scaling and rotation", size)
+		}
+	}
+}
 
 func TestOpenPreservesCallerThreadForOLE(t *testing.T) {
 	pdfPath := filepath.Join(t.TempDir(), "sample.pdf")

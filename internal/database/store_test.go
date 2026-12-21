@@ -834,3 +834,146 @@ func TestCloneSchemaAndSchemaSnapshotOmitInlineRows(t *testing.T) {
 		t.Fatalf("expected Store.Database() to still include InlineRows, got %d", len(fresh.InlineRows))
 	}
 }
+
+func TestUnsortedQueryPreservesInsertionOrderOnCreateAndRename(t *testing.T) {
+	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+
+	t.Run("inline database", func(t *testing.T) {
+		db := NewDefault("InlineOrder", SourceConfig{Type: SourceInline})
+		db.InlineRows = []*Record{
+			{ID: "r1", Title: "上线前检查", Props: map[string]Value{}},
+			{ID: "r2", Title: "功能优化", Props: map[string]Value{}},
+			{ID: "r3", Title: "需求评审", Props: map[string]Value{}},
+		}
+		st := NewStore("", "inline.db.md", db)
+		viewID := db.ActiveView
+
+		u1, err := st.CreateRecord("未命名记录", nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		u2, err := st.CreateRecord("未命名记录", nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := st.Query(viewID, QueryOptions{Now: now})
+		want := []string{"r1", "r2", "r3", u1.ID, u2.ID}
+		if got := rowIDs(res.Rows); !slices.Equal(got, want) {
+			t.Fatalf("unsorted inline create order = %v, want %v", got, want)
+		}
+
+		// Renaming u1 must not cause it to jump to a different position.
+		if _, err := st.SetCell(u1.ID, "prop_title", TextValue("AAA 置顶字符")); err != nil {
+			t.Fatal(err)
+		}
+		res = st.Query(viewID, QueryOptions{Now: now})
+		if got := rowIDs(res.Rows); !slices.Equal(got, want) {
+			t.Fatalf("order jumped after rename = %v, want %v", got, want)
+		}
+
+		// With an explicit ManualOrder set, newly created rows append after ManualOrder in creation order.
+		if err := st.SetManualOrder(viewID, []string{"r3", "r1", "r2"}); err != nil {
+			t.Fatal(err)
+		}
+		u3, err := st.CreateRecord("未命名记录", nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res = st.Query(viewID, QueryOptions{Now: now})
+		wantManual := []string{"r3", "r1", "r2", u1.ID, u2.ID, u3.ID}
+		if got := rowIDs(res.Rows); !slices.Equal(got, wantManual) {
+			t.Fatalf("order with manualOrder + new records = %v, want %v", got, wantManual)
+		}
+
+		// Explicit sort rules continue to sort alphabetically.
+		sorted := st.Query(viewID, QueryOptions{
+			Now:        now,
+			AdHocSorts: []SortRule{{PropertyID: "prop_title", Desc: false}},
+		})
+		if sorted.Rows[0].ID != u1.ID {
+			t.Fatalf("expected explicit title asc sort to place AAA first, got %q (%q)", sorted.Rows[0].ID, sorted.Rows[0].Title)
+		}
+	})
+
+	t.Run("folder database persists bottom order across refresh and reopen", func(t *testing.T) {
+		root := t.TempDir()
+		db := NewDefault("FolderOrder", SourceConfig{Type: SourceFolder})
+		raw, err := EncodeDatabaseMarkdown(db, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := vault.Write(root, "FolderOrder.db.md", raw); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range []struct{ file, title string }{
+			{"a.md", "需求评审"},
+			{"b.md", "上线前检查"},
+			{"c.md", "功能优化"},
+		} {
+			if err := vault.Write(root, filepath.ToSlash(filepath.Join("FolderOrder", item.file)), "# "+item.title+"\n"); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		st, err := Open(root, "FolderOrder.db.md", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		viewID := st.SchemaSnapshot().ActiveView
+		baseIDs := rowIDs(st.Query(viewID, QueryOptions{Now: now}).Rows)
+		if len(baseIDs) != 3 {
+			t.Fatalf("expected 3 baseline rows, got %v", baseIDs)
+		}
+
+		u1, err := st.CreateRecord("未命名记录", nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		u2, err := st.CreateRecord("未命名记录", nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := append(slices.Clone(baseIDs), u1.ID, u2.ID)
+		if got := rowIDs(st.Query(viewID, QueryOptions{Now: now}).Rows); !slices.Equal(got, want) {
+			t.Fatalf("folder create order = %v, want %v", got, want)
+		}
+
+		// Rename u1 title, flush, persist schema, Refresh, and reopen from disk.
+		if _, err := st.SetCell(u1.ID, "prop_title", TextValue("AAA 接口压测")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.FlushRecord(u1.ID); err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := EncodeDatabaseMarkdown(st.Database(), st.Query(viewID, QueryOptions{Now: now}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := vault.Write(root, "FolderOrder.db.md", encoded); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Refresh(nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := rowIDs(st.Query(viewID, QueryOptions{Now: now}).Rows); !slices.Equal(got, want) {
+			t.Fatalf("order after Refresh = %v, want %v", got, want)
+		}
+
+		reopened, err := Open(root, "FolderOrder.db.md", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := rowIDs(reopened.Query(viewID, QueryOptions{Now: now}).Rows); !slices.Equal(got, want) {
+			t.Fatalf("order after Reopen = %v, want %v", got, want)
+		}
+
+		// Deleting u1 prunes it cleanly from ManualOrder.
+		if _, err := reopened.DeleteRecord(u1.ID); err != nil {
+			t.Fatal(err)
+		}
+		wantAfterDel := append(slices.Clone(baseIDs), u2.ID)
+		if got := rowIDs(reopened.Query(viewID, QueryOptions{Now: now}).Rows); !slices.Equal(got, wantAfterDel) {
+			t.Fatalf("order after DeleteRecord = %v, want %v", got, wantAfterDel)
+		}
+	})
+}

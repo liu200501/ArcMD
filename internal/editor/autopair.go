@@ -13,6 +13,7 @@ import (
 type autoPair struct {
 	start, end  int
 	open, close string
+	altClose    string
 	image       *imagePairSnapshot
 }
 
@@ -32,11 +33,30 @@ var bracketPairs = map[string][2]string{
 	"‘":  {"‘", "’"},
 }
 
-func pairCloserMatches(close, typed string) bool {
-	if close == typed {
+func pairCloserMatches(p autoPair, typed string) bool {
+	if p.close == typed || (p.altClose != "" && p.altClose == typed) {
 		return true
 	}
-	return (close == "”" && typed == "\"") || (close == "’" && typed == "'")
+	return (p.close == "”" && typed == "\"") || (p.close == "’" && typed == "'")
+}
+
+func isWordQuoteNeighbor(r rune) bool {
+	return (unicode.IsLetter(r) && !han(r)) || unicode.IsDigit(r)
+}
+
+func hasUnclosedQuoteBefore(before string, open, close rune) bool {
+	depth := 0
+	for _, r := range before {
+		switch r {
+		case open:
+			depth++
+		case close:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return depth > 0
 }
 
 func (e *Editor) inInlineMathAt(pos int) bool {
@@ -64,12 +84,11 @@ func (e *Editor) upgradeEmptyDollarPair(l document.Leaf, pos int) bool {
 }
 
 func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
-	if e.noAutoPair || e.ReadOnly {
+	if e.pairRevision != e.Revision() || e.noAutoPair {
 		e.pairs = nil
-		return false
 	}
-	if e.pairRevision != e.Revision() {
-		e.pairs = nil
+	if e.ReadOnly {
+		return false
 	}
 	target := e.Selection().Range
 	if e.mark != nil {
@@ -79,21 +98,83 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 		target = e.validRange(*r)
 	}
 	l := e.LeafAt(target.Start)
-	if literalBlock(l.Block.Kind) || e.CurrentStyle().Code || e.CurrentStyle().Kbd {
+	cur := e.CurrentStyle()
+	if cur.Code && e.filledInline != nil && len(e.pairs) > 0 {
+		// Code stays literal while surrounding bracket pairs move with it.
+		e.shiftPairs(target, document.Len(text))
+		e.Buffer.ReplaceText(r, text)
+		e.pairRevision = e.Revision()
+		return true
+	}
+	if literalBlock(l.Block.Kind) || cur.Code || cur.Kbd {
 		e.pairs = nil
 		return false
 	}
+	noBreak := !strings.ContainsAny(text, "\r\n\u2028")
+	backtick := noBreak && strings.HasSuffix(text, "`")
+	imeInlineDelim := e.mark != nil && noBreak && len(text) > 0 && strings.ContainsRune("*_~=", rune(text[len(text)-1]))
+	inImage := e.inImageDestination(target.Start, target.End)
+	if cur.Link == "" && e.caretCommit(r) {
+		if !inImage && !e.inInlineMathAt(target.Start) && e.tryEscape(l, target, text) {
+			return true
+		}
+		if !e.noAutoPair && e.tryFillInline(l, target, text) {
+			return true
+		}
+		if backtick && !e.inInlineMathAt(target.Start) && !inImage {
+			e.typeInlineDelimiter(l, text)
+			return true
+		}
+		if imeInlineDelim && !e.inInlineMathAt(target.Start) && !inImage && !inUnclosedInlineCode(l, target.Start) {
+			e.typeInlineDelimiter(l, text)
+			return true
+		}
+	}
+	pair, ok := bracketPairs[text]
+	if ok || text == "”" || text == "’" || text == "-" || text == "." || text == "*" || text == "_" || text == "~" || text == "=" || text == ">" {
+		if (target.Start == target.End || e.mark != nil) && inUnclosedInlineCode(l, target.Start) {
+			e.smartBack = smartRollback{}
+			e.shiftPairs(target, document.Len(text))
+			e.Buffer.ReplaceText(r, text)
+			e.pairRevision = e.Revision()
+			return true
+		}
+	}
+	if e.noAutoPair {
+		if !inImage && e.trySmartInput(r, text) {
+			return true
+		}
+		e.smartBack = smartRollback{}
+		if text == " " && r == nil && e.mark == nil && e.mathFence.dismissed && e.mathFence.rev == e.Revision() && l.Block.ID == e.mathFence.blockID {
+			e.mathFence = mathFenceRollback{}
+			e.Engine.ReplaceLiteral(target.Start, target.End, text)
+			e.sync()
+			e.pairRevision = e.Revision()
+			return true
+		}
+		return false
+	}
 	inMath := e.inInlineMathAt(target.Start)
+	// Typing \$ in TeX inserts a literal dollar before the paired closer.
+	// The unfinished escape may temporarily hide the inline math object.
+	escapedDollar := false
+	if text == "$" && target.Start > l.Start && e.caretCommit(r) {
+		before := e.slice(l.Start, target.Start)
+		escapedDollar = hasOddPrecedingBackslashes(before, len(before))
+		if escapedDollar {
+			ok = false
+		}
+	}
 	// An IME owns its preedit range. Pair the final committed character, never
 	// the provisional candidate: a committed single rune at a collapsed caret
 	// (mark included, as a Chinese IME commits "[" and "]") closes a pair too,
 	// so "- [ ]" typed through an IME still becomes a task.
 	committed := r == nil && target.Start == target.End && document.Len(text) == 1
-	if committed && (e.mark == nil || *e.mark == target) {
+	if !escapedDollar && committed && (e.mark == nil || *e.mark == target) {
 		for i := len(e.pairs) - 1; i >= 0; i-- {
 			p := e.pairs[i]
 			clLen := document.Len(p.close)
-			if p.end == target.Start && pairCloserMatches(p.close, text) && e.slice(p.end, p.end+clLen) == p.close {
+			if p.end == target.Start && pairCloserMatches(p, text) && e.slice(p.end, p.end+clLen) == p.close {
 				if text == "$" && e.upgradeEmptyDollarPair(l, target.Start) {
 					return true
 				}
@@ -124,15 +205,30 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 			return true
 		}
 	}
-	pair, ok := bracketPairs[text]
-	inImage := e.inImageDestination(target.Start, target.End)
+	altClose := ""
+	if !ok && (text == "”" || text == "’") {
+		before := ""
+		if target.Start > l.Start {
+			before = e.slice(l.Start, target.Start)
+		}
+		switch text {
+		case "”":
+			if !hasUnclosedQuoteBefore(before, '“', '”') {
+				pair, altClose, ok = [2]string{"“", "”"}, "“", true
+			}
+		case "’":
+			if !hasUnclosedQuoteBefore(before, '‘', '’') {
+				pair, altClose, ok = [2]string{"‘", "’"}, "‘", true
+			}
+		}
+	}
 	if inImage && text != "(" {
 		ok = false
 	}
 	if utf8.RuneCountInString(text) != 1 {
 		ok = false
 	}
-	if ok && inMath && (text == "\"" || text == "'" || text == "$") {
+	if ok && inMath && (text == "\"" || text == "'" || text == "”" || text == "’" || text == "$") {
 		ok = false
 	}
 	if ok && (text == "\"" || text == "'") && e.inOpenHTMLTag(target.Start, l.Start) {
@@ -163,6 +259,9 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 			return true
 		}
 		e.Buffer.ReplaceText(r, text)
+		if e.Caret < target.Start {
+			e.pairs = nil
+		}
 		e.pairRevision = e.Revision()
 		e.dropStrandedPairCloser(pairs, target.Start, target.End)
 		return true
@@ -180,14 +279,17 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 			}
 		}
 		prev, _ := utf8.DecodeLastRuneInString(before)
-		if text == "$" && prev == '$' && e.mark == nil && r == nil && target.Start == target.End && target.Start == l.End && l.Block.Kind == "paragraph" && l.Parent != nil {
+		// A literal dollar next to an opener (\$$x$) is not a display fence.
+		at := target.Start - l.Start
+		doubleDollar := text == "$" && prev == '$' && tokenAllowed(l.Block, at-1, at)
+		if doubleDollar && e.mark == nil && r == nil && target.Start == target.End && target.Start == l.End && l.Block.Kind == "paragraph" && l.Parent != nil {
 			e.smartBack = smartRollback{}
 			e.Buffer.ReplaceText(r, text)
 			e.pairRevision = e.Revision()
 			e.tryCompileDisplayMathParagraph()
 			return true
 		}
-		if prev == '\\' || (text == "'" || text == "\"") && (unicode.IsLetter(prev) || unicode.IsDigit(prev)) || text == "$" && prev == '$' || !inImage && image == nil && strings.Contains(before, "://") {
+		if prev == '\\' || (text == "'" || text == "\"" || text == "’") && isWordQuoteNeighbor(prev) || doubleDollar || !inImage && image == nil && strings.Contains(before, "://") {
 			e.pairs = nil
 			return false
 		}
@@ -195,10 +297,10 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 	// Quotes within a word are literal; selected words are still wrapped.
 	if target.Start == target.End && target.End < l.End {
 		next, _ := utf8.DecodeRuneInString(e.slice(target.End, l.End))
-		if (text == "'" || text == "\"") && (unicode.IsLetter(next) || unicode.IsDigit(next)) {
+		if (text == "'" || text == "\"" || text == "’") && isWordQuoteNeighbor(next) {
 			return false
 		}
-		if text == "$" && (unicode.IsDigit(next) || next == '$') {
+		if text == "$" && (unicode.IsDigit(next) || next == '$' && tokenAllowed(l.Block, target.End-l.Start, target.End-l.Start+1)) {
 			return false
 		}
 	}
@@ -223,7 +325,7 @@ func (e *Editor) pairInput(r *ui.TextInputRange, text string) bool {
 		e.SetSelection(a+nOpen, a+nOpen)
 	}
 	end := a + nOpen + document.Len(selected)
-	e.pairs = append(e.pairs, autoPair{start: a, end: end, open: open, close: close, image: image})
+	e.pairs = append(e.pairs, autoPair{start: a, end: end, open: open, close: close, altClose: altClose, image: image})
 	e.pairRevision = e.Revision()
 	return true
 }
@@ -350,6 +452,7 @@ func (e *Editor) tabOutPair() bool {
 	e.smartBack = smartRollback{}
 	if p.close == ")" {
 		e.compileTypedImage(after)
+		e.compileTypedLink()
 	}
 	e.reveal = true
 	return true
@@ -357,6 +460,16 @@ func (e *Editor) tabOutPair() bool {
 
 func (e *Editor) paintActivePair(p *ui.Painter, bounds ui.Rect, t *ui.Theme) {
 	if !e.focused || e.ReadOnly || e.printing {
+		return
+	}
+	if e.inFilledInline() {
+		if rect, _, ok := e.BoundsForRange(e.Selection().Range); ok {
+			row := e.ensureRow(e.rowIndexAt(e.Caret))
+			dx, dy := e.visualOffset(*row)
+			rect.X += bounds.X + dx
+			rect.Y += bounds.Y + dy
+			e.paintTabOutBadge(p, rect, t)
+		}
 		return
 	}
 	ap, _, ok := e.activePair()

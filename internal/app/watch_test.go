@@ -60,6 +60,28 @@ func written(rel string) mygo.FileEvent { return mygo.FileEvent{Op: mygo.FileWri
 // conflictText is the bar's, not the toast's, which HasText would match too.
 const conflictText = "这里还有未保存的修改"
 
+func TestReloadPreservesReadingLock(t *testing.T) {
+	a, tt, w := watchApp(t)
+	before := a.doc
+	before.ed.SetReadOnly(true)
+	writeElsewhere(t, a, "Welcome.md", "# From disk")
+	w.fire(t, a, tt, written("Welcome.md"))
+	if a.doc == before || !strings.Contains(a.doc.text(), "From disk") || !a.doc.ed.ReadOnly {
+		t.Fatal("the file watch must refresh the text without unlocking the editor")
+	}
+	before = a.doc
+	a.reload()
+	tt.Frame()
+	if a.doc == before || !a.doc.ed.ReadOnly {
+		t.Fatal("manual reload cleared the reading lock")
+	}
+	a.doc.ed.SetReadOnly(false)
+	a.reload()
+	if a.doc.ed.ReadOnly {
+		t.Fatal("an unlocked document should remain editable")
+	}
+}
+
 // A document without edits follows its file.
 func TestWatchReloadsCleanDocument(t *testing.T) {
 	a, tt, w := watchApp(t)
@@ -183,6 +205,29 @@ func TestWatchFollowsFiles(t *testing.T) {
 		if d.Path == "Fresh.md" {
 			t.Error("removed document still listed")
 		}
+	}
+}
+
+func TestWatchForgetsReadingLockOnlyAfterRemoval(t *testing.T) {
+	a, tt, w := watchApp(t)
+	const rel = "Journal/Ideas.md"
+	a.open(rel)
+	a.setDocumentReadOnly(a.doc, true)
+	a.open("Welcome.md")
+	sp := a.state.ActiveSpace()
+	remove := mygo.FileEvent{Op: mygo.FileRemove, Path: rel}
+	writeElsewhere(t, a, rel, "# Updated")
+	w.fire(t, a, tt, remove, mygo.FileEvent{Op: mygo.FileCreate, Path: rel})
+	if !sp.IsReadOnly(rel) {
+		t.Fatal("a replacement save should preserve the lock")
+	}
+	if err := os.Remove(filepath.Join(sp.Root, rel)); err != nil {
+		t.Fatal(err)
+	}
+	w.fire(t, a, tt, remove)
+	st, err := a.store.Load()
+	if err != nil || st.Get(sp.ID).IsReadOnly(rel) {
+		t.Fatalf("removed file kept its lock on disk: %v", err)
 	}
 }
 

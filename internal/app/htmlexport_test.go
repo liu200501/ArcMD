@@ -42,6 +42,9 @@ func TestExportHTMLDrawsCodeAndDiagrams(t *testing.T) {
 	if strings.Contains(string(page), "language-mermaid") {
 		t.Fatal("exported page still shows the Mermaid source")
 	}
+	if strings.Count(string(page), "<html") != 1 || strings.Count(string(page), "<body>") != 1 || strings.Contains(string(page), "<!--StartFragment-->") {
+		t.Fatalf("exported page has nested clipboard html/body wrapper:\n%s", page)
+	}
 }
 
 func TestHTMLPageStylesCodeAndDiagrams(t *testing.T) {

@@ -128,32 +128,15 @@ func (e *Editor) insertMermaidBlock(src string) {
 	e.reveal = true
 }
 
-func (e *Editor) mermaidTextLayout(text string, size float32, bold bool, align int, maxW float32) *textlayout.TextLayout {
-	weight := 400
-	if bold {
-		weight = 600
-	}
-	key := fmt.Sprintf("%s|%g|%d|%d|%g", text, size, weight, align, maxW)
+func (e *Editor) mermaidLabelLayout(text string, size float32, bold bool, align int, maxW float32) *mermaidLabel {
+	key := mermaidLabelKey(text, size, bold, align, maxW)
 	if l, ok := e.mermaidLayouts[key]; ok {
 		return l
 	}
 	if e.mermaidLayouts == nil || len(e.mermaidLayouts) > 4096 {
-		e.mermaidLayouts = map[string]*textlayout.TextLayout{}
+		e.mermaidLayouts = map[string]*mermaidLabel{}
 	}
-	var shapeAlign style.Alignment
-	switch {
-	case align < 0:
-		shapeAlign = style.Start
-	case align > 0:
-		shapeAlign = style.End
-	default:
-		shapeAlign = style.Center
-	}
-	l := textlayout.ShapeRichTextWith(
-		[]ui.Span{{Text: text, Style: style.Of(style.FontSize(size), style.FontWeight(style.Weight(weight)))}},
-		style.Of(style.Font("system-ui"), style.FontSize(size), style.FontWeight(weight)),
-		ui.TextShape{Width: maxW, Align: shapeAlign},
-	)
+	l := shapeMermaidLabel(text, size, bold, align, maxW, e.mathMeasurer())
 	e.mermaidLayouts[key] = l
 	return l
 }
@@ -162,8 +145,7 @@ func (e *Editor) measureMermaid(text string, size float32, bold bool) (w, h floa
 	if text == "" {
 		return 0, size * 1.3
 	}
-	l := e.mermaidTextLayout(text, size, bold, 0, 0)
-	return l.Size()
+	return e.mermaidLabelLayout(text, size, bold, 0, 0).layout.Size()
 }
 
 func (e *Editor) diagram(id, src string) mermaidShape {
@@ -540,10 +522,8 @@ func (e *Editor) paintMermaidDiagram(p *ui.Painter, diag mermaid.Diagram, ox, oy
 			pill := ui.Rect{X: lx - 4, Y: ly - 1, W: lb.W + 8, H: lb.H + 2}
 			p.Fill(pill, t.Background.Alpha(0.92), 4)
 		}
-		tl := e.mermaidTextLayout(lb.Text, lb.Size, lb.Bold, lb.Align, max(8, lb.W))
-		_, th := tl.Size()
-		drawY := ly + (lb.H-th)/2
-		tl.Draw(p, lx, drawY, fg)
+		ml := e.mermaidLabelLayout(lb.Text, lb.Size, lb.Bold, lb.Align, max(8, lb.W))
+		paintMermaidLabelLayout(p, ml, lx, ly, lb.H, fg, t.Danger, e.glyphs)
 	}
 }
 
@@ -1001,7 +981,12 @@ func (e *Editor) mermaidPreviewCanvas(w, h float32, watch func() uint64, notify 
 	canvas := ui.Box().Key("mermaid-preview-canvas").Style(style.Width(w), style.Height(h)).Style(style.Overflow(style.Clip), style.Cursor(style.CursorGrab)).Focusable().
 		Role(ui.RoleImage).Label(i18n.T("图表预览画布：滚轮缩放，拖动平移"))
 	canvas.Style(style.Pressed(style.Cursor(style.CursorGrabbing)))
-	ui.Watch(watch, func(_, _ uint64) { canvas.Repaint() })
+	ui.Effect(func() {
+		watch()
+		_ = c.Theme()
+		_ = c.Preferences().ReduceMotion
+		canvas.Repaint()
+	})
 	dragBy(canvas, func(dx, dy float32) {
 		v.pan.X += dx
 		v.pan.Y += dy
@@ -1086,6 +1071,10 @@ func (e *Editor) mermaidPreviewCanvas(w, h float32, watch func() uint64, notify 
 			}
 		}
 		t := c.Theme()
+		if e.ready {
+			ct := e.cacheTheme
+			t = &ct
+		}
 
 		scale, pan := v.shownScale, v.shownPan
 		if scale <= 0 {

@@ -86,6 +86,59 @@ func TestDetailsBrowsingPreservesMarkdownOnAutosaveAndReopen(t *testing.T) {
 	}
 }
 
+func TestEmptyNestedTaskSurvivesDocumentSwitch(t *testing.T) {
+	a, tt := newTestApp(t)
+	const name = "Tasks.md"
+	writeElsewhere(t, a, name, "4. 个人\n")
+	a.refreshTree()
+	a.open(name)
+	ed := a.doc.ed
+	ed.SetSelection(ed.Len(), ed.Len())
+	ed.Focus()
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Key(0, ui.KeyTab)
+	tt.Type("[]")
+	tt.Type(" ")
+
+	checkTask := func() {
+		t.Helper()
+		blocks := a.doc.ed.Doc.Blocks
+		if len(blocks) != 2 || blocks[0].Kind != "numbered" || blocks[0].Start != 4 {
+			t.Fatalf("unexpected list in %q: %q", a.doc.rel, a.doc.ed.Text())
+		}
+		if b := blocks[1]; b.Kind != "task" || b.Indent != 1 || b.Checked || b.Text() != "" {
+			t.Fatalf("expected an empty nested task, got kind=%q indent=%d checked=%v text=%q", b.Kind, b.Indent, b.Checked, b.Text())
+		}
+	}
+	checkTask()
+	a.open("Welcome.md")
+	tt.Frame()
+	if got, err := vault.Read(root(a), name); err != nil || !strings.Contains(got, "   - [ ]") {
+		t.Fatalf("saved Markdown = %q, %v", got, err)
+	}
+	a.open(name)
+	tt.Frame()
+	if a.doc.ed == ed {
+		t.Fatal("expected a fresh editor loaded from disk")
+	}
+	checkTask()
+	if os.Getenv("ARCMD_SNAPSHOT") != "" {
+		savePNG(t, filepath.Join(snapshotDir(t, ""), "empty-task-reopened.png"), tt)
+	}
+
+	ed = a.doc.ed
+	ed.SetSelection(ed.Len(), ed.Len())
+	ed.Focus()
+	tt.Frame()
+	tt.Type("买牛奶")
+	if b := ed.Doc.Blocks[1]; b.Kind != "task" || b.Text() != "买牛奶" {
+		t.Fatalf("editing the reopened task gave %q %q", b.Kind, b.Text())
+	}
+	tt.Key(ui.Cmd, ui.KeyZ)
+	checkTask()
+}
+
 func TestEditorIMEAutosaveAndModeHistory(t *testing.T) {
 	a, tt := newTestApp(t)
 	const source = "# Note\n\nKeep this exact.\n"

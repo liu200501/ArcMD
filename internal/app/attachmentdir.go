@@ -798,8 +798,15 @@ func (a *App) relinkAttachments(sp *space.Space, moves map[string]string) {
 		if d.loadErr != nil || d.isWhiteboard() || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() || d.source || d.ed.ReadOnly {
 			continue
 		}
-		if moved := attachmentRelocations(sp, d.rel, d.ed.ImageURLs(), moves); len(moved) > 0 {
+		urls := d.ed.ImageURLs()
+		for _, url := range d.ed.LinkURLs() {
+			if a.isAttachmentLink(sp, d.rel, url) {
+				urls = append(urls, url)
+			}
+		}
+		if moved := attachmentRelocations(sp, d.rel, urls, moves); len(moved) > 0 {
 			d.ed.RelocateImages(moved)
+			d.ed.RelocateLinks(moved)
 		}
 	}
 	if a.attachmentRelinks == nil {
@@ -899,8 +906,8 @@ func (a *App) relinkClosedDoc(sp *space.Space, rel, text string, moves map[strin
 
 func prepareAttachmentRewrite(sp *space.Space, rel, text string, moves map[string]string) (attachmentRewrite, bool) {
 	// Pictures are ![alt](url), ![[obsidian]] or, in legacy .arcmd JSON,
-	// "image" blocks.
-	if !strings.Contains(text, "![") && !strings.Contains(text, `"image"`) &&
+	// "image" blocks; attachment links are ordinary [name](url) links.
+	if !strings.Contains(text, "![") && !strings.Contains(text, "](") && !strings.Contains(text, `"image"`) &&
 		!strings.Contains(text, "cover:") && !strings.Contains(text, `"cover"`) {
 		return attachmentRewrite{}, false
 	}
@@ -910,6 +917,12 @@ func prepareAttachmentRewrite(sp *space.Space, rel, text string, moves map[strin
 	}
 	var urls []string
 	doc.MapImages(func(url string) string {
+		if url != "" && !slices.Contains(urls, url) {
+			urls = append(urls, url)
+		}
+		return url
+	})
+	doc.MapLinks(func(url string) string {
 		if url != "" && !slices.Contains(urls, url) {
 			urls = append(urls, url)
 		}
@@ -930,7 +943,7 @@ func prepareAttachmentRewrite(sp *space.Space, rel, text string, moves map[strin
 }
 
 func (a *App) applyAttachmentRewrite(sp *space.Space, change attachmentRewrite) {
-	if a.residentDocument(sp.ID, change.rel) != nil {
+	if sp.IsReadOnly(change.rel) || a.residentDocument(sp.ID, change.rel) != nil {
 		return
 	}
 	if now, err := readFile(sp, change.rel); err != nil || now != change.before {

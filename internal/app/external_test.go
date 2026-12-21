@@ -27,8 +27,15 @@ func externalFile(t *testing.T, name, content string) string {
 	return full
 }
 
-func TestExternalCollectionDoesNotImportFolders(t *testing.T) {
+func newExternalTestApp(t testing.TB) (*App, *ui.Tester) {
+	t.Helper()
 	a, tt := newTestApp(t)
+	a.prefs.ExternalRemember = true
+	return a, tt
+}
+
+func TestExternalCollectionDoesNotImportFolders(t *testing.T) {
+	a, tt := newExternalTestApp(t)
 	first := externalFile(t, "README.md", "# First external\n\nOpened unique content")
 	second := externalFile(t, "README.md", "# Second external")
 	parent := filepath.Dir(first)
@@ -134,7 +141,7 @@ func TestExternalInPlaceSaveAndRename(t *testing.T) {
 }
 
 func TestExternalLinkedFileOpensOnlyWhenFollowed(t *testing.T) {
-	a, _ := newTestApp(t)
+	a, _ := newExternalTestApp(t)
 	file := externalFile(t, "Start.md", "[Next](Next.md)")
 	next := filepath.Join(filepath.Dir(file), "Next.md")
 	if err := os.WriteFile(next, []byte("# Next"), 0600); err != nil {
@@ -168,7 +175,7 @@ func TestExternalRenameSavesDirtyMarkdown(t *testing.T) {
 }
 
 func TestExternalRemoveFromMenuKeepsFilesAndSpace(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	file := externalFile(t, "External.md", "# Original")
 	if !a.openSystemFile(file) {
 		t.Fatal("open")
@@ -208,7 +215,7 @@ func TestExternalRemoveFromMenuKeepsFilesAndSpace(t *testing.T) {
 }
 
 func TestExternalRemoveSavesDirtyMarkdown(t *testing.T) {
-	a, _ := newTestApp(t)
+	a, _ := newExternalTestApp(t)
 	file := externalFile(t, "External.md", "# Original")
 	a.openSystemFile(file)
 	sp, rel := a.doc.space, a.doc.rel
@@ -248,6 +255,7 @@ func TestExternalMoveToFolderSpaceKeepsDocument(t *testing.T) {
 
 func TestExternalWatchAndConflict(t *testing.T) {
 	a, tt, w := watchApp(t)
+	a.prefs.ExternalRemember = true
 	file := externalFile(t, "External.md", "")
 	if err := writeNative(filepath.Dir(file), filepath.Base(file), "# Original"); err != nil {
 		t.Fatal(err)
@@ -333,7 +341,7 @@ func TestExternalSnapshot(t *testing.T) {
 }
 
 func TestExternalCleanMissingBarAndBatch(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	kept := externalFile(t, "旅行计划.md", "# 旅行计划\n\nSurvivingBodyToken")
 	readme := externalFile(t, "README.md", "# README\n\nAnotherSurvivor")
 	goneMD := externalFile(t, "临时草稿.md", "# 临时草稿\n\nDeletedDraftToken")
@@ -426,7 +434,7 @@ func TestExternalCleanMissingBarAndBatch(t *testing.T) {
 }
 
 func TestExternalCleanMissingSkipsDirtyOpenDocument(t *testing.T) {
-	a, _ := newTestApp(t)
+	a, _ := newExternalTestApp(t)
 	dirtyFile := externalFile(t, "Dirty.md", "# Dirty")
 	goneFile := externalFile(t, "Gone.md", "# Gone")
 
@@ -476,7 +484,7 @@ func TestExternalCleanMissingSkipsDirtyOpenDocument(t *testing.T) {
 }
 
 func TestExternalCleanMissingFromMenuAndPalette(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	normalSpace := a.state.ActiveSpace()
 	kept := externalFile(t, "Keep.md", "# Keep")
 	gone1 := externalFile(t, "Stale1.md", "# Stale 1")
@@ -559,7 +567,7 @@ func TestExternalCleanMissingFromMenuAndPalette(t *testing.T) {
 }
 
 func TestExternalCleanMissingUpdatesOpenLibrary(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	normalSpace := a.state.ActiveSpace()
 	kept := externalFile(t, "Keep.md", "# Keep")
 	gone1 := externalFile(t, "Gone1.md", "# Gone 1")
@@ -627,7 +635,7 @@ func TestExternalCleanMissingUpdatesOpenLibrary(t *testing.T) {
 }
 
 func TestExternalOpenMissingRefreshesTreeAndBar(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	kept := externalFile(t, "Keep.md", "# Keep")
 	goneMD := externalFile(t, "Vanished.md", "# Vanished")
 	replacedPDF := externalFile(t, "Replaced.pdf", "%PDF-1.4\n%%EOF\n")
@@ -682,7 +690,7 @@ func TestExternalOpenMissingRefreshesTreeAndBar(t *testing.T) {
 }
 
 func TestExternalCleanMissingMarksDirtyDocAndSkipsInFlightSave(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	dirtyFile := externalFile(t, "Dirty.md", "# Dirty")
 	savingFile := externalFile(t, "Saving.md", "# Saving")
 
@@ -747,7 +755,7 @@ func TestExternalCleanMissingMarksDirtyDocAndSkipsInFlightSave(t *testing.T) {
 }
 
 func TestExternalCachedMissingPrefersLibraryAndWatcherRefreshesLibrary(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	normalSpace := a.state.ActiveSpace()
 	kept := externalFile(t, "Keep.md", "# Keep")
 	gone1 := externalFile(t, "Gone1.md", "# Gone 1")
@@ -797,7 +805,7 @@ func TestExternalCachedMissingPrefersLibraryAndWatcherRefreshesLibrary(t *testin
 }
 
 func TestExternalMissingSplitWindowDirCheckDiskAndSettleDim(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	kept := externalFile(t, "Keep.md", "# Keep")
 	goneSplit := externalFile(t, "GoneSplit.md", "# Split")
 	goneWin := externalFile(t, "GoneWin.md", "# Win")
@@ -846,14 +854,14 @@ func TestExternalMissingSplitWindowDirCheckDiskAndSettleDim(t *testing.T) {
 	tt.Frame()
 	tt.Advance(time.Second)
 	tt.Frame()
-	a.dragSettle = dragSettle{
-		active:  true,
-		space:   sp.ID,
-		rel:     "GoneSplit.md",
-		dim:     true,
-		started: a.now,
+	missing, ok := tt.Find("GoneSplit")
+	if !ok {
+		t.Fatal("missing external file has no sidebar row")
 	}
-	tt.Frame()
+	press := missing.Center()
+	tt.Press(press, 0)
+	tt.MoveTo(ui.Point{X: press.X + 12, Y: press.Y})
+	tt.Key(0, ui.KeyEscape)
 	if !a.dragSettle.active || !a.dragSettle.dim {
 		t.Fatalf("expected dragSettle to remain dim for missing row, got active=%v dim=%v", a.dragSettle.active, a.dragSettle.dim)
 	}
@@ -920,7 +928,7 @@ func TestExternalMissingSnapshot(t *testing.T) {
 }
 
 func TestClearAndHideExternalSpace(t *testing.T) {
-	a, tt := newTestApp(t)
+	a, tt := newExternalTestApp(t)
 	first := externalFile(t, "First.md", "# First\n\nFirst body\n")
 	second := externalFile(t, "Second.md", "# Second\n\nSecond body\n")
 	if !a.openSystemFile(first) || !a.openSystemFile(second) {
@@ -1209,5 +1217,133 @@ func TestClearAndHideExternalRestoresSplit(t *testing.T) {
 	}
 	if a.doc == nil || a.doc.space != personal {
 		t.Fatalf("unexpected active document: %+v", a.doc)
+	}
+}
+
+func TestExternalRowTooltipHidesOnPointerLeaveWhileFocused(t *testing.T) {
+	a, tt := newExternalTestApp(t)
+	f1 := externalFile(t, "Alpha.md", "# Alpha\n\nBody 1")
+	f2 := externalFile(t, "Beta.md", "# Beta\n\nBody 2")
+	gone := externalFile(t, "Gone.md", "# Gone\n\nBody 3")
+	a.openSystemFile(f1)
+	a.openSystemFile(gone)
+	a.openSystemFile(f2)
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshExternalTree(a.state.ActiveSpace())
+	settle(tt)
+
+	away := ui.Point{X: 800, Y: 400}
+
+	// 1. Clicking another external row (switching Beta -> Alpha) keeps focus on
+	// the clicked row without pinning its path tooltip open after pointer leave.
+	alpha, ok := tt.AccessByRole(ui.RoleTreeItem, "Alpha")
+	if !ok {
+		t.Fatal("missing Alpha external row")
+	}
+	tt.ClickAt(ui.Point{X: alpha.Bounds.X + alpha.Bounds.W/2, Y: alpha.Bounds.Y + alpha.Bounds.H/2})
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	tt.MoveTo(away)
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	alphaAfter, ok := tt.AccessByRole(ui.RoleTreeItem, "Alpha")
+	if !ok || !alphaAfter.Focused || !alphaAfter.Selected {
+		t.Fatalf("expected Alpha row focused & selected after click, got %+v (ok=%v)", alphaAfter, ok)
+	}
+	if alphaAfter.Description != f1 {
+		t.Fatalf("expected Alpha row assistive description %q, got %q", f1, alphaAfter.Description)
+	}
+	if tt.HasText(f1) {
+		t.Fatalf("path tooltip %q stayed visible after pointer left clicked external row", f1)
+	}
+
+	// 2. Clicking the already-open external row again also keeps focus without a stuck tooltip.
+	tt.ClickAt(ui.Point{X: alphaAfter.Bounds.X + alphaAfter.Bounds.W/2, Y: alphaAfter.Bounds.Y + alphaAfter.Bounds.H/2})
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	tt.MoveTo(away)
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	alphaAfter, ok = tt.AccessByRole(ui.RoleTreeItem, "Alpha")
+	if !ok || !alphaAfter.Focused {
+		t.Fatalf("expected Alpha row to stay focused after second click, got %+v (ok=%v)", alphaAfter, ok)
+	}
+	if tt.HasText(f1) {
+		t.Fatalf("path tooltip %q stayed visible after re-clicking external row", f1)
+	}
+
+	// 3. Hovering the focused external row (including its left padding) still shows
+	// the full path tooltip, and moving the pointer away dismisses it immediately.
+	tt.MoveTo(ui.Point{X: alphaAfter.Bounds.X + 4, Y: alphaAfter.Bounds.Y + alphaAfter.Bounds.H/2})
+	tt.Advance(1 * time.Second)
+	tt.Frame()
+	if !tt.HasText(f1) {
+		t.Fatalf("hovering focused external row did not show path tooltip %q", f1)
+	}
+	tt.MoveTo(away)
+	tt.Advance(50 * time.Millisecond)
+	tt.Frame()
+	if tt.HasText(f1) {
+		t.Fatalf("path tooltip %q did not disappear when pointer left focused external row", f1)
+	}
+	if alphaStill, _ := tt.AccessByRole(ui.RoleTreeItem, "Alpha"); !alphaStill.Focused {
+		t.Fatal("pointer leave should not drop row focus")
+	}
+
+	// 4. Keyboard focus on another external row does not keep its path tooltip pinned.
+	if err := tt.Focus("Beta"); err != nil {
+		t.Fatalf("focus Beta row: %v", err)
+	}
+	tt.MoveTo(away)
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	if tt.HasText(f2) {
+		t.Fatalf("path tooltip %q stayed visible under keyboard focus without hover", f2)
+	}
+	beta, ok := tt.AccessByRole(ui.RoleTreeItem, "Beta")
+	if !ok || !beta.Focused {
+		t.Fatalf("expected Beta row focused, got %+v (ok=%v)", beta, ok)
+	}
+	tt.MoveTo(ui.Point{X: beta.Bounds.X + beta.Bounds.W/2, Y: beta.Bounds.Y + beta.Bounds.H/2})
+	tt.Advance(1 * time.Second)
+	tt.Frame()
+	if !tt.HasText(f2) {
+		t.Fatalf("hovering keyboard-focused external row did not show path tooltip %q", f2)
+	}
+	tt.MoveTo(away)
+	tt.Advance(50 * time.Millisecond)
+	tt.Frame()
+	if tt.HasText(f2) {
+		t.Fatalf("path tooltip %q did not disappear after leaving keyboard-focused row", f2)
+	}
+
+	// 5. Missing external file rows keep their warning+path tooltip on hover and hide on leave.
+	goneTip := "文件已不存在 · " + gone
+	if err := tt.Focus("Gone"); err != nil {
+		t.Fatalf("focus Gone row: %v", err)
+	}
+	tt.MoveTo(away)
+	tt.Advance(1 * time.Second)
+	tt.Frame()
+	if tt.HasText(goneTip) {
+		t.Fatalf("missing external tooltip %q stayed visible without hover", goneTip)
+	}
+	goneRow, ok := tt.AccessByRole(ui.RoleTreeItem, "Gone")
+	if !ok {
+		t.Fatal("missing Gone external row")
+	}
+	tt.MoveTo(ui.Point{X: goneRow.Bounds.X + goneRow.Bounds.W/2, Y: goneRow.Bounds.Y + goneRow.Bounds.H/2})
+	tt.Advance(1 * time.Second)
+	tt.Frame()
+	if !tt.HasText(goneTip) {
+		t.Fatalf("hovering missing external row did not show tooltip %q", goneTip)
+	}
+	tt.MoveTo(away)
+	tt.Advance(50 * time.Millisecond)
+	tt.Frame()
+	if tt.HasText(goneTip) {
+		t.Fatalf("missing external tooltip %q stayed visible after pointer leave", goneTip)
 	}
 }

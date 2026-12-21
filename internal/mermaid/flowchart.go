@@ -30,9 +30,18 @@ type flowNode struct {
 	labelH   float32
 }
 
+type flowEndpoint struct {
+	isSubgraph bool
+	index      int // index into nodes or subgraphs
+}
+
+func sameFlowEndpoint(a, b flowEndpoint) bool {
+	return a.isSubgraph == b.isSubgraph && a.index == b.index
+}
+
 type flowEdge struct {
-	from       int
-	to         int
+	from       flowEndpoint
+	to         flowEndpoint
 	label      string
 	style      EdgeKind
 	startM     MarkerKind
@@ -88,8 +97,35 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 		nodeMap   = map[string]int{}
 		edges     []flowEdge
 		subgraphs []*flowSubgraph
+		sgMap     = map[string]int{}
 		sgStack   []int
 	)
+
+	// Pre-register subgraph IDs so edges referencing subgraphs resolve
+	// consistently regardless of statement order.
+	for _, raw := range lines[1:] {
+		low := strings.ToLower(raw)
+		switch {
+		case strings.HasPrefix(low, "subgraph ") || low == "subgraph":
+			id, title := parseSubgraphHeader(strings.TrimSpace(raw[len("subgraph"):]), len(subgraphs))
+			parent := -1
+			if len(sgStack) > 0 {
+				parent = sgStack[len(sgStack)-1]
+			}
+			sgIdx := len(subgraphs)
+			subgraphs = append(subgraphs, &flowSubgraph{id: id, title: title, parent: parent})
+			if _, exists := sgMap[id]; !exists {
+				sgMap[id] = sgIdx
+			}
+			sgStack = append(sgStack, sgIdx)
+		case low == "end":
+			if len(sgStack) > 0 {
+				sgStack = sgStack[:len(sgStack)-1]
+			}
+		}
+	}
+	sgStack = sgStack[:0]
+	sgCursor := 0
 
 	ensureNode := func(id, label string, shape ShapeKind, explicit bool) int {
 		if idx, ok := nodeMap[id]; ok {
@@ -126,14 +162,8 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 		low := strings.ToLower(raw)
 		switch {
 		case strings.HasPrefix(low, "subgraph ") || low == "subgraph":
-			id, title := parseSubgraphHeader(strings.TrimSpace(raw[len("subgraph"):]), len(subgraphs))
-			parent := -1
-			if len(sgStack) > 0 {
-				parent = sgStack[len(sgStack)-1]
-			}
-			sgIdx := len(subgraphs)
-			subgraphs = append(subgraphs, &flowSubgraph{id: id, title: title, parent: parent})
-			sgStack = append(sgStack, sgIdx)
+			sgStack = append(sgStack, sgCursor)
+			sgCursor++
 			continue
 		case low == "end":
 			if len(sgStack) > 0 {
@@ -154,16 +184,22 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 		if len(segs) == 0 {
 			continue
 		}
-		var prevGroup []int
+		var prevGroup []flowEndpoint
 		for si, seg := range segs {
 			parts := splitAmpersand(seg)
-			var curGroup []int
+			var curGroup []flowEndpoint
 			for _, part := range parts {
 				id, label, shape, explicit, ok := parseFlowNodeExpr(part)
 				if !ok {
 					continue
 				}
-				curGroup = append(curGroup, ensureNode(id, label, shape, explicit))
+				if !explicit {
+					if sgIdx, isSG := sgMap[id]; isSG {
+						curGroup = append(curGroup, flowEndpoint{isSubgraph: true, index: sgIdx})
+						continue
+					}
+				}
+				curGroup = append(curGroup, flowEndpoint{index: ensureNode(id, label, shape, explicit)})
 			}
 			if si > 0 && si-1 < len(ops) {
 				op := ops[si-1]
@@ -233,85 +269,168 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 		sg.topPad = max(26, th+12)
 	}
 
-	// Cycle removal via DFS so rank assignment always terminates on cyclic graphs.
-	adj := make([][]int, len(nodes))
-	for i, e := range edges {
-		if e.from != e.to {
-			adj[e.from] = append(adj[e.from], i)
+	// Cycle removal and longest-path rank assignment over nodes and subgraph
+	// entry/exit barrier vertices (weight 0 inside subgraphs, weight 1 for edges).
+	nCount := len(nodes)
+	sgCount := len(subgraphs)
+	vCount := nCount + 2*sgCount
+	sgInVertex := func(si int) int { return nCount + si }
+	sgOutVertex := func(si int) int { return nCount + sgCount + si }
+
+	dagAdj := make([][]flowDagStep, vCount)
+	sgHasChild := make([]bool, sgCount)
+	for i, n := range nodes {
+		if n.subgraph >= 0 {
+			dagAdj[sgInVertex(n.subgraph)] = append(dagAdj[sgInVertex(n.subgraph)], flowDagStep{to: i})
+			dagAdj[i] = append(dagAdj[i], flowDagStep{to: sgOutVertex(n.subgraph)})
+			sgHasChild[n.subgraph] = true
 		}
 	}
-	visited := make([]uint8, len(nodes)) // 0=unvisited, 1=visiting, 2=done
-	var dfs func(int)
-	dfs = func(u int) {
-		visited[u] = 1
-		for _, ei := range adj[u] {
-			v := edges[ei].to
-			if visited[v] == 1 {
-				edges[ei].reversed = true
-			} else if visited[v] == 0 {
-				dfs(v)
-			}
+	for si, sg := range subgraphs {
+		if sg.parent >= 0 {
+			dagAdj[sgInVertex(sg.parent)] = append(dagAdj[sgInVertex(sg.parent)], flowDagStep{to: sgInVertex(si)})
+			dagAdj[sgOutVertex(si)] = append(dagAdj[sgOutVertex(si)], flowDagStep{to: sgOutVertex(sg.parent)})
+			sgHasChild[sg.parent] = true
 		}
-		visited[u] = 2
 	}
-	for u := range nodes {
-		if visited[u] == 0 {
-			dfs(u)
+	for si := range subgraphs {
+		if !sgHasChild[si] {
+			dagAdj[sgInVertex(si)] = append(dagAdj[sgInVertex(si)], flowDagStep{to: sgOutVertex(si)})
 		}
 	}
 
-	// Longest-path rank assignment on DAG + reverse-topological tightening.
-	nCount := len(nodes)
-	dagOut := make([][]int, nCount)
-	dagIn := make([]int, nCount)
-	dagInDeg := make([]int, nCount)
-	for _, e := range edges {
-		if e.from == e.to {
+	realOut := make([][]int, nCount)
+	realInDeg := make([]int, nCount)
+	reachSeen := make([]int, vCount)
+	reachGen := 0
+	for ei := range edges {
+		e := &edges[ei]
+		if flowEndpointsOverlap(e.from, e.to, nodes, subgraphs) {
 			continue
 		}
-		u, v := e.from, e.to
-		if e.reversed {
-			u, v = v, u
+		uV := e.from.index
+		if e.from.isSubgraph {
+			uV = sgOutVertex(e.from.index)
 		}
-		dagOut[u] = append(dagOut[u], v)
-		dagIn[v]++
-		dagInDeg[v]++
+		vV := e.to.index
+		if e.to.isSubgraph {
+			vV = sgInVertex(e.to.index)
+		}
+		reachGen++
+		if canReachFlowDAG(vV, uV, dagAdj, reachSeen, reachGen) {
+			e.reversed = true
+			continue
+		}
+		dagAdj[uV] = append(dagAdj[uV], flowDagStep{to: vV, weight: 1})
+		if !e.from.isSubgraph {
+			realOut[e.from.index] = append(realOut[e.from.index], vV)
+		}
+		if !e.to.isSubgraph {
+			realInDeg[e.to.index]++
+		}
+	}
+
+	vRank := make([]int, vCount)
+	inDeg := make([]int, vCount)
+	for u := range dagAdj {
+		for _, st := range dagAdj[u] {
+			inDeg[st.to]++
+		}
 	}
 	var q []int
-	for u := range nodes {
-		if dagIn[u] == 0 {
-			q = append(q, u)
+	for v := 0; v < vCount; v++ {
+		if inDeg[v] == 0 {
+			q = append(q, v)
 		}
 	}
 	var topo []int
-	maxRank := 0
 	for len(q) > 0 {
 		u := q[0]
 		q = q[1:]
 		topo = append(topo, u)
-		for _, v := range dagOut[u] {
-			if nodes[v].rank < nodes[u].rank+1 {
-				nodes[v].rank = nodes[u].rank + 1
-				maxRank = max(maxRank, nodes[v].rank)
+		for _, st := range dagAdj[u] {
+			if vRank[st.to] < vRank[u]+st.weight {
+				vRank[st.to] = vRank[u] + st.weight
 			}
-			dagIn[v]--
-			if dagIn[v] == 0 {
-				q = append(q, v)
+			inDeg[st.to]--
+			if inDeg[st.to] == 0 {
+				q = append(q, st.to)
 			}
 		}
 	}
 	for ti := len(topo) - 1; ti >= 0; ti-- {
 		u := topo[ti]
-		if len(dagOut[u]) == 0 || len(dagOut[u]) < dagInDeg[u] {
+		if u >= nCount || len(realOut[u]) == 0 || len(realOut[u]) < realInDeg[u] {
 			continue
 		}
-		minSucc := maxRank
-		for _, v := range dagOut[u] {
-			minSucc = min(minSucc, nodes[v].rank)
+		minSucc := vRank[dagAdj[u][0].to] - dagAdj[u][0].weight
+		for _, st := range dagAdj[u][1:] {
+			minSucc = min(minSucc, vRank[st.to]-st.weight)
 		}
-		if minSucc-1 > nodes[u].rank {
-			nodes[u].rank = minSucc - 1
+		if minSucc > vRank[u] {
+			vRank[u] = minSucc
 		}
+	}
+	maxRank := 0
+	for i, n := range nodes {
+		n.rank = vRank[i]
+		maxRank = max(maxRank, n.rank)
+	}
+
+	sgMinRank := make([]int, sgCount)
+	sgMaxRank := make([]int, sgCount)
+	for i := range subgraphs {
+		sgMinRank[i] = maxRank + 1
+		sgMaxRank[i] = -1
+	}
+	for _, n := range nodes {
+		for si := n.subgraph; si >= 0; si = subgraphs[si].parent {
+			sgMinRank[si] = min(sgMinRank[si], n.rank)
+			sgMaxRank[si] = max(sgMaxRank[si], n.rank)
+		}
+	}
+
+	endpointReady := func(ep flowEndpoint) bool {
+		return !ep.isSubgraph || sgMaxRank[ep.index] >= 0
+	}
+	edgeRankPair := func(e flowEdge) (int, int) {
+		rU := 0
+		if e.from.isSubgraph {
+			rU = sgMaxRank[e.from.index]
+		} else {
+			rU = nodes[e.from.index].rank
+		}
+		rV := 0
+		if e.to.isSubgraph {
+			rV = sgMinRank[e.to.index]
+		} else {
+			rV = nodes[e.to.index].rank
+		}
+		return rU, rV
+	}
+	endpointRankItems := func(ep flowEndpoint, targetRank int) []int {
+		if !ep.isSubgraph {
+			return []int{ep.index}
+		}
+		var out []int
+		for i, n := range nodes {
+			if n.rank == targetRank && nodeInSubgraph(n.subgraph, ep.index, subgraphs) {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	endpointEnclosingSG := func(ep flowEndpoint) int {
+		if ep.isSubgraph {
+			return subgraphs[ep.index].parent
+		}
+		return nodes[ep.index].subgraph
+	}
+	endpointSG := func(ep flowEndpoint) int {
+		if ep.isSubgraph {
+			return ep.index
+		}
+		return nodes[ep.index].subgraph
 	}
 
 	// Coordinate setup & virtual dummy waypoints for multi-rank forward edges.
@@ -339,26 +458,33 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 	var virtAdj [][2]int
 	for ei := range edges {
 		e := &edges[ei]
-		if e.from == e.to || e.reversed {
+		if e.reversed || flowEndpointsOverlap(e.from, e.to, nodes, subgraphs) || !endpointReady(e.from) || !endpointReady(e.to) {
 			continue
 		}
-		rU, rV := items[e.from].rank, items[e.to].rank
+		rU, rV := edgeRankPair(*e)
 		span := rV - rU
+		uItems := endpointRankItems(e.from, rU)
+		vItems := endpointRankItems(e.to, rV)
 		if span <= 1 {
 			if span == 1 {
-				virtAdj = append(virtAdj, [2]int{e.from, e.to})
+				for _, ui := range uItems {
+					for _, vi := range vItems {
+						virtAdj = append(virtAdj, [2]int{ui, vi})
+					}
+				}
 			}
 			continue
 		}
 		sg := -1
-		for si := nodes[e.from].subgraph; si >= 0; si = subgraphs[si].parent {
-			if nodeInSubgraph(nodes[e.to].subgraph, si, subgraphs) {
+		sgU, sgV := endpointEnclosingSG(e.from), endpointEnclosingSG(e.to)
+		for si := sgU; si >= 0; si = subgraphs[si].parent {
+			if nodeInSubgraph(sgV, si, subgraphs) {
 				sg = si
 				break
 			}
 		}
 		labelRank := rU + span/2
-		prev := e.from
+		prevGroup := uItems
 		for r := rU + 1; r < rV; r++ {
 			dw, dh := float32(16), float32(16)
 			isLbl := false
@@ -380,10 +506,16 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 			if isLbl {
 				e.labelDummy = dIdx
 			}
-			virtAdj = append(virtAdj, [2]int{prev, dIdx})
-			prev = dIdx
+			for _, p := range prevGroup {
+				virtAdj = append(virtAdj, [2]int{p, dIdx})
+			}
+			prevGroup = []int{dIdx}
 		}
-		virtAdj = append(virtAdj, [2]int{prev, e.to})
+		for _, p := range prevGroup {
+			for _, vi := range vItems {
+				virtAdj = append(virtAdj, [2]int{p, vi})
+			}
+		}
 	}
 
 	ranks := make([][]int, maxRank+1)
@@ -436,31 +568,26 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 		}
 	}
 
-	fwdOut := make([]int, nCount)
-	fwdIn := make([]int, nCount)
+	endpointKey := func(ep flowEndpoint) int {
+		if ep.isSubgraph {
+			return nCount + ep.index
+		}
+		return ep.index
+	}
+	epCount := nCount + sgCount
+	fwdOut := make([]int, epCount)
+	fwdIn := make([]int, epCount)
 	for _, e := range edges {
-		if e.reversed || e.from == e.to {
+		if e.reversed || flowEndpointsOverlap(e.from, e.to, nodes, subgraphs) || !endpointReady(e.from) || !endpointReady(e.to) {
 			continue
 		}
-		fwdOut[e.from]++
-		fwdIn[e.to]++
+		fwdOut[endpointKey(e.from)]++
+		fwdIn[endpointKey(e.to)]++
 	}
 
-	// Compute subgraph vertical clearances (for TD/BT) and edge label reservations.
-	sgMinRank := make([]int, len(subgraphs))
-	sgMaxRank := make([]int, len(subgraphs))
-	for i := range subgraphs {
-		sgMinRank[i] = maxRank + 1
-		sgMaxRank[i] = -1
-	}
-	for _, n := range nodes {
-		for si := n.subgraph; si >= 0; si = subgraphs[si].parent {
-			sgMinRank[si] = min(sgMinRank[si], n.rank)
-			sgMaxRank[si] = max(sgMaxRank[si], n.rank)
-		}
-	}
 	// Cumulative top header height needed above the visual top rank of each subgraph.
 	sgTopSpan := make([]float32, len(subgraphs))
+	sgMaxMemberW := make([]float32, len(subgraphs))
 	for i := range subgraphs {
 		if sgMaxRank[i] < 0 {
 			continue
@@ -470,6 +597,11 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 			sum += subgraphs[si].topPad
 		}
 		sgTopSpan[i] = sum
+	}
+	for _, n := range nodes {
+		for si := n.subgraph; si >= 0; si = subgraphs[si].parent {
+			sgMaxMemberW[si] = max(sgMaxMemberW[si], n.w)
+		}
 	}
 	if !horizontal && len(subgraphs) > 0 {
 		for si := range subgraphs {
@@ -491,22 +623,23 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 	}
 
 	// Returns total subgraph top-header margin (if any) occupying the channel between rU and rU+1 for edge (u -> v).
-	edgeSubgraphHeaderGap := func(u, v int) float32 {
+	edgeSubgraphHeaderGap := func(u, v flowEndpoint, rU, rV int) float32 {
 		if horizontal || len(subgraphs) == 0 {
 			return 0
 		}
+		uSG, vSG := endpointSG(u), endpointSG(v)
 		var best float32
 		if !reversedAxis {
 			// TD: top border sits immediately above v when v enters a subgraph at its min rank.
-			for si := nodes[v].subgraph; si >= 0; si = subgraphs[si].parent {
-				if !nodeInSubgraph(nodes[u].subgraph, si, subgraphs) && sgMinRank[si] == nodes[v].rank {
+			for si := vSG; si >= 0; si = subgraphs[si].parent {
+				if !nodeInSubgraph(uSG, si, subgraphs) && sgMinRank[si] == rV {
 					best = max(best, sgTopSpan[si])
 				}
 			}
 		} else {
 			// BT: top border sits immediately above u when u exits a subgraph at its max rank.
-			for si := nodes[u].subgraph; si >= 0; si = subgraphs[si].parent {
-				if !nodeInSubgraph(nodes[v].subgraph, si, subgraphs) && sgMaxRank[si] == nodes[u].rank {
+			for si := uSG; si >= 0; si = subgraphs[si].parent {
+				if !nodeInSubgraph(vSG, si, subgraphs) && sgMaxRank[si] == rU {
 					best = max(best, sgTopSpan[si])
 				}
 			}
@@ -514,28 +647,74 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 		return best
 	}
 
+	edgeSubgraphBorderGap := func(u, v flowEndpoint, rU, rV int) float32 {
+		if len(subgraphs) == 0 {
+			return 0
+		}
+		const sgPad = float32(16)
+		uSG, vSG := endpointSG(u), endpointSG(v)
+		var borderPad float32
+		for si := uSG; si >= 0; si = subgraphs[si].parent {
+			if !nodeInSubgraph(vSG, si, subgraphs) && sgMaxRank[si] == rU {
+				if horizontal {
+					borderPad += sgPad
+					if !reversedAxis && sgMinRank[si] == sgMaxRank[si] {
+						borderPad += max(0, subgraphs[si].titleW-sgMaxMemberW[si])
+					}
+				} else if !reversedAxis {
+					borderPad += sgPad
+				}
+			}
+		}
+		for si := vSG; si >= 0; si = subgraphs[si].parent {
+			if !nodeInSubgraph(uSG, si, subgraphs) && sgMinRank[si] == rV {
+				if horizontal {
+					borderPad += sgPad
+					if reversedAxis && sgMinRank[si] == sgMaxRank[si] {
+						borderPad += max(0, subgraphs[si].titleW-sgMaxMemberW[si])
+					}
+				} else if reversedAxis {
+					borderPad += sgPad
+				}
+			}
+		}
+		return borderPad
+	}
+
 	labelHalf := make([]float32, len(items))
 	for _, e := range edges {
-		if e.label == "" || e.from == e.to || e.reversed {
+		if e.reversed || flowEndpointsOverlap(e.from, e.to, nodes, subgraphs) || !endpointReady(e.from) || !endpointReady(e.to) {
 			continue
 		}
-		rU, rV := items[e.from].rank, items[e.to].rank
+		rU, rV := edgeRankPair(e)
 		if rV == rU+1 {
-			if horizontal {
-				rankGap[rU] = max(rankGap[rU], e.labelW+44)
-			} else {
-				hdr := edgeSubgraphHeaderGap(e.from, e.to)
-				rankGap[rU] = max(rankGap[rU], hdr+e.labelH+44)
+			bdr := edgeSubgraphBorderGap(e.from, e.to, rU, rV)
+			if e.label != "" {
+				if horizontal {
+					rankGap[rU] = max(rankGap[rU], bdr+e.labelW+44)
+				} else {
+					hdr := edgeSubgraphHeaderGap(e.from, e.to, rU, rV)
+					rankGap[rU] = max(rankGap[rU], hdr+bdr+e.labelH+44)
+				}
+				owner := e.to
+				if fwdOut[endpointKey(e.from)] == 1 && fwdIn[endpointKey(e.to)] > 1 {
+					owner = e.from
+				}
+				if !owner.isSubgraph {
+					span := e.labelW/2 + 4
+					if horizontal {
+						span = e.labelH/2 + 2
+					}
+					labelHalf[owner.index] = max(labelHalf[owner.index], span)
+				}
+			} else if bdr > 0 {
+				if horizontal {
+					rankGap[rU] = max(rankGap[rU], bdr+24)
+				} else {
+					hdr := edgeSubgraphHeaderGap(e.from, e.to, rU, rV)
+					rankGap[rU] = max(rankGap[rU], hdr+bdr+24)
+				}
 			}
-			owner := e.to
-			if fwdOut[e.from] == 1 && fwdIn[e.to] > 1 {
-				owner = e.from
-			}
-			span := e.labelW/2 + 4
-			if horizontal {
-				span = e.labelH/2 + 2
-			}
-			labelHalf[owner] = max(labelHalf[owner], span)
 		}
 	}
 
@@ -811,29 +990,89 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 		}
 	}
 
+	endpointBox := func(ep flowEndpoint) *flowNode {
+		if !ep.isSubgraph {
+			return nodes[ep.index]
+		}
+		sg := subgraphs[ep.index]
+		return &flowNode{
+			id:    sg.id,
+			shape: ShapeRect,
+			x:     sg.x,
+			y:     sg.y,
+			w:     sg.w,
+			h:     sg.h,
+		}
+	}
+	endpointCross := func(ep flowEndpoint) float32 {
+		if !ep.isSubgraph {
+			return items[ep.index].crossPos
+		}
+		sg := subgraphs[ep.index]
+		if horizontal {
+			return sg.y + sg.h/2
+		}
+		return sg.x + sg.w/2
+	}
+	endpointRankRange := func(ep flowEndpoint) (int, int) {
+		if !ep.isSubgraph {
+			r := nodes[ep.index].rank
+			return r, r
+		}
+		return sgMinRank[ep.index], sgMaxRank[ep.index]
+	}
+	endpointSideBlocked := func(ep flowEndpoint, useMin bool) bool {
+		if !ep.isSubgraph {
+			it := items[ep.index]
+			if useMin {
+				return it.order > 0
+			}
+			return it.order < len(ranks[it.rank])-1
+		}
+		rLo, rHi := sgMinRank[ep.index], sgMaxRank[ep.index]
+		for r := rLo; r <= rHi; r++ {
+			row := ranks[r]
+			if len(row) == 0 {
+				continue
+			}
+			if useMin {
+				first := items[row[0]]
+				if !nodeInSubgraph(first.subgraph, ep.index, subgraphs) {
+					return true
+				}
+			} else {
+				last := items[row[len(row)-1]]
+				if !nodeInSubgraph(last.subgraph, ep.index, subgraphs) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	// Port allocation for forward edges (sorted by opposite side cross position).
-	outLists := make([][]int, nCount)
-	inLists := make([][]int, nCount)
+	outLists := make([][]int, epCount)
+	inLists := make([][]int, epCount)
 	for ei, e := range edges {
-		if e.reversed || e.from == e.to {
+		if e.reversed || flowEndpointsOverlap(e.from, e.to, nodes, subgraphs) || !endpointReady(e.from) || !endpointReady(e.to) {
 			continue
 		}
-		outLists[e.from] = append(outLists[e.from], ei)
-		inLists[e.to] = append(inLists[e.to], ei)
+		outLists[endpointKey(e.from)] = append(outLists[endpointKey(e.from)], ei)
+		inLists[endpointKey(e.to)] = append(inLists[endpointKey(e.to)], ei)
 	}
 	edgeTargetCross := func(ei int) float32 {
 		e := edges[ei]
 		if len(e.dummies) > 0 {
 			return items[e.dummies[0]].crossPos
 		}
-		return items[e.to].crossPos
+		return endpointCross(e.to)
 	}
 	edgeSourceCross := func(ei int) float32 {
 		e := edges[ei]
 		if len(e.dummies) > 0 {
 			return items[e.dummies[len(e.dummies)-1]].crossPos
 		}
-		return items[e.from].crossPos
+		return endpointCross(e.from)
 	}
 
 	startPort := make([][2]float32, len(edges))
@@ -843,8 +1082,11 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 	inPortIdx := make([]int, len(edges))
 	inPortTotal := make([]int, len(edges))
 
-	for u := 0; u < nCount; u++ {
-		list := outLists[u]
+	for kIdx := 0; kIdx < epCount; kIdx++ {
+		list := outLists[kIdx]
+		if len(list) == 0 {
+			continue
+		}
 		slices.SortStableFunc(list, func(a, b int) int {
 			ca, cb := edgeTargetCross(a), edgeTargetCross(b)
 			if ca < cb {
@@ -855,16 +1097,23 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 			}
 			return a - b
 		})
-		n := nodes[u]
+		ep := flowEndpoint{index: kIdx}
+		if kIdx >= nCount {
+			ep = flowEndpoint{isSubgraph: true, index: kIdx - nCount}
+		}
+		box := endpointBox(ep)
 		for k, ei := range list {
 			outPortIdx[ei] = k
 			outPortTotal[ei] = len(list)
-			off := flowPortOffset(n, horizontal, k, len(list))
-			startPort[ei] = flowPortPoint(n, horizontal, reversedAxis, true, off)
+			off := flowPortOffset(box, horizontal, k, len(list))
+			startPort[ei] = flowPortPoint(box, horizontal, reversedAxis, true, off)
 		}
 	}
-	for v := 0; v < nCount; v++ {
-		list := inLists[v]
+	for kIdx := 0; kIdx < epCount; kIdx++ {
+		list := inLists[kIdx]
+		if len(list) == 0 {
+			continue
+		}
 		slices.SortStableFunc(list, func(a, b int) int {
 			ca, cb := edgeSourceCross(a), edgeSourceCross(b)
 			if ca < cb {
@@ -875,12 +1124,16 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 			}
 			return a - b
 		})
-		n := nodes[v]
+		ep := flowEndpoint{index: kIdx}
+		if kIdx >= nCount {
+			ep = flowEndpoint{isSubgraph: true, index: kIdx - nCount}
+		}
+		box := endpointBox(ep)
 		for k, ei := range list {
 			inPortIdx[ei] = k
 			inPortTotal[ei] = len(list)
-			off := flowPortOffset(n, horizontal, k, len(list))
-			endPort[ei] = flowPortPoint(n, horizontal, reversedAxis, false, off)
+			off := flowPortOffset(box, horizontal, k, len(list))
+			endPort[ei] = flowPortPoint(box, horizontal, reversedAxis, false, off)
 		}
 	}
 
@@ -927,7 +1180,8 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 
 	pairCount := map[[2]int]int{}
 	for _, e := range edges {
-		a, b := min(e.from, e.to), max(e.from, e.to)
+		ka, kb := endpointKey(e.from), endpointKey(e.to)
+		a, b := min(ka, kb), max(ka, kb)
 		pairCount[[2]int{a, b}]++
 	}
 	pairSeen := map[[2]int]int{}
@@ -936,8 +1190,12 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 	backMinCount, backMaxCount := 0, 0
 	selfSeen := map[int]int{}
 	for ei, e := range edges {
-		u, v := nodes[e.from], nodes[e.to]
-		key := [2]int{min(e.from, e.to), max(e.from, e.to)}
+		if !endpointReady(e.from) || !endpointReady(e.to) {
+			continue
+		}
+		u, v := endpointBox(e.from), endpointBox(e.to)
+		ku, kv := endpointKey(e.from), endpointKey(e.to)
+		key := [2]int{min(ku, kv), max(ku, kv)}
 		pIdx := pairSeen[key]
 		pairSeen[key] = pIdx + 1
 		pTotal := pairCount[key]
@@ -946,15 +1204,20 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 		var lx, ly float32
 
 		switch {
-		case e.from == e.to:
-			k := selfSeen[e.from]
-			selfSeen[e.from] = k + 1
+		case sameFlowEndpoint(e.from, e.to):
+			k := selfSeen[ku]
+			selfSeen[ku] = k + 1
 			off := float32(28 + k*18)
-			row := ranks[u.rank]
-			ord := items[e.from].order
+			ord := 0
+			rowLen := 1
+			if !e.from.isSubgraph {
+				row := ranks[nodes[e.from.index].rank]
+				rowLen = len(row)
+				ord = items[e.from.index].order
+			}
 			if horizontal {
 				cx := u.x + u.w/2
-				if ord == len(row)-1 && ord > 0 {
+				if ord == rowLen-1 && ord > 0 {
 					cy := u.y + u.h
 					pts = [][2]float32{{cx - 8, cy}, {cx - 22, cy + off}, {cx + 22, cy + off}, {cx + 8, cy}}
 					lx, ly = cx, cy+off+e.labelH/2+4
@@ -965,7 +1228,7 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 				}
 			} else {
 				cy := u.y + u.h/2
-				if ord == 0 && len(row) > 1 {
+				if ord == 0 && rowLen > 1 {
 					cx := u.x
 					pts = [][2]float32{{cx, cy - 8}, {cx - off, cy - 22}, {cx - off, cy + 22}, {cx, cy + 8}}
 					lx, ly = cx-off-e.labelW/2-6, cy
@@ -977,34 +1240,34 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 			}
 
 		case e.reversed:
-			rLo := min(u.rank, v.rank)
-			rHi := max(u.rank, v.rank)
+			uLo, uHi := endpointRankRange(e.from)
+			vLo, vHi := endpointRankRange(e.to)
+			rLo := min(uLo, vLo)
+			rHi := max(uHi, vHi)
 			outerMin, outerMax := float32(1e9), float32(-1e9)
 			for r := rLo; r <= rHi; r++ {
 				outerMin = min(outerMin, rankMinCross[r])
 				outerMax = max(outerMax, rankMaxCross[r])
 			}
-			uOrd, vOrd := items[e.from].order, items[e.to].order
-			uLen, vLen := len(ranks[u.rank]), len(ranks[v.rank])
 			blockMin := 0
-			if uOrd > 0 {
+			if endpointSideBlocked(e.from, true) {
 				blockMin++
 			}
-			if vOrd > 0 {
+			if endpointSideBlocked(e.to, true) {
 				blockMin++
 			}
 			blockMax := 0
-			if uOrd < uLen-1 {
+			if endpointSideBlocked(e.from, false) {
 				blockMax++
 			}
-			if vOrd < vLen-1 {
+			if endpointSideBlocked(e.to, false) {
 				blockMax++
 			}
 			useMin := false
 			if blockMin < blockMax {
 				useMin = true
 			} else if blockMin == blockMax {
-				uCross, vCross := items[e.from].crossPos, items[e.to].crossPos
+				uCross, vCross := endpointCross(e.from), endpointCross(e.to)
 				distMin := (uCross - outerMin) + (vCross - outerMin)
 				distMax := (outerMax - uCross) + (outerMax - vCross)
 				if distMin < distMax-1 {
@@ -1033,20 +1296,30 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 				}
 				backMaxCount++
 			}
+			uRank, vRank := uLo, vHi
+			if uHi < vLo {
+				uRank, vRank = uHi, vLo
+			}
 			pts, lx, ly = routeFlowBackEdge(
-				u, v, items[e.from], items[e.to],
+				u, v, uRank, vRank,
+				endpointSideBlocked(e.from, useMin), endpointSideBlocked(e.to, useMin),
 				horizontal, reversedAxis, useMin, corridor,
-				ranks, chStart, chEnd,
+				chStart, chEnd,
 			)
 
 		case len(e.dummies) > 0:
 			sp, ep := startPort[ei], endPort[ei]
 			pts = append(pts, sp)
 			firstD := items[e.dummies[0]]
-			rU, rV := items[e.from].rank, items[e.to].rank
+			rU, rV := edgeRankPair(e)
 			if horizontal {
 				if abs32(sp[1]-firstD.crossPos) >= 1 {
-					bendX := chStart[rU] + dirSign*flowElbowInset(rankGap[rU], outPortIdx[ei], outPortTotal[ei], firstD.crossPos < sp[1])
+					startX := chStart[rU]
+					if e.from.isSubgraph {
+						startX = sp[0]
+					}
+					span := max(float32(16), abs32(chEnd[rU]-startX))
+					bendX := startX + dirSign*flowElbowInset(span, outPortIdx[ei], outPortTotal[ei], firstD.crossPos < sp[1])
 					pts = append(pts, [2]float32{bendX, sp[1]}, [2]float32{bendX, firstD.crossPos})
 				}
 				for idxD, di := range e.dummies {
@@ -1064,12 +1337,22 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 				}
 				lastD := items[e.dummies[len(e.dummies)-1]]
 				if abs32(lastD.crossPos-ep[1]) >= 1 {
-					bendX2 := chEnd[rV-1] - dirSign*flowElbowInset(rankGap[rV-1], inPortIdx[ei], inPortTotal[ei], lastD.crossPos < ep[1])
+					endX := chEnd[rV-1]
+					if e.to.isSubgraph {
+						endX = ep[0]
+					}
+					span := max(float32(16), abs32(endX-chStart[rV-1]))
+					bendX2 := endX - dirSign*flowElbowInset(span, inPortIdx[ei], inPortTotal[ei], lastD.crossPos < ep[1])
 					pts = append(pts, [2]float32{bendX2, lastD.crossPos}, [2]float32{bendX2, ep[1]})
 				}
 			} else {
 				if abs32(sp[0]-firstD.crossPos) >= 1 {
-					bendY := chStart[rU] + dirSign*flowElbowInset(rankGap[rU], outPortIdx[ei], outPortTotal[ei], firstD.crossPos < sp[0])
+					startY := chStart[rU]
+					if e.from.isSubgraph {
+						startY = sp[1]
+					}
+					span := max(float32(16), abs32(chEnd[rU]-startY))
+					bendY := startY + dirSign*flowElbowInset(span, outPortIdx[ei], outPortTotal[ei], firstD.crossPos < sp[0])
 					pts = append(pts, [2]float32{sp[0], bendY}, [2]float32{firstD.crossPos, bendY})
 				}
 				for idxD, di := range e.dummies {
@@ -1087,7 +1370,12 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 				}
 				lastD := items[e.dummies[len(e.dummies)-1]]
 				if abs32(lastD.crossPos-ep[0]) >= 1 {
-					bendY2 := chEnd[rV-1] - dirSign*flowElbowInset(rankGap[rV-1], inPortIdx[ei], inPortTotal[ei], lastD.crossPos < ep[0])
+					endY := chEnd[rV-1]
+					if e.to.isSubgraph {
+						endY = ep[1]
+					}
+					span := max(float32(16), abs32(endY-chStart[rV-1]))
+					bendY2 := endY - dirSign*flowElbowInset(span, inPortIdx[ei], inPortTotal[ei], lastD.crossPos < ep[0])
 					pts = append(pts, [2]float32{lastD.crossPos, bendY2}, [2]float32{ep[0], bendY2})
 				}
 			}
@@ -1101,8 +1389,8 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 
 		default:
 			sp, ep := startPort[ei], endPort[ei]
-			rU, rV := items[e.from].rank, items[e.to].rank
-			if rU == rV {
+			rU, rV := edgeRankPair(e)
+			if rU >= rV {
 				if horizontal {
 					sideX := max(u.x+u.w, v.x+v.w) + 24 + float32(pIdx)*14
 					pts = [][2]float32{{u.x + u.w, u.y + u.h/2}, {sideX, u.y + u.h/2}, {sideX, v.y + v.h/2}, {v.x + v.w, v.y + v.h/2}}
@@ -1113,16 +1401,30 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 					lx, ly = (u.x+u.w/2+v.x+v.w/2)/2, sideY
 				}
 			} else {
-				bendNearTarget := fwdOut[e.from] == 1 && fwdIn[e.to] > 1
+				bendNearTarget := fwdOut[ku] == 1 && fwdIn[kv] > 1
 				var parallelBow float32
 				if pTotal > 1 && e.label != "" {
 					parallelBow = (float32(pIdx) - float32(pTotal-1)/2) * 14
 				}
 				effStart, effEnd := chStart[rU], chEnd[rU]
-				if hdr := edgeSubgraphHeaderGap(e.from, e.to); hdr > 0 {
-					if !reversedAxis {
-						effEnd = min(effEnd, effEnd-hdr-4)
+				if e.from.isSubgraph {
+					if horizontal {
+						effStart = sp[0]
 					} else {
+						effStart = sp[1]
+					}
+				}
+				if e.to.isSubgraph {
+					if horizontal {
+						effEnd = ep[0]
+					} else {
+						effEnd = ep[1]
+					}
+				}
+				if hdr := edgeSubgraphHeaderGap(e.from, e.to, rU, rV); hdr > 0 {
+					if !reversedAxis && !e.to.isSubgraph {
+						effEnd = min(effEnd, effEnd-hdr-4)
+					} else if reversedAxis && !e.from.isSubgraph {
 						effStart = min(effStart, effStart-hdr-4)
 					}
 				}
@@ -1186,6 +1488,49 @@ func layoutFlowchart(lines []string, measure MeasureFunc) (Diagram, error) {
 	}
 	normalizeDiagramBounds(&diag, outerPad)
 	return diag, nil
+}
+
+type flowDagStep struct {
+	to     int
+	weight int
+}
+
+func canReachFlowDAG(start, target int, adj [][]flowDagStep, seen []int, gen int) bool {
+	if start == target {
+		return true
+	}
+	seen[start] = gen
+	stack := []int{start}
+	for len(stack) > 0 {
+		u := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, st := range adj[u] {
+			if st.to == target {
+				return true
+			}
+			if seen[st.to] != gen {
+				seen[st.to] = gen
+				stack = append(stack, st.to)
+			}
+		}
+	}
+	return false
+}
+
+func flowEndpointsOverlap(a, b flowEndpoint, nodes []*flowNode, subgraphs []*flowSubgraph) bool {
+	if sameFlowEndpoint(a, b) {
+		return true
+	}
+	if a.isSubgraph {
+		if b.isSubgraph {
+			return nodeInSubgraph(b.index, a.index, subgraphs) || nodeInSubgraph(a.index, b.index, subgraphs)
+		}
+		return nodeInSubgraph(nodes[b.index].subgraph, a.index, subgraphs)
+	}
+	if b.isSubgraph {
+		return nodeInSubgraph(nodes[a.index].subgraph, b.index, subgraphs)
+	}
+	return false
 }
 
 func nodeInSubgraph(nodeSG, targetSG int, subgraphs []*flowSubgraph) bool {
@@ -1476,17 +1821,14 @@ func routeAdjacentFlowEdge(
 
 func routeFlowBackEdge(
 	u, v *flowNode,
-	uIt, vIt *flowLayoutItem,
+	uRank, vRank int,
+	uBlocked, vBlocked bool,
 	horizontal, reversedAxis, useMin bool,
 	corridor float32,
-	ranks [][]int,
 	chStart, chEnd []float32,
 ) (pts [][2]float32, lx, ly float32) {
-	uBlocked := (useMin && uIt.order > 0) || (!useMin && uIt.order < len(ranks[uIt.rank])-1)
-	vBlocked := (useMin && vIt.order > 0) || (!useMin && vIt.order < len(ranks[vIt.rank])-1)
-
-	backStart := func(n *flowNode, it *flowLayoutItem, targetRank int, blocked bool) [][2]float32 {
-		if !blocked {
+	backStart := func(n *flowNode, rank, targetRank int, blocked bool) [][2]float32 {
+		if !blocked || len(chStart) < 2 {
 			if horizontal {
 				sideY := n.y + n.h
 				if useMin {
@@ -1500,10 +1842,10 @@ func routeFlowBackEdge(
 			}
 			return [][2]float32{{sideX, n.y + n.h/2}, {corridor, n.y + n.h/2}}
 		}
-		chIdx := it.rank - 1
-		forwardToTarget := targetRank > it.rank
+		chIdx := rank - 1
+		forwardToTarget := targetRank > rank
 		if forwardToTarget {
-			chIdx = it.rank
+			chIdx = rank
 		}
 		if chIdx < 0 {
 			chIdx = 0
@@ -1527,8 +1869,8 @@ func routeFlowBackEdge(
 		return [][2]float32{{n.x + n.w/2, py}, {n.x + n.w/2, chMid}, {corridor, chMid}}
 	}
 
-	sPts := backStart(u, uIt, vIt.rank, uBlocked)
-	ePts := backStart(v, vIt, uIt.rank, vBlocked)
+	sPts := backStart(u, uRank, vRank, uBlocked)
+	ePts := backStart(v, vRank, uRank, vBlocked)
 	pts = append(pts, sPts...)
 	for i := len(ePts) - 1; i >= 0; i-- {
 		pts = append(pts, ePts[i])
@@ -1634,6 +1976,12 @@ func splitFlowChain(line string) ([]string, []flowLinkOp) {
 			i++
 			continue
 		}
+		if c == '$' {
+			if end := mathSpanEndAt(line, i); end > i {
+				i = end
+				continue
+			}
+		}
 		if c == '[' || c == '(' || c == '{' {
 			depth++
 			i++
@@ -1692,7 +2040,7 @@ func matchFlowEdge(s string) (flowLinkOp, int, bool) {
 			consumed := len(p.tok)
 			rest := strings.TrimLeft(s[consumed:], " \t")
 			if strings.HasPrefix(rest, "|") {
-				if end := strings.IndexByte(rest[1:], '|'); end >= 0 {
+				if end := findClosingPipe(rest[1:]); end >= 0 {
 					op.label = normalizeLabel(rest[1 : 1+end])
 					ws := len(s[consumed:]) - len(rest)
 					consumed += ws + 1 + end + 1
@@ -1776,6 +2124,40 @@ func matchFlowEdge(s string) (flowLinkOp, int, bool) {
 	return flowLinkOp{}, 0, false
 }
 
+func findClosingPipe(s string) int {
+	inQuote := byte(0)
+	for i := 0; i < len(s); {
+		c := s[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			i++
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQuote = c
+			i++
+			continue
+		}
+		if c == '$' {
+			if end := mathSpanEndAt(s, i); end > i {
+				i = end
+				continue
+			}
+		}
+		if c == '|' {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
 func splitAmpersand(seg string) []string {
 	var out []string
 	inQuote := byte(0)
@@ -1796,6 +2178,12 @@ func splitAmpersand(seg string) []string {
 		if c == '"' || c == '\'' {
 			inQuote = c
 			continue
+		}
+		if c == '$' {
+			if end := mathSpanEndAt(seg, i); end > i {
+				i = end - 1
+				continue
+			}
 		}
 		switch c {
 		case '[', '(', '{':

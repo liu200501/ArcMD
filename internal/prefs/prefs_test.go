@@ -45,18 +45,72 @@ func TestMinimapDefaultAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestHideBacklinksDefaultAndRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.HideBacklinks {
+		t.Fatalf("hideBacklinks default = %v, %v", p.HideBacklinks, err)
+	}
+	p.HideBacklinks = true
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.Load()
+	if err != nil || !q.HideBacklinks {
+		t.Fatalf("hideBacklinks did not round-trip: %v, %v", q.HideBacklinks, err)
+	}
+}
+
+func TestExternalOpenPrefsDefaultAndRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.ExternalRemember || p.ExternalSiblingFolder {
+		t.Fatalf("external open prefs defaults = (%v, %v), %v", p.ExternalRemember, p.ExternalSiblingFolder, err)
+	}
+	p.ExternalRemember = true
+	p.ExternalSiblingFolder = true
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.Load()
+	if err != nil || !q.ExternalRemember || !q.ExternalSiblingFolder {
+		t.Fatalf("external open prefs did not round-trip: %+v, %v", q, err)
+	}
+}
+
+func TestSourceSplitPrefsDefaultAndRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.SourceSplit || p.SourceSplitSwapped {
+		t.Fatalf("source split defaults = (%v, %v), %v", p.SourceSplit, p.SourceSplitSwapped, err)
+	}
+	p.SourceSplit = true
+	p.SourceSplitSwapped = true
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.Load()
+	if err != nil || !q.SourceSplit || !q.SourceSplitSwapped {
+		t.Fatalf("source split prefs did not round-trip: (%v, %v), %v", q.SourceSplit, q.SourceSplitSwapped, err)
+	}
+}
+
 func TestReadingPreferencesDefaultsAndRoundTrip(t *testing.T) {
 	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
 	p, _ := s.Load()
 	if p.ReadingSize() != 16 || p.ReadingLine() != 1.625 {
 		t.Fatal("reading defaults")
 	}
+	if p.DecodePastedURLs {
+		t.Fatal("URL decoding should default to off")
+	}
+	p.DecodePastedURLs = true
 	p.FontSize, p.LineHeight, p.NoAutoPair = 22, 1.9, true
 	if err := s.Save(p); err != nil {
 		t.Fatal(err)
 	}
 	q, err := s.Load()
-	if err != nil || q.FontSize != 22 || q.LineHeight != 1.9 || !q.NoAutoPair {
+	if err != nil || q.FontSize != 22 || q.LineHeight != 1.9 || !q.NoAutoPair || !q.DecodePastedURLs {
 		t.Fatal(q, err)
 	}
 	os.WriteFile(s.Path, []byte(`{"version":1,"fontSize":9999,"lineHeight":-2}`), 0600)
@@ -101,6 +155,13 @@ func TestLoadUnknownAIProtocol(t *testing.T) {
 	p, err := s.Load()
 	if err != nil || p.AI.Protocol != "" || p.AI.Model != "custom" {
 		t.Fatalf("loaded %+v, %v", p, err)
+	}
+	if err := os.WriteFile(s.Path, []byte(`{"version":1,"ai":{"model":"claude-opus-5-5","protocol":"anthropic"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.Load()
+	if err != nil || p.AI.Protocol != "anthropic" || p.AI.Model != "claude-opus-5-5" {
+		t.Fatalf("loaded anthropic %+v, %v", p, err)
 	}
 }
 
@@ -301,9 +362,64 @@ func TestOutlinePrefsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSidebarWidthPrefs(t *testing.T) {
+	if DefaultSidebarWidth != 230 || MinSidebarWidth != 180 || MaxSidebarWidth != 480 {
+		t.Fatalf("sidebar bounds = %v–%v default %v", MinSidebarWidth, MaxSidebarWidth, DefaultSidebarWidth)
+	}
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.SidebarWidth != 0 || p.EffectiveSidebarWidth() != DefaultSidebarWidth {
+		t.Fatalf("default sidebar width: %+v err=%v", p, err)
+	}
+	p.SidebarWidth = 310.4
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Load()
+	if err != nil || got.SidebarWidth != 310 || got.EffectiveSidebarWidth() != 310 {
+		t.Fatalf("round-trip: %+v err=%v", got, err)
+	}
+	got.SidebarWidth = DefaultSidebarWidth
+	if err := s.Save(got); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "sidebarWidth") {
+		t.Fatalf("default sidebar width should be omitted, got:\n%s", data)
+	}
+	got.SidebarWidth = 40
+	if err := s.Save(got); err != nil {
+		t.Fatal(err)
+	}
+	clamped, err := s.Load()
+	if err != nil || clamped.EffectiveSidebarWidth() != MinSidebarWidth || clamped.SidebarWidth != MinSidebarWidth {
+		t.Fatalf("min clamp: %+v err=%v", clamped, err)
+	}
+	clamped.SidebarWidth = 900
+	if err := s.Save(clamped); err != nil {
+		t.Fatal(err)
+	}
+	clamped, err = s.Load()
+	if err != nil || clamped.EffectiveSidebarWidth() != MaxSidebarWidth {
+		t.Fatalf("max clamp: %+v err=%v", clamped, err)
+	}
+	if NormalizeSidebarWidth(0) != DefaultSidebarWidth || NormalizeSidebarWidth(-3) != DefaultSidebarWidth {
+		t.Fatal("non-positive width did not fall back to the default")
+	}
+}
+
 func TestNoDefaultTitleAndToolbarItemsNormalize(t *testing.T) {
-	if len(ValidToolbarItems) != 23 {
-		t.Fatalf("ValidToolbarItems len = %d; want 23", len(ValidToolbarItems))
+	if len(ValidToolbarItems) != 26 {
+		t.Fatalf("ValidToolbarItems len = %d; want 26", len(ValidToolbarItems))
+	}
+	if !IsValidToolbarItem("inline-color") {
+		t.Fatal("工具栏缺少文字颜色")
+	}
+	if !IsValidToolbarItem("highlight") {
+		t.Fatal(`IsValidToolbarItem("highlight") = false; want true`)
 	}
 	for _, id := range ValidToolbarItems {
 		if !IsValidToolbarItem(id) {
@@ -324,7 +440,7 @@ func TestNoDefaultTitleAndToolbarItemsNormalize(t *testing.T) {
 	}
 
 	p.NoDefaultTitle = true
-	p.ToolbarItems = []string{"math", "invalid", "table", "math", "code-block", "", "source", "table"}
+	p.ToolbarItems = []string{"math", ToolbarSeparator, "invalid", "table", "math", "code-block", ToolbarSeparator, "", "source", "table", "inline-color", "inline-color"}
 	if err := s.Save(p); err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +451,7 @@ func TestNoDefaultTitleAndToolbarItemsNormalize(t *testing.T) {
 	if !loaded.NoDefaultTitle {
 		t.Fatal("NoDefaultTitle did not round-trip")
 	}
-	want := []string{"math", "table", "code-block", "source"}
+	want := []string{"math", ToolbarSeparator, "table", "code-block", ToolbarSeparator, "source", "inline-color"}
 	if len(loaded.ToolbarItems) != len(want) {
 		t.Fatalf("ToolbarItems = %v; want %v", loaded.ToolbarItems, want)
 	}
@@ -526,5 +642,188 @@ func TestAIWritePolicyRoundTripAndNormalize(t *testing.T) {
 	sanitized, err := s.Load()
 	if err != nil || sanitized.AI.WritePolicy != "" || sanitized.AI.EffectiveWritePolicy() != AIWriteAsk {
 		t.Fatalf("invalid WritePolicy = %q (effective %q) err=%v", sanitized.AI.WritePolicy, sanitized.AI.EffectiveWritePolicy(), err)
+	}
+}
+
+func TestLanguageRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	for _, tc := range []struct{ in, want string }{
+		{"zh-Hans", "zh-Hans"},
+		{"zh-Hant", "zh-Hant"},
+		{"en", "en"},
+		{"fr", ""},
+	} {
+		if err := s.Save(&Prefs{Language: tc.in}); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.Load()
+		if err != nil || p.Language != tc.want {
+			t.Errorf("language %q loaded as %q, %v; want %q", tc.in, p.Language, err, tc.want)
+		}
+	}
+}
+
+func TestTrayAndCloseBehaviorRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.HideTrayIcon || p.CloseBehavior != "" || p.EffectiveCloseBehavior() != CloseBehaviorTray {
+		t.Fatalf("defaults = %+v, err=%v", p, err)
+	}
+	p.HideTrayIcon = true
+	p.CloseBehavior = CloseBehaviorQuit
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Load()
+	if err != nil || !got.HideTrayIcon || got.CloseBehavior != CloseBehaviorQuit || got.EffectiveCloseBehavior() != CloseBehaviorQuit {
+		t.Fatalf("roundtrip = %+v, err=%v", got, err)
+	}
+	if err := os.WriteFile(s.Path, []byte(`{"version":1,"closeBehavior":"invalid"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sanitized, err := s.Load()
+	if err != nil || sanitized.CloseBehavior != "" || sanitized.EffectiveCloseBehavior() != CloseBehaviorTray {
+		t.Fatalf("invalid closeBehavior = %q, err=%v", sanitized.CloseBehavior, err)
+	}
+}
+
+func TestAssistantFontSizeBoundariesAndOlderPrefs(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	for _, tc := range []struct {
+		raw  string
+		want float32
+	}{
+		{`{"version":1,"fontSize":18,"pageZoom":1.8}`, DefaultAssistantFontSize},
+		{`{"version":1,"assistantFontSize":12}`, MinAssistantFontSize},
+		{`{"version":1,"assistantFontSize":28}`, MaxAssistantFontSize},
+		{`{"version":1,"assistantFontSize":29}`, DefaultAssistantFontSize},
+		{`{"version":1,"assistantFontSize":-100}`, DefaultAssistantFontSize},
+	} {
+		if err := os.WriteFile(s.Path, []byte(tc.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.Load()
+		if err != nil || p.AssistantReadingSize() != tc.want {
+			t.Fatalf("%s: size=%v err=%v", tc.raw, p.AssistantReadingSize(), err)
+		}
+	}
+}
+
+func TestAssistantScrollModePrefs(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	for _, tc := range []struct {
+		raw, saved string
+		mode       AssistantScrollMode
+	}{
+		{"", "", AssistantScrollSmart},
+		{"smart", "", AssistantScrollSmart},
+		{"always", "always", AssistantScrollAlways},
+		{"manual", "manual", AssistantScrollManual},
+		{"unexpected", "", AssistantScrollSmart},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			payload := "{\"version\":1}"
+			if tc.raw != "" {
+				payload = "{\"version\":1,\"assistantScrollMode\":\"" + tc.raw + "\"}"
+			}
+			if err := os.WriteFile(s.Path, []byte(payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p, err := s.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := p.AssistantFollowMode(); got != tc.mode {
+				t.Fatalf("parsed mode = %q, want %q", got, tc.mode)
+			}
+			if err := s.Save(p); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(s.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.saved == "" {
+				if strings.Contains(string(b), "assistantScrollMode") {
+					t.Fatalf("the default mode should be omitted: %s", b)
+				}
+			} else if !strings.Contains(string(b), "\"assistantScrollMode\": \""+tc.saved+"\"") {
+				t.Fatalf("nondefault mode not persisted: %s", b)
+			}
+		})
+	}
+}
+
+func TestSidebarAutoPeekDefaultAndRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.NoSidebarAutoPeek {
+		t.Fatalf("default NoSidebarAutoPeek = %v, err=%v", p.NoSidebarAutoPeek, err)
+	}
+	p.NoSidebarAutoPeek = true
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Load()
+	if err != nil || !got.NoSidebarAutoPeek {
+		t.Fatalf("saved true roundtrip = %v, err=%v", got.NoSidebarAutoPeek, err)
+	}
+	got.NoSidebarAutoPeek = false
+	if err := s.Save(got); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Load()
+	if err != nil || got.NoSidebarAutoPeek {
+		t.Fatalf("saved false roundtrip = %v, err=%v", got.NoSidebarAutoPeek, err)
+	}
+}
+
+func TestAISendShortcutPrefs(t *testing.T) {
+	for _, tc := range []struct {
+		raw        AISendShortcut
+		wantStored AISendShortcut
+		wantMode   AISendShortcut
+	}{
+		{"", "", AISendEnter},
+		{AISendEnter, "", AISendEnter},
+		{AISendCmdEnterMultiline, AISendCmdEnterMultiline, AISendCmdEnterMultiline},
+		{AISendCmdEnter, AISendCmdEnter, AISendCmdEnter},
+		{"unexpected", "", AISendEnter},
+	} {
+		store := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+		if err := store.Save(&Prefs{AI: AI{SendShortcut: tc.raw}}); err != nil {
+			t.Fatalf("save %q: %v", tc.raw, err)
+		}
+		data, err := os.ReadFile(store.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), `"sendShortcut"`) != (tc.wantStored != "") {
+			t.Fatalf("unexpected serialized shortcut for %q: %s", tc.raw, data)
+		}
+		got, err := store.Load()
+		if err != nil {
+			t.Fatalf("load %q: %v", tc.raw, err)
+		}
+		if got.AI.SendShortcut != tc.wantStored || got.AI.EffectiveSendShortcut() != tc.wantMode {
+			t.Fatalf("raw=%q: got stored=%q mode=%q, want stored=%q mode=%q",
+				tc.raw, got.AI.SendShortcut, got.AI.EffectiveSendShortcut(), tc.wantStored, tc.wantMode)
+		}
+	}
+}
+
+func TestAISendShortcutLoadUnknownValue(t *testing.T) {
+	store := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	const raw = `{"version":1,"ai":{"model":"local","sendShortcut":"future-mode","writePolicy":"ask"}}`
+	if err := os.WriteFile(store.Path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.AI.SendShortcut != "" || p.AI.EffectiveSendShortcut() != AISendEnter ||
+		p.AI.Model != "local" || p.AI.WritePolicy != AIWriteAsk {
+		t.Fatalf("unexpected normalization: %+v", p.AI)
 	}
 }

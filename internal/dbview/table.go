@@ -77,21 +77,148 @@ func tableView(
 
 		// Build flat list of record indices inside items for keyboard navigation.
 		var recordItemIndices []int
+		recIdxByID := make(map[string]int, len(items))
 		for i, it := range items {
 			if it.kind == itemRecord {
+				if it.record != nil {
+					recIdxByID[it.record.ID] = len(recordItemIndices)
+				}
 				recordItemIndices = append(recordItemIndices, i)
 			}
 		}
 
+		setFocusAt := func(row, col int) {
+			recID := ""
+			if row >= 0 && row < len(recordItemIndices) && items[recordItemIndices[row]].record != nil {
+				recID = items[recordItemIndices[row]].record.ID
+			}
+			st.SetTableFocusRecord(row, col, recID)
+		}
+
+		var pendingScrollItemIdx = -1
+		if st.PendingFocusRecordID != "" {
+			if rIdx, ok := recIdxByID[st.PendingFocusRecordID]; ok {
+				titleCol := 0
+				for ci, col := range cols {
+					if col.prop.Type == database.PropTitle {
+						titleCol = ci
+						break
+					}
+				}
+				st.FocusRow = rIdx
+				st.FocusCol = titleCol
+				st.FocusRecordID = st.PendingFocusRecordID
+				st.focusRowTracked = rIdx
+				pendingScrollItemIdx = recordItemIndices[rIdx]
+			}
+			st.PendingFocusRecordID = ""
+		} else if st.FocusRecordID != "" && st.FocusRow == st.focusRowTracked {
+			// Follow the focused record across grouping, ungrouping, sorting, or
+			// reordering when row indices shift.
+			if rIdx, ok := recIdxByID[st.FocusRecordID]; ok {
+				if rIdx != st.FocusRow {
+					st.FocusRow = rIdx
+					st.focusRowTracked = rIdx
+					pendingScrollItemIdx = recordItemIndices[rIdx]
+				}
+			} else {
+				st.FocusRecordID = ""
+			}
+		}
+		if len(recordItemIndices) == 0 {
+			st.FocusRow, st.FocusCol = -1, -1
+			st.FocusRecordID = ""
+			st.focusRowTracked = -1
+		} else {
+			if st.FocusRow >= len(recordItemIndices) {
+				st.FocusRow = len(recordItemIndices) - 1
+			}
+			if st.FocusCol >= len(cols) {
+				st.FocusCol = len(cols) - 1
+			}
+			if st.FocusRow >= 0 {
+				if rec := items[recordItemIndices[st.FocusRow]].record; rec != nil {
+					st.FocusRecordID = rec.ID
+				}
+				st.focusRowTracked = st.FocusRow
+			}
+		}
+
 		// Handle keyboard navigation when table has focus and no editor/popover is open.
+		st.tableCellHandles = make(map[tableCellKey]ui.Element)
 		tableArea := ui.Column().Key("table-area").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).
-			Focusable().Role(ui.RoleGrid).Label(db.Title)
+			Focusable().Role(ui.RoleGrid).Label(db.Title).Ref(&st.TableHandle)
+		imeClient := &tableIMEClient{
+			st:                st,
+			c:                 c,
+			tableArea:         tableArea,
+			items:             items,
+			recordItemIndices: recordItemIndices,
+			cols:              cols,
+			opts:              opts,
+		}
+		tableArea.TextInputClient(imeClient)
+		tableArea.OnFocus(func(focused bool) {
+			if !focused {
+				st.commitTableIMEOnBlur(opts)
+			}
+		})
+		if st.tableFocusPending && !st.Editing.Peek() && !st.EditPopoverOpen.Peek() {
+			st.tableFocusPending = false
+			tableArea.Focus(ui.FocusOptions{PreventScroll: true})
+		}
 		tableArea.OnClick(func() {
-			tableArea.Focus()
+			tableArea.Focus(ui.FocusOptions{PreventScroll: true})
+		})
+		ui.Watch(st.EditPopoverOpen.Get, func(open, prev bool) {
+			if prev && !open && !st.Editing.Peek() && !c.FocusTakesText() && !c.FocusInOverlay() &&
+				!st.FilterOpen.Peek() && !st.SortOpen.Peek() && !st.GroupOpen.Peek() && !st.PropsOpen.Peek() &&
+				!st.LayoutOpen.Peek() && !st.NewViewOpen.Peek() && !st.AddPropOpen.Peek() && !st.ColorRulesOpen.Peek() &&
+				!st.TemplatesOpen.Peek() && !st.EditPropOpen.Peek() && !tableArea.FocusWithin() {
+				st.ReturnFocusToTable()
+			}
 		})
 
+		var scrollerW func() float32
+		scrollColIntoView := func(colIdx int) {
+			if st.TableScrollX == nil || colIdx < 0 || colIdx >= len(cols) {
+				return
+			}
+			if freezeFirst && colIdx == 0 {
+				return
+			}
+			start := 0
+			if freezeFirst {
+				start = 1
+			}
+			var colLeft float32
+			for i := start; i < colIdx; i++ {
+				colLeft += liveColWidth(st, cols[i])
+			}
+			colRight := colLeft + liveColWidth(st, cols[colIdx])
+			vw := float32(0)
+			if scrollerW != nil {
+				vw = scrollerW()
+			}
+			fw := float32(tableGutterW)
+			if freezeFirst {
+				fw += liveColWidth(st, frozenCol)
+			}
+			visibleW := max(0, vw-fw)
+			if visibleW <= 0 {
+				return
+			}
+			curX := st.TableScrollX.X()
+			if colLeft < curX {
+				st.TableScrollX.ScrollTo(colLeft, 0)
+			} else if colRight > curX+visibleW {
+				st.TableScrollX.ScrollTo(colRight-visibleW, 0)
+			}
+		}
+
 		tableArea.OnKey(func(ev ui.KeyEvent) bool {
-			canNav := tableArea.FocusWithin() && !c.FocusTakesText() &&
+			canNav := tableArea.FocusWithin() && (!c.FocusTakesText() || tableArea.Focused()) &&
+				!st.isTableIMEComposing() &&
 				!st.Editing.Peek() && !st.EditPopoverOpen.Peek() && !st.FilterOpen.Peek() && !st.SortOpen.Peek() &&
 				!st.GroupOpen.Peek() && !st.PropsOpen.Peek() && !st.NewViewOpen.Peek() && !st.AddPropOpen.Peek() &&
 				!st.ColorRulesOpen.Peek() && !st.TemplatesOpen.Peek() && !st.EditPropOpen.Peek() &&
@@ -110,41 +237,82 @@ func tableView(
 			}
 			switch {
 			case ev.Mods == 0 && ev.Key == ui.KeyDown:
-				if st.FocusRow+1 < len(recordItemIndices) {
-					st.FocusRow++
-					if st.FocusCol < 0 {
-						st.FocusCol = 0
-					}
-					st.RowScroll.ScrollTo(recordItemIndices[st.FocusRow], 0)
+				nextRow := st.FocusRow
+				nextCol := st.FocusCol
+				if nextRow < 0 {
+					nextRow = 0
+				} else if nextRow+1 < len(recordItemIndices) {
+					nextRow++
 				}
+				if nextCol < 0 {
+					nextCol = 0
+				}
+				setFocusAt(nextRow, nextCol)
+				st.RowScroll.ScrollTo(recordItemIndices[st.FocusRow], 0)
 			case ev.Mods == 0 && ev.Key == ui.KeyUp:
-				if st.FocusRow > 0 {
-					st.FocusRow--
-					if st.FocusCol < 0 {
-						st.FocusCol = 0
-					}
-					st.RowScroll.ScrollTo(recordItemIndices[st.FocusRow], 0)
+				nextRow := st.FocusRow
+				nextCol := st.FocusCol
+				if nextRow < 0 {
+					nextRow = 0
+				} else if nextRow > 0 {
+					nextRow--
 				}
+				if nextCol < 0 {
+					nextCol = 0
+				}
+				setFocusAt(nextRow, nextCol)
+				st.RowScroll.ScrollTo(recordItemIndices[st.FocusRow], 0)
 			case ev.Mods == 0 && ev.Key == ui.KeyRight:
-				if st.FocusRow < 0 {
-					st.FocusRow = 0
+				nextRow := st.FocusRow
+				if nextRow < 0 {
+					nextRow = 0
 				}
-				if st.FocusCol+1 < len(cols) {
-					st.FocusCol++
+				nextCol := st.FocusCol
+				if nextCol < 0 {
+					nextCol = 0
+				} else if nextCol+1 < len(cols) {
+					nextCol++
 				}
+				setFocusAt(nextRow, nextCol)
+				scrollColIntoView(st.FocusCol)
 			case ev.Mods == 0 && ev.Key == ui.KeyLeft:
-				if st.FocusCol > 0 {
-					st.FocusCol--
+				nextRow := st.FocusRow
+				if nextRow < 0 {
+					nextRow = 0
 				}
+				nextCol := st.FocusCol
+				if nextCol > 0 {
+					nextCol--
+				} else if nextCol < 0 {
+					nextCol = 0
+				}
+				setFocusAt(nextRow, nextCol)
+				scrollColIntoView(st.FocusCol)
+			case ev.Mods == 0 && ev.Key == ui.KeyHome:
+				nextRow := max(st.FocusRow, 0)
+				setFocusAt(nextRow, 0)
+				if st.TableScrollX != nil {
+					st.TableScrollX.ScrollTo(0, 0)
+				}
+			case ev.Mods == 0 && ev.Key == ui.KeyEnd:
+				nextRow := max(st.FocusRow, 0)
+				setFocusAt(nextRow, len(cols)-1)
+				scrollColIntoView(st.FocusCol)
 			case ev.Mods == ui.Shift && ev.Key == ui.KeyTab:
-				moveTableFocus(&st.FocusRow, &st.FocusCol, len(recordItemIndices), len(cols), -1)
+				nextRow, nextCol := st.FocusRow, st.FocusCol
+				moveTableFocus(&nextRow, &nextCol, len(recordItemIndices), len(cols), -1)
+				setFocusAt(nextRow, nextCol)
 				if st.FocusRow >= 0 && st.FocusRow < len(recordItemIndices) {
 					st.RowScroll.ScrollTo(recordItemIndices[st.FocusRow], 0)
+					scrollColIntoView(st.FocusCol)
 				}
 			case ev.Mods == 0 && ev.Key == ui.KeyTab:
-				moveTableFocus(&st.FocusRow, &st.FocusCol, len(recordItemIndices), len(cols), 1)
+				nextRow, nextCol := st.FocusRow, st.FocusCol
+				moveTableFocus(&nextRow, &nextCol, len(recordItemIndices), len(cols), 1)
+				setFocusAt(nextRow, nextCol)
 				if st.FocusRow >= 0 && st.FocusRow < len(recordItemIndices) {
 					st.RowScroll.ScrollTo(recordItemIndices[st.FocusRow], 0)
+					scrollColIntoView(st.FocusCol)
 				}
 			case ev.Mods == 0 && ev.Key == ui.KeyEnter, ev.Mods == 0 && ev.Key == ui.KeyF2:
 				if st.FocusRow >= 0 && st.FocusRow < len(recordItemIndices) && st.FocusCol >= 0 && st.FocusCol < len(cols) {
@@ -152,6 +320,22 @@ func tableView(
 					prop := cols[st.FocusCol].prop
 					activateCellEdit(st, rec, prop, opts)
 				}
+			case ev.Mods == 0 && ev.Key == ui.KeySpace:
+				if st.FocusRow >= 0 && st.FocusRow < len(recordItemIndices) && st.FocusCol >= 0 && st.FocusCol < len(cols) {
+					rec := items[recordItemIndices[st.FocusRow]].record
+					prop := cols[st.FocusCol].prop
+					if prop.Type == database.PropCheckbox || isPopoverProp(prop.Type) {
+						activateCellEdit(st, rec, prop, opts)
+						return true
+					}
+					if !opts.ReadOnly && isInlineTextProp(prop.Type) {
+						// Do not let bare Space wipe an inline text cell via WM_CHAR/insertText
+						// while idle in cell-selection mode; active IME compositions handle Space
+						// before OnKey runs on every platform.
+						return true
+					}
+				}
+				return false
 			default:
 				return false
 			}
@@ -173,9 +357,9 @@ func tableView(
 			}
 
 			wrap.Children(func() {
-				// Quiet meta strip ("6 行" / "已选 1 项").
+				// Quiet meta strip with the record and selection counts.
 				ui.Row().Key("table-meta").Style(s.Height(18), s.Padding(0, 2), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					ui.Textf(i18n.T("%d 行"), rowTotal).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(be.metaInk), s.NoWrap(true))
+					ui.Textf(i18n.T("%d 条记录"), rowTotal).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(be.metaInk), s.NoWrap(true))
 					if selectedCount > 0 {
 						ui.Textf(i18n.T("已选 %d 项"), selectedCount).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(be.primary), s.NoWrap(true))
 					}
@@ -186,6 +370,7 @@ func tableView(
 
 				card.Children(func() {
 					scroller := ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Align(s.Stretch), s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Key("table-x").TrackScroll(st.TableScrollX)
+					scrollerW = func() float32 { return scroller.Size().Get().Width }
 
 					frozenWFn := func() float32 {
 						if freezeFirst {
@@ -208,15 +393,6 @@ func tableView(
 							renderTableHeaderRow(st, &view, db, frozenCol, rightCols, freezeFirst, frozenWFn, contentWFn, st.TableScrollX.X, selectedCount, rowTotal, res, be, opts, pal)
 
 							// 2. Virtualized Rows Body.
-							recSeq := 0
-							recIdxByID := make(map[string]int, len(recordItemIndices))
-							for _, itemIdx := range recordItemIndices {
-								if r := items[itemIdx].record; r != nil {
-									recIdxByID[r.ID] = recSeq
-									recSeq++
-								}
-							}
-
 							st.RowScroll = ui.List(items, func(it tableItem) string { return it.key }, func(it tableItem, row ui.ListRow) {
 								switch it.kind {
 								case itemGroupHeader:
@@ -228,9 +404,12 @@ func tableView(
 								case itemRecord:
 									rIdx := recIdxByID[it.record.ID]
 									renderRecordRow(st, &view, db, it, cols, frozenCol, rightCols, freezeFirst, frozenWFn, contentWFn, st.TableScrollX.X, rowH, rIdx, res, be, opts, pal, func(tabDir int) {
-										moveTableFocus(&st.FocusRow, &st.FocusCol, len(recordItemIndices), len(cols), tabDir)
+										nextRow, nextCol := st.FocusRow, st.FocusCol
+										moveTableFocus(&nextRow, &nextCol, len(recordItemIndices), len(cols), tabDir)
+										setFocusAt(nextRow, nextCol)
 										if st.FocusRow >= 0 && st.FocusRow < len(recordItemIndices) {
 											st.RowScroll.ScrollTo(recordItemIndices[st.FocusRow], 0)
+											scrollColIntoView(st.FocusCol)
 											nextRec := items[recordItemIndices[st.FocusRow]].record
 											nextProp := cols[st.FocusCol].prop
 											if isInlineTextProp(nextProp.Type) {
@@ -241,6 +420,9 @@ func tableView(
 								}
 							}).Style(s.Grow(1), s.MinHeight(0)).MoveAnimation(dbSpringList)
 							st.RowScroll.Key("table-rows").TrackScroll(st.RowScrollPosition)
+							if pendingScrollItemIdx >= 0 {
+								st.RowScroll.ScrollTo(pendingScrollItemIdx, 0)
+							}
 
 							// 3. Sticky Aggregation Footer Row.
 							renderTableFooterRow(st, &view, db, frozenCol, rightCols, freezeFirst, frozenWFn, contentWFn, st.TableScrollX.X, res, be, opts, pal)
@@ -440,20 +622,31 @@ func renderColumnHeaderCell(
 			vc := view.Clone()
 			vc.Sorts = []database.SortRule{{PropertyID: prop.ID, Desc: false}}
 			saveViewAndNotify(st, vc, opts)
+			if st.FocusRow >= 0 {
+				st.ReturnFocusToTable()
+			}
 		})
 		m.item(iconArrowDown, i18n.T("降序排序"), isSorted && sortDesc).OnClick(func() {
 			vc := view.Clone()
 			vc.Sorts = []database.SortRule{{PropertyID: prop.ID, Desc: true}}
 			saveViewAndNotify(st, vc, opts)
+			if st.FocusRow >= 0 {
+				st.ReturnFocusToTable()
+			}
 		})
 		if isSorted {
 			m.item(iconX, i18n.T("清除排序")).OnClick(func() {
 				vc := view.Clone()
 				vc.Sorts = nil
 				saveViewAndNotify(st, vc, opts)
+				if st.FocusRow >= 0 {
+					st.ReturnFocusToTable()
+				}
 			})
 		}
-		m.item(iconGroup, i18n.T("按此列分组")).OnClick(func() {
+		isGroupedByThis := view.Group != nil && view.Group.PropertyID == prop.ID
+		hasAnyGroup := view.Group != nil && view.Group.PropertyID != ""
+		m.item(iconGroup, i18n.T("按此列分组"), isGroupedByThis).OnClick(func() {
 			vc := view.Clone()
 			vc.Group = &database.GroupConfig{PropertyID: prop.ID}
 			if prop.Type == database.PropStatus {
@@ -462,7 +655,20 @@ func renderColumnHeaderCell(
 				vc.Group.DateBy = "month"
 			}
 			saveViewAndNotify(st, vc, opts)
+			if st.FocusRow >= 0 {
+				st.ReturnFocusToTable()
+			}
 		})
+		if hasAnyGroup {
+			m.item(iconX, i18n.T("取消分组")).OnClick(func() {
+				vc := view.Clone()
+				vc.Group = nil
+				saveViewAndNotify(st, vc, opts)
+				if st.FocusRow >= 0 {
+					st.ReturnFocusToTable()
+				}
+			})
+		}
 		if prop.Type != database.PropTitle && !opts.ReadOnly {
 			m.separator()
 			wrapLabel := i18n.T("开启列内容换行")
@@ -869,11 +1075,16 @@ func renderRecordRow(
 			for j, c := range rightCols {
 				col := c
 				cIdx := colOffset + j
-				focused := st.FocusRow == rIdx && st.FocusCol == cIdx
+				focusedFn := func() bool {
+					if st.focusRevision != nil {
+						_ = st.focusRevision.Get()
+					}
+					return st.FocusRow == rIdx && st.FocusCol == cIdx
+				}
 				wrap := col.wrap || (view.Table != nil && view.Table.WrapAll)
 				cellBox := ui.Row().Key("rc:"+col.prop.ID).Style(s.Width(func() float32 { return liveColWidth(st, col) }), s.NoShrink(true), s.MinHeight(rowH), s.Align(s.Stretch), s.Overflow(s.Clip))
 				cellBox.Children(func() {
-					tableCellView(st, rec, col.prop, focused, wrap, false, rowH, be, opts, pal, func() { st.FocusRow, st.FocusCol = rIdx, cIdx }, onTab)
+					tableCellView(st, rec, col.prop, focusedFn, wrap, false, rowH, be, opts, pal, func() { st.SetTableFocusRecord(rIdx, cIdx, rec.ID) }, st.ReturnFocusToTable, onTab)
 				})
 			}
 			// Spacer under "+" header column.
@@ -935,7 +1146,12 @@ func renderRecordRow(
 			})
 
 			if freezeFirst {
-				focused := st.FocusRow == rIdx && st.FocusCol == 0
+				focusedFn := func() bool {
+					if st.focusRevision != nil {
+						_ = st.focusRevision.Get()
+					}
+					return st.FocusRow == rIdx && st.FocusCol == 0
+				}
 				wrap := frozenCol.wrap || (view.Table != nil && view.Table.WrapAll)
 				titleWrap := ui.Row().Key("title-cell").Style(s.Width(func() float32 { return liveColWidth(st, frozenCol) }), s.NoShrink(true), s.Align(s.Center), s.Padding(0, 6, 0, 0), s.Overflow(s.Clip))
 				if rowSettling {
@@ -945,11 +1161,15 @@ func renderRecordRow(
 					if (view.Table == nil || view.Table.ShowIcon) && rec.Icon != "" {
 						ui.Text(rec.Icon).Style(s.FontSize(14), s.Padding(0, 0, 0, 12))
 					}
-					tableCellView(st, rec, frozenCol.prop, focused, wrap, false, rowH, be, opts, pal, func() { st.FocusRow, st.FocusCol = rIdx, 0 }, onTab)
+					tableCellView(st, rec, frozenCol.prop, focusedFn, wrap, false, rowH, be, opts, pal, func() { st.SetTableFocusRecord(rIdx, 0, rec.ID) }, st.ReturnFocusToTable, onTab)
 					if opts.OnOpenRecord != nil {
 						ui.Show(func() bool {
 							editingTitle := st.Editing.Get() && st.EditRecordID.Get() == rec.ID && st.EditPropID.Get() == frozenCol.prop.ID
-							return !editingTitle && (hovered() || focused)
+							composingTitle := st.imeCompose != nil && func() bool {
+								p := st.imeCompose.Get()
+								return p.active() && p.recordID == rec.ID && p.propID == frozenCol.prop.ID
+							}()
+							return !editingTitle && !composingTitle && (hovered() || focusedFn())
 						}, func() {
 							openBtn := ui.ButtonBase().Key("open-rec").Style(s.Height(24), s.Padding(0, 8), s.Radius(6), s.Background(be.headerBg), s.BorderWidth(1), s.BorderColor(be.border), s.Cursor(s.CursorPointer), s.Align(s.Center)).Role(ui.RoleButton).Label(i18n.T("打开")).
 								Tooltip(i18n.T("打开记录")).
@@ -1285,6 +1505,7 @@ func activateCellEdit(st *State, rec *database.Record, prop database.Property, o
 		val := rec.ValueFor(prop)
 		cur := val.Kind == database.ValBool && val.Bool
 		st.setCellAndNotify(rec.ID, prop.ID, database.BoolValue(!cur), opts)
+		st.ReturnFocusToTable()
 	case isInlineTextProp(prop.Type):
 		val := rec.ValueFor(prop)
 		initial := ""

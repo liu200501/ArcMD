@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"math"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/pdf"
+	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -23,7 +26,7 @@ func imageTester(markdown string, width int, resource ImageResource, choose func
 	return e, tt
 }
 
-func TestImageNaturalSizeAndCenter(t *testing.T) {
+func TestImageNaturalSizeAndAlignment(t *testing.T) {
 	for _, width := range []int{320, 900} {
 		for _, size := range []image.Point{{80, 60}, {1200, 600}, {480, 1600}} {
 			t.Run(fmt.Sprintf("%d-%v", width, size), func(t *testing.T) {
@@ -31,8 +34,8 @@ func TestImageNaturalSizeAndCenter(t *testing.T) {
 				e, _ := imageTester("![说明](image.png)\n\nFollowing paragraph", width, ImageResource{Bitmap: bitmap}, nil, nil)
 				r := e.rows[0]
 				p := r.picture.bounds
-				if math.Abs(float64(p.X+p.W/2-r.rect.X-r.rect.W/2)) > .01 {
-					t.Fatal("picture is not centered", p, r.rect)
+				if math.Abs(float64(p.X-r.rect.X)) > .01 {
+					t.Fatal("picture is not left-aligned by default", p, r.rect)
 				}
 				if p.W > r.rect.W || p.W > float32(size.X) || math.Abs(float64(p.W/p.H-float32(size.X)/float32(size.Y))) > .01 {
 					t.Fatal("image is stretched, cropped, or enlarged", p)
@@ -46,6 +49,75 @@ func TestImageNaturalSizeAndCenter(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("explicit-center-right-and-caption", func(t *testing.T) {
+		bitmap := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 120, 80)))
+		e, tt := imageTester("![说明](image.png)", 900, ImageResource{Bitmap: bitmap}, nil, nil)
+		id := e.Doc.Blocks[0].ID
+		e.imageCaptionID = id
+		e.ready = false
+		tt.Frame()
+
+		// Default left alignment: picture and caption both start at left edge.
+		r := e.rows[0]
+		if math.Abs(float64(r.picture.bounds.X-r.rect.X)) > .01 {
+			t.Fatalf("default left bounds=%+v rect=%+v", r.picture.bounds, r.rect)
+		}
+		leftCaptionX := r.layout.Caret(0).X
+		if leftCaptionX > 1 {
+			t.Fatalf("default caption should be left-aligned, caretX=%v", leftCaptionX)
+		}
+
+		// Explicit center: picture and caption both centered.
+		e.SetBlockAlign(id, "center")
+		tt.Frame()
+		r = e.rows[0]
+		if math.Abs(float64(r.picture.bounds.X+r.picture.bounds.W/2-r.rect.X-r.rect.W/2)) > .01 {
+			t.Fatalf("centered bounds=%+v rect=%+v", r.picture.bounds, r.rect)
+		}
+		centerCaptionX := r.layout.Caret(0).X
+		if centerCaptionX <= leftCaptionX+10 {
+			t.Fatalf("centered caption did not shift right: left=%v center=%v", leftCaptionX, centerCaptionX)
+		}
+
+		// Explicit right: picture flush right, caption right-aligned.
+		e.SetBlockAlign(id, "right")
+		tt.Frame()
+		r = e.rows[0]
+		if math.Abs(float64(r.picture.bounds.X+r.picture.bounds.W-(r.rect.X+r.rect.W))) > .01 {
+			t.Fatalf("right bounds=%+v rect=%+v", r.picture.bounds, r.rect)
+		}
+		rightCaptionX := r.layout.Caret(0).X
+		if rightCaptionX <= centerCaptionX+10 {
+			t.Fatalf("right caption did not shift further right: center=%v right=%v", centerCaptionX, rightCaptionX)
+		}
+
+		// Engine.Align("left") normalizes image alignment back to "" so Markdown stays clean.
+		e.Engine.FocusBlock(id)
+		e.Engine.Align("left")
+		tt.Frame()
+		if e.Doc.Blocks[0].Align != "" {
+			t.Fatalf("Engine.Align(left) on image got %q, want empty", e.Doc.Blocks[0].Align)
+		}
+		if got := strings.TrimSpace(ExportMarkdown(e.Doc)); got != "![说明](image.png)" {
+			t.Fatalf("left-aligned image markdown = %q, want ![说明](image.png)", got)
+		}
+	})
+
+	t.Run("broken-card-alignment", func(t *testing.T) {
+		e, tt := imageTester("![说明](missing.png)", 900, ImageResource{Problem: ImageMissing, Local: true}, nil, nil)
+		id := e.Doc.Blocks[0].ID
+		r := e.rows[0]
+		if math.Abs(float64(r.picture.bounds.X-r.rect.X)) > .01 {
+			t.Fatalf("broken card should default left: bounds=%+v rect=%+v", r.picture.bounds, r.rect)
+		}
+		e.SetBlockAlign(id, "center")
+		tt.Frame()
+		r = e.rows[0]
+		if math.Abs(float64(r.picture.bounds.X+r.picture.bounds.W/2-r.rect.X-r.rect.W/2)) > .01 {
+			t.Fatalf("centered broken card bounds=%+v rect=%+v", r.picture.bounds, r.rect)
+		}
+	})
 }
 
 func TestMissingImageCardWrapsAndActionsWork(t *testing.T) {
@@ -92,7 +164,7 @@ func TestMissingImageCardWrapsAndActionsWork(t *testing.T) {
 
 func TestImagePreviewKeyboardAndEscape(t *testing.T) {
 	bitmap := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1200, 1600)))
-	e, tt := imageTester("![description](photo.png)", 900, ImageResource{Bitmap: bitmap}, nil, nil)
+	e, tt := imageTester("![description](photo.png)", 900, ImageResource{Bitmap: bitmap, BitmapDark: bitmap}, nil, nil)
 	if err := tt.Click("查看图片：photo.png"); err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +178,155 @@ func TestImagePreviewKeyboardAndEscape(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	if e.imageViewer.open {
 		t.Fatal("Escape did not close preview")
+	}
+	if e.imageViewer.bitmapDark != nil || e.imageViewer.gallery != nil || e.imageViewer.lightboxOpts.LoadImage != nil {
+		t.Fatal("closed preview retained gallery resources")
+	}
+}
+
+func TestGallerySkipsMissingAndRemoteDeferredPictures(t *testing.T) {
+	e := New("![one](one.png)\n\n" + strings.Repeat("line\n\n", 110) +
+		"![remote](https://example.com/remote.png)\n\n![missing](gone.png)\n\n![two](two.png)")
+	bmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 100, 80)))
+	loaded := false
+	tt := ui.NewTester(func() {
+		View(e, Options{
+			Width: 900, Theme: ui.Current().Theme(),
+			ProbeImage: func(src string) ImageResource {
+				return ImageResource{Deferred: true, Local: !isRemoteHTTPImageURL(src), Width: 100, Height: 80}
+			},
+			LoadImage: func(src string) ImageResource {
+				switch src {
+				case "one.png":
+				case "two.png":
+					loaded = true
+				case "gone.png":
+					return ImageResource{Problem: ImageMissing, Local: true}
+				default:
+					t.Fatalf("unexpected network request for %s", src)
+				}
+				return ImageResource{Bitmap: bmp, Local: true, Width: 100, Height: 80}
+			},
+		})
+	}, 900, 760)
+	tt.Frame()
+	if err := tt.Click("查看图片：one.png"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	if !e.imageViewer.open || loaded {
+		t.Fatal("opening the gallery should leave offscreen pictures unloaded")
+	}
+	if err := tt.Click("下一张"); err != nil {
+		t.Fatal(err)
+	}
+	if !loaded || e.imageViewer.name != "two.png" {
+		t.Fatal("gallery did not skip the unavailable picture")
+	}
+}
+
+func TestGalleryRapidStepWhileAsyncLoading(t *testing.T) {
+	e := New("![one](one.png)\n\n" + strings.Repeat("line\n\n", 110) +
+		"![two](two.png)\n\n![three](three.png)")
+	bmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 100, 80)))
+	ready := map[string]bool{"one.png": true}
+	tt := ui.NewTester(func() {
+		View(e, Options{
+			Width: 900, Theme: ui.Current().Theme(),
+			ProbeImage: func(src string) ImageResource {
+				return ImageResource{Deferred: true, Local: true, Width: 100, Height: 80}
+			},
+			LoadImage: func(src string) ImageResource {
+				if !ready[src] {
+					return ImageResource{Loading: true, Local: true, Width: 100, Height: 80}
+				}
+				return ImageResource{Bitmap: bmp, Local: true, Width: 100, Height: 80}
+			},
+		})
+	}, 900, 760)
+	tt.Frame()
+	if err := tt.Click("查看图片：one.png"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	if err := tt.Click("下一张"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("2 / 3…") {
+		t.Fatal("expected pending indicator for second image")
+	}
+	// Stepping again while the second image is still decoding advances to the third.
+	if err := tt.Click("下一张"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("3 / 3…") {
+		t.Fatal("expected rapid second step to advance pending target to third image")
+	}
+	// Stepping back to the second, then to the first cancels the pending load.
+	if err := tt.Click("上一张"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("2 / 3…") {
+		t.Fatal("expected stepping back to target second image")
+	}
+	if err := tt.Click("上一张"); err != nil {
+		t.Fatal(err)
+	}
+	if e.imageViewer.pending != nil || !tt.HasText("1 / 3") {
+		t.Fatal("expected stepping back to current image to cancel pending load")
+	}
+	// Advance twice and complete the third image decode.
+	if err := tt.Click("下一张"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("下一张"); err != nil {
+		t.Fatal(err)
+	}
+	ready["three.png"] = true
+	e.InvalidateImage("three.png")
+	tt.Frame()
+	if e.imageViewer.pending != nil || e.imageViewer.name != "three.png" || !tt.HasText("3 / 3") {
+		t.Fatalf("expected third image after decode, got %q pending=%v", e.imageViewer.name, e.imageViewer.pending)
+	}
+}
+
+func TestGalleryAsyncStepFailureClearsPendingHeader(t *testing.T) {
+	e := New("![one](one.png)\n\n" + strings.Repeat("line\n\n", 110) + "![two](two.png)")
+	bmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 100, 80)))
+	failed := false
+	tt := ui.NewTester(func() {
+		View(e, Options{
+			Width: 900, Theme: ui.Current().Theme(),
+			ProbeImage: func(src string) ImageResource {
+				return ImageResource{Deferred: true, Local: true, Width: 100, Height: 80}
+			},
+			LoadImage: func(src string) ImageResource {
+				if src == "one.png" {
+					return ImageResource{Bitmap: bmp, Local: true, Width: 100, Height: 80}
+				}
+				if failed {
+					return ImageResource{Problem: ImageMissing, Local: true}
+				}
+				return ImageResource{Loading: true, Local: true, Width: 100, Height: 80}
+			},
+		})
+	}, 900, 760)
+	tt.Frame()
+	if err := tt.Click("查看图片：one.png"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	if err := tt.Click("下一张"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("2 / 2…") {
+		t.Fatal("expected pending indicator while candidate image decodes")
+	}
+	failed = true
+	e.InvalidateImage("two.png")
+	tt.Frame()
+	if e.imageViewer.pending != nil || !tt.HasText("1 / 2") || tt.HasText("2 / 2…") {
+		t.Fatalf("expected header to fall back to 1 / 2 after decode failure, pending=%v", e.imageViewer.pending)
 	}
 }
 
@@ -276,7 +497,7 @@ func TestImageBlockHandlePositionAndCaptionRelayout(t *testing.T) {
 		}
 		wantY := pic.bounds.Y
 		if want.center {
-			wantY = pic.bounds.Y + pic.bounds.H/2 - 12
+			wantY = pic.bounds.Y + pic.bounds.H/2 - marginBtnSize/2
 		}
 		if math.Abs(float64(h.rect.Y-wantY)) > 0.5 {
 			t.Fatalf("handle %d Y = %.2f, want %.2f (bounds=%+v)", i, h.rect.Y, wantY, pic.bounds)
@@ -382,5 +603,128 @@ func TestImageBlockHandleDragPlusAndMenu(t *testing.T) {
 	tt.Frame()
 	if !e.menuOpen || e.menuID != imgID {
 		t.Fatalf("clicking image handle did not open block menu: open=%v id=%q want=%q", e.menuOpen, e.menuID, imgID)
+	}
+}
+
+func TestImageResizeUndoCaptionPersistenceAndPDFExport(t *testing.T) {
+	bmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 360, 120)))
+
+	// 1. Pasting text into an image caption keeps it visible after switching images,
+	//    and reopening preserves real captions while hiding filename-like alts.
+	e, tt := imageTester("![](a.png)\n\n![](b.png)\n\n![photo.png](photo.png)\n\n![缺失图](missing.png)\n", 900, ImageResource{Bitmap: bmp}, nil, nil)
+	id0, id1 := e.Doc.Blocks[0].ID, e.Doc.Blocks[1].ID
+	e.FocusInsertedImage(id0)
+	tt.Frame()
+	tt.SetClipboard("粘贴的图片说明")
+	tt.Key(ui.Cmd, ui.KeyV)
+	tt.Frame()
+	e.FocusInsertedImage(id1)
+	tt.Frame()
+	if !e.captionVisible(e.Doc.Blocks[0]) {
+		t.Fatal("pasted image caption disappeared after switching to another image")
+	}
+	if e.captionVisible(e.Doc.Blocks[2]) {
+		t.Fatal("filename-like alt should remain hidden by default")
+	}
+
+	// Reopen from exported Markdown: real caption stays visible, filename alt stays hidden,
+	// and broken image card does not duplicate its caption outside the card.
+	saved := ExportMarkdown(e.Doc)
+	reopened := New(saved)
+	reTT := ui.NewTester(func() {
+		c := ui.Current()
+		View(reopened, Options{
+			Width: c.Size().Get().Width,
+			Theme: c.Theme(),
+			LoadImage: func(src string) ImageResource {
+				if src == "missing.png" {
+					return ImageResource{Problem: ImageMissing, Local: true}
+				}
+				return ImageResource{Bitmap: bmp, Width: 360, Height: 120, Local: true}
+			},
+		})
+	}, 900, 900)
+	reTT.Frame()
+	if !reopened.captionVisible(reopened.Doc.Blocks[0]) {
+		t.Fatal("real image caption should remain visible after reopening document")
+	}
+	if reopened.captionVisible(reopened.Doc.Blocks[2]) {
+		t.Fatal("filename alt should stay hidden after reopening document")
+	}
+	if reopened.captionVisible(reopened.Doc.Blocks[3]) {
+		t.Fatal("broken image card should not show a duplicate caption outside the card")
+	}
+
+	// 2. Dragging a resize handle and pressing Cmd+Z immediately undoes without re-clicking body;
+	//    selecting the picture and pressing Cmd+Shift+Z redoes.
+	r0 := reopened.rows[0]
+	bounds, _ := reTT.Find("文档")
+	hx := bounds.X + r0.picture.bounds.X + r0.picture.bounds.W
+	hy := bounds.Y + r0.picture.bounds.Y + r0.picture.bounds.H/2
+	reTT.MoveTo(ui.Point{X: hx, Y: hy})
+	reTT.Frame()
+	reTT.Press(ui.Point{X: hx, Y: hy}, 0)
+	reTT.MoveTo(ui.Point{X: hx + 60, Y: hy})
+	reTT.Release(ui.Point{X: hx + 60, Y: hy})
+	reTT.Frame()
+	if got := reopened.Doc.Blocks[0].ImageWidth; got < 410 || got > 430 {
+		t.Fatalf("resized width = %.1f, want ~420", got)
+	}
+	reTT.Key(ui.Cmd, ui.KeyZ)
+	reTT.Frame()
+	if got := reopened.Doc.Blocks[0].ImageWidth; got != 0 {
+		t.Fatalf("Cmd+Z immediately after handle drag release left width %.1f, want 0", got)
+	}
+	if err := reTT.Click("查看图片：a.png"); err != nil {
+		t.Fatalf("click picture: %v", err)
+	}
+	reTT.Key(ui.Cmd|ui.Shift, ui.KeyZ)
+	reTT.Frame()
+	if got := reopened.Doc.Blocks[0].ImageWidth; got < 410 || got > 430 {
+		t.Fatalf("Cmd+Shift+Z on focused picture did not redo width: got %.1f", got)
+	}
+	reTT.Key(ui.Cmd, ui.KeyZ)
+	reTT.Frame()
+	if got := reopened.Doc.Blocks[0].ImageWidth; got != 0 {
+		t.Fatalf("Cmd+Z on focused picture did not undo width: got %.1f", got)
+	}
+
+	// 3. Vector PDF export includes real captions (captionVisible stays true while printing).
+	pdfEd := New("![PDF 图注示例](a.png)\n")
+	pdfOpts := Options{
+		Theme: ui.LightTheme(),
+		Width: 800,
+		LoadImage: func(string) ImageResource {
+			return ImageResource{Bitmap: bmp, Width: 360, Height: 120, Local: true}
+		},
+	}
+	var tops []float32
+	ui.Render(func() {
+		tops = pdfEd.Paginate(pdfOpts, 1020)
+	}, 1, 1, 1)
+	if len(tops) == 0 {
+		t.Fatal("Paginate returned no pages")
+	}
+	var pdfBuf bytes.Buffer
+	pw := pdf.NewWriter(&pdfBuf, "Image Caption PDF")
+	pw.ReservePages(len(tops))
+	vp := pw.NewVectorPage(pdf.A4Width, pdf.A4Height)
+	pdfEd.ExportVectorPage(vp, pdfOpts, tops[0], tops[0]+1020, 0, len(tops), tops, 800, 1100, 40)
+	if err := pw.FinishVectorPage(vp); err != nil {
+		t.Fatalf("FinishVectorPage: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("pdf Close: %v", err)
+	}
+	if !bytes.Contains(pdfBuf.Bytes(), []byte("/Subtype /Image")) {
+		t.Fatal("vector PDF missing embedded image")
+	}
+	parsedPDF, err := pdfdoc.OpenBytes(pdfBuf.Bytes())
+	if err != nil {
+		t.Fatalf("OpenBytes exported PDF: %v", err)
+	}
+	defer parsedPDF.Close()
+	if text := parsedPDF.PageText(0); !strings.Contains(text, "PDF 图注示例") {
+		t.Fatalf("exported PDF page text missing image caption, got %q", text)
 	}
 }

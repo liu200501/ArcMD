@@ -45,9 +45,10 @@ func (a *App) bindWindowModel(c *ui.Context, main bool) {
 	if a.modelFrames == nil {
 		a.modelFrames = make(map[*ui.FrameLoop]bool)
 	}
-	loop := ui.OnFrame(func(ui.Frame) bool {
+	loop := ui.OnFrame(func(f ui.Frame) bool {
+		measureLanding := main && a.syncSidebarDrag(f.Now)
 		a.modelRevision.Set(a.modelRevision.Peek() + 1)
-		return main && a.pager.spring != nil
+		return measureLanding || main && a.pager.spring != nil
 	})
 	a.modelFrames[loop] = true
 	a.observeWindowInput(c.Root())
@@ -90,6 +91,9 @@ func (a *App) hasActiveOverlay() bool {
 
 func (a *App) observeWindowInput(el ui.Element) {
 	el.ObserveInput(func(ev ui.InputEvent) {
+		if a.heapTrim.cancel != nil && a.mainCtx != nil {
+			a.heapTrim.lastInput = a.mainCtx.Now()
+		}
 		if a.isDirectEditorTypingEvent(ev) {
 			return
 		}

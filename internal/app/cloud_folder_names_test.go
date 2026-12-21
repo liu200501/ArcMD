@@ -40,3 +40,40 @@ func TestCloudDiscoveryPreservesBindableFolderNames(t *testing.T) {
 		}
 	}
 }
+
+func TestCloudRememberedAutomaticFolderAfterRename(t *testing.T) {
+	a, _ := newTestApp(t)
+	renamed := a.state.ActiveSpace()
+	renamed.Name = "BB"
+	other := a.state.Add("AA", t.TempDir())
+	ss := &a.pluginsUI.settings
+	ss.values = map[string]any{"spaces": []string{renamed.ID, other.ID}}
+	ss.open, ss.pluginID = true, cloudSyncPluginID
+	items := []remoteSpaceItem{{Folder: "AA", Name: "BB", RemoteID: renamed.ID}, {Folder: "Other"}}
+	data := map[string]any{"remoteSpaces": items, "exactRemoteFolderNames": true, "automaticSpaceFolders": map[string]any{renamed.ID: "AA", other.ID: "../invalid"}}
+	a.applyCloudDiscoveryResult(data)
+	a.ensureSpacesViewCache()
+	if ss.cachedLocalFolders[renamed.ID] != "AA" || ss.cachedLocalFolders[other.ID] != "AA-"+other.ID[:6] || len(ss.cachedUnpulled) != 1 || ss.cachedUnpulled[0].Folder != "Other" {
+		t.Fatalf("automatic folders = %v, unpulled = %v", ss.cachedLocalFolders, ss.cachedUnpulled)
+	}
+	if a.canBindCloudFolder(other.ID, items[0]) || !a.canBindCloudFolder(renamed.ID, items[0]) || len(pluginSpaceBindingsMap(ss.values)) != 0 {
+		t.Fatal("automatic folder should be reserved without altering explicit bindings")
+	}
+	setPluginSpaceBinding(ss.values, renamed.ID, "Other", "")
+	ss.spacesViewDirty = true
+	a.ensureSpacesViewCache()
+	if ss.cachedFolderOwners["Other"] != renamed.ID || ss.cachedFolderOwners["AA"] != other.ID {
+		t.Fatal("an explicit binding must override automatic discovery")
+	}
+	a.invalidateCloudDiscovery()
+	if ss.autoCloudFolders != nil {
+		t.Fatal("old connection retained its automatic mappings")
+	}
+	setPluginSpaceBinding(ss.values, renamed.ID, "", "")
+	a.applyCloudDiscoveryResult(data)
+	a.applyCloudDiscoveryResult(map[string]any{"remoteSpaces": items})
+	a.ensureSpacesViewCache()
+	if ss.cachedLocalFolders[renamed.ID] != "BB" || ss.autoCloudFolders != nil {
+		t.Fatal("a previous plugin version must still map by name")
+	}
+}

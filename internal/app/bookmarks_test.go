@@ -202,6 +202,31 @@ func TestBookmarkMarkdownFindsBlockByExcerpt(t *testing.T) {
 	}
 }
 
+func TestBookmarkRestoresLegacyEmbedExcerpts(t *testing.T) {
+	a, tt := newTestApp(t)
+	const name = "Embeds.md"
+	writePage(t, a, name, "# Notes\n\n![[卡片/Alpha]]\n\n![[Guide#Usage]]\n\n![](assets/map.excalidraw.svg)")
+	excerpts := []string{"图片 · Alpha", "图片 · Guide", "图片 · map.excalidraw.svg"}
+	// Markdown imports regenerate IDs, so the previous excerpt is the only link.
+	for i, excerpt := range excerpts {
+		a.state.AddBookmark(space.Bookmark{Space: a.doc.space.ID, Path: name,
+			Block: "old-" + excerpt, Excerpt: excerpt, Label: excerpt, Created: time.Unix(int64(i+1), 0)})
+	}
+	a.open(name)
+	tt.Frame()
+	marks := a.marksOf(a.doc)
+	for i, want := range excerpts {
+		block := a.doc.ed.Doc.Blocks[i+1]
+		if got := marks[block.ID]; got != want {
+			t.Fatalf("legacy bookmark %q did not reattach to %q: %v", want, block.URL, marks)
+		}
+		index := a.state.BookmarkIndex(a.doc.space.ID, name, block.ID)
+		if index < 0 || a.state.Bookmarks[index].Excerpt != editor.BlockExcerpt(block) {
+			t.Fatal("bookmark did not migrate to the current excerpt")
+		}
+	}
+}
+
 func TestBookmarkRenameInOutline(t *testing.T) {
 	a, tt := newTestApp(t)
 	tt.Frame()
@@ -392,10 +417,10 @@ func TestBookmarkHoverToAdd(t *testing.T) {
 	if !ok {
 		t.Fatal("hovering a block shows no hollow mark")
 	}
-	tt.MoveTo(ui.Point{X: mark.X + mark.W/2, Y: mark.Y + mark.H/2})
-	tt.Frame()
-	tt.ClickAt(ui.Point{X: mark.X + mark.W/2, Y: mark.Y + mark.H/2})
-	tt.Frame()
+	tt.MoveTo(mark.Center())
+	// A native pointer press and release can arrive in separate frames.
+	tt.PressButton(mark.Center(), 0, 1)
+	tt.ReleaseButton(mark.Center(), 0)
 	if a.state.BookmarkIndex(a.doc.space.ID, "Hover.arcmd", ids[2]) < 0 {
 		t.Fatalf("the hollow mark added no bookmark: %+v", a.state.Bookmarks)
 	}
@@ -412,9 +437,227 @@ func TestBookmarkHoverToAdd(t *testing.T) {
 	if !ok {
 		t.Fatal("a read-only page shows no mark")
 	}
-	tt.ClickAt(ui.Point{X: solid.X + solid.W/2, Y: solid.Y + solid.H/2})
-	tt.Frame()
+	tt.PressButton(solid.Center(), 0, 1)
+	tt.ReleaseButton(solid.Center(), 0)
 	if len(a.state.Bookmarks) != 0 {
 		t.Fatalf("a read-only page kept the bookmark: %+v", a.state.Bookmarks)
+	}
+}
+
+func TestQuotedListKeepsIndividualBookmarks(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Frame()
+	const name = "Quoted.md"
+	if err := vault.Write(root(a), name, "# Plan\n\n> Options\n> 1. First\n> 2. Second\n\nAfter"); err != nil {
+		t.Fatal(err)
+	}
+	// Older Markdown imports exposed each item as a top-level block. A
+	// fresh import resolves those saved bookmarks by their individual excerpts.
+	for i, excerpt := range []string{"First", "Second"} {
+		a.state.AddBookmark(space.Bookmark{Space: a.doc.space.ID, Path: name,
+			Block: "old-" + excerpt, Excerpt: excerpt, Created: time.Unix(int64(i+1), 0)})
+	}
+	a.refreshTree()
+	a.open(name)
+	tt.Advance(350 * time.Millisecond)
+	quote := a.doc.ed.Doc.Blocks[1]
+	first, second := quote.Children[1], quote.Children[2]
+	for _, b := range quote.Children[1:] {
+		if _, found := a.marksOf(a.doc)[b.ID]; !found {
+			t.Fatalf("saved bookmark for %q did not reattach", b.Text())
+		}
+		if _, ok := tt.Find("跳到书签 " + b.Text()); !ok {
+			t.Fatalf("the outline has no bookmark for %q", b.Text())
+		}
+	}
+	title := a.doc.ed.Doc.Blocks[0]
+	a.doc.ed.Engine.ToggleFold(title.ID)
+	tt.Frame()
+	if a.doc.ed.Engine.HiddenBlocks()[first.ID] != title.ID {
+		t.Fatal("folding the heading did not hide its quoted items")
+	}
+	if err := tt.Click("跳到书签 First"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.doc.ed.Engine.LeafAt(a.doc.ed.Caret).Block.ID; got != first.ID || a.doc.ed.Engine.IsFolded(title) {
+		t.Fatal("the outline did not reveal the bookmarked item")
+	}
+	a.stepBookmark(1)
+	if got := a.doc.ed.Engine.LeafAt(a.doc.ed.Caret).Block.ID; got != second.ID {
+		t.Fatal("next bookmark did not reach the second quoted item")
+	}
+	a.toggleBookmarkAtCaret()
+	if len(a.state.Bookmarks) != 1 || a.state.Bookmarks[0].Block != first.ID {
+		t.Fatal("toggling one quoted item changed another bookmark")
+	}
+	tt.Frame()
+	surface, ok := tt.Find("文档")
+	if !ok {
+		t.Fatal("no writing surface")
+	}
+	line, _, ok := a.doc.ed.BoundsForRange(ui.TextInputRange{Start: a.doc.ed.Caret, End: a.doc.ed.Caret})
+	if !ok {
+		t.Fatal("no bounds for the second quoted item")
+	}
+	tt.MoveTo(ui.Point{X: surface.X + line.X + 4, Y: surface.Y + line.Y + line.H/2})
+	mark, ok := tt.Find("添加书签")
+	if !ok {
+		t.Fatal("no margin button for the second quoted item")
+	}
+	tt.PressButton(mark.Center(), 0, 1)
+	tt.ReleaseButton(mark.Center(), 0)
+	if a.state.BookmarkIndex(a.doc.space.ID, name, second.ID) < 0 || len(a.state.Bookmarks) != 2 {
+		t.Fatal("the margin button did not restore the second bookmark")
+	}
+}
+
+func TestQuotedListBookmarkSnapshot(t *testing.T) {
+	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render the bookmarked heading and quoted list")
+	a, tt := newTestApp(t)
+	tt.Resize(1240, 620)
+	const name = "测试方案.md"
+	const md = "# 附录 D：建议测试顺序\n\n> 这个方式需要固件配合，因为上了电池后，会进入休眠，需要增加唤醒方式。\n> 看后续采用哪种测试方案：\n> 1. 软件修改，恢复光感中断，夹具测试时下针短路该孔位。\n> 2. 软件不修改，夹具下针到复位引脚，测试板子取控制复位脚。\n\n## 上线检查入口\n"
+	if err := vault.Write(root(a), name, md); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open(name)
+	tt.Advance(350 * time.Millisecond)
+	surface, ok := tt.Find("文档")
+	if !ok {
+		t.Fatal("no writing surface")
+	}
+	line, _, _ := a.doc.ed.BoundsForRange(ui.TextInputRange{})
+	tt.MoveTo(ui.Point{X: surface.X + line.X + 10, Y: surface.Y + line.Y + line.H/2})
+	mark, ok := tt.Find("添加书签")
+	if !ok {
+		t.Fatal("no bookmark button beside the heading")
+	}
+	tt.PressButton(mark.Center(), 0, 1)
+	tt.ReleaseButton(mark.Center(), 0)
+	if a.state.BookmarkIndex(a.doc.space.ID, name, a.doc.ed.Doc.Blocks[0].ID) < 0 {
+		t.Fatal("the heading was not bookmarked")
+	}
+	tt.MoveTo(ui.Point{})
+	tt.Advance(350 * time.Millisecond)
+	savePNG(t, filepath.Join(dir, "quoted-list-bookmark.png"), tt)
+}
+
+func TestBookmarksPreservedOnInAppCopy(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Frame()
+	sp := a.state.ActiveSpace()
+
+	// 1. Legacy .arcmd copy refreshes block IDs; bookmarks and labels must follow.
+	ids := bookmarkDoc(t, a, tt, "Guide.arcmd", "# Guide\n\nAlpha section\n\nBeta section")
+	focusDocument(a, tt)
+	caretOn(a, ids[2])
+	tt.Key(ui.Cmd, ui.KeyD)
+	tt.Frame()
+	a.labelBookmark(sp.ID, "Guide.arcmd", ids[2], "关键段落")
+
+	copiedArcmd, err := a.copyWithResources(sp, "Guide.arcmd", sp, "Journal")
+	if err != nil {
+		t.Fatalf("copyWithResources(.arcmd) failed: %v", err)
+	}
+	a.refreshTree()
+	a.open(copiedArcmd)
+	tt.Frame()
+	marks := a.marksOf(a.doc)
+	if len(marks) != 1 {
+		t.Fatalf("copied .arcmd marks = %+v, want 1", marks)
+	}
+	foundLabel := ""
+	for _, lbl := range marks {
+		foundLabel = lbl
+	}
+	if foundLabel != "关键段落" {
+		t.Fatalf("copied .arcmd bookmark label = %q, want %q", foundLabel, "关键段落")
+	}
+
+	// 2. Markdown copy into another folder keeps bookmarks via excerpt binding.
+	mdRel := "Notes.md"
+	if err := vault.Write(root(a), mdRel, "# Notes\n\nFirst para\n\nTarget para\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open(mdRel)
+	tt.Frame()
+	targetID := a.doc.ed.Doc.Blocks[2].ID
+	a.toggleBookmark(a.doc, targetID)
+	a.labelBookmark(sp.ID, mdRel, targetID, "重要")
+
+	copiedMD, err := a.copyWithResources(sp, mdRel, sp, "Journal")
+	if err != nil {
+		t.Fatalf("copyWithResources(.md) failed: %v", err)
+	}
+	a.refreshTree()
+	a.open(copiedMD)
+	tt.Frame()
+	mdMarks := a.marksOf(a.doc)
+	if len(mdMarks) != 1 {
+		t.Fatalf("copied .md marks = %+v, want 1", mdMarks)
+	}
+	for id, lbl := range mdMarks {
+		if lbl != "重要" {
+			t.Fatalf("copied .md label = %q, want %q", lbl, "重要")
+		}
+		if id != a.doc.ed.Doc.Blocks[2].ID {
+			t.Fatalf("copied .md bookmark bound to block %q, want %q", id, a.doc.ed.Doc.Blocks[2].ID)
+		}
+	}
+}
+
+func TestBookmarksPreservedOnOSFileCopy(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Frame()
+	sp := a.state.ActiveSpace()
+
+	// Create a Markdown file, bookmark two paragraphs, and save.
+	mdContent := "# Report\n\nIntro paragraph\n\nSecond paragraph\n\nThird paragraph\n"
+	if err := vault.Write(root(a), "Report.md", mdContent); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("Report.md")
+	tt.Frame()
+	b1 := a.doc.ed.Doc.Blocks[1].ID
+	b2 := a.doc.ed.Doc.Blocks[3].ID
+	a.toggleBookmark(a.doc, b1)
+	a.toggleBookmark(a.doc, b2)
+	a.labelBookmark(sp.ID, "Report.md", b2, "结论")
+
+	// Simulate an OS-level file copy (Finder / Windows Explorer, even with CRLF)
+	// into another folder inside the space.
+	crlfCopy := strings.ReplaceAll(mdContent, "\n", "\r\n")
+	copyPath := filepath.Join(root(a), "Journal", "ReportCopy.md")
+	if err := os.WriteFile(copyPath, []byte(crlfCopy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("Journal/ReportCopy.md")
+	tt.Frame()
+
+	marks := a.marksOf(a.doc)
+	if len(marks) != 2 {
+		t.Fatalf("OS-copied file marks = %+v, want 2", marks)
+	}
+	if lbl, ok := marks[a.doc.ed.Doc.Blocks[3].ID]; !ok || lbl != "结论" {
+		t.Fatalf("OS-copied file did not preserve labeled bookmark: %+v", marks)
+	}
+
+	// Manually removing all bookmarks on the copy must not re-inherit them on reopen.
+	a.toggleBookmark(a.doc, a.doc.ed.Doc.Blocks[1].ID)
+	a.toggleBookmark(a.doc, a.doc.ed.Doc.Blocks[3].ID)
+	if len(a.marksOf(a.doc)) != 0 {
+		t.Fatalf("expected 0 marks after manual removal, got %+v", a.marksOf(a.doc))
+	}
+	// Close and reopen the copy from scratch.
+	a.open("Report.md")
+	delete(a.openDocs, place{space: sp.ID, rel: "Journal/ReportCopy.md"})
+	a.open("Journal/ReportCopy.md")
+	tt.Frame()
+	if len(a.marksOf(a.doc)) != 0 {
+		t.Fatalf("manually cleared bookmarks re-appeared on reopen: %+v", a.marksOf(a.doc))
 	}
 }

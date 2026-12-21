@@ -35,6 +35,45 @@ func lineNumberContaining(t *testing.T, md, needle string) int {
 	return 1 + strings.Count(md[:idx], "\n")
 }
 
+func TestSourceClickMapsToVisibleProseOffset(t *testing.T) {
+	for _, md := range []string{
+		"## 前🌿缀 **加粗** [链接](https://example.org/a/long/destination) target here",
+		"> [!NOTE]\n> 中文🌿 first line\n> 前缀 target here",
+	} {
+		doc := ImportMarkdown(md)
+		block := doc.Blocks[0]
+		plain := block.Text()
+		target := strings.Index(plain, "target")
+		if target < 0 {
+			t.Fatal("missing target text in rendered block")
+		}
+		sourceOff := utf8.RuneCountInString(md[:strings.Index(md, "target")])
+		m := BuildMarkdownSourceMap(md)
+		anchor, _, _ := m.AnchorAtRuneOffset(doc, sourceOff)
+		if !anchor.FromCaret || anchor.LeafID != block.ID || anchor.UTF16Off != document.Len(plain[:target]) {
+			t.Errorf("%s: source click mapped to %+v, want UTF-16 offset %d", block.Kind, anchor, document.Len(plain[:target]))
+		}
+	}
+}
+
+func TestScrollAnchorsSkipFoldedBlocks(t *testing.T) {
+	e, tt := newTester("# Outer\n\nHidden paragraph.\n\n# Next")
+	heading, hidden, next := e.Doc.Blocks[0], e.Doc.Blocks[1], e.Doc.Blocks[2]
+	e.toggleFold(heading.ID)
+	tt.Frame()
+	if _, ok := e.BlockAnchorY(hidden.ID); ok {
+		t.Error("folded paragraph contributed a scroll anchor")
+	}
+	if _, ok := e.BlockAnchorY(next.ID); !ok {
+		t.Error("heading after the folded section lost its scroll anchor")
+	}
+	top, _, ok := e.BlockBand(hidden.ID)
+	headingTop, _, _ := e.BlockBand(heading.ID)
+	if !ok || top != headingTop {
+		t.Error("explicit navigation to a folded paragraph should resolve to its heading")
+	}
+}
+
 func TestMarkdownSourceOffsetNonCanonicalAndBrokenMarkdown(t *testing.T) {
 	md := strings.Join([]string{
 		"---",                  // L1
@@ -501,5 +540,127 @@ func TestSourceLineSpanAndBlockFraction(t *testing.T) {
 	id2, _, f2 := sm.BlockAndFractionAtRuneOffset(doc, r2Off)
 	if id1 != tblBlk.ID || id2 != tblBlk.ID || !(f2 > f1 && f1 == 0 && f2 <= 1) {
 		t.Fatalf("table fractions = (%q,%v) -> (%q,%v)", id1, f1, id2, f2)
+	}
+
+	spans := sm.BlockLineSpans(doc)
+	if len(spans) != len(doc.Blocks) {
+		t.Fatalf("BlockLineSpans len = %d, want %d", len(spans), len(doc.Blocks))
+	}
+	for i := 1; i < len(spans); i++ {
+		if spans[i].StartLine < spans[i-1].StartLine {
+			t.Fatalf("BlockLineSpans out of order at %d: %+v < %+v", i, spans[i], spans[i-1])
+		}
+	}
+	if fmEnd := sm.FrontmatterEndLine(); fmEnd != 2 {
+		t.Fatalf("FrontmatterEndLine = %d, want 2", fmEnd)
+	}
+}
+
+func TestAnchorAtRuneOffsetAndTableRowSpans(t *testing.T) {
+	md := strings.Join([]string{
+		"# Top Heading",
+		"",
+		"> [!NOTE]",
+		"> Callout line 1",
+		"> Callout line 2",
+		"",
+		"| K | V |",
+		"| --- | --- |",
+		"| R1 | 10 |",
+		"| R2 | 20 |",
+		"| R3 | 30 |",
+		"",
+		"```go",
+		"func demo() {",
+		"    x := 1",
+		"    println(x)",
+		"}",
+		"```",
+	}, "\n") + "\n"
+
+	doc := ImportMarkdown(md)
+	sm := BuildMarkdownSourceMap(md)
+
+	var headingBlk, calloutBlk, tblBlk, codeBlk *document.Block
+	for _, b := range doc.Blocks {
+		switch b.Kind {
+		case "heading":
+			headingBlk = b
+		case "callout":
+			calloutBlk = b
+		case "table":
+			tblBlk = b
+		case "code":
+			codeBlk = b
+		}
+	}
+	if headingBlk == nil || calloutBlk == nil || tblBlk == nil || codeBlk == nil {
+		t.Fatalf("missing blocks: h=%v c=%v t=%v code=%v", headingBlk, calloutBlk, tblBlk, codeBlk)
+	}
+
+	runeAt := func(needle string) int {
+		i := strings.Index(md, needle)
+		if i < 0 {
+			t.Fatalf("missing %q", needle)
+		}
+		return utf8.RuneCountInString(md[:i])
+	}
+
+	// Heading maps to its own leaf.
+	hAnchor, _, _ := sm.AnchorAtRuneOffset(doc, runeAt("# Top Heading"))
+	if hAnchor.BlockID != headingBlk.ID || hAnchor.LeafID != headingBlk.ID || !hAnchor.FromCaret {
+		t.Fatalf("heading anchor = %+v, want LeafID=%q FromCaret=true", hAnchor, headingBlk.ID)
+	}
+
+	// Callout marker line stays at block top; callout body line resolves to leaf.
+	cmAnchor, _, _ := sm.AnchorAtRuneOffset(doc, runeAt("> [!NOTE]"))
+	if cmAnchor.BlockID != calloutBlk.ID || cmAnchor.FromCaret {
+		t.Fatalf("callout marker anchor = %+v, want FromCaret=false", cmAnchor)
+	}
+	cbAnchor, _, _ := sm.AnchorAtRuneOffset(doc, runeAt("> Callout line 2"))
+	if cbAnchor.BlockID != calloutBlk.ID || cbAnchor.LeafID != calloutBlk.ID || !cbAnchor.FromCaret || cbAnchor.UTF16Off <= 0 {
+		t.Fatalf("callout line 2 anchor = %+v, want LeafID=%q UTF16Off>0", cbAnchor, calloutBlk.ID)
+	}
+
+	// Table rows map to exact row/cell leaves.
+	r2Anchor, _, _ := sm.AnchorAtRuneOffset(doc, runeAt("20 |"))
+	wantR2Cell := tblBlk.Children[2].Children[1].ID
+	if r2Anchor.BlockID != tblBlk.ID || r2Anchor.LeafID != wantR2Cell || !r2Anchor.FromCaret {
+		t.Fatalf("table R2 col2 anchor = %+v, want BlockID=%q LeafID=%q", r2Anchor, tblBlk.ID, wantR2Cell)
+	}
+	r3Anchor, _, _ := sm.AnchorAtRuneOffset(doc, runeAt("| R3 |"))
+	wantR3Cell := tblBlk.Children[3].Children[0].ID
+	if r3Anchor.BlockID != tblBlk.ID || r3Anchor.LeafID != wantR3Cell || !r3Anchor.FromCaret {
+		t.Fatalf("table R3 col1 anchor = %+v, want BlockID=%q LeafID=%q", r3Anchor, tblBlk.ID, wantR3Cell)
+	}
+
+	// Fenced code opening fence stays at card top; inner code line maps to exact UTF-16 line start.
+	fenceAnchor, _, _ := sm.AnchorAtRuneOffset(doc, runeAt("```go"))
+	if fenceAnchor.BlockID != codeBlk.ID || fenceAnchor.FromCaret {
+		t.Fatalf("opening fence anchor = %+v, want FromCaret=false", fenceAnchor)
+	}
+	printAnchor, _, _ := sm.AnchorAtRuneOffset(doc, runeAt("println(x)"))
+	wantPrintOff := document.Len("func demo() {\n    x := 1\n")
+	if printAnchor.BlockID != codeBlk.ID || printAnchor.LeafID != codeBlk.ID || !printAnchor.FromCaret || printAnchor.UTF16Off != wantPrintOff {
+		t.Fatalf("code println anchor = %+v, want UTF16Off=%d", printAnchor, wantPrintOff)
+	}
+
+	// BlockLineSpans includes per-row anchors for the table (R1=line 8, R2=line 9, R3=line 10).
+	spans := sm.BlockLineSpans(doc)
+	var tblSpan SourceBlockLineSpan
+	for _, sp := range spans {
+		if sp.BlockID == tblBlk.ID {
+			tblSpan = sp
+			break
+		}
+	}
+	if len(tblSpan.Rows) != 3 {
+		t.Fatalf("table row spans = %+v, want 3 body rows", tblSpan.Rows)
+	}
+	if tblSpan.Rows[0].Line != 8 || tblSpan.Rows[1].Line != 9 || tblSpan.Rows[2].Line != 10 {
+		t.Fatalf("table row lines = %+v, want 8, 9, 10", tblSpan.Rows)
+	}
+	if tblSpan.Rows[1].LeafID != tblBlk.Children[2].Children[0].ID {
+		t.Fatalf("table row 2 leaf = %q, want %q", tblSpan.Rows[1].LeafID, tblBlk.Children[2].Children[0].ID)
 	}
 }

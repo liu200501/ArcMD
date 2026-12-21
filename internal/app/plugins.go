@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,12 +16,15 @@ import (
 	"time"
 	"unicode"
 
+	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pinyin"
 	"github.com/Ciao1019/ArcMD/internal/plugin"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
+	"github.com/Ciao1019/ArcMD/internal/update"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
 	uiglass "github.com/egoist/mygo/plugins/glass"
@@ -55,12 +59,16 @@ type pluginState struct {
 	settings    pluginSettingsState
 	sheet       pluginSheetState
 
-	catalogRevision uint64
-	registryURL     string
-	remoteCatalog   []plugin.Listing
-	registryLoading bool
-	registryLoaded  bool
-	registryErr     string
+	catalogRevision    uint64
+	registryURL        string
+	remoteCatalog      []plugin.Listing
+	registryLoading    bool
+	registryLoaded     bool
+	registryErr        string
+	updating           map[string]bool
+	manualUpdates      []plugin.Listing
+	autoUpdateNext     time.Time
+	notifiedPermUpdate map[string]string
 
 	lastAutoSync time.Time
 	saveSyncDue  time.Time
@@ -99,12 +107,14 @@ type pluginRunState struct {
 }
 
 type pluginInstallState struct {
-	open        bool
-	downloading bool
-	manifest    *plugin.Manifest
-	listing     plugin.Listing
-	archive     []byte
-	err         string
+	open         bool
+	downloading  bool
+	updatingFrom string
+	prevPerms    []plugin.Permission
+	manifest     *plugin.Manifest
+	listing      plugin.Listing
+	archive      []byte
+	err          string
 }
 
 type remoteSpaceItem struct {
@@ -138,6 +148,7 @@ type pluginSettingsState struct {
 	remoteSpaces         []remoteSpaceItem
 	skippedRemoteFolders int
 	exactRemoteFolders   bool
+	autoCloudFolders     map[string]string
 	remoteSpacesLoaded   bool
 	remoteSpacesLoading  bool
 	remoteSpacesErr      string
@@ -244,11 +255,19 @@ func (a *App) pluginRunState(id string) *pluginRunState {
 
 func (a *App) findInstalledPlugin(id string) *plugin.Installed {
 	for _, p := range a.installed {
-		if p.Manifest.ID == id {
+		if p != nil && p.Manifest != nil && p.Manifest.ID == id {
 			return p
 		}
 	}
 	return nil
+}
+
+func (a *App) enabledPluginVersion(m *plugin.Manifest) *plugin.Installed {
+	p := a.findInstalledPlugin(m.ID)
+	if p == nil || !p.Enabled || p.Manifest.Version != m.Version {
+		return nil
+	}
+	return p
 }
 
 func (a *App) syncPluginInstances() {
@@ -427,6 +446,9 @@ func (a *App) fetchPluginRegistry(force bool) {
 		a.pluginsUI.registryLoading = false
 		if err != nil {
 			a.pluginsUI.registryErr = err.Error()
+			if a.prefs != nil && a.prefs.AutoUpdatePlugins {
+				a.pluginsUI.autoUpdateNext = a.now.Add(update.RetryInterval)
+			}
 			return
 		}
 		a.pluginsUI.registryLoaded = true
@@ -435,6 +457,12 @@ func (a *App) fetchPluginRegistry(force bool) {
 			a.pluginsUI.remoteCatalog = idx.Plugins
 		} else {
 			a.pluginsUI.remoteCatalog = nil
+		}
+		if a.prefs != nil && a.prefs.AutoUpdatePlugins {
+			a.pluginsUI.autoUpdateNext = a.now.Add(update.Interval)
+			for _, listing := range a.updatablePlugins() {
+				a.applyCatalogPluginUpdate(listing, true)
+			}
 		}
 	}
 
@@ -491,23 +519,28 @@ func (a *App) libraryPlugins() {
 	t := c.Theme()
 	ink := libraryInk(t)
 
-	ui.Row().Key("plugins-bar").Style(style.Height(36), style.NoShrink(true), style.Margin(10, 8, 4, 7), style.Gap(6), style.Align(style.Center)).Children(func() {
-		ui.Row().Key("plugins-search").Style(style.Height(36), style.Grow(1), style.MinWidth(0), style.Radius(10), style.Padding(0, 12, 0, 12), style.Gap(10), style.Align(style.Center), style.Background(librarySearch(t))).Children(func() {
-			ui.Icon(iconSearch).Style(style.FontSize(14), style.TextColor(ink.Alpha(0.5)))
-			a.textInput(&a.pluginsUI.query).Placeholder(i18n.T("搜索插件…")).Style(style.Grow(1), style.MinWidth(0), style.Height(24), style.Padding(0), style.TextColor(ink.Alpha(0.82)), style.Background(style.Transparent), style.BorderWidth(0), style.BorderColor(style.Transparent), style.FontSize(13)).Label(i18n.T("搜索插件"))
+	barH, barMargin, barGap, searchRad, searchPadX, searchIconFS, inputH, inputFS, actSize, actIconFS := float32(36), style.Margin(10, 8, 4, 7), float32(6), float32(10), float32(12), float32(14), float32(24), float32(13), float32(36), float32(15)
+	if a.cfg.Phone {
+		barH, barMargin, barGap, searchRad, searchPadX, searchIconFS, inputH, inputFS, actSize, actIconFS = 48, style.Margin(4, 4, 8, 4), 8, 16, 14, 18, 32, 15, 48, 19
+	}
+
+	ui.Row().Key("plugins-bar").Style(style.Height(barH), style.NoShrink(true), barMargin, style.Gap(barGap), style.Align(style.Center)).Children(func() {
+		ui.Row().Key("plugins-search").Style(style.Height(barH), style.Grow(1), style.MinWidth(0), style.Radius(searchRad), style.Padding(0, searchPadX, 0, searchPadX), style.Gap(10), style.Align(style.Center), style.Background(librarySearch(t))).Children(func() {
+			ui.Icon(iconSearch).Style(style.FontSize(searchIconFS), style.TextColor(ink.Alpha(0.5)))
+			a.textInput(&a.pluginsUI.query).Placeholder(i18n.T("搜索插件…")).Style(style.Grow(1), style.MinWidth(0), style.Height(inputH), style.Padding(0), style.TextColor(ink.Alpha(0.82)), style.Background(style.Transparent), style.BorderWidth(0), style.BorderColor(style.Transparent), style.FontSize(inputFS)).Label(i18n.T("搜索插件"))
 
 		})
-		addBtn := ui.Box().Key("plugins-install-local").Style(style.Width(36), style.Height(36)).Style(style.NoShrink(true), style.Radius(10), style.Align(style.Center), style.Justify(style.Center), style.Background(librarySearch(t)), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).
+		addBtn := ui.Box().Key("plugins-install-local").Style(style.Width(actSize), style.Height(actSize)).Style(style.NoShrink(true), style.Radius(searchRad), style.Align(style.Center), style.Justify(style.Center), style.Background(librarySearch(t)), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).
 			Label(i18n.T("从本地安装插件…")).Tooltip(i18n.T("从本地安装插件 (.zip)"))
 		addBtn.Style(style.Hover(style.Background(hoverFill(t))))
 		addBtn.Children(func() {
-			ui.Icon(iconPlus).Style(style.FontSize(15), style.TextColor(ink.Alpha(0.75)))
+			ui.Icon(iconPlus).Style(style.FontSize(actIconFS), style.TextColor(ink.Alpha(0.75)))
 		})
 		addBtn.OnClick(func() {
 			a.pickLocalPluginArchive()
 		})
 		if a.pluginRegistryURL() != "" {
-			refBtn := ui.Box().Key("plugins-refresh").Style(style.Width(36), style.Height(36)).Style(style.NoShrink(true), style.Radius(10), style.Align(style.Center), style.Justify(style.Center), style.Background(librarySearch(t)), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).
+			refBtn := ui.Box().Key("plugins-refresh").Style(style.Width(actSize), style.Height(actSize)).Style(style.NoShrink(true), style.Radius(searchRad), style.Align(style.Center), style.Justify(style.Center), style.Background(librarySearch(t)), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).
 				Disabled(func() bool { a.watchModel(); return a.pluginsUI.registryLoading }).
 				Label(i18n.T("刷新插件列表")).Tooltip(i18n.T("刷新插件列表"))
 			if !a.pluginsUI.registryLoading {
@@ -518,7 +551,7 @@ func (a *App) libraryPlugins() {
 				refCol = ink.Alpha(0.35)
 			}
 			refBtn.Children(func() {
-				ui.Icon(iconRefresh).Style(style.FontSize(15), style.TextColor(refCol))
+				ui.Icon(iconRefresh).Style(style.FontSize(actIconFS), style.TextColor(refCol))
 			})
 			refBtn.OnClick(func() {
 				a.fetchPluginRegistry(true)
@@ -539,10 +572,12 @@ func (a *App) libraryPlugins() {
 		query, failure string
 		revision       uint64
 		loading        bool
+		autoUpdate     bool
 	}
 	ui.DynamicOn(func() listKey {
 		a.watchModel()
-		return listKey{a.pluginsUI.query, a.pluginsUI.registryErr, a.pluginsUI.catalogRevision, a.pluginsUI.registryLoading}
+		autoUpdate := a.prefs != nil && a.prefs.AutoUpdatePlugins
+		return listKey{a.pluginsUI.query, a.pluginsUI.registryErr, a.pluginsUI.catalogRevision, a.pluginsUI.registryLoading, autoUpdate}
 	}, func(k listKey) { a.pluginList(k.query, t, ink) })
 }
 
@@ -580,7 +615,9 @@ func (a *App) pluginList(query string, t *ui.Theme, ink style.Color) {
 		}
 	}
 
+	updatable := a.updatablePlugins()
 	hasCatalogSection := len(shownRemote) > 0 || a.pluginsUI.registryLoading || a.pluginsUI.registryErr != ""
+	showAutoToggle := a.pluginRegistryURL() != "" && len(words) == 0 && a.prefs != nil
 	if len(shownInstalled) == 0 && len(a.brokenPlugins) == 0 && !hasCatalogSection {
 		if len(words) > 0 {
 			ui.Text(i18n.T("没有符合搜索的插件")).Style(style.FontSize(13), style.TextColor(ink.Alpha(0.55)), style.AlignSelf(style.Center), style.Margin(24, 0, 0, 0))
@@ -590,9 +627,22 @@ func (a *App) pluginList(query string, t *ui.Theme, ink style.Color) {
 		return
 	}
 
-	ui.ScrollView().Key("plugins-list").Style(style.Grow(1), style.MinHeight(0), style.Padding(4, 8, 12, 8), style.Gap(8)).Children(func() {
+	var pluginsScroll ui.Element
+	ui.Column().Key("plugins-list-wrap").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+		pluginsScroll = ui.ScrollView().Key("plugins-list").Style(style.Grow(1), style.MinHeight(0), style.Padding(4, uiscroll.Gutter+2, 12, 8), style.Gap(8))
+		uiscroll.Attach(pluginsScroll, uiscroll.Options{Vertical: true})
+	})
+	pluginsScroll.Children(func() {
 		if len(shownInstalled) > 0 {
-			ui.Text(i18n.T("已安装")).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(ink.Alpha(0.6)), style.Padding(4, 4, 0, 4))
+			ui.Row().Key("installed-header").Style(style.Padding(4, 4, 0, 4), style.Gap(8), style.Align(style.Center)).Children(func() {
+				ui.Text(i18n.T("已安装")).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(ink.Alpha(0.6)))
+				ui.Spacer()
+				if len(updatable) > 1 {
+					a.pluginGlassButton("update-all-plugins", i18n.T("全部更新"), i18n.T("全部更新"), len(a.pluginsUI.updating) > 0).OnClick(func() {
+						a.updateAllPluginsFromCatalog()
+					})
+				}
+			})
 			for _, category := range pluginCategoryOrder() {
 				var group []*plugin.Installed
 				for _, p := range shownInstalled {
@@ -644,11 +694,25 @@ func (a *App) pluginList(query string, t *ui.Theme, ink style.Color) {
 				ui.Column().Key("plugin-registry-error").Style(style.Gap(8), style.Padding(2, 4), style.Align(style.Start)).Children(func() {
 					ui.Textf(i18n.T("获取插件市场失败：%v"), a.pluginsUI.registryErr).
 						Style(style.FontSize(12), style.TextColor(style.Palette.Danger.Alpha(0.85)))
-					pluginGlassButton("retry-plugin-registry", i18n.T("重试"), i18n.T("重试"), false).OnClick(func() {
+					a.pluginGlassButton("retry-plugin-registry", i18n.T("重试"), i18n.T("重试"), false).OnClick(func() {
 						a.fetchPluginRegistry(true)
 					})
 				})
 			}
+		}
+		if showAutoToggle {
+			pluginGlassCard("plugin-auto-update").Children(func() {
+				ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
+						ui.Text(i18n.T("自动更新官方插件")).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(ink.Alpha(0.9)))
+						ui.Text(i18n.T("后台检查目录并自动更新无新增权限的官方插件")).Style(style.FontSize(11.5), style.LineHeight(1.4), style.TextColor(ink.Alpha(0.58)))
+					})
+					auto := ui.NewSignal(a.prefs.AutoUpdatePlugins)
+					ui.Switch(auto, "").Key("toggle-plugin-auto-update").Label(i18n.T("切换自动更新官方插件")).OnChange(func() {
+						a.toggleAutoUpdatePlugins()
+					})
+				})
+			})
 		}
 	})
 }
@@ -674,14 +738,18 @@ func pluginGlassIconTile(icon *ui.SVG, color style.Color) {
 		})
 }
 
-func pluginGlassButton(key, text, label string, disabled bool) ui.Element {
+func (a *App) pluginGlassButton(key, text, label string, disabled bool) ui.Element {
 	c := ui.Current()
 	t := c.Theme()
 	ink := libraryInk(t)
 	if label == "" {
 		label = text
 	}
-	b := ui.Row().Key(key).Style(style.Height(28), style.Padding(0, 12, 0, 12), style.Radius(9), style.Align(style.Center), style.Justify(style.Center)).
+	h, padX, rad, fs := float32(28), float32(12), float32(9), float32(12.5)
+	if a.cfg.Phone {
+		h, padX, rad, fs = 40, 14, 12, 13.5
+	}
+	b := ui.Row().Key(key).Style(style.Height(h), style.Padding(0, padX, 0, padX), style.Radius(rad), style.Align(style.Center), style.Justify(style.Center)).
 		Focusable().Role(ui.RoleButton).Label(label).Disabled(disabled)
 	textCol := ink.Alpha(0.86)
 	if disabled {
@@ -695,7 +763,7 @@ func pluginGlassButton(key, text, label string, disabled bool) ui.Element {
 			Style(style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 5, Spread: -1, Color: pluginCardShadow(t)}))
 	}
 	b.Children(func() {
-		ui.Text(text).Style(style.FontSize(12.5), style.FontWeight(500), style.TextColor(textCol), style.NoWrap(true))
+		ui.Text(text).Style(style.FontSize(fs), style.FontWeight(500), style.TextColor(textCol), style.NoWrap(true))
 	})
 	return b
 }
@@ -707,6 +775,12 @@ func (a *App) installedPluginCard(p *plugin.Installed) {
 	m := p.Manifest
 	name := i18n.T(m.Name)
 	st := a.pluginRunState(m.ID)
+	updateListing, hasUpdate := a.availablePluginUpdate(p)
+	isUpdating := a.isPluginUpdating(m.ID)
+	titleFS, metaFS, descFS, menuSize := float32(14), float32(11), float32(12), float32(28)
+	if a.cfg.Phone {
+		titleFS, metaFS, descFS, menuSize = 15.5, 12, 13.5, 40
+	}
 
 	pluginGlassCard("installed-" + m.ID).Children(func() {
 		ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
@@ -716,24 +790,41 @@ func (a *App) installedPluginCard(p *plugin.Installed) {
 			}
 			pluginGlassIconTile(pluginIconSVG(m.Icon), iconCol)
 			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
-				ui.Text(name).Style(style.FontSize(14), style.FontWeight(600), style.TextColor(ink.Alpha(0.92)), style.SingleLine(true))
-				ui.Text("v"+m.Version).Style(style.FontSize(11), style.TextColor(ink.Alpha(0.52)), style.SingleLine(true))
+				ui.Text(name).Style(style.FontSize(titleFS), style.FontWeight(600), style.TextColor(ink.Alpha(0.92)), style.SingleLine(true))
+				verText := "v" + m.Version
+				verCol := ink.Alpha(0.52)
+				if hasUpdate {
+					verText = fmt.Sprintf(i18n.T("v%s → v%s 可更新"), m.Version, updateListing.Version)
+					verCol = style.Palette.Accent
+				}
+				ui.Text(verText).Style(style.FontSize(metaFS), style.TextColor(verCol), style.SingleLine(true))
 			})
 			enabled := ui.NewSignal(p.Enabled)
 			ui.Switch(enabled, "").Key("toggle-" + m.ID).Label(i18n.T("启用 ") + name).OnChange(func() { a.setPluginEnabled(m.ID, enabled.Peek()) })
 		})
 		if m.Description != "" {
-			ui.Text(i18n.T(m.Description)).Style(style.FontSize(12), style.LineHeight(1.48), style.TextColor(ink.Alpha(0.72)))
+			ui.Text(i18n.T(m.Description)).Style(style.FontSize(descFS), style.LineHeight(1.48), style.TextColor(ink.Alpha(0.72)))
 		}
 		switch {
+		case isUpdating:
+			ui.Text(i18n.T("正在更新…")).Style(style.FontSize(metaFS+1), style.TextColor(style.Palette.Accent))
 		case st.busy:
-			ui.Text(i18n.T("正在执行…")).Style(style.FontSize(12), style.TextColor(style.Palette.Accent))
+			ui.Text(i18n.T("正在执行…")).Style(style.FontSize(metaFS+1), style.TextColor(style.Palette.Accent))
 		case st.err != "":
-			ui.Text(st.err).Style(style.FontSize(12), style.TextColor(style.Palette.Danger))
+			ui.Text(st.err).Style(style.FontSize(metaFS+1), style.TextColor(style.Palette.Danger))
 		case st.status != "":
-			ui.Text(st.status).Style(style.FontSize(12), style.TextColor(ink.Alpha(0.65)))
+			ui.Text(st.status).Style(style.FontSize(metaFS+1), style.TextColor(ink.Alpha(0.65)))
 		}
 		ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+			if hasUpdate {
+				updLabel := i18n.T("更新")
+				if isUpdating {
+					updLabel = i18n.T("正在更新…")
+				}
+				a.pluginGlassButton("update-"+m.ID, updLabel, i18n.T("更新 ")+name, st.busy || isUpdating).Tooltip(fmt.Sprintf(i18n.T("更新到 v%s"), updateListing.Version)).OnClick(func() {
+					a.updatePluginFromCatalog(updateListing)
+				})
+			}
 			if p.Enabled {
 				for _, pc := range m.Contributes.Commands {
 					if !pc.Primary {
@@ -741,27 +832,33 @@ func (a *App) installedPluginCard(p *plugin.Installed) {
 					}
 					cmd := pc
 					btnLabel := i18n.T(shortCommandLabel(m.Name, cmd.Title))
-					pluginGlassButton("primary-"+m.ID+"-"+cmd.ID, btnLabel, "", st.busy).OnClick(func() {
+					a.pluginGlassButton("primary-"+m.ID+"-"+cmd.ID, btnLabel, "", st.busy || isUpdating).OnClick(func() {
 						a.runPluginCommand(p, cmd.ID, nil, false)
 					})
 					break
 				}
 				if m.ID == cloudSyncPluginID {
-					pluginGlassButton("git-"+m.ID, i18n.T("变更"), i18n.T("查看变更与冲突"), false).OnClick(func() {
+					a.pluginGlassButton("git-"+m.ID, i18n.T("变更"), i18n.T("查看变更与冲突"), false).OnClick(func() {
 						a.openGitChanges()
 					})
 				}
 				if len(m.Contributes.Settings) > 0 {
-					pluginGlassButton("settings-"+m.ID, i18n.T("设置…"), name+" "+i18n.T("设置"), false).OnClick(func() {
+					a.pluginGlassButton("settings-"+m.ID, i18n.T("设置…"), name+" "+i18n.T("设置"), false).OnClick(func() {
 						a.openPluginSettings(m.ID)
 					})
 				}
-			} else {
-				ui.Text(i18n.T("已停用")).Style(style.FontSize(12), style.TextColor(ink.Alpha(0.45)))
+			} else if !hasUpdate {
+				ui.Text(i18n.T("已停用")).Style(style.FontSize(descFS), style.TextColor(ink.Alpha(0.45)))
 			}
 			ui.Spacer()
 			a.iconMenuButton("menu-"+m.ID, iconEllipsis, name+i18n.T(" 的菜单"), i18n.T("更多"), false,
 				func(menu *editor.PopupMenu) {
+					if hasUpdate {
+						menuItem(menu, iconRefresh, fmt.Sprintf(i18n.T("更新到 v%s"), updateListing.Version)).Disabled(st.busy || isUpdating).OnClick(func() {
+							a.updatePluginFromCatalog(updateListing)
+						})
+						menu.Separator()
+					}
 					if p.Enabled {
 						for _, pc := range m.Contributes.Commands {
 							if pc.Hidden {
@@ -785,7 +882,7 @@ func (a *App) installedPluginCard(p *plugin.Installed) {
 					menuDangerItem(menu, iconTrash, i18n.T("卸载插件")).OnClick(func() {
 						a.uninstallPlugin(m.ID)
 					})
-				}).Style(style.Width(28), style.Height(28))
+				}).Style(style.Width(menuSize), style.Height(menuSize))
 		})
 	})
 }
@@ -800,24 +897,28 @@ func (a *App) catalogPluginCardView(id, rawName, version, author, desc, icon str
 	c := ui.Current()
 	ink := libraryInk(c.Theme())
 	name := i18n.T(rawName)
+	titleFS, metaFS, descFS := float32(14), float32(11), float32(12)
+	if a.cfg.Phone {
+		titleFS, metaFS, descFS = 15.5, 12, 13.5
+	}
 
 	pluginGlassCard("catalog-" + id).Children(func() {
 		ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
 			pluginGlassIconTile(pluginIconSVG(icon), style.Palette.Accent)
 			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1.5)).Children(func() {
-				ui.Text(name).Style(style.FontSize(14), style.FontWeight(600), style.TextColor(ink.Alpha(0.92)), style.SingleLine(true))
+				ui.Text(name).Style(style.FontSize(titleFS), style.FontWeight(600), style.TextColor(ink.Alpha(0.92)), style.SingleLine(true))
 				meta := "v" + version
 				if author != "" {
 					meta += " · " + author
 				}
-				ui.Text(meta).Style(style.FontSize(11), style.TextColor(ink.Alpha(0.54)), style.SingleLine(true))
+				ui.Text(meta).Style(style.FontSize(metaFS), style.TextColor(ink.Alpha(0.54)), style.SingleLine(true))
 			})
-			pluginGlassButton("install-"+id, i18n.T("安装"), i18n.T("安装 ")+name, false).OnClick(func() {
+			a.pluginGlassButton("install-"+id, i18n.T("安装"), i18n.T("安装 ")+name, false).OnClick(func() {
 				onInstall()
 			})
 		})
 		if desc != "" {
-			ui.Text(i18n.T(desc)).Style(style.FontSize(12), style.LineHeight(1.48), style.TextColor(ink.Alpha(0.72)))
+			ui.Text(i18n.T(desc)).Style(style.FontSize(descFS), style.LineHeight(1.48), style.TextColor(ink.Alpha(0.72)))
 		}
 	})
 }
@@ -831,21 +932,288 @@ func (a *App) promptInstallPlugin(man *plugin.Manifest, listing plugin.Listing, 
 	}
 }
 
+func (a *App) promptUpdatePlugin(prev *plugin.Manifest, man *plugin.Manifest, listing plugin.Listing, archive []byte) {
+	var prevVer string
+	var prevPerms []plugin.Permission
+	if prev != nil {
+		prevVer = prev.Version
+		prevPerms = prev.Permissions
+	}
+	a.pluginsUI.install = pluginInstallState{
+		open:         true,
+		updatingFrom: prevVer,
+		prevPerms:    prevPerms,
+		manifest:     man,
+		listing:      listing,
+		archive:      archive,
+	}
+}
+
+func (a *App) listingManifest(listing plugin.Listing) *plugin.Manifest {
+	return &plugin.Manifest{
+		ID:          listing.ID,
+		Name:        listing.Name,
+		Version:     listing.Version,
+		Description: listing.Description,
+		Author:      listing.Author,
+		Homepage:    listing.Homepage,
+		Icon:        listing.Icon,
+		Runtime:     plugin.RuntimeWASM,
+		Permissions: listing.Permissions,
+	}
+}
+
 func (a *App) promptInstallRemotePlugin(listing plugin.Listing) {
 	a.pluginsUI.install = pluginInstallState{
-		open: true,
-		manifest: &plugin.Manifest{
-			ID:          listing.ID,
-			Name:        listing.Name,
-			Version:     listing.Version,
-			Description: listing.Description,
-			Author:      listing.Author,
-			Homepage:    listing.Homepage,
-			Icon:        listing.Icon,
-			Runtime:     plugin.RuntimeWASM,
-			Permissions: listing.Permissions,
-		},
-		listing: listing,
+		open:     true,
+		manifest: a.listingManifest(listing),
+		listing:  listing,
+	}
+}
+
+func (a *App) promptUpdateRemotePlugin(prev *plugin.Manifest, listing plugin.Listing) {
+	a.promptUpdatePlugin(prev, a.listingManifest(listing), listing, nil)
+}
+
+func (a *App) availablePluginUpdate(p *plugin.Installed) (plugin.Listing, bool) {
+	if p == nil || p.Manifest == nil {
+		return plugin.Listing{}, false
+	}
+	for _, listing := range a.pluginsUI.remoteCatalog {
+		if listing.ID == p.Manifest.ID && plugin.IsNewerVersion(listing.Version, p.Manifest.Version) {
+			return listing, true
+		}
+	}
+	return plugin.Listing{}, false
+}
+
+func (a *App) updatablePlugins() []plugin.Listing {
+	var out []plugin.Listing
+	for _, p := range a.installed {
+		if listing, ok := a.availablePluginUpdate(p); ok {
+			out = append(out, listing)
+		}
+	}
+	return out
+}
+
+func (a *App) isPluginUpdating(id string) bool {
+	return a.pluginsUI.updating[id]
+}
+
+func (a *App) setPluginUpdating(id string, on bool) {
+	if a.pluginsUI.updating == nil {
+		a.pluginsUI.updating = map[string]bool{}
+	}
+	if on {
+		a.pluginsUI.updating[id] = true
+	} else {
+		delete(a.pluginsUI.updating, id)
+	}
+	a.pluginsUI.catalogRevision++
+	a.modelChanged()
+}
+
+func (a *App) pluginHTTPClient(timeout time.Duration) *http.Client {
+	if a.pluginsUI.httpClient != nil {
+		return a.pluginsUI.httpClient
+	}
+	return &http.Client{Timeout: timeout}
+}
+
+// Prepare the package off the window thread. Only the permission decision and
+// final directory rename belong on the UI thread.
+func (a *App) preparePluginInstall(listing plugin.Listing, archive []byte, finish func([]byte, *plugin.StagedInstall, error)) {
+	mgr, client := a.plugins, a.pluginHTTPClient(60*time.Second)
+	ctx := a.pluginsUI.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	prepare := func() func() {
+		var staged *plugin.StagedInstall
+		var err error
+		if len(archive) == 0 {
+			archive, staged, err = mgr.PrepareDownload(ctx, client, listing)
+		} else {
+			staged, err = mgr.PrepareArchive(archive, listing)
+		}
+		// A closed window can discard its queued callbacks.
+		var stopCleanup func() bool
+		if staged != nil {
+			stopCleanup = context.AfterFunc(ctx, staged.Discard)
+		}
+		return func() {
+			if staged != nil {
+				if !stopCleanup() {
+					return
+				}
+				defer staged.Discard()
+			}
+			if ctx.Err() == nil {
+				finish(archive, staged, err)
+			}
+		}
+	}
+	post := a.asyncPost()
+	if post == nil || a.pluginsUI.sync {
+		prepare()()
+		return
+	}
+	go func() { post(prepare()) }()
+}
+
+func (a *App) notifyPluginNewPermissionUpdate(rawName, id, version string) {
+	if a.pluginsUI.notifiedPermUpdate == nil {
+		a.pluginsUI.notifiedPermUpdate = map[string]string{}
+	}
+	if a.pluginsUI.notifiedPermUpdate[id] == version {
+		return
+	}
+	a.pluginsUI.notifiedPermUpdate[id] = version
+	a.notify("插件「%s」有新版本 v%s（包含新增权限），请前往插件页确认更新。", i18n.T(rawName), version)
+}
+
+func (a *App) updatePluginFromCatalog(listing plugin.Listing) {
+	a.queuePluginUpdates([]plugin.Listing{listing})
+}
+
+func (a *App) updateAllPluginsFromCatalog() {
+	a.queuePluginUpdates(a.updatablePlugins())
+}
+
+func (a *App) queuePluginUpdates(listings []plugin.Listing) {
+	for _, l := range listings {
+		if !a.isPluginUpdating(l.ID) && !slices.ContainsFunc(a.pluginsUI.manualUpdates, func(q plugin.Listing) bool { return q.ID == l.ID }) {
+			a.pluginsUI.manualUpdates = append(a.pluginsUI.manualUpdates, l)
+		}
+	}
+	a.modelChanged()
+}
+
+func (a *App) applyCatalogPluginUpdate(listing plugin.Listing, auto bool) {
+	cur := a.findInstalledPlugin(listing.ID)
+	if cur == nil || !plugin.IsNewerVersion(listing.Version, cur.Manifest.Version) {
+		return
+	}
+	if a.isPluginUpdating(listing.ID) || a.pluginRunState(listing.ID).busy {
+		return
+	}
+	if len(plugin.AddedPermissions(cur.Manifest.Permissions, listing.Permissions)) > 0 {
+		if auto {
+			a.notifyPluginNewPermissionUpdate(cur.Manifest.Name, listing.ID, listing.Version)
+		} else {
+			a.promptUpdateRemotePlugin(cur.Manifest, listing)
+		}
+		return
+	}
+	a.setPluginUpdating(listing.ID, true)
+	a.preparePluginInstall(listing, nil, func(archive []byte, staged *plugin.StagedInstall, err error) {
+		a.setPluginUpdating(listing.ID, false)
+		latestCur := a.findInstalledPlugin(listing.ID)
+		if err != nil {
+			if auto {
+				a.pluginsUI.autoUpdateNext = a.now.Add(update.RetryInterval)
+			} else {
+				name := listing.Name
+				if latestCur != nil && latestCur.Manifest != nil {
+					name = latestCur.Manifest.Name
+				}
+				a.notify("更新插件「%s」失败。%v", i18n.T(name), err)
+			}
+			return
+		}
+		man := staged.Manifest
+		if latestCur == nil || !plugin.IsNewerVersion(man.Version, latestCur.Manifest.Version) || (auto && !a.prefs.AutoUpdatePlugins) {
+			return
+		}
+		if a.pluginRunState(listing.ID).busy {
+			if !auto {
+				a.queuePluginUpdates([]plugin.Listing{listing})
+			}
+			return
+		}
+		if pluginNeedsReview(latestCur.Manifest, man) {
+			if auto {
+				a.notifyPluginNewPermissionUpdate(man.Name, listing.ID, man.Version)
+			} else if a.pluginsUI.install.open {
+				// A different confirmation opened during the download. Resume after it closes.
+				a.pluginsUI.manualUpdates = append(a.pluginsUI.manualUpdates, listing)
+			} else {
+				a.promptUpdatePlugin(latestCur.Manifest, man, listing, archive)
+			}
+			return
+		}
+		inst, err := staged.CommitUpdate(latestCur.Manifest)
+		if err != nil {
+			if !auto {
+				a.notify("更新插件「%s」失败。%v", i18n.T(latestCur.Manifest.Name), err)
+			}
+			return
+		}
+		a.closePluginInstance(listing.ID)
+		a.reloadPlugins()
+		a.notifyPluginUpdated(inst.Manifest, auto)
+	})
+}
+
+func (a *App) notifyPluginUpdated(m *plugin.Manifest, auto bool) {
+	name := i18n.T(m.Name)
+	unknown := strings.Join(m.UnknownMenuLocations(), ", ")
+	switch {
+	case auto && unknown != "":
+		a.notify("已自动更新插件「%s」到 v%s（已忽略不支持的菜单位置：%s）。", name, m.Version, unknown)
+	case unknown != "":
+		a.notify("已更新插件「%s」到 v%s（已忽略不支持的菜单位置：%s）。", name, m.Version, unknown)
+	case auto:
+		a.notify("已自动更新插件「%s」到 v%s。", name, m.Version)
+	default:
+		a.notify("已更新插件「%s」到 v%s。", name, m.Version)
+	}
+}
+
+func (a *App) toggleAutoUpdatePlugins() {
+	if a.prefs == nil {
+		return
+	}
+	a.prefs.AutoUpdatePlugins = !a.prefs.AutoUpdatePlugins
+	a.savePrefs()
+	a.pluginsUI.catalogRevision++
+	a.modelChanged()
+	if a.prefs.AutoUpdatePlugins && a.pluginRegistryURL() != "" {
+		a.pluginsUI.autoUpdateNext = time.Time{}
+		a.fetchPluginRegistry(true)
+	}
+}
+
+// pluginUpdateTick checks the official plugin catalog on launch and
+// periodically while AutoUpdatePlugins is enabled.
+func (a *App) pluginUpdateTick() {
+	// Only one manual download or confirmation owns the dialog at a time.
+	for len(a.pluginsUI.manualUpdates) > 0 && !a.pluginsUI.install.open && len(a.pluginsUI.updating) == 0 {
+		i := slices.IndexFunc(a.pluginsUI.manualUpdates, func(l plugin.Listing) bool { return !a.pluginRunState(l.ID).busy })
+		if i < 0 {
+			break
+		}
+		next := a.pluginsUI.manualUpdates[i]
+		a.pluginsUI.manualUpdates = slices.Delete(a.pluginsUI.manualUpdates, i, i+1)
+		a.applyCatalogPluginUpdate(next, false)
+	}
+	if a.prefs == nil || !a.prefs.AutoUpdatePlugins || a.pluginRegistryURL() == "" || len(a.installed) == 0 {
+		return
+	}
+	c := ui.Current()
+	now := c.Now()
+	if a.pluginsUI.autoUpdateNext.IsZero() {
+		a.pluginsUI.autoUpdateNext = now.Add(update.FirstCheck)
+	}
+	if update.Due(a.pluginsUI.autoUpdateNext, now) {
+		a.pluginsUI.autoUpdateNext = now.Add(update.Interval)
+		if !a.pluginsUI.registryLoading {
+			a.fetchPluginRegistry(true)
+		}
+	}
+	if wait := a.pluginsUI.autoUpdateNext.Sub(now); wait > 0 {
+		a.wakeModelAfter(wait)
 	}
 }
 
@@ -864,7 +1232,7 @@ func (a *App) pickLocalPluginArchive() {
 			a.notify("无效的插件包。%v", err)
 			return
 		}
-		a.promptInstallPlugin(man, plugin.Listing{
+		listing := plugin.Listing{
 			ID:          man.ID,
 			Name:        man.Name,
 			Version:     man.Version,
@@ -873,7 +1241,12 @@ func (a *App) pickLocalPluginArchive() {
 			Icon:        man.Icon,
 			Permissions: man.Permissions,
 			SHA256:      shaHex,
-		}, b)
+		}
+		if cur := a.findInstalledPlugin(man.ID); cur != nil && cur.Manifest != nil {
+			a.promptUpdatePlugin(cur.Manifest, man, listing, b)
+			return
+		}
+		a.promptInstallPlugin(man, listing, b)
 	}
 	if a.pluginsUI.pickFile != nil {
 		a.pluginsUI.pickFile(openArchive)
@@ -898,63 +1271,79 @@ func (a *App) pickLocalPluginArchive() {
 
 func (a *App) confirmInstallPlugin() {
 	st := &a.pluginsUI.install
-	if st.manifest == nil || st.downloading {
+	if !st.open || st.manifest == nil || st.downloading {
 		return
 	}
-	finish := func(inst *plugin.Installed, err error) {
+	listing, reviewed := st.listing, st.manifest
+	updatingFrom := st.updatingFrom
+	st.downloading = true
+	st.err = ""
+	a.modelChanged()
+	a.preparePluginInstall(listing, st.archive, func(archive []byte, staged *plugin.StagedInstall, err error) {
+		if !st.open || st.manifest != reviewed {
+			return
+		}
 		defer a.modelChanged()
 		st.downloading = false
 		if err != nil {
 			st.err = err.Error()
 			return
 		}
-		if err := a.plugins.SetEnabled(inst.Manifest.ID, true); err != nil {
+		cur := a.findInstalledPlugin(listing.ID)
+		if (updatingFrom == "" && cur != nil) || (updatingFrom != "" && (cur == nil || cur.Manifest.Version != updatingFrom)) {
+			*st = pluginInstallState{}
+			a.notify("插件的安装状态已更改，请重新检查更新。")
+			return
+		}
+		man := staged.Manifest
+		if pluginNeedsReview(reviewed, man) {
+			// Only grant the permissions displayed for this exact package.
+			st.manifest, st.archive = man, archive
+			return
+		}
+		if a.pluginRunState(listing.ID).busy {
+			st.err = i18n.T("插件正在运行，请稍后重试。")
+			return
+		}
+		var inst *plugin.Installed
+		if cur == nil {
+			inst, err = staged.Commit()
+		} else {
+			inst, err = staged.CommitUpdate(cur.Manifest)
+		}
+		if err != nil {
 			st.err = err.Error()
 			return
 		}
+		if updatingFrom == "" {
+			if err := a.plugins.SetEnabled(inst.Manifest.ID, true); err != nil {
+				st.err = err.Error()
+				return
+			}
+		}
 		id := inst.Manifest.ID
-		hasSettings := len(inst.Manifest.Contributes.Settings) > 0
-		name := i18n.T(inst.Manifest.Name)
 		*st = pluginInstallState{}
 		a.closePluginInstance(id)
 		a.reloadPlugins()
-		a.notify("已安装插件「%s」。", name)
-		if hasSettings {
+		if updatingFrom != "" {
+			a.notifyPluginUpdated(inst.Manifest, false)
+			return
+		}
+		name := i18n.T(inst.Manifest.Name)
+		if unknownMenus := inst.Manifest.UnknownMenuLocations(); len(unknownMenus) > 0 {
+			a.notify("已安装插件「%s」（已忽略不支持的菜单位置：%s）。", name, strings.Join(unknownMenus, ", "))
+		} else {
+			a.notify("已安装插件「%s」。", name)
+		}
+		if len(inst.Manifest.Contributes.Settings) > 0 {
 			a.openPluginSettings(id)
 		}
-	}
+	})
+}
 
-	if len(st.archive) > 0 {
-		inst, err := a.plugins.InstallArchive(st.archive, st.listing)
-		finish(inst, err)
-		return
-	}
-	if st.listing.Download == "" {
-		return
-	}
-	st.downloading = true
-	a.modelChanged()
-	st.err = ""
-	listing := st.listing
-	client := a.pluginsUI.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
-	}
-	post := a.asyncPost()
-	if a.pluginsUI.sync || post == nil {
-		inst, err := a.plugins.Install(context.Background(), client, listing)
-		finish(inst, err)
-		return
-	}
-	go func() {
-		inst, err := a.plugins.Install(context.Background(), client, listing)
-		post(func() {
-			if !st.open || st.manifest == nil || st.manifest.ID != listing.ID {
-				return
-			}
-			finish(inst, err)
-		})
-	}()
+func pluginNeedsReview(reviewed, next *plugin.Manifest) bool {
+	return (next.Runtime == plugin.RuntimeProcess && reviewed.Runtime != next.Runtime) ||
+		len(plugin.AddedPermissions(reviewed.Permissions, next.Permissions)) > 0
 }
 
 func (a *App) setPluginEnabled(id string, on bool) {
@@ -1552,8 +1941,23 @@ func (a *App) pluginInstallConfirmView() {
 	}
 	m := st.manifest
 	name := i18n.T(m.Name)
-	a.spaceModal("plugin-install-confirm", &st.open, func(t *ui.Theme) {
-		ui.Column().Key("plugin-install-body").Style(style.Width(420), style.Gap(14)).Children(func() {
+	dismiss := func() {
+		if st.manifest == m {
+			*st = pluginInstallState{}
+		}
+	}
+	a.spaceModalWithDismiss("plugin-install-confirm", &st.open, dismiss, func(t *ui.Theme) {
+		body := ui.Column().Key("plugin-install-body").Style(style.Width(420), style.Gap(14))
+		if a.cfg.Phone {
+			const inset = 2 * (20 + 20 + 1) // Modal margin, padding and border on both sides.
+			size := ui.Current().Size()
+			body.Style(
+				style.MaxWidth(func() float32 { return max(0, size.Get().Width-inset) }),
+				style.MaxHeight(func() float32 { return max(0, size.Get().Height-inset) }),
+				style.Overflow(style.Scroll),
+			)
+		}
+		body.Children(func() {
 			ui.Row().Style(style.Gap(12), style.Align(style.Center)).Children(func() {
 				ui.Box().Style(style.Width(36), style.Height(36)).Style(style.NoShrink(true), style.Radius(9), style.Align(style.Center), style.Justify(style.Center), style.Background(t.Accent.Alpha(0.14))).Children(func() {
 					ui.Icon(pluginIconSVG(m.Icon)).Style(style.FontSize(18), style.TextColor(t.Accent))
@@ -1561,6 +1965,9 @@ func (a *App) pluginInstallConfirmView() {
 				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 					ui.Text(name).Style(style.FontSize(18), style.FontWeight(600))
 					meta := "v" + m.Version
+					if st.updatingFrom != "" {
+						meta = "v" + st.updatingFrom + " → v" + m.Version
+					}
 					if m.Author != "" {
 						meta += " · " + m.Author
 					}
@@ -1571,10 +1978,20 @@ func (a *App) pluginInstallConfirmView() {
 				ui.Text(i18n.T(m.Description)).Style(style.FontSize(13), style.LineHeight(1.5), style.TextColor(t.TextMuted))
 			}
 			settingsGroup("plugin-perms", func() {
-				ui.Text(i18n.T("此插件请求以下权限：")).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(t.TextMuted), style.Padding(10, 12, 4, 12))
+				permHeader := i18n.T("此插件请求以下权限：")
+				if st.updatingFrom != "" {
+					permHeader = i18n.T("此更新请求以下权限：")
+				}
+				ui.Text(permHeader).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(t.TextMuted), style.Padding(10, 12, 4, 12))
 				if len(m.Permissions) == 0 {
 					ui.Text(i18n.T("此插件不请求额外系统权限。")).Style(style.FontSize(13), style.Padding(4, 12, 10, 12))
 					return
+				}
+				addedPerms := map[plugin.Permission]bool{}
+				if st.updatingFrom != "" {
+					for _, ap := range plugin.AddedPermissions(st.prevPerms, m.Permissions) {
+						addedPerms[ap] = true
+					}
 				}
 				for i, perm := range m.Permissions {
 					if i > 0 {
@@ -1583,27 +2000,39 @@ func (a *App) pluginInstallConfirmView() {
 					ui.Row().Key(string(perm)).Style(style.Padding(8, 12), style.Gap(8), style.Align(style.Center)).Children(func() {
 						ui.Icon(iconCheck).Style(style.FontSize(13), style.TextColor(t.Accent))
 						ui.Text(pluginPermissionLabel(perm)).Style(style.FontSize(13), style.Grow(1), style.MinWidth(0))
+						if addedPerms[perm] {
+							ui.Text(i18n.T("新增")).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(t.Accent))
+						}
 					})
 				}
 			})
 			if m.Runtime == plugin.RuntimeProcess {
 				ui.Text(i18n.T("注意：此插件以本机进程运行，拥有你的系统用户权限。")).Style(style.FontSize(12), style.TextColor(t.Danger))
 			}
+			if unknown := m.UnknownMenuLocations(); len(unknown) > 0 {
+				ui.Text(fmt.Sprintf(i18n.T("注意：将忽略不支持的菜单位置：%s"), strings.Join(unknown, ", "))).Style(style.FontSize(12), style.TextColor(t.TextMuted))
+			}
 			ui.Text(func() string { a.watchModel(); return st.err }).Style(style.FontSize(12), style.TextColor(t.Danger)).Hidden(func() bool { a.watchModel(); return st.err == "" })
 			ui.Row().Style(style.Gap(8), style.Justify(style.End)).Children(func() {
-				a.button("cancel", i18n.T("取消"), sbtnSecondary, false).OnClick(func() {
-					*st = pluginInstallState{}
-				})
+				a.button("cancel", i18n.T("取消"), sbtnSecondary, false).OnClick(dismiss)
 				modelView(a, func() bool { return st.downloading }, func() {
 					label := i18n.T("安装并启用")
+					if st.updatingFrom != "" {
+						label = i18n.T("确认更新")
+					}
 					if len(st.archive) == 0 && st.listing.Download != "" {
 						label = i18n.T("下载并安装")
+						if st.updatingFrom != "" {
+							label = i18n.T("下载并更新")
+						}
 						if st.downloading {
 							label = i18n.T("正在下载…")
 						}
 					}
 					a.button("confirm", label, sbtnPrimary, st.downloading).OnClick(func() {
-						a.confirmInstallPlugin()
+						if st.manifest == m {
+							a.confirmInstallPlugin()
+						}
 					})
 				})
 			})
@@ -1650,7 +2079,12 @@ func (a *App) pluginSettingsView() {
 				iconButton("close", iconX, i18n.T("关闭"), i18n.T("关闭"), false).Style(style.Width(28), style.Height(28)).OnClick(dismiss)
 			})
 
-			ui.ScrollView().Key("plugin-settings-scroll").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, 4, 2, 0), style.Gap(12)).Children(func() {
+			var settingsScroll ui.Element
+			ui.Column().Key("plugin-settings-scroll-wrap").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+				settingsScroll = ui.ScrollView().Key("plugin-settings-scroll").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, uiscroll.Gutter+2, 2, 2), style.Gap(12))
+				uiscroll.Attach(settingsScroll, uiscroll.Options{Vertical: true})
+			})
+			settingsScroll.Children(func() {
 				ui.DynamicOn(func() string {
 					a.watchModel()
 					var visible strings.Builder
@@ -1976,7 +2410,7 @@ func (a *App) pluginMarkdownView() {
 		return
 	}
 
-	w, h := c.Size().Get().Width, c.Size().Get().Height
+	w, h := c.Size().Peek().Width, c.Size().Peek().Height
 	a.spaceModal("plugin-sheet", &sh.open, func(t *ui.Theme) {
 		ui.Column().Key("plugin-sheet-body").Style(style.Width(min(600, w-t.Space(20))), style.Height(min(500, h-t.Space(20)))).Style(style.Gap(12)).Children(func() {
 			ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -1985,11 +2419,99 @@ func (a *App) pluginMarkdownView() {
 					sh.open = false
 				})
 			})
-			ui.ScrollView().Key("plugin-sheet-scroll").Style(style.Grow(1), style.MinHeight(0), style.Padding(0, 4, 0, 0)).Children(func() {
-				markdown.View(sh.markdown, &sh.mdOpts)
-			})
+			uiscroll.Wrap("plugin-sheet-scroll", uiscroll.Options{Vertical: true},
+				[]style.Attr{style.Grow(1), style.MinHeight(0)},
+				[]style.Attr{style.Padding(2, uiscroll.Gutter+2, 2, 2)},
+				func() {
+					markdown.View(sh.markdown, &sh.mdOpts)
+				},
+			)
 		})
 	})
+}
+
+func (a *App) editorPluginMenuItems(hasSelection bool, run func(func())) []editor.PluginMenuItem {
+	type entry struct {
+		group    string
+		order    int
+		hasOrder bool
+		item     editor.PluginMenuItem
+	}
+	var entries []entry
+	for _, p := range a.installed {
+		if p == nil || !p.Enabled || p.Manifest == nil || len(p.Manifest.Contributes.Menus) == 0 {
+			continue
+		}
+		cmds := make(map[string]plugin.Command, len(p.Manifest.Contributes.Commands))
+		for _, c := range p.Manifest.Contributes.Commands {
+			cmds[c.ID] = c
+		}
+		for _, menu := range p.Manifest.Contributes.Menus {
+			where := strings.TrimSpace(menu.Where)
+			cmd, ok := cmds[menu.Command]
+			if !ok || !plugin.KnownMenuWhere(where) {
+				continue
+			}
+			needsSelection := where == plugin.MenuWhereEditorSelection || cmd.When == "selection"
+			if needsSelection && !hasSelection {
+				continue
+			}
+			label := i18n.T(cmd.Title)
+			if strings.TrimSpace(label) == "" {
+				label = cmd.ID
+			}
+			group, order, hasOrder := plugin.ParseMenuGroup(menu.Group)
+			entries = append(entries, entry{
+				group:    group,
+				order:    order,
+				hasOrder: hasOrder,
+				item: editor.PluginMenuItem{
+					Label: label,
+					Group: group,
+					Run: func() {
+						run(func() {
+							// An open menu may outlive the selection or plugin version.
+							current := a.enabledPluginVersion(p.Manifest)
+							if current == nil || !pluginRichDoc(a.doc) || a.doc.ed.Composing() ||
+								(needsSelection && a.doc.ed.Anchor == a.doc.ed.Caret) {
+								return
+							}
+							a.runPluginCommand(current, cmd.ID, nil, false)
+						})
+					},
+				},
+			})
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(entries, func(x, y entry) int {
+		if x.group != y.group {
+			if x.group == "" {
+				return 1
+			}
+			if y.group == "" {
+				return -1
+			}
+			return strings.Compare(x.group, y.group)
+		}
+		if x.hasOrder != y.hasOrder {
+			if x.hasOrder {
+				return -1
+			}
+			return 1
+		}
+		if x.hasOrder {
+			return cmp.Compare(x.order, y.order)
+		}
+		return 0
+	})
+	out := make([]editor.PluginMenuItem, len(entries))
+	for i, e := range entries {
+		out[i] = e.item
+	}
+	return out
 }
 
 func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[string]any, quiet bool) {
@@ -2039,7 +2561,7 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 	if !quiet && cmdID == "sync-now" && a.autosaveEnabled() {
 		// Save cleanable edits before a manual sync so local changes go up immediately.
 		for _, d := range a.residentDocuments() {
-			if d.loadErr == nil && d.dirty() && !d.conflict && !d.missing && (d.ed == nil || !d.ed.Composing()) && !d.sourceModeComposing() {
+			if d.loadErr == nil && d.dirty() && !d.conflict && !d.missing && (d.ed == nil || !d.ed.Composing()) && !d.sourceModeComposing() && !d.mdzComposing() {
 				a.withDocument(d, func() { _ = d.save() })
 			}
 		}
@@ -2052,20 +2574,28 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 	if active := a.state.ActiveSpace(); active != nil && !active.IsExternal() {
 		req.ActiveSpace = active.ID
 	}
+	editTarget := a.capturePluginEditTarget()
+	canWriteDoc := slices.Contains(p.Manifest.Permissions, plugin.PermDocumentWrite)
+
 	if a.doc != nil && a.doc.loadErr == nil && slices.Contains(p.Manifest.Permissions, plugin.PermDocumentRead) {
 		docText := a.doc.text()
 		var sel plugin.Range
-		if !a.doc.isWhiteboard() && !a.doc.isDatabase() && a.doc.ed != nil {
+		var selText string
+		if editTarget.doc != nil {
 			s, e := a.doc.ed.Positions()
 			if s > e {
 				s, e = e, s
 			}
 			sel = plugin.Range{Start: s, End: e}
+			if s < e {
+				selText = a.doc.ed.Engine.TextRange(s, e)
+			}
 		}
 		req.Document = &plugin.DocumentContext{
-			Path:      a.doc.rel,
-			Text:      docText,
-			Selection: sel,
+			Path:          a.doc.rel,
+			Text:          docText,
+			Selection:     sel,
+			SelectionText: selText,
 		}
 	}
 
@@ -2159,6 +2689,17 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 			return
 		}
 		if resp != nil {
+			editNotice := ""
+			if len(resp.Edits) > 0 && canWriteDoc {
+				// The user can disable or remove a plugin while its result is
+				// waiting on the window thread.
+				current := a.enabledPluginVersion(p.Manifest)
+				if current == nil || a.pluginsUI.instances[p.Manifest.ID] == nil || !slices.Contains(current.Manifest.Permissions, plugin.PermDocumentWrite) {
+					editNotice = "插件已停用或变更，未应用修改。"
+				} else {
+					editNotice = a.applyPluginEdits(editTarget, resp.Edits)
+				}
+			}
 			if showDiscovery && resp.Data != nil {
 				a.applyCloudDiscoveryResult(resp.Data)
 			}
@@ -2168,7 +2709,11 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 					st.err = resp.Status
 				}
 			}
-			if resp.Toast != "" && (!quiet || strings.Contains(resp.Toast, "失败") || strings.Contains(resp.Toast, "冲突") ||
+			if editNotice != "" {
+				if !quiet {
+					a.notify("%s", i18n.T(editNotice))
+				}
+			} else if resp.Toast != "" && (!quiet || strings.Contains(resp.Toast, "失败") || strings.Contains(resp.Toast, "冲突") ||
 				strings.Contains(resp.Toast, "上传") || strings.Contains(resp.Toast, "下载") || strings.Contains(resp.Toast, "删除")) {
 				a.notify("%s", resp.Toast)
 			}
@@ -2263,6 +2808,100 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 		resp, err := inst.Invoke(ctx, req)
 		post(func() { finish(resp, err) })
 	}()
+}
+
+func pluginRichDoc(d *document) bool {
+	return d != nil && d.loadErr == nil && !d.source &&
+		!d.isWhiteboard() && !d.isDatabase() && !d.isPDF() && !d.isBook() && !d.isMDZ() &&
+		d.ed != nil
+}
+
+// withDocument restores the main pane as soon as a menu callback returns.
+// Asynchronous edits must still belong to the editor that started the command.
+type pluginEditTarget struct {
+	doc      *document
+	model    *model.Document
+	revision uint64
+	window   *docWindow
+	peek     bool
+}
+
+func (a *App) capturePluginEditTarget() pluginEditTarget {
+	d := a.doc
+	if !pluginRichDoc(d) || d.ed.Composing() {
+		return pluginEditTarget{}
+	}
+	t := pluginEditTarget{doc: d, model: d.ed.Doc, revision: d.ed.Revision()}
+	if a.dbPeek.open && a.dbPeek.doc == d {
+		t.peek = true
+	} else {
+		for _, w := range a.windows {
+			if w.doc == d {
+				t.window = w
+				break
+			}
+		}
+	}
+	return t
+}
+
+func (t pluginEditTarget) active(a *App) bool {
+	switch {
+	case t.peek:
+		return a.dbPeek.open && a.dbPeek.doc == t.doc
+	case t.window != nil:
+		return t.window.doc == t.doc && slices.Contains(a.windows, t.window)
+	default:
+		return a.doc == t.doc
+	}
+}
+
+// applyPluginEdits applies literal edits returned by a plugin command to the
+// rich-text document that was active when the command started. It returns an
+// untranslated user-facing reason when edits had to be skipped, or "" on
+// success (including valid no-op edits).
+func (a *App) applyPluginEdits(origin pluginEditTarget, edits []plugin.Edit) string {
+	if len(edits) == 0 {
+		return ""
+	}
+	target := origin.doc
+	if target == nil {
+		if a.doc != nil && a.doc.loadErr == nil && a.doc.ed != nil && a.doc.ed.Composing() {
+			return "文档内容已变更，未应用插件修改。"
+		}
+		return "当前视图不支持应用插件修改。"
+	}
+	if !origin.active(a) {
+		return "文档已切换，未应用插件修改。"
+	}
+	if !pluginRichDoc(target) {
+		return "当前视图不支持应用插件修改。"
+	}
+	if target.ed.ReadOnly {
+		return "当前文档处于只读模式，未应用插件修改。"
+	}
+	if target.ed.Composing() || target.ed.Doc != origin.model || target.ed.Revision() != origin.revision {
+		return "文档内容已变更，未应用插件修改。"
+	}
+	literalEdits := make([]editor.LiteralEdit, len(edits))
+	for i, e := range edits {
+		literalEdits[i] = editor.LiteralEdit{
+			Start: e.Range.Start,
+			End:   e.Range.End,
+			Text:  e.Text,
+		}
+	}
+	changed, err := target.ed.ApplyLiteralEdits(literalEdits)
+	if err != nil {
+		if errors.Is(err, editor.ErrReadOnly) {
+			return "当前文档处于只读模式，未应用插件修改。"
+		}
+		return "插件返回的编辑范围无效，未应用修改。"
+	}
+	if changed {
+		a.modelChanged()
+	}
+	return ""
 }
 
 func (a *App) runQueuedPluginSync(id string, st *pluginRunState) {
@@ -2476,6 +3115,7 @@ func (a *App) invalidateCloudDiscovery() {
 	ss.remoteSpaces = nil
 	ss.skippedRemoteFolders = 0
 	ss.exactRemoteFolders = false
+	ss.autoCloudFolders = nil
 	ss.remoteSpacesLoaded = false
 	ss.remoteSpacesLoading = false
 	ss.remoteSpacesErr = ""
@@ -2568,7 +3208,18 @@ func (a *App) fetchCloudSyncRemoteSpaces(quiet bool) {
 
 func (a *App) applyCloudDiscoveryResult(data map[string]any) {
 	if items, ok := parseRemoteSpaceItems(data["remoteSpaces"]); ok {
-		a.pluginsUI.settings.exactRemoteFolders, _ = data["exactRemoteFolderNames"].(bool)
+		ss := &a.pluginsUI.settings
+		ss.exactRemoteFolders, _ = data["exactRemoteFolderNames"].(bool)
+		ss.autoCloudFolders = nil
+		// These are local hints from the plugin for this connection only. Never
+		// promote them to explicit bindings or trust IDs in the remote index.
+		if raw, ok := data["automaticSpaceFolders"]; ok {
+			encoded, err := json.Marshal(raw)
+			var folders map[string]string
+			if err == nil && json.Unmarshal(encoded, &folders) == nil {
+				ss.autoCloudFolders = folders
+			}
+		}
 		a.setCloudSyncRemoteSpaces(items)
 	}
 }
@@ -2755,8 +3406,8 @@ func (a *App) ensureSpacesViewCache() {
 	ss.cachedRemoteFolders = remoteFolders
 	ss.cachedRemoteByFolder = remoteByFolder
 
-	// The plugin reserves explicit folders first, then disambiguates selected
-	// spaces with the same generated folder using their ID prefix.
+	// The plugin reserves explicit and remembered folders before disambiguating
+	// spaces with the same generated name using their ID prefix.
 	selected := stringSliceValue(ss.values["spaces"])
 	used := map[string]bool{}
 	owners := map[string]string{}
@@ -2777,6 +3428,12 @@ func (a *App) ensureSpacesViewCache() {
 				used[folder] = true
 			}
 		} else if on {
+			if folder := ss.autoCloudFolders[sp.ID]; ss.canBindFolderName(folder) {
+				folders[sp.ID] = folder
+				owners[folder] = sp.ID
+				used[folder] = true
+				continue
+			}
 			name := sanitizeCloudFolderName(sp.Name)
 			folders[sp.ID] = name
 			counts[name]++
@@ -2864,7 +3521,13 @@ func (a *App) pluginSpacesSettingRow(f plugin.SettingField, label, note string) 
 						candidate = sanitizeCloudFolderName(sp.Name)
 					}
 					if ss.cachedRemoteFolders[candidate] {
-						sub += " · " + fmt.Sprintf(i18n.T("匹配远端：%s"), candidate)
+						match := fmt.Sprintf(i18n.T("匹配远端：%s"), candidate)
+						if candidate == ss.autoCloudFolders[sp.ID] && candidate != sanitizeCloudFolderName(sp.Name) {
+							// Keep the original name visible even when the local path is truncated.
+							sub = match + " · " + sub
+						} else {
+							sub += " · " + match
+						}
 					}
 				}
 			}
@@ -2881,7 +3544,11 @@ func (a *App) pluginSpacesSettingRow(f plugin.SettingField, label, note string) 
 					spCopy := sp
 					curFolder := bound.RemoteFolder
 					a.iconMenuButton("bind-"+sp.ID, iconLink, i18n.T("关联远端空间"), i18n.T("关联远端空间目录"), st.busy, func(m *editor.PopupMenu) {
-						menuChoiceItem(m, i18n.T("按空间名自动映射"), curFolder == "").OnClick(func() {
+						autoLabel := i18n.T("按空间名自动映射")
+						if ss.autoCloudFolders != nil {
+							autoLabel = i18n.T("自动关联（改名保留云端目录）")
+						}
+						menuChoiceItem(m, autoLabel, curFolder == "").OnClick(func() {
 							if st.busy || curFolder == "" {
 								return
 							}

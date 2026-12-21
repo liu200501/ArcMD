@@ -15,6 +15,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/canvasinput"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -90,6 +91,11 @@ type PDFOptions struct {
 	OpenSplit   func(page1Based int)
 	Done        func()
 	RevealFile  func()
+	// Knowledge Card integration callbacks.
+	CreateCardFromCrop func(pngBytes []byte, extractedText string, pageIndex int)
+	RelatedCards       func() []RelatedCardItem
+	OpenRelatedCard    func(item RelatedCardItem)
+	CardGeneration     uint64
 }
 
 // PDFViewer holds immediate-mode UI state and bounded multi-resolution page
@@ -113,7 +119,12 @@ type PDFViewer struct {
 	ExtraRotate int // 0, 90, 180, 270
 
 	SidebarOpen bool
-	SidebarTab  int // 0 = thumbnails, 1 = outline
+	SidebarTab  int // 0 = thumbnails, 1 = outline, 2 = related cards
+
+	CropMode     bool
+	cropDragging bool
+	cropStart    ui.Point
+	cropCurr     ui.Point
 
 	PageInputOpen  bool
 	PageInputText  string
@@ -135,6 +146,7 @@ type PDFViewer struct {
 	suppressSyncTil time.Time
 
 	outlinesFlat []flatPDFOutline
+	slotPad      float32
 	lastViewW    float32
 	lastViewH    float32
 	slots        []pdfPageSlot
@@ -274,22 +286,39 @@ func (v *PDFViewer) FindText(query string) {
 	v.changed()
 }
 
-// Position returns the active 0-based page and the scroll fraction within that page.
+// Position anchors the top of the viewport to a page, independently of the
+// toolbar page number. The toolbar can already show the next page while the
+// bottom of the previous page is still visible.
 func (v *PDFViewer) Position() (page int, frac float32) {
 	if v == nil || v.Doc == nil || v.Doc.PageCount() == 0 {
 		return 0, 0
 	}
 	if v.pendingJumpPage >= 0 {
-		return min(max(v.pendingJumpPage, 0), v.Doc.PageCount()-1), min(max(v.pendingJumpFrac, 0), 0.98)
+		return v.pendingJumpPage, v.pendingJumpFrac
 	}
-	p := min(max(v.CurrentPage, 0), v.Doc.PageCount()-1)
-	if p < len(v.slots) && v.slots[p].rect.H > 0 {
-		baseY := max(0, v.slots[p].rect.Y-pdfOuterPad)
-		if v.Scroll.Y() > baseY {
-			frac = min(max((v.Scroll.Y()-baseY)/v.slots[p].rect.H, 0), 0.98)
+	page = min(max(v.CurrentPage, 0), v.Doc.PageCount()-1)
+	if page >= len(v.slots) {
+		return page, 0
+	}
+	y := v.Scroll.Y() + v.slotPad
+	// Prefer the active page when both pages of a spread span the anchor.
+	r := v.slots[page].rect
+	if y < r.Y || y > r.Y+r.H {
+		// Pages of a spread can have different heights and are centered vertically.
+		// In a gap, use the closest page edge.
+		best := float32(math.MaxFloat32)
+		for i, slot := range v.slots {
+			rect := slot.rect
+			distance := max(0, rect.Y-y, y-(rect.Y+rect.H))
+			if distance < best {
+				page, r, best = i, rect, distance
+				if distance == 0 {
+					break
+				}
+			}
 		}
 	}
-	return p, frac
+	return page, min(max((y-r.Y)/max(1, r.H), 0), 1)
 }
 
 // RestorePosition restores the 0-based page and within-page fraction immediately once layout is ready.
@@ -300,7 +329,10 @@ func (v *PDFViewer) RestorePosition(page int, frac float32) {
 	page = min(max(page, 0), v.Doc.PageCount()-1)
 	v.CurrentPage = page
 	v.pendingJumpPage = page
-	v.pendingJumpFrac = min(max(frac, 0), 0.98)
+	if !isFinite32(frac) {
+		frac = 0
+	}
+	v.pendingJumpFrac = min(max(frac, 0), 1)
 	v.pendingInstant = true
 	v.changed()
 }
@@ -333,28 +365,77 @@ func (v *PDFViewer) StepPage(delta int) {
 	}
 }
 
+// ViewState returns the active zoom factor and fit mode for persistence.
+func (v *PDFViewer) ViewState() (zoom float32, fitMode PDFFitMode) {
+	if v == nil {
+		return 1.0, PDFFitWidth
+	}
+	z := v.Zoom
+	if !isFinite32(z) || z < 0.25 || z > 4.0 {
+		z = 1.0
+	}
+	return z, v.FitMode
+}
+
+// RestoreViewState restores a previously saved zoom factor and fit mode without
+// clobbering any pending page/fraction jump.
+func (v *PDFViewer) RestoreViewState(zoom float32, fitMode PDFFitMode) {
+	if v == nil {
+		return
+	}
+	if fitMode > PDFFreeZoom {
+		fitMode = PDFFitWidth
+	}
+	if zoom >= 0.25 && zoom <= 4.0 {
+		v.Zoom = zoom
+	} else {
+		v.Zoom = 1.0
+	}
+	v.FitMode = fitMode
+	v.changed()
+}
+
 // SetZoom updates zoom clamped to [0.25, 4.0] and switches to free zoom mode.
 func (v *PDFViewer) SetZoom(z float32) {
-	if v == nil {
+	if v == nil || !isFinite32(z) {
 		return
 	}
 	clamped := min(max(z, 0.25), 4.0)
 	if math.Abs(float64(clamped-v.Zoom)) < 0.001 && v.FitMode == PDFFreeZoom {
 		return
 	}
-	prevMax := v.Scroll.MaxY()
-	frac := float32(0)
-	if prevMax > 0 {
-		frac = min(max(v.Scroll.Y()/prevMax, 0), 1)
+	// Capture the page-relative offset against the old layout before zooming.
+	if v.Scroll.MaxY() > 0 {
+		v.pendingJumpPage, v.pendingJumpFrac = v.Position()
+		v.pendingInstant = true
 	}
 	v.FitMode = PDFFreeZoom
 	v.Zoom = clamped
-	if prevMax > 0 {
-		// Preserve approximate reading position across zoom changes.
-		v.pendingJumpPage = v.CurrentPage
-		v.pendingInstant = true
-		_ = frac
+	v.changed()
+}
+
+// SetFitMode switches the PDF fit mode while preserving the page-relative
+// scroll offset across the resulting layout change.
+func (v *PDFViewer) SetFitMode(mode PDFFitMode) {
+	if v == nil {
+		return
 	}
+	if mode > PDFFreeZoom {
+		mode = PDFFitWidth
+	}
+	nextZoom := v.Zoom
+	if mode == PDFFitWidth {
+		nextZoom = 1.0
+	}
+	if v.FitMode == mode && math.Abs(float64(nextZoom-v.Zoom)) < 0.001 {
+		return
+	}
+	if v.Scroll.MaxY() > 0 {
+		v.pendingJumpPage, v.pendingJumpFrac = v.Position()
+		v.pendingInstant = true
+	}
+	v.FitMode = mode
+	v.Zoom = nextZoom
 	v.changed()
 }
 
@@ -709,6 +790,7 @@ func (v *PDFViewer) computeSlots(availW, availH float32, compact bool) {
 	if compact {
 		pad = pdfCompactOuterPad
 	}
+	v.slotPad = pad
 	innerW := max(120, availW-2*pad)
 	innerH := max(120, availH-2*pad-48)
 
@@ -860,9 +942,7 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 		v.SetZoom(v.effectiveZoom() / 1.15)
 	})
 	root.OnShortcut(ui.Cmd, ui.Key0, func() {
-		v.FitMode = PDFFitWidth
-		v.Zoom = 1.0
-		v.changed()
+		v.SetFitMode(PDFFitWidth)
 	})
 	navigate := func(mod ui.Modifiers, key ui.Key, run func()) {
 		root.OnShortcut(mod, key, func() {
@@ -884,26 +964,63 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 	navigate(0, ui.KeyEnd, last)
 	navigate(ui.Cmd, ui.KeyDown, last)
 	root.Children(func() {
-		ui.DynamicOn(func() [3]int {
+		ui.DynamicOn(func() [4]uint64 {
 			v.observe()
 			if !v.SidebarOpen || opts.Compact {
-				return [3]int{-1}
+				return [4]uint64{^uint64(0)}
 			}
-			return [3]int{v.SidebarTab, v.CurrentPage, v.ExtraRotate}
-		}, func(k [3]int) {
-			if k[0] >= 0 {
-				v.sidebarView(t, pg, invalidate)
+			return [4]uint64{uint64(v.SidebarTab), uint64(v.CurrentPage), uint64(v.ExtraRotate), opts.CardGeneration}
+		}, func(k [4]uint64) {
+			if k[0] != ^uint64(0) {
+				v.sidebarView(t, pg, opts, invalidate)
 			}
 		})
 		stage := ui.Column().Key("pdf-stage").Style(s.Grow(1), s.Height(s.Percent(100)), s.MinWidth(0), s.MinHeight(0))
 		stageSize := stage.Size()
 		stage.Children(func() {
-			scroll := ui.ScrollView().Style(s.Overflow(s.ScrollBoth), s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Key("pdf-scroll").TrackScroll(v.Scroll.Track()).Focusable().FocusRing(false).Role(ui.RoleRegion).Label(i18n.T("PDF 阅读器"))
+			scroll := ui.ScrollView().Style(s.Overflow(s.ScrollBoth), s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter), s.PaddingBottom(uiscroll.Gutter)).Key("pdf-scroll").Focusable().FocusRing(false).Role(ui.RoleRegion).Label(i18n.T("PDF 阅读器"))
+			uiscroll.Attach(scroll, uiscroll.Options{Vertical: true, Horizontal: true, Track: v.Scroll.Track()})
 			scroll.Children(func() {
-				canvas := ui.Box().Key("pdf-canvas").Style(s.NoShrink(true))
+				canvas := ui.Box().Key("pdf-canvas").Style(s.NoShrink(true), s.Cursor(func() s.CursorShape {
+					v.observe()
+					if v.CropMode {
+						return s.CursorCrosshair
+					}
+					return s.CursorDefault
+				}))
 				canvas.OnPress(func(down bool) {
 					if down && !v.FindOpen && !v.PageInputOpen {
 						scroll.Focus(ui.FocusOptions{PreventScroll: true})
+					}
+				})
+				canvas.OnPointer(func(ev ui.PointerEvent) {
+					if !v.CropMode {
+						return
+					}
+					switch ev.Kind {
+					case ui.PointerPress:
+						if ev.Button == 0 {
+							v.cropDragging = true
+							v.cropStart = ui.Point{X: ev.X, Y: ev.Y}
+							v.cropCurr = v.cropStart
+							canvas.Repaint()
+						}
+					case ui.PointerMove:
+						if v.cropDragging {
+							v.cropCurr = ui.Point{X: ev.X, Y: ev.Y}
+							canvas.Repaint()
+						}
+					case ui.PointerRelease:
+						if v.cropDragging {
+							v.cropCurr = ui.Point{X: ev.X, Y: ev.Y}
+							v.finishPDFCrop(opts)
+							canvas.Repaint()
+						}
+					case ui.PointerCancel:
+						if v.cropDragging {
+							v.cropDragging = false
+							canvas.Repaint()
+						}
 					}
 				})
 				var lastCanvasW, lastCanvasH float32
@@ -941,10 +1058,9 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 							if (v.pendingJumpPage == 0 && v.pendingJumpFrac == 0) || v.Scroll.MaxY() > 0 || v.totalContent <= availH+4 {
 								v.CurrentPage = v.pendingJumpPage
 								targetSlot := v.slots[v.pendingJumpPage]
-								targetY := max(0, targetSlot.rect.Y-pdfOuterPad) + v.pendingJumpFrac*targetSlot.rect.H
-								if v.Scroll.MaxY() > 0 {
-									targetY = min(targetY, v.Scroll.MaxY())
-								}
+								targetY := max(0, targetSlot.rect.Y-v.slotPad) + v.pendingJumpFrac*targetSlot.rect.H
+								// MaxY still describes the old canvas until the next layout.
+								targetY = min(targetY, max(0, v.totalContent-availH))
 								v.suppressSyncTil = c.Now().Add(320 * time.Millisecond)
 								if v.pendingInstant || c.Preferences().ReduceMotion {
 									v.Scroll.SetY(targetY)
@@ -998,6 +1114,7 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 					_ = p.Visible()
 					paintY := max(0, scroll.LayoutBounds().Y-canvas.LayoutBounds().Y)
 					v.paintPages(p, bounds, paintY, v.lastViewH, t, pg, invalidate)
+					v.paintCropOverlay(p, bounds, t)
 				})
 			})
 			handleCanvasInput := canvasinput.Handler(func(ev canvasinput.Event) bool {
@@ -1015,14 +1132,14 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 				}
 			})
 			type islandKey struct {
-				width, zoom            float32
-				page, rotate           int
-				fit                    PDFFitMode
-				side, two, input, find bool
+				width, zoom                  float32
+				page, rotate                 int
+				fit                          PDFFitMode
+				side, two, input, find, crop bool
 			}
 			ui.DynamicOn(func() islandKey {
 				v.observe()
-				return islandKey{stageSize.Get().Width, v.Zoom, v.CurrentPage, v.ExtraRotate, v.FitMode, v.SidebarOpen, v.TwoPage, v.PageInputOpen, v.FindOpen}
+				return islandKey{stageSize.Get().Width, v.Zoom, v.CurrentPage, v.ExtraRotate, v.FitMode, v.SidebarOpen, v.TwoPage, v.PageInputOpen, v.FindOpen, v.CropMode}
 			}, func(k islandKey) { v.floatingIslandView(t, pg, wb, k.width, opts) })
 		})
 	})
@@ -1177,6 +1294,12 @@ func (v *PDFViewer) handleViewportInput(ev canvasinput.Event, viewH float32, opt
 	shift := ev.Mods&ui.Shift != 0
 	switch ev.Key {
 	case ui.KeyEscape:
+		if v.CropMode {
+			v.CropMode = false
+			v.cropDragging = false
+			v.changed()
+			return true
+		}
 		if v.PageInputOpen {
 			v.PageInputOpen = false
 			v.changed()
@@ -1238,16 +1361,23 @@ func (v *PDFViewer) buildContextMenu(m *PopupMenu, opts PDFOptions) {
 			v.ToggleOutline()
 		})
 	}
+	if !opts.Compact && opts.CreateCardFromCrop != nil {
+		cropLabel := i18n.T("框选创建卡片")
+		if v.CropMode {
+			cropLabel = i18n.T("退出框选模式")
+		}
+		GlassMenuItem(m, iconCrop, cropLabel).OnClick(func() {
+			defer v.changed()
+			v.CropMode = !v.CropMode
+			v.cropDragging = false
+		})
+	}
 	m.Separator()
 	GlassMenuItem(m, iconFit, i18n.T("适应宽度")).OnClick(func() {
-		defer v.changed()
-		v.FitMode = PDFFitWidth
-		v.Zoom = 1.0
-		v.changed()
+		v.SetFitMode(PDFFitWidth)
 	})
 	GlassMenuItem(m, iconMaximize, i18n.T("适应整页")).OnClick(func() {
-		defer v.changed()
-		v.FitMode = PDFFitPage
+		v.SetFitMode(PDFFitPage)
 	})
 	if !opts.Compact {
 		spreadLabel := i18n.T("双页并排视图")
@@ -1281,16 +1411,38 @@ func (v *PDFViewer) buildContextMenu(m *PopupMenu, opts PDFOptions) {
 	}
 }
 
-func (v *PDFViewer) sidebarView(t *ui.Theme, pg Page, invalidate func()) {
+func (v *PDFViewer) sidebarView(t *ui.Theme, pg Page, opts PDFOptions, invalidate func()) {
+	var related []RelatedCardItem
+	if opts.RelatedCards != nil {
+		related = opts.RelatedCards()
+	}
 	rail := ui.Column().Key("pdf-sidebar").Style(s.Width(pdfSidebarW), s.Height(s.Percent(100)), s.NoShrink(true), s.MinHeight(0), s.Background(t.Background), s.BorderColor(pg.TableLine), s.BorderWidth(0, 1, 0, 0))
 	rail.Children(func() {
 		hasOutlines := len(v.outlinesFlat) > 0
-		hdr := ui.Row().Key("pdf-side-hdr").Style(s.Height(40), s.Padding(0, 10, 0, 10), s.Gap(4), s.Align(s.Center), s.BorderColor(pg.TableLine), s.BorderWidth(0, 0, 1, 0))
+		hasCardsTab := opts.RelatedCards != nil
+		hdr := ui.Row().Key("pdf-side-hdr").Style(s.Height(40), s.Padding(0, 8, 0, 8), s.Gap(3), s.Align(s.Center), s.BorderColor(pg.TableLine), s.BorderWidth(0, 0, 1, 0))
 		hdr.Children(func() {
-			if hasOutlines {
-				for idx, name := range []string{i18n.T("缩略图"), i18n.T("目录")} {
-					active := v.SidebarTab == idx
-					tab := ui.ButtonBase().Key(fmt.Sprintf("pdf-tab:%d", idx)).Style(s.Height(26), s.Padding(0, 10, 0, 10), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer))
+			if hasOutlines || hasCardsTab {
+				type pdfTab struct {
+					idx  int
+					name string
+				}
+				var tabs []pdfTab
+				tabs = append(tabs, pdfTab{0, i18n.T("缩略图")})
+				if hasOutlines {
+					tabs = append(tabs, pdfTab{1, i18n.T("目录")})
+				}
+				if hasCardsTab {
+					lbl := i18n.T("卡片")
+					if len(related) > 0 {
+						lbl = fmt.Sprintf("%s %d", lbl, len(related))
+					}
+					tabs = append(tabs, pdfTab{2, lbl})
+				}
+				for _, tb := range tabs {
+					tb := tb
+					active := v.SidebarTab == tb.idx
+					tab := ui.ButtonBase().Key(fmt.Sprintf("pdf-tab:%d", tb.idx)).Style(s.Height(26), s.Padding(0, 8, 0, 8), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).Label(tb.name)
 					if active {
 						tab.Style(s.Background(t.Accent.Alpha(0.14)))
 					} else {
@@ -1303,11 +1455,11 @@ func (v *PDFViewer) sidebarView(t *ui.Theme, pg Page, invalidate func()) {
 						weight = 600
 					}
 					tab.Children(func() {
-						ui.Text(name).Style(s.FontSize(12.5), s.FontWeight(s.Weight(weight)), s.TextColor(fg))
+						ui.Text(tb.name).Style(s.FontSize(12), s.FontWeight(s.Weight(weight)), s.TextColor(fg))
 					})
 					tab.OnClick(func() {
 						defer v.changed()
-						v.SidebarTab = idx
+						v.SidebarTab = tb.idx
 					})
 				}
 			} else {
@@ -1325,6 +1477,11 @@ func (v *PDFViewer) sidebarView(t *ui.Theme, pg Page, invalidate func()) {
 				v.SidebarOpen = false
 			})
 		})
+
+		if hasCardsTab && v.SidebarTab == 2 {
+			v.relatedCardsListView(t, pg, related, opts)
+			return
+		}
 
 		if hasOutlines && v.SidebarTab == 1 {
 			ui.ScrollView().Key("pdf-outline-scroll").Style(s.Grow(1), s.MinHeight(0)).TrackScroll(v.OutlineScroll.Track()).Children(func() {
@@ -1582,9 +1739,7 @@ func (v *PDFViewer) floatingIslandView(t *ui.Theme, pg Page, wb WhiteboardStyle,
 				ui.Text(v.zoomPercentLabel()).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(t.TextMuted), s.NoWrap(true))
 			})
 			zReset.OnClick(func() {
-				defer v.changed()
-				v.FitMode = PDFFitWidth
-				v.Zoom = 1.0
+				v.SetFitMode(PDFFitWidth)
 			})
 
 			zIn := pdfIconBtn("pdf-btn-zin", iconPlus, i18n.T("放大 (⌘+)"), false, pg, t)
@@ -1600,12 +1755,10 @@ func (v *PDFViewer) floatingIslandView(t *ui.Theme, pg Page, wb WhiteboardStyle,
 				}
 				fitBtn := pdfIconBtnActive("pdf-btn-fit", iconFit, fitTip, false, v.FitMode == PDFFitPage, pg, t)
 				fitBtn.OnClick(func() {
-					defer v.changed()
 					if v.FitMode == PDFFitPage {
-						v.FitMode = PDFFitWidth
-						v.Zoom = 1.0
+						v.SetFitMode(PDFFitWidth)
 					} else {
-						v.FitMode = PDFFitPage
+						v.SetFitMode(PDFFitPage)
 					}
 				})
 			}
@@ -1625,6 +1778,20 @@ func (v *PDFViewer) floatingIslandView(t *ui.Theme, pg Page, wb WhiteboardStyle,
 				rotBtn.OnClick(func() {
 					defer v.changed()
 					v.RotateCW()
+				})
+			}
+
+			if !opts.Compact && opts.CreateCardFromCrop != nil {
+				cropTip := i18n.T("框选摘录为知识卡片")
+				if v.CropMode {
+					cropTip = i18n.T("拖拽框选区域（Esc 退出）")
+				}
+				cropBtn := pdfIconBtnActive("pdf-btn-crop", iconCrop, cropTip, false, v.CropMode, pg, t).
+					Label(i18n.T("框选摘录"))
+				cropBtn.OnClick(func() {
+					defer v.changed()
+					v.CropMode = !v.CropMode
+					v.cropDragging = false
 				})
 			}
 

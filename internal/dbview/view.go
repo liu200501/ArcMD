@@ -20,12 +20,72 @@ func View(st *State, opts Options) {
 		return
 	}
 	var revision *ui.Signal[uint64]
+	var deferRevision bool
+	var pendingRevision uint64
+	var hasPendingRevision bool
+	var cancelDeferTimer func()
+	flushPendingRevision := func() {
+		deferRevision = false
+		if cancelDeferTimer != nil {
+			cancelDeferTimer()
+			cancelDeferTimer = nil
+		}
+		if hasPendingRevision {
+			next := pendingRevision
+			hasPendingRevision = false
+			revision.Set(next)
+		}
+	}
 	initial, cancel := st.Store.ObserveRevision(func(next uint64) {
-		c.Post(func() { revision.Set(next) })
+		c.Post(func() {
+			if deferRevision {
+				pendingRevision = next
+				hasPendingRevision = true
+				return
+			}
+			revision.Set(next)
+		})
 	})
 	revision = ui.NewSignal(initial)
-	ui.OnCleanup(cancel)
+	ui.OnCleanup(func() {
+		if cancelDeferTimer != nil {
+			cancelDeferTimer()
+			cancelDeferTimer = nil
+		}
+		cancel()
+	})
 	root := ui.Column().Key("db-root").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.Background(func() s.Color { return paletteOf(c.Theme()).Paper })).Focusable().Role(ui.RoleMain).Ref(&st.RootHandle)
+	// When clicking a button or another cell while an inline cell editor is open,
+	// pointer-down blurs and commits the edit immediately. Defer the full subtree
+	// revision remount until pointer-up finishes so the clicked control is never
+	// unmounted mid-click and drops its OnClick handler.
+	root.ObserveInput(func(ev ui.InputEvent) {
+		switch ev.Kind {
+		case ui.InputPointerDown:
+			if ev.Button == 0 && (st.Editing.Peek() || st.tableIME.hasSession()) {
+				deferRevision = true
+				if cancelDeferTimer != nil {
+					cancelDeferTimer()
+				}
+				cancelDeferTimer = c.After(300*time.Millisecond, flushPendingRevision)
+			}
+		case ui.InputPointerUp:
+			if deferRevision && (ev.Button == 0 || ev.Canceled) {
+				deferRevision = false
+				if cancelDeferTimer != nil {
+					cancelDeferTimer()
+					cancelDeferTimer = nil
+				}
+				if hasPendingRevision {
+					c.Post(flushPendingRevision)
+				}
+			}
+		case ui.InputKeyDown:
+			if deferRevision {
+				flushPendingRevision()
+			}
+		}
+	})
 	if st.focusPending {
 		st.focusPending = false
 		root.Focus()
@@ -34,7 +94,7 @@ func View(st *State, opts Options) {
 
 	// Global database undo / redo / escape handling.
 	root.OnKey(func(k ui.KeyEvent) bool {
-		if c.FocusTakesText() {
+		if c.FocusTakesText() && (!st.TableHandle.Valid() || !st.TableHandle.Focused() || st.isTableIMEComposing()) {
 			return false
 		}
 		switch {
@@ -56,6 +116,9 @@ func View(st *State, opts Options) {
 				st.TimelineDragActive = false
 			case st.Editing.Peek() || st.EditPopoverOpen.Peek():
 				st.CancelEdit()
+				if v := st.ActiveView(); v != nil && v.Type == database.ViewTable {
+					st.ReturnFocusToTable()
+				}
 			case st.FilterOpen.Peek() || st.SortOpen.Peek() || st.GroupOpen.Peek() || st.PropsOpen.Peek() || st.LayoutOpen.Peek() || st.NewViewOpen.Peek() || st.AddPropOpen.Peek() || st.ColorRulesOpen.Peek() || st.TemplatesOpen.Peek() || st.EditPropOpen.Peek() || st.AddingGroup.Peek() || st.CalendarOverflowOpen.Peek():
 				st.CloseToolbarPopovers()
 			case len(st.SelectedIDs) > 0:
@@ -76,8 +139,9 @@ func View(st *State, opts Options) {
 		return viewKey{revision.Get(), st.LocalViewID.Get(), c.Theme().Dark}
 	}
 	root.Children(func() {
-		ui.DynamicOn(current, func(viewKey) {
-			pal := paletteOf(c.Theme())
+		ui.DynamicOn(current, func(vk viewKey) {
+			st.renderedRevision = vk.revision
+			pal := paletteOf(ui.Untrack(func() *ui.Theme { return c.Theme() }))
 			db := st.Store.SchemaSnapshot()
 			if db == nil {
 				return
@@ -99,17 +163,21 @@ func View(st *State, opts Options) {
 				renderDatabaseHeader(st, db, *view, query(""), opts, pal)
 			}
 			renderViewToolbar(st, db, *view, opts, pal)
-			ui.DynamicOn(st.selectionRevision.Get, func(uint64) {
+			type bulkKey struct {
+				sel uint64
+				q   string
+			}
+			ui.DynamicOn(func() bulkKey { return bulkKey{st.selectionRevision.Get(), st.SearchQuery.Get()} }, func(k bulkKey) {
 				if len(st.SelectedIDs) > 0 && !opts.ReadOnly {
-					renderBulkActionBar(st, db, query(st.SearchQuery.Get()), opts, pal)
+					renderBulkActionBar(st, db, query(k.q), opts, pal)
 				}
 			})
 			ui.Box().Style(s.Height(1), s.Background(pal.Border.Alpha(.75)))
-			ui.DynamicOn(st.SearchQuery.Get, func(search string) {
-				res := query(search)
-				stage := ui.Column().Key("view-stage:"+view.ID).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).
-					Style(s.Of(ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: dbEaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Opacity: true, Pose: true}), s.Enter(s.Y(5), s.Opacity(0.78))))
-				stage.Children(func() {
+			stage := ui.Column().Key("view-stage:"+view.ID).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).
+				Style(s.Of(ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: dbEaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Opacity: true, Pose: true}), s.Enter(s.Y(5), s.Opacity(0.78))))
+			stage.Children(func() {
+				ui.DynamicOn(st.SearchQuery.Get, func(search string) {
+					res := query(search)
 					if spec, ok := ViewSpecFor(view.Type); ok && spec.Render != nil {
 						spec.Render(st, *view, db, res, opts, pal)
 					} else {
@@ -142,39 +210,51 @@ func View(st *State, opts Options) {
 }
 
 func renderDatabaseHeader(st *State, db *database.Database, view database.ViewConfig, res *database.QueryResult, opts Options, pal Palette) {
-	ui.Row().Key("db-header").Style(s.Padding(14, 22, 6, 22), s.Gap(10), s.Align(s.Center)).Children(func() {
+	pad, gap, titleFS := styleAttrPadding(14, 22, 6, 22), float32(10), float32(19)
+	if opts.Compact {
+		pad, gap, titleFS = s.Padding(10, 14, 4, 14), 8, 16.5
+	}
+	ui.Row().Key("db-header").Style(pad, s.Gap(gap), s.Align(s.Center)).Children(func() {
 		if db.Icon != "" {
 			ui.Text(db.Icon).Style(s.FontSize(22), s.NoWrap(true))
 		} else {
 			ui.Box().Style(s.Width(30), s.Height(30)).Style(s.Radius(8), s.Background(pal.AccentSoft), s.BorderWidth(1), s.BorderColor(pal.Accent.Alpha(0.18)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-				ui.Icon(ViewIcon(view.Type)).Style(s.FontSize(15), s.TextColor(pal.Accent))
+				ui.Icon(iconDatabase).Style(s.FontSize(15), s.TextColor(pal.Accent))
 			})
 		}
 
 		ui.Show(func() bool { return st.EditingTitle.Get() && !opts.ReadOnly }, func() {
-			in := uimenu.TextInput(&st.TitleDraft)
+			cancel := func() {
+				st.EditingTitle.Set(false)
+			}
+			commit := func() {
+				st.EditingTitle.Set(false)
+				next := strings.TrimSpace(st.TitleDraft)
+				if next == "" || next == db.Title {
+					return
+				}
+				if opts.OnRenameTitle != nil {
+					_ = opts.OnRenameTitle(next)
+					return
+				}
+				if err := st.Store.SetTitle(next); err == nil && opts.OnChanged != nil {
+					opts.OnChanged(nil)
+				}
+			}
+			in := uimenu.InlineInput(&st.TitleDraft, commit, cancel, nil)
 			in.
-				Style(s.FontSize(19), s.FontWeight(700), s.TextColor(pal.Text), s.Grow(1), s.MinWidth(120), s.Height(34), s.Padding(2, 8), s.Radius(7), s.Background(pal.Surface), s.BorderWidth(1), s.BorderColor(pal.Accent)).AutoFocus().Label(i18n.T("数据库名称"))
+				Style(s.FontSize(titleFS), s.FontWeight(700), s.TextColor(pal.Text), s.Grow(1), s.MinWidth(120), s.Height(34), s.Padding(2, 8), s.Radius(7), s.Background(pal.Surface), s.BorderWidth(1), s.BorderColor(pal.Accent)).Label(i18n.T("数据库名称"))
 			if st.TitleFocusPending {
 				in.Focus()
 				st.TitleFocusPending = false
 			}
-			in.OnShortcut(0, ui.KeyEscape, func() {
-				st.EditingTitle.Set(false)
-			})
-			in.OnSubmit(func() {
-				st.EditingTitle.Set(false)
-				if err := st.Store.SetTitle(st.TitleDraft); err == nil && opts.OnChanged != nil {
-					opts.OnChanged(nil)
-				}
-			})
 		}, func() {
 			titleEl := ui.Row().Key("db-title").Style(s.Padding(2, 6), s.Radius(7), s.Cursor(s.CursorPointer), s.Align(s.Center), s.Gap(8), s.Shrink(1), s.MinWidth(0), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}))
 			if !opts.ReadOnly {
 				titleEl.Style(s.Hover(s.Background(pal.RowHover)))
 			}
 			titleEl.Children(func() {
-				ui.Text(db.Title).Style(s.FontSize(19), s.FontWeight(700), s.TextColor(pal.Text), s.SingleLine(true))
+				ui.Text(db.Title).Style(s.FontSize(titleFS), s.FontWeight(700), s.TextColor(pal.Text), s.SingleLine(true))
 			})
 			titleEl.OnClick(func() {
 				if !opts.ReadOnly {
@@ -185,13 +265,31 @@ func renderDatabaseHeader(st *State, db *database.Database, view database.ViewCo
 			})
 		})
 
-		ui.Box().Style(s.Height(22), s.Padding(0, 8), s.Radius(999), s.Background(pal.Surface), s.BorderWidth(1), s.BorderColor(pal.Border.Alpha(0.75)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-			ui.Textf(i18n.T("共 %d 条"), res.TotalCount).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(pal.TextMuted), s.NoWrap(true))
-		})
+		if opts.HideViewTabs && !opts.Compact {
+			viewName := strings.TrimSpace(view.Name)
+			if viewName == "" {
+				viewName = viewTypeLabel(view.Type)
+			}
+			ui.Text("/").Style(s.FontSize(13), s.TextColor(pal.TextMuted.Alpha(0.55)), s.NoWrap(true), s.NoShrink(true))
+			ui.Row().Key("db-active-view").Style(s.Height(24), s.Padding(0, 8), s.Radius(6), s.Gap(5), s.Background(pal.Surface), s.BorderWidth(1), s.BorderColor(pal.Border.Alpha(0.7)), s.Align(s.Center), s.Shrink(1), s.MinWidth(0)).Children(func() {
+				ui.Icon(ViewIcon(view.Type)).Style(s.FontSize(12), s.TextColor(pal.TextMuted), s.NoShrink(true))
+				ui.Text(viewName).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(pal.TextMuted), s.SingleLine(true))
+			})
+		}
+
+		if !opts.Compact {
+			ui.Box().Style(s.Height(22), s.Padding(0, 8), s.Radius(999), s.Background(pal.Surface), s.BorderWidth(1), s.BorderColor(pal.Border.Alpha(0.75)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Textf(i18n.T("共 %d 条"), res.TotalCount).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(pal.TextMuted), s.NoWrap(true))
+			})
+		}
 		ui.Spacer()
 
 		renderHeaderRightActions(st, db, view, opts, pal)
 	})
+}
+
+func styleAttrPadding(top, right, bottom, left float32) s.Attr {
+	return s.Padding(top, right, bottom, left)
 }
 
 func renderHeaderRightActions(st *State, db *database.Database, view database.ViewConfig, opts Options, pal Palette) {
@@ -201,13 +299,19 @@ func renderHeaderRightActions(st *State, db *database.Database, view database.Vi
 			wrap := ui.Box().Key("db-search-wrap").
 				Style(s.Of(ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 180 * time.Millisecond, Ease: dbEaseOut}, ExitDuration: 120 * time.Millisecond, Position: true, Size: true, Colors: true, Shadow: true, Opacity: true, Pose: true}), s.Enter(s.X(10), s.Collapse(true), s.Opacity(0)), s.Exit(s.X(8), s.Collapse(true), s.Opacity(0))))
 			wrap.Children(func() {
+				sw, sh := float32(172), float32(28)
+				if opts.Compact {
+					sw, sh = 136, 34
+				}
 				sf := ui.SearchField(st.SearchQuery)
 				sf.
 					Placeholder(i18n.T("搜索记录…")).Key("db-search").
-					Label(i18n.T("搜索记录")).Style(s.Width(172), s.Height(28))
+					Label(i18n.T("搜索记录")).Style(s.Width(sw), s.Height(sh))
 				if st.searchFocusPending {
 					sf.Focus()
-					st.searchFocusPending = false
+					if st.Store == nil || st.Store.Revision() == st.renderedRevision {
+						st.searchFocusPending = false
+					}
 				}
 				sf.OnShortcut(0, ui.KeyEscape, func() {
 					st.SearchQuery.Set("")
@@ -216,6 +320,9 @@ func renderHeaderRightActions(st *State, db *database.Database, view database.Vi
 			})
 		})
 		srBtn := toolbarIconBtnLive("tb-search", iconSearch, i18n.T("搜索"), false, func() bool { return st.SearchOpen.Get() || st.SearchQuery.Get() != "" }, pal)
+		if opts.Compact {
+			srBtn.Style(s.Width(34), s.Height(34), s.Radius(9))
+		}
 		srBtn.OnClick(func() {
 			st.SearchOpen.Set(!st.SearchOpen.Peek())
 			if st.SearchOpen.Peek() {
@@ -232,9 +339,13 @@ func renderHeaderRightActions(st *State, db *database.Database, view database.Vi
 }
 
 func renderUnifiedNewButton(st *State, db *database.Database, view database.ViewConfig, opts Options, pal Palette) {
-	split := ui.Row().Key("db-new-split").Style(s.Height(29), s.Radius(8), s.Align(s.Center), s.NoShrink(true), s.Background(pal.Accent), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: pal.Accent.Alpha(0.28)}), s.Overflow(s.Clip))
+	btnH, rad := float32(29), float32(8)
+	if opts.Compact {
+		btnH, rad = 34, 9
+	}
+	split := ui.Row().Key("db-new-split").Style(s.Height(btnH), s.Radius(rad), s.Align(s.Center), s.NoShrink(true), s.Background(pal.Accent), s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: pal.Accent.Alpha(0.28)}), s.Overflow(s.Clip))
 	split.Children(func() {
-		newBtn := ui.Row().Key("db-new-rec").Style(s.Height(29), s.Padding(0, 11), s.Gap(4), s.Align(s.Center), s.Cursor(s.CursorPointer), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true})).Focusable().Role(ui.RoleButton).Label("+ " + i18n.T("新建"))
+		newBtn := ui.Row().Key("db-new-rec").Style(s.Height(btnH), s.Padding(0, 11), s.Gap(4), s.Align(s.Center), s.Cursor(s.CursorPointer), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true})).Focusable().Role(ui.RoleButton).Label("+ " + i18n.T("新建"))
 
 		newBtn.Style(s.Hover(s.Background(pal.AccentText.Alpha(0.12))))
 		applyPressSpring(newBtn, false)
@@ -247,7 +358,7 @@ func renderUnifiedNewButton(st *State, db *database.Database, view database.View
 
 		ui.Box().Style(s.Width(1), s.Height(15), s.Background(pal.AccentText.Alpha(0.24)), s.NoShrink(true))
 
-		tplBtn := ui.Box().Key("db-tpl-menu").Style(s.Width(25), s.Height(29)).Style(s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true})).Focusable().
+		tplBtn := ui.Box().Key("db-tpl-menu").Style(s.Width(25), s.Height(btnH)).Style(s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true})).Focusable().
 			Role(ui.RoleButton).Label(i18n.T("模板菜单")).Tooltip(i18n.T("记录模板"))
 
 		tplBtn.Style(s.Dynamic(func() s.Attr {
@@ -275,10 +386,16 @@ func renderViewToolbar(st *State, db *database.Database, view database.ViewConfi
 	if opts.Embedded {
 		padTop = 6
 	}
-	ui.Row().Key("db-toolbar").Style(s.Wrap(true), s.Padding(padTop, 22, 8, 22), s.Gap(8), s.Align(s.Center)).Children(func() {
+	var toolbar ui.Element
+	if opts.Compact {
+		toolbar = ui.ScrollView().Key("db-toolbar").Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Padding(padTop, 14, 8, 14), s.Gap(6), s.Align(s.Center), s.NoShrink(true))
+	} else {
+		toolbar = ui.Row().Key("db-toolbar").Style(s.Wrap(true), s.Padding(padTop, 22, 8, 22), s.Gap(8), s.Align(s.Center))
+	}
+	toolbar.Children(func() {
 		// Left: View Tabs (hidden in full-page workspace where views live in the left sidebar tree).
 		if !opts.HideViewTabs {
-			tabsScroll := ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Grow(1), s.MinWidth(160), s.Align(s.Center)).Key("view-tabs").TrackScroll(st.TabScroll)
+			tabsScroll := ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Grow(1), s.MinWidth(160), s.Padding(2, 2), s.Align(s.Center)).Key("view-tabs").TrackScroll(st.TabScroll).Scrollbars(false)
 			tabsScroll.Children(func() {
 				ui.Row().Style(s.Gap(3), s.Align(s.Center)).Children(func() {
 					for _, v := range db.Views {
@@ -405,20 +522,34 @@ func renderViewToolbar(st *State, db *database.Database, view database.ViewConfi
 
 		// Toolbar Actions: Undo/Redo, Filter, Sort, Group, Properties, Layout, Search, New Record.
 		actionsRow := ui.Row().Key("tb-actions").Style(s.Gap(4), s.Align(s.Center))
-		if opts.HideViewTabs {
+		if opts.Compact {
+			actionsRow.Style(s.NoShrink(true), s.Gap(6))
+		} else if opts.HideViewTabs {
 			actionsRow.Style(s.Wrap(true)).Style(s.Grow(1)).Style(s.MinWidth(0))
 		} else {
 			actionsRow.Style(s.NoShrink(true))
 		}
+		compactPill := func(el ui.Element) ui.Element {
+			if opts.Compact {
+				el.Style(s.Height(34), s.Padding(0, 11), s.Radius(9))
+			}
+			return el
+		}
+		compactIcon := func(el ui.Element) ui.Element {
+			if opts.Compact {
+				el.Style(s.Width(34), s.Height(34), s.Radius(9))
+			}
+			return el
+		}
 		actionsRow.Children(func() {
 			if !opts.ReadOnly {
-				undoBtn := toolbarIconBtn("undo", iconUndo, i18n.T("撤销"), !st.Store.History().CanUndo(), false, pal)
+				undoBtn := compactIcon(toolbarIconBtn("undo", iconUndo, i18n.T("撤销"), !st.Store.History().CanUndo(), false, pal))
 				undoBtn.OnClick(func() {
 					if paths, ok := st.Store.Undo(); ok && opts.OnChanged != nil {
 						opts.OnChanged(paths)
 					}
 				})
-				redoBtn := toolbarIconBtn("redo", iconRedo, i18n.T("重做"), !st.Store.History().CanRedo(), false, pal)
+				redoBtn := compactIcon(toolbarIconBtn("redo", iconRedo, i18n.T("重做"), !st.Store.History().CanRedo(), false, pal))
 				redoBtn.OnClick(func() {
 					if paths, ok := st.Store.Redo(); ok && opts.OnChanged != nil {
 						opts.OnChanged(paths)
@@ -435,7 +566,7 @@ func renderViewToolbar(st *State, db *database.Database, view database.ViewConfi
 			if filterCount > 0 {
 				fLabel = fmt.Sprintf("%s (%d)", fLabel, filterCount)
 			}
-			fBtn := toolbarPillBtnLive("tb-filter", iconFilter, fLabel, func() bool { return filterCount > 0 || st.FilterOpen.Get() }, pal)
+			fBtn := compactPill(toolbarPillBtnLive("tb-filter", iconFilter, fLabel, func() bool { return filterCount > 0 || st.FilterOpen.Get() }, pal))
 			fBtn.OnClick(func() {
 				open := !st.FilterOpen.Peek()
 				st.CloseToolbarPopovers()
@@ -447,7 +578,7 @@ func renderViewToolbar(st *State, db *database.Database, view database.ViewConfi
 			if len(view.Sorts) > 0 {
 				sLabel = fmt.Sprintf("%s (%d)", sLabel, len(view.Sorts))
 			}
-			sBtn := toolbarPillBtnLive("tb-sort", iconSort, sLabel, func() bool { return len(view.Sorts) > 0 || st.SortOpen.Get() }, pal)
+			sBtn := compactPill(toolbarPillBtnLive("tb-sort", iconSort, sLabel, func() bool { return len(view.Sorts) > 0 || st.SortOpen.Get() }, pal))
 			sBtn.OnClick(func() {
 				open := !st.SortOpen.Peek()
 				st.CloseToolbarPopovers()
@@ -455,22 +586,72 @@ func renderViewToolbar(st *State, db *database.Database, view database.ViewConfi
 			})
 			sortPopover(sBtn, st, view, db, opts, pal)
 
-			gLabel := i18n.T("分组")
 			hasGroup := view.Group != nil && view.Group.PropertyID != ""
 			if hasGroup {
+				gLabel := i18n.T("分组")
 				if gp, idx := db.PropertyByID(view.Group.PropertyID); idx >= 0 {
-					gLabel = gp.Name
+					gLabel = i18n.T("分组") + " · " + gp.Name
 				}
-			}
-			gBtn := toolbarPillBtnLive("tb-group", iconGroup, gLabel, func() bool { return hasGroup || st.GroupOpen.Get() }, pal)
-			gBtn.OnClick(func() {
-				open := !st.GroupOpen.Peek()
-				st.CloseToolbarPopovers()
-				st.GroupOpen.Set(open)
-			})
-			groupPopover(gBtn, st, view, db, opts, pal)
+				pillH, pillRad, clearW := float32(27), float32(7), float32(24)
+				if opts.Compact {
+					pillH, pillRad, clearW = 34, 9, 28
+				}
+				gWrap := ui.Row().Key("tb-group-wrap").Style(
+					s.Height(pillH), s.Radius(pillRad), s.NoShrink(true), s.Align(s.Center),
+					s.Background(pal.AccentSoft), s.BorderWidth(1), s.BorderColor(pal.Accent.Alpha(0.20)), s.Overflow(s.Clip),
+				)
+				gWrap.Children(func() {
+					gMain := ui.Row().Key("tb-group").Style(
+						s.Height(s.Fill), s.Padding(0, 8, 0, 9), s.Gap(5), s.Align(s.Center),
+						s.Cursor(s.CursorPointer), s.TextColor(pal.Accent),
+						ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}),
+					).Focusable().Role(ui.RoleButton).Label(gLabel)
+					gMain.Style(s.Hover(s.Background(pal.Accent.Alpha(0.10))))
+					applyPressSpring(gMain, false)
+					gMain.Children(func() {
+						ui.Icon(iconGroup).Style(s.FontSize(13))
+						ui.Text(gLabel).Style(s.FontSize(12.5), s.NoWrap(true))
+					})
+					gMain.OnClick(func() {
+						open := !st.GroupOpen.Peek()
+						st.CloseToolbarPopovers()
+						st.GroupOpen.Set(open)
+					})
 
-			pBtn := toolbarPillBtnLive("tb-props", iconSliders, i18n.T("属性"), func() bool { return st.PropsOpen.Get() || st.EditPropOpen.Get() }, pal)
+					ui.Box().Style(s.Width(1), s.Height(13), s.Background(pal.Accent.Alpha(0.22)), s.NoShrink(true))
+
+					gClear := ui.Box().Key("tb-group-clear").Style(
+						s.Width(clearW), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
+						s.Cursor(s.CursorPointer), s.TextColor(pal.Accent),
+						ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}),
+					).Focusable().Role(ui.RoleButton).Label(i18n.T("取消分组")).Tooltip(i18n.T("取消分组"))
+					gClear.Style(s.Hover(s.Background(pal.Accent.Alpha(0.14))))
+					applyPressSpring(gClear, false)
+					gClear.Children(func() {
+						ui.Icon(iconX).Style(s.FontSize(11.5))
+					})
+					gClear.OnClick(func() {
+						vc := view.Clone()
+						vc.Group = nil
+						st.GroupOpen.Set(false)
+						saveViewAndNotify(st, vc, opts)
+						if vc.Type == database.ViewTable && st.FocusRow >= 0 {
+							st.ReturnFocusToTable()
+						}
+					})
+				})
+				groupPopover(gWrap, st, view, db, opts, pal)
+			} else {
+				gBtn := compactPill(toolbarPillBtnLive("tb-group", iconGroup, i18n.T("分组"), func() bool { return st.GroupOpen.Get() }, pal))
+				gBtn.OnClick(func() {
+					open := !st.GroupOpen.Peek()
+					st.CloseToolbarPopovers()
+					st.GroupOpen.Set(open)
+				})
+				groupPopover(gBtn, st, view, db, opts, pal)
+			}
+
+			pBtn := compactPill(toolbarPillBtnLive("tb-props", iconSliders, i18n.T("属性"), func() bool { return st.PropsOpen.Get() || st.EditPropOpen.Get() }, pal))
 			pBtn.OnClick(func() {
 				open := !st.PropsOpen.Peek()
 				st.CloseToolbarPopovers()
@@ -487,7 +668,7 @@ func renderViewToolbar(st *State, db *database.Database, view database.ViewConfi
 				}
 			})
 
-			cBtn := toolbarIconBtnLive("tb-colors", iconPalette, i18n.T("条件着色"), false, func() bool { return st.ColorRulesOpen.Get() || len(view.Colors) > 0 }, pal)
+			cBtn := compactIcon(toolbarIconBtnLive("tb-colors", iconPalette, i18n.T("条件着色"), false, func() bool { return st.ColorRulesOpen.Get() || len(view.Colors) > 0 }, pal))
 			cBtn.OnClick(func() {
 				open := !st.ColorRulesOpen.Peek()
 				st.CloseToolbarPopovers()
@@ -495,7 +676,7 @@ func renderViewToolbar(st *State, db *database.Database, view database.ViewConfi
 			})
 			colorRulesPopover(cBtn, st, view, db, opts, pal)
 
-			lBtn := toolbarPillBtnLive("tb-layout", iconLayout, i18n.T("布局"), st.LayoutOpen.Get, pal)
+			lBtn := compactPill(toolbarPillBtnLive("tb-layout", iconLayout, i18n.T("布局"), st.LayoutOpen.Get, pal))
 			lBtn.OnClick(func() {
 				open := !st.LayoutOpen.Peek()
 				st.CloseToolbarPopovers()
@@ -688,6 +869,7 @@ func createRecordWithInitial(st *State, db *database.Database, initial map[strin
 		return
 	}
 	st.Motion.TrackCreated(rec.ID)
+	st.PendingFocusRecordID = rec.ID
 	if opts.OnAfterCreate != nil {
 		opts.OnAfterCreate(rec)
 	}
@@ -700,6 +882,7 @@ func createRecordWithInitial(st *State, db *database.Database, initial map[strin
 	}
 	if tp := db.TitleProperty(); tp != nil {
 		st.StartEditCell(rec.ID, tp.ID, rec.Title)
+		st.EditSelectAll = true
 	}
 }
 

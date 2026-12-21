@@ -827,7 +827,7 @@ func (h *htmlImporter) walk(n *html.Node, style document.Style) {
 		}
 	} else {
 		props := mergedNodeCSSProps(n, h.classes)
-		style = applyCSSPropsStyle(props, attr(n, "data-mark") != "", true, style)
+		style = applyCSSPropsStyle(props, attr(n, "data-mark") != "", !validStyleName(attr(n, "data-text-bg"), document.TextHighlights), style)
 		if n.DataAtom == atom.Font {
 			if col := attr(n, "color"); col != "" {
 				if c := matchTextColorCSS(col, false); c != "" {
@@ -1018,9 +1018,13 @@ func (h *htmlImporter) walk(n *html.Node, style document.Style) {
 		})
 		return
 	case atom.Blockquote:
+		h.flush()
+		outer := h.blocks
+		h.blocks = nil
 		h.withBg(nodeBg, func() {
-			h.block("quote", 0, func() { h.children(n, style) })
+			h.block("paragraph", 0, func() { h.children(n, style) })
 		})
+		h.blocks = append(outer, quotedBlocks(h.blocks, document.NewID(), h.indent)...)
 		return
 	case atom.Pre:
 		h.flush()
@@ -1535,6 +1539,7 @@ func tableOfMode(n *html.Node, exactWhitespace bool) *document.Block {
 func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]map[string]string) *document.Block {
 	var colWidths []float32
 	var rawRows [][]*html.Node
+	var rawRowHeights []float32
 	var collect func(*html.Node)
 	collect = func(cur *html.Node) {
 		for c := cur.FirstChild; c != nil; c = c.NextSibling {
@@ -1563,6 +1568,11 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 				}
 				if len(tds) > 0 {
 					rawRows = append(rawRows, tds)
+					var rh float32
+					if exactWhitespace {
+						rh = parseHTMLHeight(c)
+					}
+					rawRowHeights = append(rawRowHeights, rh)
 				}
 			case atom.Table:
 				// A table inside a cell is not followed.
@@ -1626,6 +1636,9 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 			if align := parseCellAlign(td, cellProps); align != "" {
 				cell.Align = align
 			}
+			if valign := parseCellVAlign(td, cellProps); valign != "" {
+				cell.VAlign = valign
+			}
 			if bg := parseCellBackgroundProps(td, cellProps); bg != "" {
 				cell.Background = bg
 			}
@@ -1653,6 +1666,16 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 	for pos, cell := range placed {
 		table.Children[pos[0]].Children[pos[1]] = cell
 	}
+	if strings.EqualFold(strings.TrimSpace(attr(n, "data-header")), "false") {
+		table.NoHeader = true
+	}
+	if exactWhitespace {
+		for r, rh := range rawRowHeights {
+			if r < len(table.Children) && rh > 0 && rh <= 10000 {
+				table.Children[r].RowHeight = rh
+			}
+		}
+	}
 	if exactWhitespace && len(colWidths) == numCols {
 		valid := true
 		for _, w := range colWidths {
@@ -1663,6 +1686,9 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 		}
 		if valid {
 			table.Widths = colWidths
+			if tw := parseHTMLWidth(n); tw > 0 && tw <= 10000 {
+				table.TableWidth = tw
+			}
 		}
 	}
 	if !exactWhitespace {
@@ -1681,7 +1707,7 @@ func normalizeSimpleTableAlignment(table *document.Block) {
 	cols := len(table.Children[0].Children)
 	for _, row := range table.Children {
 		for _, cell := range row.Children {
-			if cell.ColSpan > 1 || cell.RowSpan > 1 || cell.Background != "" {
+			if cell.ColSpan > 1 || cell.RowSpan > 1 || cell.Background != "" || cell.VAlign != "" {
 				return
 			}
 		}
@@ -1752,7 +1778,8 @@ func parseHTMLHeight(n *html.Node) float32 {
 }
 
 // parseImageAlign extracts an image's explicit horizontal alignment, keeping
-// "left" distinct from "" because block images default to centered.
+// "left" distinct from "" so explicitly floated/aligned HTML images preserve
+// align="left" on export and inside centered wrappers.
 func parseImageAlign(n *html.Node) string {
 	a := strings.ToLower(strings.TrimSpace(attr(n, "align")))
 	if a == "" {
@@ -1898,6 +1925,26 @@ func parseCellAlign(n *html.Node, props map[string]string) string {
 		}
 	}
 	return parseBlockAlign(n)
+}
+
+func parseCellVAlign(n *html.Node, props map[string]string) string {
+	if len(props) > 0 {
+		switch cleanCSSValue(props["vertical-align"]) {
+		case "middle", "center":
+			return "middle"
+		case "bottom", "text-bottom":
+			return "bottom"
+		case "top", "text-top":
+			return ""
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(attr(n, "valign"))) {
+	case "middle", "center":
+		return "middle"
+	case "bottom":
+		return "bottom"
+	}
+	return ""
 }
 
 func parseCellBackground(n *html.Node) string {

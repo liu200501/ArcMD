@@ -80,6 +80,11 @@ func (e *Editor) handleContextMenuPress(x, y float32) {
 				e.invalidate()
 				return // The normal context menu still owns the click.
 			}
+			if e.tableCellSel.ok {
+				if leaf := e.Engine.LeafAt(at); leaf.Block == nil || leaf.Block.ID != e.tableCellSel.cellID {
+					e.clearTableCellSel()
+				}
+			}
 			e.UnmarkText()
 			e.SetSelection(at, at)
 			e.vertical = false
@@ -150,6 +155,13 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 			return false
 		}
 		if left, right := e.contentSpanAt(ev.Y); ev.X < left || ev.X > right {
+			if e.onCommentBlockClick != nil {
+				if blockID, anchor, ok := e.commentBadgeAt(ev.X, ev.Y); ok {
+					e.blurStage = blurIdle
+					e.onCommentBlockClick(blockID, anchor)
+					return true
+				}
+			}
 			if e.clickNumberedMarker(ev.X, ev.Y) {
 				e.blurStage = blurIdle
 				return true
@@ -274,6 +286,18 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 			return false
 		}
 		e.dragging = false
+		if !e.ReadOnly && e.selectionDrag.crossedCell && e.selectionDrag.startCellID != "" {
+			if leaf := e.Engine.LeafAt(e.Caret); leaf.Block != nil && leaf.Block.ID == e.selectionDrag.startCellID {
+				if table, _, _, ok := e.Engine.CellAt(leaf.Block.ID); ok {
+					e.selectionDrag.startCellID, e.selectionDrag.crossedCell = "", false
+					e.pendingLink = linkSpan{}
+					e.pendingToggleID = ""
+					e.SelectTableCell(table.ID, leaf.Block.ID)
+					return true
+				}
+			}
+		}
+		e.selectionDrag.startCellID, e.selectionDrag.crossedCell = "", false
 		if span := e.pendingLink; span.url != "" {
 			e.pendingLink = linkSpan{}
 			if e.Anchor == e.Caret {
@@ -290,6 +314,12 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 			e.pendingToggleID = ""
 			if e.Anchor == e.Caret {
 				e.toggleFold(id)
+				return true
+			}
+		}
+		if e.Anchor == e.Caret && e.onCommentClick != nil {
+			if id, anchor := e.commentAtPoint(ev.X, ev.Y); id != "" {
+				e.onCommentClick(id, anchor)
 			}
 		}
 		e.releaseTaskToggle()
@@ -302,9 +332,39 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 	return false
 }
 
+// Wrap toggles an inline format mark. When a rectangular table cell range
+// or selected table row/column is active, it applies strictly to those cells.
+func (e *Editor) Wrap(marker string) {
+	if e.ReadOnly {
+		e.refused = true
+		return
+	}
+	marks := map[string]string{"**": "bold", "*": "italic", "~~": "strike", "`": "code", "_": "underline", "==": "highlight", "<kbd>": "kbd"}
+	if mark, ok := marks[marker]; ok {
+		if id, r, ok := e.cellRange(); ok {
+			e.UnmarkText()
+			e.Engine.ToggleCells(id, r, mark)
+			e.sync()
+			return
+		}
+		if d, ok := e.selectedLine(); ok {
+			sel := e.tableSel
+			r := document.CellRange{Row0: 0, Col0: sel.index, Row1: len(d.rows) - 2, Col1: sel.index}
+			if sel.rows {
+				r = document.CellRange{Row0: sel.index, Col0: 0, Row1: sel.index, Col1: len(d.cols) - 2}
+			}
+			e.UnmarkText()
+			e.Engine.ToggleCells(sel.id, r, mark)
+			e.sync()
+			return
+		}
+	}
+	e.Buffer.Wrap(marker)
+}
+
 // ClearFormatting strips inline formatting (including links, colors,
 // highlights and hand-drawn annotations) from the active text selection,
-// multi-block selection, or typing style at a collapsed caret.
+// multi-block selection, table cell selection, or typing style at a collapsed caret.
 func (e *Editor) ClearFormatting() {
 	if e.ReadOnly {
 		e.refused = true
@@ -313,6 +373,15 @@ func (e *Editor) ClearFormatting() {
 	e.UnmarkText()
 	if len(e.blocks.ids) > 0 {
 		e.Engine.ClearBlocksFormatting(e.BlockSelection())
+	} else if id, r, ok := e.cellRange(); ok {
+		e.Engine.ClearCellsFormatting(id, r)
+	} else if d, ok := e.selectedLine(); ok {
+		sel := e.tableSel
+		r := document.CellRange{Row0: 0, Col0: sel.index, Row1: len(d.rows) - 2, Col1: sel.index}
+		if sel.rows {
+			r = document.CellRange{Row0: sel.index, Col0: 0, Row1: sel.index, Col1: len(d.cols) - 2}
+		}
+		e.Engine.ClearCellsFormatting(sel.id, r)
 	} else {
 		e.Engine.ClearFormatting()
 	}
@@ -343,6 +412,12 @@ func (e *Editor) command(command string, read func() string, write func(string))
 			e.copyBlocks(e.BlockSelection(), write)
 			return true
 		}
+		if _, _, cell, ok := e.selectedTableCell(); ok && cell != nil {
+			if leaf, ok := e.Engine.LeafByID(cell.ID); ok && write != nil {
+				write(e.slicePlainText(ui.TextInputRange{Start: leaf.Start, End: leaf.End}, leaf))
+			}
+			return true
+		}
 		if e.Anchor == e.Caret {
 			if leaf := e.Engine.LeafAt(e.Caret); isAtomicVisualBlock(leaf.Block) {
 				e.copySingleBlock(leaf.Block, write)
@@ -357,8 +432,25 @@ func (e *Editor) command(command string, read func() string, write func(string))
 			e.copyBlocksPlain(e.BlockSelection(), write)
 			return true
 		}
+		if _, _, cell, ok := e.selectedTableCell(); ok && cell != nil {
+			if leaf, ok := e.Engine.LeafByID(cell.ID); ok && write != nil {
+				write(e.slicePlainText(ui.TextInputRange{Start: leaf.Start, End: leaf.End}, leaf))
+			}
+			return true
+		}
 		e.copyPlainSelection(write)
 		return true
+	}
+	if command == "cut" && e.tableCellSel.ok {
+		if _, _, cell, ok := e.selectedTableCell(); ok && cell != nil {
+			if leaf, ok := e.Engine.LeafByID(cell.ID); ok && write != nil {
+				write(e.slicePlainText(ui.TextInputRange{Start: leaf.Start, End: leaf.End}, leaf))
+			}
+			if !e.ReadOnly {
+				e.clearSelectedTableCellText()
+			}
+			return true
+		}
 	}
 	if command == "cut" && len(e.blocks.ids) > 0 {
 		e.copyBlocks(e.BlockSelection(), write)
@@ -395,12 +487,24 @@ func (e *Editor) command(command string, read func() string, write func(string))
 		e.copySelection(write)
 		e.ReplaceText(nil, "")
 	case "paste":
+		if _, _, cell, ok := e.selectedTableCell(); ok && cell != nil {
+			if leaf, ok := e.Engine.LeafByID(cell.ID); ok {
+				e.SetSelection(leaf.Start, leaf.End)
+			}
+			e.clearTableCellSel()
+		}
 		startID := e.Engine.LeafAt(e.Caret).Block.ID
 		e.pasteSelection(read)
 		e.dismissInlineMenusOnPaste(startID)
 	case "pasteAndMatchStyle":
 		if e.ReadOnly {
 			return true
+		}
+		if _, _, cell, ok := e.selectedTableCell(); ok && cell != nil {
+			if leaf, ok := e.Engine.LeafByID(cell.ID); ok {
+				e.SetSelection(leaf.Start, leaf.End)
+			}
+			e.clearTableCellSel()
 		}
 		startID := e.Engine.LeafAt(e.Caret).Block.ID
 		e.pastePlainSelection(read)
@@ -418,6 +522,8 @@ func (e *Editor) command(command string, read func() string, write func(string))
 		e.Wrap("_")
 	case "strikethrough":
 		e.Wrap("~~")
+	case "highlight":
+		e.Wrap("==")
 	case "clearFormatting":
 		e.ClearFormatting()
 	case "delete":
@@ -426,6 +532,16 @@ func (e *Editor) command(command string, read func() string, write func(string))
 		return false
 	}
 	return true
+}
+
+func isTableLineCommand(cmd string) bool {
+	switch cmd {
+	case "move-line-up", "move-line-down",
+		"inline-color", "inline-color-1", "inline-color-2", "inline-color-3", "inline-color-4",
+		"bold", "italic", "underline", "strike", "highlight", "code", "clear-format":
+		return true
+	}
+	return false
 }
 
 func validNavMods(mods ui.Modifiers) bool {
@@ -444,18 +560,38 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 			return false
 		}
 	}
-	if e.slashKeys(ev) || e.wikiKeys(ev) || e.completeKeys(ev) {
+	if e.inlineColorKey(mods, key) || e.slashKeys(ev) || e.wikiKeys(ev) || e.completeKeys(ev) || e.calcKeys(ev) {
 		return true
 	}
 	if e.blockKeys(ev, write) {
 		return true
 	}
+	if key == ui.KeyEscape && (e.imgDrag.holding || e.imgDrag.active) {
+		e.cancelImageDrag()
+		return true
+	}
 	if key == ui.KeyEscape && e.closeHeader() {
 		return true
 	}
-	if e.tableSel.ok {
-		// A selected row or column takes Backspace and Delete; any other
-		// key puts the selection away.
+	// Standalone modifier presses (Cmd, Shift, Alt, Ctrl) arrive as KeyUnknown
+	// on native platforms before the shortcut key itself; never clear table
+	// selections or popups on a lone modifier press.
+	if key == ui.KeyUnknown {
+		return false
+	}
+	cmd := e.boundCommand(mods, key)
+	if e.tableSel.ok && !isTableLineCommand(cmd) {
+		// A selected row or column takes Backspace, Delete, line moves, and
+		// inline formatting commands; standard Cmd edit commands fall through
+		// to editor command dispatch, while other Cmd/Ctrl/Alt shortcuts pass
+		// through to the window without dropping the selection.
+		if mods&ui.Cmd != 0 {
+			switch key {
+			case ui.KeyZ, ui.KeyC, ui.KeyX, ui.KeyV:
+				e.tableSel = tableSelection{}
+				goto handleTableSelPassedThrough
+			}
+		}
 		switch key {
 		case ui.KeyBackspace, ui.KeyDelete:
 			if !validNavMods(mods) {
@@ -467,8 +603,75 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 			e.tableSel = tableSelection{}
 			return true
 		}
+		if mods&(ui.Cmd|ui.Ctrl|ui.Alt) != 0 {
+			return false
+		}
 		e.tableSel = tableSelection{}
 	}
+handleTableSelPassedThrough:
+	if e.tableCellSel.ok && !isTableLineCommand(cmd) {
+		// An explicitly selected single table cell takes Escape (step out to
+		// select the whole table block), Enter/F2 (edit cell text), arrows and
+		// Tab (move between cells), Backspace/Delete (clear cell text), and
+		// clipboard/undo/redo commands; inline formatting commands pass through.
+		if mods&ui.Cmd != 0 {
+			switch key {
+			case ui.KeyC, ui.KeyX, ui.KeyV, ui.KeyZ:
+				// Let standard command dispatch handle clipboard and undo/redo.
+				goto handleTableCellPassedThrough
+			}
+		}
+		if mods&(ui.Cmd|ui.Ctrl|ui.Alt) != 0 {
+			return false
+		}
+		switch key {
+		case ui.KeyEscape:
+			e.clearTableCellSel()
+			e.SelectCaretBlock()
+			return true
+		case ui.KeyEnter, ui.KeyF2:
+			if _, _, cell, ok := e.selectedTableCell(); ok && cell != nil {
+				if leaf, ok := e.Engine.LeafByID(cell.ID); ok {
+					e.clearTableCellSel()
+					e.SetSelection(leaf.End, leaf.End)
+					e.reveal = true
+					return true
+				}
+			}
+			e.clearTableCellSel()
+			return true
+		case ui.KeyBackspace, ui.KeyDelete:
+			if !validNavMods(mods) {
+				return false
+			}
+			return e.clearSelectedTableCellText()
+		case ui.KeyLeft:
+			if mods == 0 {
+				return e.moveSelectedTableCell(0, -1)
+			}
+		case ui.KeyRight:
+			if mods == 0 {
+				return e.moveSelectedTableCell(0, 1)
+			}
+		case ui.KeyUp:
+			if mods == 0 {
+				return e.moveSelectedTableCell(-1, 0)
+			}
+		case ui.KeyDown:
+			if mods == 0 {
+				return e.moveSelectedTableCell(1, 0)
+			}
+		case ui.KeyTab:
+			if mods == 0 {
+				return e.stepSelectedTableCell(1)
+			}
+			if mods == ui.Shift {
+				return e.stepSelectedTableCell(-1)
+			}
+		}
+		e.clearTableCellSel()
+	}
+handleTableCellPassedThrough:
 	if (e.annotatePanel || e.markPop.open) && key == ui.KeyEscape {
 		e.annotatePanel, e.markPop.open = false, false
 		return true
@@ -495,9 +698,18 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 	if _, composing := e.MarkedRange(); !composing && key == ui.KeyEscape && mods == 0 && e.focused && e.escapeInlineMath() {
 		return true
 	}
-	if _, composing := e.MarkedRange(); !composing && key == ui.KeyEscape && mods == 0 && e.focused && !e.ReadOnly && e.SelectCaretBlock() {
-		// Escape with nothing open selects the caret's block, as Notion's.
-		return true
+	if _, composing := e.MarkedRange(); !composing && key == ui.KeyEscape && mods == 0 && e.focused && !e.ReadOnly && !e.compactCardMode() {
+		// Inside a table cell, the first Escape selects that cell; a second
+		// Escape (handled above) steps out to select the whole table block.
+		if leaf := e.Engine.LeafAt(e.Caret); leaf.Block != nil && leaf.Block.Kind == "cell" {
+			if table, _, _, ok := e.Engine.CellAt(leaf.Block.ID); ok && e.SelectTableCell(table.ID, leaf.Block.ID) {
+				return true
+			}
+		}
+		if e.SelectCaretBlock() {
+			// Escape with nothing open selects the caret's block, as Notion's.
+			return true
+		}
 	}
 	// The focused text client already prevents Space from scrolling. Leave
 	// the key to native text input so it can type a space or commit an IME
@@ -523,7 +735,6 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		}
 		return false
 	}
-	cmd := e.boundCommand(mods, key)
 	if level, ok := headingCommandLevel(cmd); ok {
 		if e.ReadOnly {
 			e.refused = true
@@ -546,6 +757,16 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		return e.command("underline", read, write)
 	case "strike":
 		return e.command("strikethrough", read, write)
+	case "inline-color":
+		e.OpenInlineColors()
+		return true
+	case "inline-color-1", "inline-color-2", "inline-color-3", "inline-color-4":
+		e.ApplyColorPreset(int(cmd[len(cmd)-1] - '1'))
+		return true
+	case "highlight":
+		e.Wrap("==")
+		e.reveal = true
+		return true
 	case "code":
 		e.Wrap("`")
 		e.reveal = true
@@ -556,6 +777,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 	case "copy-plain":
 		return e.command("copyPlain", read, write)
 	case "newline":
+		if e.compactCardMode() {
+			return false
+		}
 		if e.ReadOnly {
 			e.refused = true
 			return true
@@ -563,9 +787,16 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		e.UnmarkText()
 		e.clearBlocks()
 		e.tableSel = tableSelection{}
+		e.clearTableCellSel()
 		e.Engine.Insert(document.NewBlock("paragraph", ""))
 		e.sync()
 		e.reveal, e.vertical = true, false
+		return true
+	case "move-line-up":
+		e.MoveLines(-1)
+		return true
+	case "move-line-down":
+		e.MoveLines(1)
 		return true
 	case "find", "replace":
 		// The find box takes them through the window's shortcuts.
@@ -578,6 +809,11 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		}
 		if mods == ui.Cmd|ui.Shift && key == ui.KeyV {
 			return e.command("pasteAndMatchStyle", read, write)
+		}
+		if mods == ui.Cmd|ui.Alt && key == ui.KeyC {
+			if e.TriggerCommentSelection() {
+				return true
+			}
 		}
 		if mods == ui.Cmd {
 			if name, ok := commands[key]; ok {
@@ -602,6 +838,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 			direction = 1
 		}
 		selection := e.Selection().Range
+		if mods == 0 && direction > 0 && e.exitFilledInline() {
+			return true
+		}
 		if !shift && !word && !line && selection.Start == selection.End {
 			l := e.LeafAt(position)
 			if direction < 0 && position == l.Start {
@@ -724,7 +963,7 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		return true
 	case ui.KeyTab:
 		if !shift && mods == 0 && e.Anchor == e.Caret && !e.ReadOnly {
-			if e.exitInlineMath() || e.tabOutPair() || e.exitDisplayMath() || e.tabFromMermaidPreview() {
+			if e.exitInlineMath() || e.exitFilledInline() || e.tabOutPair() || e.exitDisplayMath() || e.tabFromMermaidPreview() {
 				e.vertical = false
 				return true
 			}

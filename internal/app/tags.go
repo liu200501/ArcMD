@@ -54,25 +54,18 @@ func (a *App) renameTag(from, to string) {
 	resident := map[place]*document{}
 	var edited []*document
 	skipped := 0
-	for _, d := range a.residentDocuments() {
-		resident[place{d.space.ID, d.rel}] = d
-		if d.loadErr != nil {
-			continue
-		}
-		if d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() {
-			continue
+	rename := func(d *document) bool {
+		if d.loadErr != nil || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() {
+			return false
 		}
 		if d.isWhiteboard() {
 			if d.boardReadOnly {
 				if strings.Contains(strings.ToLower(d.board.Scene.PlainText()), "#"+strings.ToLower(from)) {
 					skipped++
 				}
-				continue
+				return false
 			}
-			if d.board.RewriteTags(from, to) {
-				edited = append(edited, d)
-			}
-			continue
+			return d.board.RewriteTags(from, to)
 		}
 		if d.ed.ReadOnly {
 			text, spans := d.plainTextAndCodeSpans()
@@ -82,15 +75,20 @@ func (a *App) renameTag(from, to string) {
 					break
 				}
 			}
-			continue
+			return false
 		}
 		if d.sourceHasPendingEdits() {
 			d.syncSourceToModel()
 		}
-		if d.ed.Engine.MapProse(change) {
-			if d.source {
-				d.refreshSourceFromModel()
-			}
+		changed := d.ed.Engine.MapProse(change)
+		if changed && d.source {
+			d.refreshSourceFromModel()
+		}
+		return changed
+	}
+	for _, d := range a.residentDocuments() {
+		resident[place{d.space.ID, d.rel}] = d
+		if rename(d) {
 			edited = append(edited, d)
 		}
 	}
@@ -127,19 +125,7 @@ func (a *App) renameTag(from, to string) {
 			continue
 		}
 		d := a.openDoc(sp, p.rel, before, false)
-		if d.loadErr != nil {
-			continue
-		}
-		var ok bool
-		if d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() {
-			continue
-		}
-		if d.isWhiteboard() {
-			ok = d.board.RewriteTags(from, to)
-		} else {
-			ok = d.ed.Engine.MapProse(change)
-		}
-		if !ok {
+		if !rename(d) {
 			continue
 		}
 		if err := d.save(); err != nil {
@@ -151,6 +137,14 @@ func (a *App) renameTag(from, to string) {
 	}
 	a.refreshSearch()
 	n := len(edited) + len(files)
+	note := ""
+	if skipped > 0 {
+		note = fmt.Sprintf(i18n.T("，跳过 %d 篇只读文档"), skipped)
+	}
+	if n == 0 && skipped > 0 {
+		a.notify("没有可替换的文档%s。", note)
+		return
+	}
 	if n == 0 {
 		a.notify("没有文档使用 #%s。", from)
 		return
@@ -158,10 +152,6 @@ func (a *App) renameTag(from, to string) {
 	verb := i18n.T("已重命名")
 	if merging {
 		verb = i18n.T("已合并到")
-	}
-	note := ""
-	if skipped > 0 {
-		note = fmt.Sprintf(i18n.T("，跳过 %d 篇只读文档"), skipped)
 	}
 	a.offerUndo(fmt.Sprintf(i18n.T("%s #%s，共 %d 篇文档%s"), verb, to, n, note), "#"+from+" → #"+to, func() { a.undoReplace(files, edited) })
 }

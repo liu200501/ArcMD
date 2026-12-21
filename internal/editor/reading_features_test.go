@@ -789,3 +789,80 @@ func TestOverlayBlocksEditorHover(t *testing.T) {
 		t.Fatal("添加图标 button unmounted while hovered")
 	}
 }
+
+// A local attachment link offers "在文件夹中显示" in its popover, and web
+// links do not.
+func TestLinkPopoverRevealsAttachment(t *testing.T) {
+	url := "assets/archive.zip"
+	e := New("- [" + url + "](" + url + ")")
+	var revealed string
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		View(e, Options{
+			Width:         820,
+			Theme:         c.Theme(),
+			CanRevealLink: func(u string) bool { return u == url },
+			RevealLink:    func(u string) { revealed = u },
+		})
+	}, 820, 600)
+	tt.Frame()
+	openFirstLinkPopover(t, e, tt)
+	if !tt.HasText("在文件夹中显示") {
+		t.Fatalf("attachment link popover has no reveal: %q", tt.Texts())
+	}
+	openRect, _ := tt.Find("打开链接")
+	revealRect, _ := tt.Find("在文件夹中显示")
+	applyRect, _ := tt.Find("应用链接")
+	titleRect, _ := tt.Find("编辑链接")
+	if revealRect.Y != openRect.Y || revealRect.X <= openRect.X || applyRect.X <= revealRect.X {
+		t.Fatalf("reveal not on the same row: open=%v reveal=%v apply=%v", openRect, revealRect, applyRect)
+	}
+	if right := titleRect.X - 12 + 430; applyRect.X+applyRect.W > right {
+		t.Fatalf("button row overflows popover: apply right %.1f > %.1f", applyRect.X+applyRect.W, right)
+	}
+	if err := tt.Click("在文件夹中显示"); err != nil {
+		t.Fatalf("click 在文件夹中显示: %v", err)
+	}
+	tt.Frame()
+	if revealed != url {
+		t.Fatalf("revealed %q, want %q", revealed, url)
+	}
+}
+
+func TestLinkPopoverHidesRevealForWebLink(t *testing.T) {
+	url := "https://example.com/x"
+	e := New("- [" + url + "](" + url + ")")
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		View(e, Options{
+			Width:         820,
+			Theme:         c.Theme(),
+			CanRevealLink: func(string) bool { return false },
+			RevealLink:    func(string) {},
+		})
+	}, 820, 600)
+	tt.Frame()
+	openFirstLinkPopover(t, e, tt)
+	if tt.HasText("在文件夹中显示") {
+		t.Fatalf("web link popover shows reveal: %q", tt.Texts())
+	}
+}
+
+func openFirstLinkPopover(t *testing.T, e *Editor, tt *ui.Tester) {
+	t.Helper()
+	b, ok := tt.Find("文档")
+	if !ok {
+		t.Fatal("missing editor surface")
+	}
+	r := e.rows[0]
+	rects := r.layout.SelectionRects(ui.TextInputRange{Start: 0, End: r.leaf.End - r.leaf.Start})
+	if len(rects) == 0 {
+		t.Fatal("missing link selection rects")
+	}
+	linkRect := rects[0]
+	tt.ClickAt(ui.Point{X: b.X + r.x + linkRect.X + linkRect.W/2, Y: b.Y + r.y + linkRect.Y + linkRect.H/2})
+	tt.Frame()
+	if !e.linkOpen || !tt.HasText("编辑链接") {
+		t.Fatal("clicking the link did not open the link popover")
+	}
+}

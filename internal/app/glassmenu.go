@@ -9,13 +9,13 @@ import (
 
 func (a *App) glassMenuOpts() style.Attr {
 	c := ui.Current()
-	t := c.Theme()
+	t := ui.Untrack(func() *ui.Theme { return c.Theme() })
 	return editor.GlassPopoverMenuOptions(t, a.pageStyle(t.Dark))
 }
 
 func (a *App) glassMenuBtnOpts(base ...ui.PopoverMenuButtonOptions) ui.PopoverMenuButtonOptions {
 	c := ui.Current()
-	t := c.Theme()
+	t := ui.Untrack(func() *ui.Theme { return c.Theme() })
 	return editor.GlassPopoverMenuButtonOptions(t, a.pageStyle(t.Dark), base...)
 }
 
@@ -43,7 +43,7 @@ func (a *App) menuButton(build func(*editor.PopupMenu), base ...ui.PopoverMenuBu
 
 func (a *App) iconMenuButton(key string, icon *ui.SVG, label, tip string, disabled bool, build func(*editor.PopupMenu), base ...ui.PopoverMenuButtonOptions) ui.Element {
 	b := a.menuButton(build, base...)
-	return styleIconButton(b, ui.Current().Theme(), key, icon, label, tip, disabled)
+	return styleIconButton(b, ui.Untrack(func() *ui.Theme { return ui.Current().Theme() }), key, icon, label, tip, disabled)
 }
 
 func menuItem(m *editor.PopupMenu, icon *ui.SVG, label string) *editor.PopupItem {
@@ -81,7 +81,16 @@ func (a *App) textInput(value *string) *ui.TextInputElement {
 func (a *App) textArea(value *string) *ui.TextAreaElement {
 	draft := ui.NewSignal(*value)
 	ui.Watch(func() string { a.watchModel(); return *value }, func(text, _ string) { draft.Set(text) })
-	return uimenu.BoundTextArea(draft).OnChange(func() { *value = draft.Peek(); a.modelChanged() })
+	syncDraft := func() {
+		if text := draft.Peek(); *value != text {
+			*value = text
+			a.modelChanged()
+		}
+	}
+	// MyGo restores undo/redo snapshots through the value signal without
+	// firing OnChange. Keep normal edits synchronous for other handlers.
+	ui.Watch(draft.Get, func(_, _ string) { syncDraft() })
+	return uimenu.BoundTextArea(draft).OnChange(syncDraft)
 }
 
 func glassTextInput(value *string) *ui.TextInputElement {

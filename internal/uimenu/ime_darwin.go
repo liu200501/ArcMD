@@ -23,9 +23,9 @@ var (
 	dbIMEPoolPopFn     uintptr
 )
 
-// dismissNativeIME closes macOS's floating IME candidate bar when an in-window
-// database edit menu opens so it never lingers beside the popover.
-func dismissNativeIME() {
+// DismissNativeIME closes macOS's floating IME candidate bar when an in-window
+// popover opens or a non-native composition blurs so it never lingers on screen.
+func DismissNativeIME() {
 	dbIMEOnce.Do(func() {
 		dbIMEMainNPFn, _ = purego.Dlsym(purego.RTLD_DEFAULT, "pthread_main_np")
 		if p, err := purego.Dlsym(purego.RTLD_DEFAULT, "NSApp"); err == nil && p != 0 {

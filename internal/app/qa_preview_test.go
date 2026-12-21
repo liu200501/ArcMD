@@ -462,3 +462,45 @@ func TestQAMermaidRenderPixelsHeightCapAndSourceModeInsert(t *testing.T) {
 		t.Fatal("expected CanUndo() true after source-mode insert")
 	}
 }
+
+func TestQAMermaidCardRendersMathFormulas(t *testing.T) {
+	src := `graph TD
+    X["x"] -->|"输入"| W1["weight layer"]
+    W1 -->|"ReLU"| W2["weight layer"]
+    W2 -->|"$$\mathcal{F}(x)$$"| ADD(("+"))
+    X -.->|"x<br>identity"| ADD
+    ADD -->|"ReLU输出"| OUT["$$\mathcal{F}(x)+x$$"]`
+
+	blk := &qaBlock{kind: qaCodeBlock, language: "mermaid", text: src, fade: &qaFade{}}
+	wMath, hMath := qaMermaidMeasure(`$$\mathcal{F}(x)+x$$`, 13, false)
+	wEditor, hEditor := editor.MeasureMermaidLabel(`$$\mathcal{F}(x)+x$$`, 13, false)
+	if wMath != wEditor || hMath != hEditor || wMath <= 0 || hMath <= 0 {
+		t.Fatalf("qaMermaidMeasure=(%v,%v) != editor.MeasureMermaidLabel=(%v,%v)", wMath, hMath, wEditor, hEditor)
+	}
+
+	for _, dark := range []bool{false, true} {
+		tt := ui.NewTester(func() {
+			c := ui.Current()
+			c.SetTheme(documentTheme(dark))
+			ui.Column().Style(style.Width(360)).Children(func() {
+				var a *App
+				a.qaMermaidCard(nil, blk)
+			})
+		}, 400, 480)
+		tt.Frame()
+		img := tt.Image()
+		bg := img.RGBAAt(2, 2)
+		nonBg := 0
+		b := img.Bounds()
+		for y := b.Min.Y; y < b.Max.Y; y += 2 {
+			for x := b.Min.X; x < b.Max.X; x += 2 {
+				if img.RGBAAt(x, y) != bg {
+					nonBg++
+				}
+			}
+		}
+		if nonBg < 150 {
+			t.Fatalf("dark=%v QA mermaid math card rendered too few pixels: %d", dark, nonBg)
+		}
+	}
+}

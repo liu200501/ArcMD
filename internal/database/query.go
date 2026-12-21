@@ -952,6 +952,9 @@ func sortRecords(rows []*Record, sorts []SortRule, manualOrder []string, propMap
 
 	n := len(rows)
 	k := len(activeSorts)
+	if k == 0 && manualRank == nil {
+		return
+	}
 	indices := make([]int, n)
 	for i := range indices {
 		indices[i] = i
@@ -989,14 +992,15 @@ func sortRecords(rows []*Record, sorts []SortRule, manualOrder []string, propMap
 					return c
 				}
 			}
+			if c := compareCaseFold(rows[a].Title, rows[b].Title); c != 0 {
+				return c
+			}
+			return cmp.Compare(rows[a].ID, rows[b].ID)
 		}
 		if ranks != nil && ranks[a] != ranks[b] {
 			return cmp.Compare(ranks[a], ranks[b])
 		}
-		if c := compareCaseFold(rows[a].Title, rows[b].Title); c != 0 {
-			return c
-		}
-		return cmp.Compare(rows[a].ID, rows[b].ID)
+		return 0
 	})
 
 	sorted := make([]*Record, n)
