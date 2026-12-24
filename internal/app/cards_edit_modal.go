@@ -41,12 +41,15 @@ func cardDialogLayout() (twoCol func() bool, modalW, modalH func() float32) {
 // space source browser permanently visible with zero expand/collapse jitter.
 func (a *App) cardModalView() {
 	m := &a.cardModal
+	closeModal := func() {
+		*m = cardModalState{}
+	}
 	dismiss := func() {
 		if m.headingOpen {
 			m.headingOpen = false
 			return
 		}
-		*m = cardModalState{}
+		closeModal()
 	}
 	a.spaceModalWithDismiss("card-modal", &m.open, dismiss, func(mt *ui.Theme) {
 		ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
@@ -183,7 +186,7 @@ func (a *App) cardModalView() {
 						ui.Row().Style(style.Width(340), style.NoShrink(true), style.Align(style.Center), style.Justify(style.End), style.Gap(8)).Children(func() {
 							cancelBtn := a.button("card-modal-cancel", i18n.T("取消"), sbtnSecondary, false)
 							cancelBtn.OnClick(func() {
-								dismiss()
+								closeModal()
 								a.modelChanged()
 							})
 							modelView(a, a.cardModalCanSave, func() {
@@ -202,7 +205,7 @@ func (a *App) cardModalView() {
 					imgBtn.OnClick(func() { a.pickImageForCardModal() })
 					cancelBtn := a.button("card-modal-cancel", i18n.T("取消"), sbtnSecondary, false)
 					cancelBtn.OnClick(func() {
-						dismiss()
+						closeModal()
 						a.modelChanged()
 					})
 					modelView(a, a.cardModalCanSave, func() {
@@ -515,33 +518,26 @@ func (a *App) cardModalPreviewStage(mt *ui.Theme) {
 							}
 						})
 						coverBox.Children(func() {
+							hudLook := a.cardCoverHUDLook(mt)
 							if !m.coverFull && res.Bitmap != nil {
 								ui.Show(func() bool { return coverOver.Get() }, func() {
-									ui.Row().Style(style.Position(style.Absolute), style.Left(8), style.Top(8), style.Height(22), style.Padding(0, 8), style.Radius(11), style.Align(style.Center), style.Gap(4), style.Background(black.Alpha(0.55))).Children(func() {
-										ui.Icon(iconMove).Style(style.FontSize(11), style.TextColor(white))
-										ui.Text(i18n.T("拖动调整封面位置")).Style(style.FontSize(10.5), style.TextColor(white), style.NoWrap(true))
-									})
+									editor.ImageHUDHint("card-modal-cover-hint", iconMove, i18n.T("拖动调整封面位置"), hudLook, true).
+										Style(style.Position(style.Absolute), style.Left(8), style.Top(8))
 								})
 							}
 
 							// Compact cover fit toggle & reset overlay at top-right of cover.
 							ui.Row().Style(style.Position(style.Absolute), style.Right(8), style.Top(8), style.Align(style.Center), style.Gap(5)).Children(func() {
 								modeLbl := i18n.T("完整显示")
+								ic := iconFit
 								if m.coverFull {
 									modeLbl = i18n.T("裁切定位")
+									ic = iconCrop
 								}
-								modeBtn := ui.ButtonBase().Key("card-modal-cover-mode").
-									Style(style.Height(22), style.Padding(0, 7), style.Radius(6), style.Align(style.Center), style.Gap(4), style.Background(black.Alpha(0.58)), style.Hover(style.Background(black.Alpha(0.76))), style.Cursor(style.CursorPointer)).
-									Label(modeLbl).Tooltip(i18n.T("在完整显示封面与卡片裁切定位之间切换"))
-								modeBtn.Children(func() {
-									ic := iconMaximize2
-									if m.coverFull {
-										ic = iconMove
-									}
-									ui.Icon(ic).Style(style.FontSize(11), style.TextColor(white))
-									ui.Text(modeLbl).Style(style.FontSize(10.5), style.FontWeight(style.Medium), style.TextColor(white), style.SingleLine(true))
-								})
-								modeBtn.OnClick(func() {
+								editor.ImageHUDButton("card-modal-cover-mode", ic, modeLbl, hudLook, editor.ImageHUDButtonOpts{
+									Compact: true,
+									Tooltip: i18n.T("在完整显示封面与卡片裁切定位之间切换"),
+								}).OnClick(func() {
 									m.coverFull = !m.coverFull
 									a.modelChanged()
 								})
@@ -550,13 +546,11 @@ func (a *App) cardModalPreviewStage(mt *ui.Theme) {
 									a.watchModel()
 									return !m.coverFull && (math.Abs(m.coverX) >= 0.001 || math.Abs(m.coverY) >= 0.001)
 								}, func() {
-									rst := ui.ButtonBase().Key("card-modal-cover-reset").
-										Style(style.Height(22), style.Padding(0, 6), style.Radius(6), style.Align(style.Center), style.Background(black.Alpha(0.58)), style.Hover(style.Background(black.Alpha(0.76))), style.Cursor(style.CursorPointer)).
-										Label(i18n.T("居中")).Tooltip(i18n.T("重置封面位置为居中"))
-									rst.Children(func() {
-										ui.Icon(iconRotateCcw).Style(style.FontSize(11), style.TextColor(white))
-									})
-									rst.OnClick(func() {
+									editor.ImageHUDButton("card-modal-cover-reset", iconRotateCcw, "", hudLook, editor.ImageHUDButtonOpts{
+										Compact: true,
+										Label:   i18n.T("居中"),
+										Tooltip: i18n.T("重置封面位置为居中"),
+									}).OnClick(func() {
 										m.coverX, m.coverY = 0, 0
 										a.modelChanged()
 									})
@@ -564,9 +558,8 @@ func (a *App) cardModalPreviewStage(mt *ui.Theme) {
 							})
 
 							if extraImgs := prev.ImageCount - 1; extraImgs > 0 {
-								ui.Box().Style(style.Position(style.Absolute), style.Right(8), style.Bottom(8), style.Padding(2, 6), style.Radius(6), style.Background(black.Alpha(0.62))).Children(func() {
-									ui.Text(fmt.Sprintf(i18n.T("+%d 图"), extraImgs)).Style(style.FontSize(10.5), style.FontWeight(style.Medium), style.TextColor(white))
-								})
+								editor.ImageHUDBadge("card-modal-cover-extra", fmt.Sprintf(i18n.T("+%d 图"), extraImgs), hudLook).
+									Style(style.Position(style.Absolute), style.Right(8), style.Bottom(8))
 							}
 
 							if isImgKind && !m.coverFull {

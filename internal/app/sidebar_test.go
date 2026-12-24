@@ -112,6 +112,7 @@ func TestSidebarRenameTextContrastOnSelectedRow(t *testing.T) {
 
 func TestSidebarWidthAndPinning(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	back, ok := tt.Find("后退")
 	if !ok || back.X != 230 || a.sidebarHidden {
 		t.Fatalf("default sidebar: back %+v, hidden %v", back, a.sidebarHidden)
@@ -153,6 +154,7 @@ func TestSidebarWidthAndPinning(t *testing.T) {
 
 func TestSidebarPeekRenameAndModal(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.MoveTo(ui.Point{X: 3, Y: 400})
@@ -187,6 +189,7 @@ func TestSidebarPeekRenameAndModal(t *testing.T) {
 
 func TestSpaceSwitchWhilePeeking(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	a.state.Favorites = nil // a favorite would stay open across the switch
 	first := a.state.ActiveSpace()
 	work := a.state.Add("Work", t.TempDir())
@@ -332,6 +335,74 @@ func TestSpaceKeepsCollapsedFolders(t *testing.T) {
 	tt.Key(ui.Cmd, ui.Key1)
 	if a.doc.rel != "Journal/Ideas.md" || first.IsExpanded("Journal") {
 		t.Fatal("restoring the last document changed the space's collapsed folders")
+	}
+}
+
+func TestSidebarCollapseAllFolders(t *testing.T) {
+	a, tt := newTestApp(t)
+	sp := a.state.ActiveSpace()
+	other := a.state.Add("Work", t.TempDir())
+	other.SetExpanded("Journal", true)
+	const note = "Projects/Plans/Trip.md"
+	if err := vault.Write(sp.Root, note, "# Trip\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.togglePin(sp, "Journal")
+	a.open(note)
+	settle(tt)
+	focusDocument(a, tt)
+	doc := a.doc
+	if !hasSidebarRow(a, "Projects/Plans") || !hasSidebarRow(a, "Journal/Ideas.md") {
+		t.Fatal("expected both ordinary and pinned folders to be expanded")
+	}
+	if err := tt.Click("收起所有文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if len(sp.Expanded) != 0 || hasSidebarRow(a, "Projects/Plans") || hasSidebarRow(a, "Journal/Ideas.md") {
+		t.Fatalf("expanded after collapse: %v, rows: %q", sp.Expanded, tt.Texts())
+	}
+	if sp.PinsCollapsed || sectionOf(a, "Journal") != "pinned" || !other.IsExpanded("Journal") {
+		t.Fatal("collapsing folders changed the pinned section or another space")
+	}
+	if a.doc != doc || !hasSidebarRow(a, note) || !tt.Focused("文档") {
+		t.Fatal("the current document should stay open, visible and focused")
+	}
+	saved, err := a.store.Load()
+	if err != nil || len(saved.Get(sp.ID).Expanded) != 0 || !saved.Get(other.ID).IsExpanded("Journal") {
+		t.Fatalf("folder states were not saved per space: %v", err)
+	}
+	if _, ok := tt.Find("收起所有文件夹"); ok {
+		t.Fatal("collapse button still shown with no expanded folders")
+	}
+}
+
+func TestSidebarCollapseAllFoldersKeyboard(t *testing.T) {
+	a, tt := newTestApp(t)
+	sp := a.state.ActiveSpace()
+	a.newDatabaseNamed("", "Tasks")
+	settle(tt)
+	if err := tt.Focus("收起所有文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	settle(tt)
+	if sp.IsExpanded("Journal") || !sp.IsExpanded("Tasks.db.md") {
+		t.Fatalf("only folders should collapse: %v", sp.Expanded)
+	}
+	if _, ok := tt.Find("收起所有文件夹"); ok {
+		t.Fatal("an expanded database view list is not a folder")
+	}
+	if err := tt.Click("Journal"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Type("收起所有文件夹")
+	tt.Key(0, ui.KeyEnter)
+	if sp.IsExpanded("Journal") || !sp.IsExpanded("Tasks.db.md") {
+		t.Fatalf("command bar did not collapse just the folders: %v", sp.Expanded)
 	}
 }
 
@@ -724,6 +795,7 @@ func absDiffU8(a, b uint8) int {
 
 func TestSidebarAutoPeekSettingAndBehavior(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	tt.Frame()
 
 	// Default: auto-peek is enabled when folded.
@@ -922,6 +994,7 @@ func TestSidebarAutoPeekI18n(t *testing.T) {
 
 func TestSidebarToggleButtonTooltipMatchesPlatformKey(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	tt.Frame()
 
 	hideRect, ok := tt.Find("收起侧边栏")
@@ -1000,27 +1073,30 @@ func TestSidebarFoldedStatePersistsAcrossLaunches(t *testing.T) {
 		t.Fatalf("expected sidebar unfolded after widening: folded=%v", a.folded())
 	}
 
-	// Fold via ⌘\ and verify persistence.
+	// Fold via ⌘\ and verify persistence (defaults to top tab bar when folded).
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(time.Second)
 	tt.Frame()
-	if !a.sidebarHidden || !a.prefs.SidebarClosed || tt.HasText("Journal") {
-		t.Fatalf("expected sidebar folded: hidden=%v pref=%v", a.sidebarHidden, a.prefs.SidebarClosed)
+	if !a.sidebarHidden || !a.prefs.SidebarClosed || !a.topTabsActive() || !tt.HasText("Journal") {
+		t.Fatalf("expected sidebar folded into top tabs: hidden=%v pref=%v topTabs=%v", a.sidebarHidden, a.prefs.SidebarClosed, a.topTabsActive())
+	}
+	if _, ok := tt.Find("展开侧边栏"); !ok {
+		t.Fatal("expected expand sidebar button in top tab bar")
 	}
 	saved, err := a.prefStore.Load()
 	if err != nil || !saved.SidebarClosed {
 		t.Fatalf("persisted SidebarClosed=%v, err=%v", saved.SidebarClosed, err)
 	}
 
-	// Relaunch with the same Config: sidebar starts folded immediately on the first frame.
+	// Relaunch with the same Config: sidebar starts folded in top tab bar immediately.
 	reopened, err := New(a.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tt2 := ui.NewTester(reopened.View, 1200, 800)
 	tt2.Frame()
-	if !reopened.sidebarHidden || !reopened.folded() || tt2.HasText("Journal") {
-		t.Fatalf("relaunched sidebar should start folded: hidden=%v folded=%v", reopened.sidebarHidden, reopened.folded())
+	if !reopened.sidebarHidden || !reopened.folded() || !reopened.topTabsActive() {
+		t.Fatalf("relaunched sidebar should start folded in top tab bar: hidden=%v folded=%v topTabs=%v", reopened.sidebarHidden, reopened.folded(), reopened.topTabsActive())
 	}
 	if _, ok := tt2.Find("展开侧边栏"); !ok {
 		t.Fatal("expected expand sidebar button on first frame when starting folded")

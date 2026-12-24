@@ -1238,6 +1238,24 @@ func TestLexCodeNewlineNormalizationAndOrderedRestarts(t *testing.T) {
 	_ = runMacOSTextutil(t, data)
 }
 
+func TestCalloutKeepsParagraphsAndListInOneCell(t *testing.T) {
+	doc := document.New()
+	doc.Blocks = []*document.Block{{ID: "alert", Kind: "callout", Emoji: "💡", Children: []*document.Block{
+		document.NewBlock("paragraph", "Start here"),
+		document.NewBlock("bullet", "Check results"),
+	}}, document.NewBlock("paragraph", "After")}
+	data, err := Export(doc, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xml := string(validateDOCXArchive(t, data)["word/document.xml"])
+	table, after, ok := strings.Cut(xml, "</w:tbl>")
+	if !ok || strings.Count(table, "💡") != 1 || !strings.Contains(table, "<w:numPr>") ||
+		!strings.Contains(table, "Start here") || !strings.Contains(table, "Check results") || !strings.Contains(after, "After") {
+		t.Fatal("callout content or shared icon missing from DOCX")
+	}
+}
+
 func TestBlockquoteKeepsListInBorderedCell(t *testing.T) {
 	doc := document.New()
 	doc.Blocks = []*document.Block{{ID: "quote", Kind: "blockquote", Children: []*document.Block{
@@ -1325,5 +1343,18 @@ func TestImageBlockDefaultLeftAlignment(t *testing.T) {
 	}
 	if got := strings.Count(xml, `<w:pStyle w:val="Caption"/>`); got != 2 {
 		t.Fatalf("expected only 2 caption paragraphs (default filename/pasted alts omitted), got %d in:\n%s", got, xml)
+	}
+}
+
+func TestCustomInlineColorFlattening(t *testing.T) {
+	e := exporter{}
+	st := document.Style{Color: "#7A0D00", Background: "#00000080"}
+	rp := e.styleToRunProps(st, false, false, inlineContext{})
+	if rp.shdFill != "7F7F7F" || rp.colorHex != "7A0D00" {
+		t.Fatal(rp)
+	}
+	st.Color = "#FF000000"
+	if rp = e.styleToRunProps(st, false, false, inlineContext{}); rp.colorHex != rp.shdFill {
+		t.Fatal(rp)
 	}
 }

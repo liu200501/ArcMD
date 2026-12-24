@@ -42,7 +42,7 @@ func fileIcon(rel, title string, size float32) ui.Element {
 
 // A page can be mounted before its space becomes active. A palette ink
 // follows the moving gradient instead of freezing the previous space's ink.
-func fileIconWithInk(rel, title string, size float32, ink style.Color) ui.Element {
+func fileIconWithInk[C style.ColorValue](rel, title string, size float32, ink C) ui.Element {
 	if e := leadingEmoji(title); e != "" {
 		return ui.Box().Style(style.Width(size), style.Height(size)).Style(style.NoShrink(true), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
 			ui.Text(e).Style(style.FontSize(size*0.86), style.NoWrap(true))

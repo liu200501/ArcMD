@@ -213,29 +213,11 @@ func (a *App) libraryCardDetailContent(t *ui.Theme, c cards.Card, width float32)
 			bodyBox.Style(style.Background(field(t).Alpha(0.55)), style.BorderWidth(1), style.BorderColor(t.Accent.Alpha(0.32)))
 		}
 		bodyBox.Children(func() {
-			edOpts := editor.Options{
-				Width:              max(160, width-34),
-				Theme:              &edTheme,
-				Page:               pageStyle(t.Dark),
-				FontSize:           13.5,
-				LineHeight:         1.58,
-				FontFamily:         a.prefs.BodyBaseFamily(),
-				LatinFontFamily:    a.prefs.BodyLatinFamily(),
-				CodeFontFamily:     a.prefs.CodeFamily(),
-				FontRevision:       a.fonts.revision,
-				FullWidth:          true,
-				CompactMargins:     true,
-				HideHeader:         true,
-				HideFrontmatter:    true,
-				HideReadOnlyNotice: true,
-				DisableFind:        true,
-				ShowWordBadge:      false,
-				LoadImage: func(url string) editor.ImageResource {
-					return a.cardImageResource(c, url, true)
-				},
-				Footer: func() {
-					a.cardDetailMetadataFooter(t, c, ink, quickEditing)
-				},
+			edPage := pageStyle(t.Dark)
+			edPage.MenuAccent = accentFill(a.look)
+			edOpts := a.cardDetailOptions(c, ed, &edTheme, edPage, width-34)
+			edOpts.Footer = func() {
+				a.cardDetailMetadataFooter(t, c, ink, quickEditing)
 			}
 			editor.View(ed, edOpts)
 		})
@@ -445,52 +427,51 @@ func (a *App) cardPickerDetailPanel(t *ui.Theme, c cards.Card, width float32) {
 			bodyBox.Style(style.Background(field(t).Alpha(0.55)), style.BorderWidth(1), style.BorderColor(t.Accent.Alpha(0.32)))
 		}
 		bodyBox.Children(func() {
-			edOpts := editor.Options{
-				Width:              max(160, width-30),
-				Theme:              &edTheme,
-				Page:               pageStyle(t.Dark),
-				FontSize:           13.5,
-				LineHeight:         1.58,
-				FontFamily:         a.prefs.BodyBaseFamily(),
-				LatinFontFamily:    a.prefs.BodyLatinFamily(),
-				CodeFontFamily:     a.prefs.CodeFamily(),
-				FontRevision:       a.fonts.revision,
-				FullWidth:          true,
-				CompactMargins:     true,
-				HideHeader:         true,
-				HideFrontmatter:    true,
-				HideReadOnlyNotice: true,
-				DisableFind:        true,
-				ShowWordBadge:      false,
-				LoadImage: func(url string) editor.ImageResource {
-					return a.cardImageResource(c, url, true)
-				},
-				Header: func() {
-					ui.Column().Style(style.Gap(10)).Children(func() {
-						ui.Box().Key("card-picker-title-slot").Style(style.MinHeight(30), style.NoShrink(true), style.Justify(style.Center)).Children(func() {
-							if quickEditing {
-								tInp := a.textInput(&a.cardPicker.detailEditTitle).
-									Placeholder(i18n.T("卡片标题")).
-									Key("card-picker-quick-title").
-									Style(style.Height(30), style.Radius(7), style.Padding(0, 6), style.FontSize(16), style.FontWeight(style.Semibold), style.TextColor(ink.Alpha(0.95)), style.Background(field(t)), style.BorderWidth(1), style.BorderColor(t.Accent.Alpha(0.38)))
-								a.glassInput(tInp)
-							} else {
-								ui.Text(c.Title).Style(style.FontSize(16), style.FontWeight(style.Semibold), style.TextColor(ink.Alpha(0.95)), style.LineHeight(1.38), style.Padding(2, 0)).Selectable()
-							}
-						})
-						if coverShown && coverRes.Bitmap != nil {
-							coverH := cardCoverDisplayHeight(coverRes.Bitmap, max(180, width-32-uiscroll.Gutter), 160, c.IsCoverContain())
-							ui.Box().Key("card-picker-cover:"+key).
-								Style(style.Height(coverH), style.NoShrink(true), style.AlignSelf(style.Stretch), style.Radius(10), style.Overflow(style.Clip), style.Background(ink.Alpha(0.05))).
-								Draw(func(p *ui.Painter, r ui.Rect) {
-									editor.PaintCardCover(p, coverRes.Bitmap, r, 10, c.IsCoverContain(), c.CoverX, c.CoverY)
-								})
+			edPage := pageStyle(t.Dark)
+			edPage.MenuAccent = accentFill(a.look)
+			edOpts := a.cardDetailOptions(c, ed, &edTheme, edPage, width-30)
+			edOpts.Header = func() {
+				ui.Column().Style(style.Gap(10)).Children(func() {
+					ui.Box().Key("card-picker-title-slot").Style(style.MinHeight(30), style.NoShrink(true), style.Justify(style.Center)).Children(func() {
+						if quickEditing {
+							tInp := a.textInput(&a.cardPicker.detailEditTitle).
+								Placeholder(i18n.T("卡片标题")).
+								Key("card-picker-quick-title").
+								Style(style.Height(30), style.Radius(7), style.Padding(0, 6), style.FontSize(16), style.FontWeight(style.Semibold), style.TextColor(ink.Alpha(0.95)), style.Background(field(t)), style.BorderWidth(1), style.BorderColor(t.Accent.Alpha(0.38)))
+							a.glassInput(tInp)
+						} else {
+							ui.Text(c.Title).Style(style.FontSize(16), style.FontWeight(style.Semibold), style.TextColor(ink.Alpha(0.95)), style.LineHeight(1.38), style.Padding(2, 0)).Selectable()
 						}
 					})
-				},
-				Footer: func() {
-					a.cardDetailMetadataFooter(t, c, ink, quickEditing)
-				},
+					if coverShown && coverRes.Bitmap != nil {
+						coverH := cardCoverDisplayHeight(coverRes.Bitmap, max(180, width-32-uiscroll.Gutter), 160, c.IsCoverContain())
+						pickerCover := ui.Box().Key("card-picker-cover:"+key).
+							Style(style.Height(coverH), style.NoShrink(true), style.AlignSelf(style.Stretch), style.Radius(10), style.Overflow(style.Clip), style.Background(ink.Alpha(0.05)))
+						pickerCoverHover := hoverState(pickerCover)
+						pickerCover.Draw(func(p *ui.Painter, r ui.Rect) {
+							editor.PaintCardCover(p, coverRes.Bitmap, r, 10, c.IsCoverContain(), c.CoverX, c.CoverY)
+						})
+						pickerCover.Children(func() {
+							if quickEditing {
+								return
+							}
+							hudLook := a.cardCoverHUDLook(t)
+							ui.Show(func() bool { return pickerCoverHover.Get() }, func() {
+								ui.Row().Style(style.Position(style.Absolute), style.Right(8), style.Bottom(8), style.Gap(5)).Children(func() {
+									editor.ImageHUDButton("card-picker-cover-zoom", iconMaximize2, i18n.T("放大查看"), hudLook, editor.ImageHUDButtonOpts{
+										Compact: true,
+										Tooltip: i18n.T("放大查看封面图片"),
+									}).OnClick(func() {
+										a.openCardCoverLightbox(c, c.CoverImage, pickerCover.Bounds())
+									})
+								})
+							})
+						})
+					}
+				})
+			}
+			edOpts.Footer = func() {
+				a.cardDetailMetadataFooter(t, c, ink, quickEditing)
 			}
 			editor.View(ed, edOpts)
 		})
@@ -518,11 +499,16 @@ func (a *App) embeddedCardCover(d *document, ref string, cover ui.Element, bitma
 	})
 }
 
+func (a *App) cardCoverHUDLook(t *ui.Theme) editor.ImageHUDLook {
+	return editor.ImageHUDLookOf(t, editor.Page{MenuAccent: accentFill(a.look)})
+}
+
 // The document already paints the saved cover. Its overlay only paints the
 // live preview during a drag. The library uses the same gestures and actions.
 func (a *App) cardCoverStage(imgBox ui.Element, bitmap *ui.Bitmap, c cards.Card, coverMoving, embedded bool, x, y *float64, setMoving func(bool)) {
+	hudLook := a.cardCoverHUDLook(ui.Current().Theme())
 	if coverMoving {
-		imgBox.Style(style.Cursor(style.CursorGrab), style.Pressed(style.Cursor(style.CursorGrabbing)), style.BorderWidth(1.5), style.BorderColor(style.Palette.Accent.Alpha(0.85)))
+		imgBox.Style(style.Cursor(style.CursorGrab), style.Pressed(style.Cursor(style.CursorGrabbing)), style.BorderWidth(1.5), style.BorderColor(hudLook.Accent.Alpha(0.85)))
 		attachCardCoverDrag(
 			imgBox,
 			nil,
@@ -548,67 +534,54 @@ func (a *App) cardCoverStage(imgBox ui.Element, bitmap *ui.Bitmap, c cards.Card,
 	}
 	imgBox.Children(func() {
 		if coverMoving {
-			ui.Row().Style(style.Position(style.Absolute), style.Left(8), style.Top(8), style.Height(22), style.Padding(0, 8), style.Radius(11), style.Align(style.Center), style.Gap(4), style.Background(black.Alpha(0.6))).Children(func() {
-				ui.Icon(iconMove).Style(style.FontSize(11), style.TextColor(white))
-				ui.Text(i18n.T("拖动调整封面位置")).Style(style.FontSize(10.5), style.TextColor(white), style.NoWrap(true))
-			})
+			editor.ImageHUDHint("card-detail-cover-hint", iconMove, i18n.T("拖动调整封面位置"), hudLook, true).
+				Style(style.Position(style.Absolute), style.Left(8), style.Top(8))
 			ui.Row().Style(style.Position(style.Absolute), style.Right(8), style.Bottom(8), style.Gap(5)).Children(func() {
-				pill := func(btnKey, label string, accent bool, onClick func()) {
-					bg := black.Alpha(0.62)
-					if accent {
-						bg = accentFill(a.look)
-					}
-					b := ui.ButtonBase().Key(btnKey).
-						Style(style.Height(24), style.Padding(0, 8), style.Radius(6), style.Align(style.Center), style.Background(bg), style.Cursor(style.CursorPointer)).Label(label)
-					b.Children(func() {
-						ui.Text(label).Style(style.FontSize(11), style.FontWeight(style.Medium), style.TextColor(white), style.NoWrap(true))
-					})
-					b.OnClick(onClick)
-				}
-				pill("card-detail-cover-reset", i18n.T("居中"), false, func() {
-					*x, *y = 0, 0
-					imgBox.Repaint()
-				})
-				pill("card-detail-cover-cancel", i18n.T("取消"), false, func() {
-					setMoving(false)
-				})
-				pill("card-detail-cover-save", i18n.T("保存位置"), true, func() {
-					if a.saveCardCoverSettings(c, c.Cover, cards.CoverFitCover, *x, *y) && embedded {
+				editor.CoverPositionBar("card-detail-cover", hudLook, true,
+					func() {
+						*x, *y = 0, 0
+						imgBox.Repaint()
+					},
+					func() {
 						setMoving(false)
-					}
-				})
+					},
+					func() {
+						if a.saveCardCoverSettings(c, c.Cover, cards.CoverFitCover, *x, *y) && embedded {
+							setMoving(false)
+						}
+					},
+				)
 			})
 		} else {
 			ui.Show(func() bool { return coverOver.Get() }, func() {
 				ui.Row().Style(style.Position(style.Absolute), style.Right(8), style.Bottom(8), style.Gap(5)).Children(func() {
+					editor.ImageHUDButton("card-detail-cover-zoom", iconMaximize2, i18n.T("放大查看"), hudLook, editor.ImageHUDButtonOpts{
+						Compact: true,
+						Tooltip: i18n.T("放大查看封面图片"),
+					}).OnClick(func() {
+						a.openCardCoverLightbox(c, c.CoverImage, imgBox.Bounds())
+					})
+
 					fitLbl := i18n.T("完整显示")
-					fitIcon := iconMaximize2
+					fitIcon := iconFit
 					nextFit := cards.CoverFitContain
 					if c.IsCoverContain() {
 						fitLbl = i18n.T("裁切定位")
-						fitIcon = iconMove
+						fitIcon = iconCrop
 						nextFit = cards.CoverFitCover
 					}
-					fitBtn := ui.ButtonBase().Key("card-detail-cover-fit").
-						Style(style.Height(24), style.Padding(0, 8), style.Radius(6), style.Align(style.Center), style.Gap(4), style.Background(black.Alpha(0.6)), style.Hover(style.Background(black.Alpha(0.76))), style.Cursor(style.CursorPointer)).
-						Label(fitLbl).Tooltip(i18n.T("在完整显示封面与卡片裁切定位之间切换"))
-					fitBtn.Children(func() {
-						ui.Icon(fitIcon).Style(style.FontSize(11), style.TextColor(white))
-						ui.Text(fitLbl).Style(style.FontSize(11), style.TextColor(white), style.NoWrap(true))
-					})
-					fitBtn.OnClick(func() {
+					editor.ImageHUDButton("card-detail-cover-fit", fitIcon, fitLbl, hudLook, editor.ImageHUDButtonOpts{
+						Compact: true,
+						Tooltip: i18n.T("在完整显示封面与卡片裁切定位之间切换"),
+					}).OnClick(func() {
 						a.saveCardCoverSettings(c, c.Cover, nextFit, c.CoverX, c.CoverY)
 					})
 
 					if !c.IsCoverContain() {
-						mvBtn := ui.ButtonBase().Key("card-detail-cover-move").
-							Style(style.Height(24), style.Padding(0, 8), style.Radius(6), style.Align(style.Center), style.Gap(4), style.Background(black.Alpha(0.6)), style.Hover(style.Background(black.Alpha(0.76))), style.Cursor(style.CursorPointer)).
-							Label(i18n.T("调整位置")).Tooltip(i18n.T("拖动调整封面显示位置"))
-						mvBtn.Children(func() {
-							ui.Icon(iconMove).Style(style.FontSize(11), style.TextColor(white))
-							ui.Text(i18n.T("调整位置")).Style(style.FontSize(11), style.TextColor(white), style.NoWrap(true))
-						})
-						mvBtn.OnClick(func() {
+						editor.ImageHUDButton("card-detail-cover-move", iconMove, i18n.T("调整位置"), hudLook, editor.ImageHUDButtonOpts{
+							Compact: true,
+							Tooltip: i18n.T("拖动调整封面显示位置"),
+						}).OnClick(func() {
 							*x, *y = c.CoverX, c.CoverY
 							setMoving(true)
 						})
@@ -617,4 +590,25 @@ func (a *App) cardCoverStage(imgBox ui.Element, bitmap *ui.Bitmap, c cards.Card,
 			})
 		}
 	})
+}
+
+func (a *App) cardDetailOptions(c cards.Card, ed *editor.Editor, theme *ui.Theme, page editor.Page, width float32) editor.Options {
+	o := a.cardImageOptions(c, ed)
+	o.Width = max(160, width)
+	o.Theme = theme
+	o.Page = page
+	o.FontSize = 13.5
+	o.LineHeight = 1.58
+	o.FontFamily = a.prefs.BodyBaseFamily()
+	o.LatinFontFamily = a.prefs.BodyLatinFamily()
+	o.CodeFontFamily = a.prefs.CodeFamily()
+	o.FontRevision = a.fonts.revision
+	o.FullWidth = true
+	o.CompactMargins = true
+	o.HideHeader = true
+	o.HideFrontmatter = true
+	o.HideReadOnlyNotice = true
+	o.DisableFind = true
+	o.ShowWordBadge = false
+	return o
 }

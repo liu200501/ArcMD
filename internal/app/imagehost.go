@@ -395,7 +395,7 @@ func (a *App) uploadCurrentDocumentImages(p *plugin.Installed) {
 				if trashedSet[targetEval] {
 					continue
 				}
-				if a.countLocalImageReferences(d.space, targetEval) > 0 {
+				if a.hasLocalImageReferences(d.space, targetEval) {
 					continue
 				}
 				relToRoot, relErr := filepath.Rel(rootEval, targetEval)
@@ -539,7 +539,7 @@ func (a *App) uploadSingleImageToHost(d *document, id string, inlineAt int, src 
 		if deleteLocal && d.space != nil && !d.space.IsExternal() {
 			rootEval := canonicalPath(d.space.Root)
 			targetEval := canonicalPath(full)
-			if a.countLocalImageReferences(d.space, targetEval) == 0 {
+			if !a.hasLocalImageReferences(d.space, targetEval) {
 				if relToRoot, relErr := filepath.Rel(rootEval, targetEval); relErr == nil && filepath.IsLocal(relToRoot) {
 					relSlash := filepath.ToSlash(relToRoot)
 					kept, ok := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
@@ -585,6 +585,7 @@ func canonicalPath(p string) string {
 	return p
 }
 
-func (a *App) countLocalImageReferences(sp *space.Space, targetEval string) int {
-	return a.cachedLocalImageRefCount(sp, targetEval)
+func (a *App) hasLocalImageReferences(sp *space.Space, targetEval string) bool {
+	refs := a.freshImageRefs(sp)
+	return refs.err != nil || refs.counts[targetEval] > 0
 }

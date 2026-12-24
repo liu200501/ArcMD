@@ -638,6 +638,13 @@ func TestLargeExpandedSidebarTreeVirtualizesOffscreenRows(t *testing.T) {
 	if !foundMid {
 		t.Fatalf("expected Bulk/Item_250.md materialized after scrolling sidebar to middle; got %d rows", len(a.rows))
 	}
+	if err := tt.Click("收起所有文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if len(sp.Expanded) != 0 || !hasSidebarRow(a, "Bulk") || hasSidebarRow(a, "Bulk/Item_250.md") {
+		t.Fatalf("collapse did not return the scrolled tree to its root rows: %v", sp.Expanded)
+	}
 }
 
 func TestBackgroundDocumentAndSearchResultsReleasePreviousIndex(t *testing.T) {

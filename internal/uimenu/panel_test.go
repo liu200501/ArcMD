@@ -28,7 +28,7 @@ func TestPanelOpaqueOverUnderlyingContent(t *testing.T) {
 							m.Item("First")
 							m.Item("Second")
 						}, ui.PopoverMenuButtonOptions{
-							Panel: Panel(ui.Current().Theme()),
+							Panel: Panel(),
 						})
 					})
 				})

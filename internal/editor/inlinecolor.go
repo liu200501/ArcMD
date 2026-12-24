@@ -29,6 +29,7 @@ type inlineColorPanel struct {
 	target   colorTarget      // Selection when the panel opened.
 	current  ColorPreset      // Nil marks a mixed color.
 	kbd      bool             // Keycaps hide text backgrounds.
+	picker   *inlinePicker    // Temporary custom color, committed on confirmation.
 	slot     int              // Negative outside preset editing.
 	drafts   [4]ColorPreset   // Unsaved changes by slot.
 	row, col int              // Keyboard focus position.
@@ -48,8 +49,8 @@ type colorTarget struct {
 // valid checks for a nonempty preset with valid colors.
 func (p ColorPreset) valid() bool {
 	return (p.Color != nil || p.Background != nil) &&
-		(p.Color == nil || *p.Color == "" || validStyleName(*p.Color, document.TextColors)) &&
-		(p.Background == nil || *p.Background == "" || validStyleName(*p.Background, document.TextHighlights))
+		(p.Color == nil || *p.Color == "" || document.ValidInlineColor(*p.Color, document.TextColors)) &&
+		(p.Background == nil || *p.Background == "" || document.ValidInlineColor(*p.Background, document.TextHighlights))
 }
 
 // colorPreset returns the saved preset or the slot's default.
@@ -96,7 +97,7 @@ func (e *Editor) inlineColorSelection() *inlineColorPanel {
 		return true
 	}
 
-	if id, r, ok := e.cellRange(); ok {
+	if id, r, ok := e.formattingCellRange(); ok {
 		t.table, t.cells = id, r
 	} else if sel := e.tableSel; sel.ok {
 		d, ok := e.selectedLine()
@@ -116,14 +117,9 @@ func (e *Editor) inlineColorSelection() *inlineColorPanel {
 			return nil
 		}
 		covered := document.CoveredCells(table)
-		for _, row := range table.Children[r.Row0 : r.Row1+1] {
-			if r.Col1 >= len(row.Children) {
+		for cell := range t.line.formatTarget(r).Cells(table) {
+			if !covered[cell] && !include(cell.Runs) {
 				return nil
-			}
-			for _, cell := range row.Children[r.Col0 : r.Col1+1] {
-				if !covered[cell] && !include(cell.Runs) {
-					return nil
-				}
 			}
 		}
 	} else {
@@ -165,7 +161,7 @@ func (e *Editor) applyInlineColor(p *inlineColorPanel, value ColorPreset) {
 		return
 	}
 	if p.target.table != "" {
-		e.Engine.SetCellsTextColor(p.target.table, p.target.cells, value.Color, value.Background)
+		e.Engine.SetCellsTextColor(p.target.table, p.target.line.formatTarget(p.target.cells), value.Color, value.Background)
 	} else {
 		e.Engine.SetTextColor(value.Color, value.Background)
 	}
@@ -189,6 +185,19 @@ func (e *Editor) inlineColorKey(mods ui.Modifiers, key ui.Key) bool {
 		e.colors = nil
 		e.invalidate()
 		return key == ui.KeyEnter || key == ui.KeyEscape || key == ui.KeySpace
+	}
+	if p.picker != nil {
+		switch key {
+		case ui.KeyEscape:
+			p.finishPicker(false)
+		case ui.KeyEnter:
+			p.finishPicker(true)
+		case ui.KeyTab:
+			return false
+		default:
+			return true
+		}
+		return true
 	}
 	if mods&^ui.Shift != 0 {
 		e.colors = nil
@@ -247,7 +256,7 @@ func (e *Editor) inlineColorButton(color string) {
 	btn := ui.ButtonBase().Key("inline-color").Label(label).Tooltip(tip).KeepFocus().
 		Style(s.Width(24), s.Height(24), s.Align(s.Center), s.Justify(s.Center), s.Radius(4), s.Cursor(s.CursorPointer), s.Hover(s.Background(e.page.Hover)))
 	ink := e.page.CodeText
-	if c, ok := e.page.TextColors[color]; ok {
+	if c, ok := inlinePaint(color, e.page.TextColors); ok {
 		ink = c
 	}
 	btn.Style(s.Direction(s.Vertical))
@@ -264,31 +273,26 @@ func (e *Editor) inlineColorButton(color string) {
 	})
 }
 
-// inlineColorMenu positions the color panel beside the selection.
-func (e *Editor) inlineColorMenu(surface ui.Element) {
-	p := e.colors
-	if p == nil {
-		return
-	}
-	if !e.colorTargetActive(p.target) {
-		e.colors = nil
-		return
-	}
-	c := ui.Current()
-	size := c.Size().Peek()
+type inlineColorLayout struct {
+	x, y, width, maxH float32
+	showMain, left    bool
+}
+
+const pickerGap = 7
+
+func (p *inlineColorPanel) layout(surface ui.Element, size ui.Size) inlineColorLayout {
+	e := p.editor
 	bounds := e.surfaceBounds(surface)
 	at := min(e.Anchor, e.Caret)
 	anchor, _, ok := e.BoundsForRange(ui.TextInputRange{Start: at, End: at})
 	if t := p.target; t.table != "" {
 		d, found := e.tableDecoration(t.table)
 		if !found || t.cells.Row0 >= len(d.rows) || t.cells.Col0 >= len(d.cols) {
-			e.colors = nil
-			return
+			return inlineColorLayout{}
 		}
 		anchor = ui.Rect{X: d.cols[t.cells.Col0], Y: d.rows[t.cells.Row0], H: 24}
 	} else if !ok {
-		e.colors = nil
-		return
+		return inlineColorLayout{}
 	}
 	anchor.X += bounds.X
 	anchor.Y += bounds.Y
@@ -297,24 +301,74 @@ func (e *Editor) inlineColorMenu(surface ui.Element) {
 		anchor.X = p.triggerX - width/2
 	}
 	anchor.Y = max(8, min(anchor.Y, size.Height-anchor.H-8))
-	x, y, maxH := placeMenu(anchor, width, 256, 6, size.Width, size.Height)
+	x, y, maxH := placeMenu(anchor, width, colorPanelHeight, 6, size.Width, size.Height)
+	showMain, left := true, false
+	if p.picker != nil && x+width+pickerGap+pickerWidth > size.Width-8 {
+		if x >= 8+pickerWidth+pickerGap {
+			left = true
+			x -= pickerWidth + pickerGap
+		} else {
+			showMain = false
+		}
+	}
+	return inlineColorLayout{x, y, width, maxH, showMain, left}
+}
+
+// Resize and reposition the panels without rebuilding the focused field.
+// Only the swatches disappear when the window becomes too narrow.
+func (p *inlineColorPanel) menu(surface ui.Element, layoutUpdate *ui.Signal[uint64]) {
+	c, e := ui.Current(), p.editor
+	size := c.Size()
+	layout := ui.NewMemo(func() inlineColorLayout {
+		layoutUpdate.Get()
+		return p.layout(surface, size.Get())
+	})
+	if layout.Peek().width <= 0 {
+		e.colors = nil
+		return
+	}
 	themedOverlay(func() {
-		panel, pal := e.glassPopover(ui.Column().Key("inline-color-panel").Style(s.Position(s.Absolute), s.Left(x), s.Top(y), s.Width(width), s.MaxHeight(maxH), s.Padding(8), s.Gap(5)))
-		panel.Style(s.Overflow(s.Scroll)).Style(glassMenuTransition)
-		panel.OnPressOutside(func() {
-			if e.colors == p {
+		p.palette = glassMenuColors(c.Theme(), e.page)
+		group := ui.Row().Key("inline-colors").Style(s.Position(s.Absolute), s.Gap(pickerGap), s.Align(s.Start), s.Dynamic(func() s.Attr {
+			r := layout.Get()
+			return s.Of(s.Left(r.x), s.Top(r.y), s.Reverse(r.left))
+		}))
+		// Consume presses in gaps and on labels before they reach the document.
+		group.OnPointer(func(ui.PointerEvent) {})
+		group.OnPressOutside(func() {
+			// The fields' editing menu is a separate overlay.
+			if e.colors == p && !c.PopoverMenuOpen() {
 				e.colors = nil
 				e.invalidate()
 			}
 		})
-		panel.Children(func() {
-			p.buttons = nil
-			p.palette = pal
-			p.swatches(true)
-			p.swatches(false)
-			p.presets()
-			p.row = min(p.row, len(p.buttons)-1)
-			p.col = min(p.col, len(p.buttons[p.row])-1)
+		group.Children(func() {
+			ui.Show(func() bool { return layout.Get().showMain }, func() {
+				panel, _ := e.glassPopover(ui.Column().Key("inline-color-panel").Style(s.Padding(8), s.Gap(5), s.Dynamic(func() s.Attr {
+					r := layout.Get()
+					return s.Of(s.Width(r.width), s.MaxHeight(r.maxH))
+				})))
+				panel.Style(s.Overflow(s.Scroll), s.NoShrink(true)).Style(glassMenuTransition)
+				panel.Children(func() {
+					d := p.picker
+					ui.DynamicOn(func() int {
+						if d != nil {
+							return d.changed.Get()
+						}
+						return 0
+					}, func(int) {
+						p.buttons = nil
+						p.swatches(true)
+						p.swatches(false)
+						p.presets()
+						p.row = min(p.row, len(p.buttons)-1)
+						p.col = min(p.col, len(p.buttons[p.row])-1)
+					})
+				})
+			})
+			if p.picker != nil {
+				p.pickerView(layout)
+			}
 		})
 	})
 }
@@ -360,16 +414,13 @@ func (p *inlineColorPanel) swatches(bg bool) {
 	if editing {
 		value = p.drafts[p.slot]
 	}
+	value = p.preview(value)
 	title, names, current := i18n.T("字色"), document.TextColors, value.Color
 	if bg {
 		title, names, current = i18n.T("背景色"), document.TextHighlights, value.Background
 	}
-	ui.Row().Style(s.Height(20), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-		ui.Text(title).Style(s.FontSize(12), s.TextColor(pal.muted))
-		if !editing && current == nil {
-			ui.Text(i18n.T("混合")).Style(s.FontSize(12), s.TextColor(pal.muted))
-		}
-	})
+	more := p.moreColors(bg, current, !editing && current == nil)
+	firstRow := len(p.buttons)
 	items := append([]string{""}, names...)
 	for start := 0; start < len(items); start += colorColumns {
 		p.buttonRow(func() {
@@ -385,6 +436,11 @@ func (p *inlineColorPanel) swatches(bg bool) {
 				var action func()
 				if editing || !bg || !p.kbd || name == "" {
 					action = func() {
+						// Selecting a different channel keeps the current preview in the draft.
+						p.finishPicker(editing && p.picker != nil && p.picker.bg != bg)
+						if p.picker != nil {
+							return
+						}
 						if editing {
 							if bg {
 								p.drafts[p.slot].Background = &name
@@ -422,6 +478,7 @@ func (p *inlineColorPanel) swatches(bg bool) {
 			}
 		})
 	}
+	p.buttons[firstRow] = append(p.buttons[firstRow], more)
 }
 
 // presets shows saved colors or editable drafts.
@@ -437,13 +494,22 @@ func (p *inlineColorPanel) presets() {
 	ui.Text(i18n.T("常用配色")).Style(s.FontSize(12), s.TextColor(pal.muted))
 	p.buttonRow(func() {
 		for i := range 4 {
-			choice := e.colorPreset(i)
+			saved := e.colorPreset(i)
+			choice := saved
 			var action func()
 			if editing {
-				dirty = dirty || !p.drafts[i].Equal(choice)
 				choice = p.drafts[i]
-				valid = valid && choice.valid()
-				action = func() { p.slot = i }
+				if p.slot == i {
+					choice = p.preview(choice)
+				}
+				dirty = dirty || !choice.Equal(saved)
+				valid = valid && choice.valid() && (p.picker == nil || !p.picker.invalid)
+				action = func() {
+					p.finishPicker(true)
+					if p.picker == nil {
+						p.slot = i
+					}
+				}
 			} else if !p.kbd || choice.Background == nil || *choice.Background == "" {
 				action = func() { e.applyInlineColor(p, choice) }
 			}
@@ -457,10 +523,10 @@ func (p *inlineColorPanel) presets() {
 			b.Children(func() {
 				ink, fill := pal.text, s.Transparent
 				if choice.Color != nil && *choice.Color != "" {
-					ink = e.page.TextColors[*choice.Color]
+					ink, _ = inlinePaint(*choice.Color, e.page.TextColors)
 				}
 				if choice.Background != nil {
-					fill = e.page.Highlights[*choice.Background]
+					fill, _ = inlinePaint(*choice.Background, e.page.Highlights)
 				}
 				ui.Box().Style(s.Width(24), s.Height(20), s.Radius(4), s.Background(fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 					ui.Text("A").Style(s.FontSize(16), s.FontWeight(600), s.TextColor(ink))
@@ -470,11 +536,12 @@ func (p *inlineColorPanel) presets() {
 	})
 	p.buttonRow(func() {
 		if editing {
-			textButton(i18n.T("恢复默认"), func() { p.drafts[p.slot] = DefaultColorPreset(p.slot) })
-			textButton(i18n.T("取消"), func() { p.slot = -1 })
+			textButton(i18n.T("恢复默认"), func() { p.finishPicker(false); p.drafts[p.slot] = DefaultColorPreset(p.slot) })
+			textButton(i18n.T("取消"), func() { p.finishPicker(false); p.slot = -1 })
 			var save func()
 			if dirty && valid && e.mount != nil && e.mount.options.SaveColorPresets != nil {
 				save = func() {
+					p.finishPicker(true)
 					e.mount.options.SaveColorPresets(p.drafts)
 					p.slot = -1
 				}
@@ -484,6 +551,7 @@ func (p *inlineColorPanel) presets() {
 			textButton(i18n.T("清除颜色"), func() { e.applyInlineColor(p, ColorPreset{new(""), new("")}) })
 			if e.mount != nil && e.mount.options.SaveColorPresets != nil {
 				textButton(i18n.T("编辑配色"), func() {
+					p.finishPicker(false)
 					for i := range p.drafts {
 						p.drafts[i] = e.colorPreset(i)
 					}

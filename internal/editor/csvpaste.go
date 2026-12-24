@@ -49,9 +49,7 @@ func tabTable(text string) *document.Document {
 	if !ok {
 		return nil
 	}
-	doc := document.New()
-	doc.Blocks = []*document.Block{document.DelimitedTable(rows)}
-	return doc
+	return pastedDelimitedTable(rows)
 }
 
 // singleRowTabTable parses a single tab-separated row (two or more columns),
@@ -71,6 +69,15 @@ func singleRowTabTable(text string) *document.Document {
 	rows, err := r.ReadAll()
 	if err != nil || len(rows) != 1 || len(rows[0]) < 2 || len(rows[0]) > 64 {
 		return nil
+	}
+	return pastedDelimitedTable(rows)
+}
+
+func pastedDelimitedTable(rows [][]string) *document.Document {
+	for _, row := range rows {
+		for i, field := range row {
+			row[i] = pastedCellText(field)
+		}
 	}
 	doc := document.New()
 	doc.Blocks = []*document.Block{document.DelimitedTable(rows)}
@@ -100,8 +107,7 @@ func (e *Editor) PasteAsTable() bool {
 	for _, sep := range []rune{'\t', ',', ';'} {
 		if rows, ok := parseDelimited(text, sep, false); ok {
 			startID := e.Engine.LeafAt(e.Caret).Block.ID
-			doc := document.New()
-			doc.Blocks = []*document.Block{document.DelimitedTable(rows)}
+			doc := pastedDelimitedTable(rows)
 			e.UnmarkText()
 			e.Engine.Paste(doc)
 			e.sync()

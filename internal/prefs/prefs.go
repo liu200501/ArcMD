@@ -48,6 +48,13 @@ const (
 	DefaultAssistantWidth float32 = 380
 )
 
+// Git bottom tool window height bounds and default in DIPs; 0 in prefs.json means DefaultGitPanelHeight.
+const (
+	MinGitPanelHeight     float32 = 210
+	MaxGitPanelHeight     float32 = 520
+	DefaultGitPanelHeight float32 = 310
+)
+
 // File sidebar width bounds and default in DIPs; 0 in prefs.json means
 // DefaultSidebarWidth, the Zen-aligned 230.
 const (
@@ -144,6 +151,8 @@ type Prefs struct {
 	OutlinePosition string  `json:"outlinePosition,omitempty"`
 	OutlineWidth    float32 `json:"outlineWidth,omitempty"`
 	AssistantWidth  float32 `json:"assistantWidth,omitempty"`
+	GitPanelHeight  float32 `json:"gitPanelHeight,omitempty"`
+	GitPanelWidth   float32 `json:"gitPanelWidth,omitempty"`
 	// SidebarWidth is the docked file sidebar's width. 0 keeps the default 230.
 	SidebarWidth float32 `json:"sidebarWidth,omitempty"`
 	// SidebarClosed folds the file sidebar away across launches; false keeps
@@ -153,6 +162,10 @@ type Prefs struct {
 	// window's left edge while the sidebar is folded; the sidebar then opens
 	// only when explicitly toggled.
 	NoSidebarAutoPeek bool `json:"noSidebarAutoPeek,omitempty"`
+	// NoTopTabsOnFold disables switching to the top tab bar when the sidebar is
+	// folded; when true, folding uses the classic pure-fold + left-edge auto-peek
+	// behavior instead.
+	NoTopTabsOnFold bool `json:"noTopTabsOnFold,omitempty"`
 	// PreferPresetPaper uses the selected swatch's background even when
 	// style.json specifies a paper color. Other style fields still apply.
 	PreferPresetPaper bool `json:"preferPresetPaper,omitempty"`
@@ -694,6 +707,30 @@ func (p *Prefs) EffectiveAssistantWidth() float32 {
 	return NormalizeAssistantWidth(p.AssistantWidth)
 }
 
+// NormalizeGitPanelHeight clamps height to [MinGitPanelHeight, MaxGitPanelHeight]
+// rounded to whole DIPs, returning DefaultGitPanelHeight for invalid or non-positive values.
+func NormalizeGitPanelHeight(h float32) float32 {
+	if math.IsNaN(float64(h)) || math.IsInf(float64(h), 0) || h <= 0 {
+		return DefaultGitPanelHeight
+	}
+	d := float32(math.Round(float64(h)))
+	if d < MinGitPanelHeight {
+		return MinGitPanelHeight
+	}
+	if d > MaxGitPanelHeight {
+		return MaxGitPanelHeight
+	}
+	return d
+}
+
+// EffectiveGitPanelHeight returns the bottom Git tool window height in DIPs (310 when unset).
+func (p *Prefs) EffectiveGitPanelHeight() float32 {
+	if p == nil {
+		return DefaultGitPanelHeight
+	}
+	return NormalizeGitPanelHeight(p.GitPanelHeight)
+}
+
 // NormalizeSidebarWidth clamps width to [MinSidebarWidth, MaxSidebarWidth]
 // rounded to whole DIPs, returning DefaultSidebarWidth for invalid or non-positive values.
 func NormalizeSidebarWidth(w float32) float32 {
@@ -781,6 +818,14 @@ func (p *Prefs) normalize() {
 			p.AssistantWidth = 0
 		} else {
 			p.AssistantWidth = w
+		}
+	}
+	if p.GitPanelHeight != 0 {
+		h := NormalizeGitPanelHeight(p.GitPanelHeight)
+		if h == DefaultGitPanelHeight {
+			p.GitPanelHeight = 0
+		} else {
+			p.GitPanelHeight = h
 		}
 	}
 	if p.SidebarWidth != 0 {

@@ -65,6 +65,14 @@ var (
 	}
 )
 
+// inlineCSS only emits validated literals or known palette entries.
+func inlineCSS(value string, palette map[string]string) string {
+	if _, ok := document.ParseInlineHex(value); ok {
+		return value
+	}
+	return palette[value]
+}
+
 func validStyleName(name string, allowed []string) bool {
 	for _, item := range allowed {
 		if item == name {
@@ -86,11 +94,11 @@ func spanTagAndAttrs(s document.Style) (tag, attrs string) {
 	}
 	var css []string
 	var data []string
-	if hex := textColorHex[s.Color]; hex != "" {
+	if hex := inlineCSS(s.Color, textColorHex); hex != "" {
 		css = append(css, "color:"+hex)
 		data = append(data, `data-color="`+s.Color+`"`)
 	}
-	if hex := highlightHex[s.Background]; hex != "" {
+	if hex := inlineCSS(s.Background, highlightHex); hex != "" {
 		data = append(data, `data-text-bg="`+s.Background+`"`)
 		if s.Highlight == "" {
 			css = append(css, "background-color:"+hex)
@@ -332,10 +340,10 @@ func applyNodeRichStyle(n *xhtml.Node, style document.Style, allowLightGray bool
 			style.Color = c
 		}
 	}
-	if c := attr(n, "data-color"); validStyleName(c, document.TextColors) {
+	if c := attr(n, "data-color"); document.ValidInlineColor(c, document.TextColors) {
 		style.Color = c
 	}
-	if bg := attr(n, "data-text-bg"); validStyleName(bg, document.TextHighlights) {
+	if bg := attr(n, "data-text-bg"); document.ValidInlineColor(bg, document.TextHighlights) {
 		style.Background = bg
 	}
 	if h := attr(n, "data-highlight"); validStyleName(h, document.TextHighlights) {
@@ -505,7 +513,7 @@ func renderHTMLRunSliceWithLatin(runs []document.Run, preserveNoMath, wrapLatin 
 		switch kind {
 		case "link":
 			if safeHTMLURL(val) {
-				out.WriteString(`<a href="` + html.EscapeString(val) + `">` + inner + "</a>")
+				out.WriteString(webLinkHTML(val, r.Style.Web.Display(), inner))
 			} else {
 				out.WriteString(inner)
 			}
@@ -584,6 +592,7 @@ func clearHTMLMark(r document.Run, kind string) document.Run {
 	switch kind {
 	case "link":
 		r.Style.Link = ""
+		r.Style.Web = document.WebLink{}
 	case "kbd":
 		r.Style.Kbd = false
 	case "bold":
@@ -833,6 +842,7 @@ func applyElementTagStyle(n *xhtml.Node, style document.Style) document.Style {
 	case atom.A:
 		if href := strings.TrimSpace(attr(n, "href")); safeLinkURL(href) {
 			style.Link = href
+			style.Web = readLinkDisplay(n, href).WebLink()
 		}
 	}
 	return style
@@ -934,6 +944,7 @@ func applyInlineHTMLToken(raw string, stack *[]htmlStyleFrame, style *document.S
 				style.Annotation, style.AnnotationColor = "", ""
 			case atom.A:
 				style.Link = ""
+				style.Web = document.WebLink{}
 			case atom.Kbd:
 				style.Kbd = false
 			case atom.Code, atom.Samp, atom.Tt:

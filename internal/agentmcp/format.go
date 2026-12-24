@@ -149,8 +149,10 @@ $$
 \mathcal{L}(\theta) = \frac{1}{N}\sum_{i=1}^{N} \left\| f_\theta(x_i) - y_i \right\|_2^2
 $$
 ` + "```" + `
-- **Native Mermaid** (` + "`flowchart`" + ` / ` + "`graph`" + ` and ` + "`sequenceDiagram`" + ` are rendered natively as crisp vector graphics):
+- **Native Mermaid** (` + "`flowchart`" + ` / ` + "`graph`" + `, ` + "`sequenceDiagram`" + `, ` + "`stateDiagram-v2`" + `, ` + "`erDiagram`" + ` and ` + "`timeline`" + ` are rendered natively as crisp vector graphics):
 ` + "````markdown\n```mermaid\nflowchart LR\n  A[本地 Agent] -->|MCP / CLI| B{ArcMD 控制层}\n  B -->|窗口运行中| C([实时 IPC 刷新 UI])\n  B -->|无窗口| D[(原子写盘与索引同步)]\n```\n````" + `
+- **Database tables and their relationships**: use ` + "`erDiagram`" + `, with one ` + "`type name PK|FK|UK \"comment\"`" + ` line per column:
+` + "````markdown\n```mermaid\nerDiagram\n  USER ||--o{ ORDER : 下单\n  USER {\n    bigint id PK\n    string email UK \"登录邮箱\"\n  }\n  ORDER {\n    bigint id PK\n    bigint user_id FK\n  }\n```\n````" + `
 
 ### 3.5 Alignment, Indentation & Rich Media Embeds
 - **Aligned / indented paragraph or heading**:
@@ -192,7 +194,7 @@ ArcMD whiteboards are amphibious ` + "`.excalidraw.svg`" + ` files: valid standa
 > **Best Practice for Agents**: Do NOT hand-encode base64 SVG metadata. Always call ` + "`whiteboard_write`" + ` (MCP) or ` + "`arcmd board write`" + ` (CLI), which generates Rough hand-drawn SVG paths, computes geometry bindings, writes the ` + "`.excalidraw.svg`" + ` file, and optionally embeds it into a Markdown document!
 
 Two authoring inputs are supported by ` + "`whiteboard_write`" + ` / ` + "`arcmd board write`" + `:
-1. **Mermaid-to-Whiteboard** (` + "`mermaid`" + `): Pass any ` + "`flowchart`" + ` / ` + "`graph`" + ` or ` + "`sequenceDiagram`" + `; ArcMD automatically lays out hand-drawn boxes, diamonds, cylinders, subgraphs (frames), sticky notes, and bound arrows.
+1. **Mermaid-to-Whiteboard** (` + "`mermaid`" + `): Pass any ` + "`flowchart`" + ` / ` + "`graph`" + `, ` + "`sequenceDiagram`" + `, ` + "`stateDiagram-v2`" + ` or ` + "`erDiagram`" + `; ArcMD automatically lays out hand-drawn boxes, diamonds, cylinders, subgraphs (frames), sticky notes, and bound arrows. A whiteboard has no crow's foot symbols, so prefer a ` + "`mermaid`" + ` code block when the cardinality of an ER diagram matters.
 2. **Declarative Elements JSON** (` + "`elements`" + `):
    - **Element types**: ` + "`rectangle`" + `, ` + "`diamond`" + `, ` + "`ellipse`" + `, ` + "`stadium`" + `, ` + "`cylinder`" + `, ` + "`hexagon`" + `, ` + "`parallelogram`" + `, ` + "`triangle`" + `, ` + "`cloud`" + `, ` + "`star`" + `, ` + "`callout`" + `, ` + "`document`" + `, ` + "`actor`" + `, ` + "`note`" + ` (sticky note), ` + "`frame`" + `, ` + "`text`" + `, ` + "`arrow`" + `, ` + "`line`" + `.
    - **Semantic colors** (auto-adapt to light/dark paper): ` + "`ink`" + `, ` + "`gray`" + `, ` + "`red`" + `, ` + "`orange`" + `, ` + "`green`" + `, ` + "`blue`" + `, ` + "`purple`" + `.

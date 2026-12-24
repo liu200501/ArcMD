@@ -62,6 +62,16 @@ The standalone CLI runs on macOS 13 or later and on Linux. Skip this step if you
 brew install ciao1019/tap/arcmd-cli
 ```
 
+## Viewing and annotating images
+
+Open an image in a document or a knowledge card cover to zoom, pan, or browse the gallery. Use the annotation tools to add freehand strokes, arrows, rectangles, ellipses, or text. **Save Copy** keeps the original file and all its references intact.
+
+When cropping, rotating, or annotating a shared local PNG or JPEG, review the references before overwriting. **Current Reference Only** creates a new file and updates the selected occurrence. **All References** replaces the original file after backing it up in Recently Deleted.
+
+ArcMD checks references again before overwriting. If the list changes while you review it, you’ll see the updated list. If the original cannot be decoded, you can retry or save a copy from the preview. A failed crop keeps your selection.
+
+When you quick-edit a card in the library or picker, image changes stay in the draft until you save the card. Cancel discards those changes. Files you explicitly created with **Save Copy** remain on disk. ArcMD stops the save if the card has changed elsewhere.
+
 ## Knowledge cards
 
 Open **Library → Knowledge Cards** to organize reusable notes. Each card is a Markdown file in the Space’s `卡片/` folder.

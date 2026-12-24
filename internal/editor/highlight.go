@@ -1604,7 +1604,7 @@ func lexMarkdownLine(line string, pg Page) []ui.Span {
 	return spans
 }
 
-var mermaidKeywords = wordSet("flowchart graph sequenceDiagram stateDiagram timeline title section accTitle accDescr state subgraph end direction participant actor autonumber activate deactivate loop alt else opt par and rect Note note left right of over as choice fork join hide empty description TD TB LR RL BT")
+var mermaidKeywords = wordSet("flowchart graph sequenceDiagram stateDiagram timeline erDiagram title section accTitle accDescr state subgraph end direction participant actor autonumber activate deactivate loop alt else opt par and rect Note note left right of over as choice fork join hide empty description PK FK UK TD TB LR RL BT")
 
 func lexMermaidLine(line string, pg Page) []ui.Span {
 	var spans []ui.Span

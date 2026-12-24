@@ -172,17 +172,36 @@ func Wrap(key string, opts Options, wrapStyle []style.Attr, scrollStyle []style.
 	return scrollEl
 }
 
+// Handle lets callers explicitly notify an attached overlay scrollbar when
+// user-initiated scrolling bypasses wheelHost.OnScroll (for example, virtual
+// mouse-wheel gliding or keyboard page navigation). A zero Handle is a no-op.
+type Handle struct {
+	notifyV func(dx, dy float32)
+	notifyH func(dx, dy float32)
+}
+
+// NotifyScroll reveals the vertical and/or horizontal scrollbar for a
+// user-initiated scroll delta without modifying the scroll offset.
+func (h Handle) NotifyScroll(dx, dy float32) {
+	if h.notifyV != nil && dy != 0 {
+		h.notifyV(dx, dy)
+	}
+	if h.notifyH != nil && (dx != 0 || (h.notifyV == nil && dy != 0)) {
+		h.notifyH(dx, dy)
+	}
+}
+
 // Attach disables native scrollbars on scrollEl, tracks its ScrollState, and
 // mounts the unified floating overlay scrollbar(s) inside the current parent
 // element (which must be the wrapper box matching scrollEl's bounds).
-func Attach(scrollEl ui.Element, opts Options) {
-	AttachHost(scrollEl, scrollEl, opts)
+func Attach(scrollEl ui.Element, opts Options) Handle {
+	return AttachHost(scrollEl, scrollEl, opts)
 }
 
 // AttachHost works like Attach, but listens for wheel events on wheelHost
 // instead of scrollEl. Use this for virtual containers like ui.List whose own
 // internal x.onScroll callback would be overwritten by scrollEl.OnScroll.
-func AttachHost(scrollEl, wheelHost ui.Element, opts Options) {
+func AttachHost(scrollEl, wheelHost ui.Element, opts Options) Handle {
 	v, h := opts.axes()
 	state := opts.Track
 	if state == nil {
@@ -197,20 +216,21 @@ func AttachHost(scrollEl, wheelHost ui.Element, opts Options) {
 	if h {
 		notifyH = mountAxis(state, true, v, opts)
 	}
+	handle := Handle{notifyV: notifyV, notifyH: notifyH}
 	// Listen for real user wheel / trackpad gestures without consuming them:
 	// MyGo runs non-virtual OnScroll handlers before native ScrollView or
 	// virtual List scrolling, so returning false preserves smooth scrolling
 	// and outer swipe handlers while ensuring programmatic layout/anchor
 	// adjustments never flash the bar.
 	wheelHost.OnScroll(func(ev ui.ScrollEvent) bool {
-		if notifyV != nil && ev.DY != 0 {
-			notifyV(ev.DX, ev.DY)
+		dx, dy := ev.DX, ev.DY
+		if ev.Mods&ui.Shift != 0 && dx == 0 && dy != 0 {
+			dx, dy = dy, 0
 		}
-		if notifyH != nil && (ev.DX != 0 || (notifyV == nil && ev.DY != 0)) {
-			notifyH(ev.DX, ev.DY)
-		}
+		handle.NotifyScroll(dx, dy)
 		return false
 	})
+	return handle
 }
 
 type axisState struct {
@@ -427,6 +447,7 @@ func mountAxis(state *ui.ScrollState, horizontal, hasOtherAxis bool, opts Option
 				return false
 			}
 			state.ScrollTo(next, state.Y())
+			notifyScroll(dx, 0)
 			return true
 		}
 		if ev.DY == 0 {
@@ -438,6 +459,7 @@ func mountAxis(state *ui.ScrollState, horizontal, hasOtherAxis bool, opts Option
 			return false
 		}
 		state.ScrollTo(state.X(), next)
+		notifyScroll(0, ev.DY)
 		return true
 	})
 

@@ -2,6 +2,7 @@ package document
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -174,6 +175,70 @@ func TestCopyAndPasteMultipleTableCellsPreservesStructureAndFormatting(t *testin
 	c22 := dst.Children[2].Children[2]
 	if c22.Text() != "B2" || !c22.Runs[0].Style.Bold {
 		t.Fatalf("dst(2,2) = %+v, want bold B2", c22)
+	}
+}
+
+func TestPasteOverCellRectangleAnchorsAtItsTopLeft(t *testing.T) {
+	// Both diagonals of the B:C rectangle, each dragged in both directions.
+	for _, drag := range [][4]int{{0, 1, 1, 2}, {1, 2, 0, 1}, {0, 2, 1, 1}, {1, 1, 0, 2}} {
+		tbl := Table(2, 4)
+		for r, row := range tbl.Children {
+			for c, cell := range row.Children {
+				cell.Runs = []Run{{Text: fmt.Sprintf("%c%d", 'A'+c, r+1)}}
+			}
+		}
+		e := NewEngine(&Document{Format: "arcmd", Version: CurrentVersion, Blocks: []*Block{tbl}})
+		tbl = e.Doc.Blocks[0]
+		before := e.Doc.PlainText()
+		from, _ := e.LeafByID(tbl.Children[drag[0]].Children[drag[1]].ID)
+		to, _ := e.LeafByID(tbl.Children[drag[2]].Children[drag[3]].ID)
+		if from.Start < to.Start {
+			e.Anchor, e.Caret = from.Start, to.End
+		} else {
+			e.Anchor, e.Caret = from.End, to.Start
+		}
+
+		e.Paste(e.Fragment())
+
+		if got := e.Doc.PlainText(); got != before {
+			t.Errorf("drag %v: pasting a selection over itself gave %q, want %q", drag, got, before)
+		}
+	}
+}
+
+func TestPasteOverCellRectangleExpandsAcrossMergedCells(t *testing.T) {
+	// Dragging along the anti-diagonal between C1 (0,2) and B2 (1,1) touches the
+	// merged A1:B1 span at (0,0), so Expand must shift the anchor left to (0,0).
+	for _, drag := range [][4]int{{0, 2, 1, 1}, {1, 1, 0, 2}} {
+		tbl := Table(2, 4)
+		for r, row := range tbl.Children {
+			for c, cell := range row.Children {
+				cell.Runs = []Run{{Text: fmt.Sprintf("%c%d", 'A'+c, r+1)}}
+			}
+		}
+		e := NewEngine(&Document{Format: "arcmd", Version: CurrentVersion, Blocks: []*Block{tbl}})
+		e.MergeCells(tbl.ID, CellRange{Row0: 0, Col0: 0, Row1: 0, Col1: 1})
+		tbl = e.Doc.Blocks[0]
+		before := e.Doc.PlainText()
+		from, _ := e.LeafByID(tbl.Children[drag[0]].Children[drag[1]].ID)
+		to, _ := e.LeafByID(tbl.Children[drag[2]].Children[drag[3]].ID)
+		if from.Start < to.Start {
+			e.Anchor, e.Caret = from.Start, to.End
+		} else {
+			e.Anchor, e.Caret = from.End, to.Start
+		}
+
+		e.Paste(e.Fragment())
+
+		if got := e.Doc.PlainText(); got != before {
+			t.Errorf("drag %v: pasting over merged rectangle gave %q, want %q", drag, got, before)
+		}
+		if got := tbl.Children[0].Children[0].ColSpan; got != 2 {
+			t.Errorf("drag %v: merged ColSpan = %d, want 2", drag, got)
+		}
+		if got := tbl.Children[0].Children[3].Text(); got != "D1" {
+			t.Errorf("drag %v: untouched cell (0,3) = %q, want D1", drag, got)
+		}
 	}
 }
 
@@ -387,5 +452,250 @@ func TestTableV17HeaderWidthAndRowHeight(t *testing.T) {
 	}
 	if backV15, err := e.Doc.EncodeFile(); err != nil || !strings.Contains(backV15, `"version": 15`) {
 		t.Fatalf("reset table should encode back as v15: err=%v data=%s", err, backV15)
+	}
+}
+
+func TestTableV18HeaderColAndStyle(t *testing.T) {
+	tbl := Table(3, 3)
+	for r := 0; r < 3; r++ {
+		for c := 0; c < 3; c++ {
+			tbl.Children[r].Children[c].Runs = []Run{{Text: fmt.Sprintf("R%dC%d", r, c)}}
+		}
+	}
+	e := NewEngine(&Document{Format: "arcmd", Version: CurrentVersion, Blocks: []*Block{tbl}})
+	tbl = e.Doc.Blocks[0]
+
+	// 1. Plain table keeps v15 file compatibility.
+	if encoded, err := e.Doc.EncodeFile(); err != nil || !strings.Contains(encoded, `"version": 15`) {
+		t.Fatalf("plain table EncodeFile got err=%v data=%s", err, encoded)
+	}
+
+	// 2. Toggle HeaderCol on -> v18, TableIsHeaderCell marks row 0 and col 0, undoable.
+	e.SetTableHeaderCol(tbl.ID, true)
+	if !TableHasHeaderCol(tbl) || !TableIsHeaderCell(tbl, 0, 0) || !TableIsHeaderCell(tbl, 1, 0) || TableIsHeaderCell(tbl, 1, 1) {
+		t.Fatalf("TableHasHeaderCol/TableIsHeaderCell mismatch: headerCol=%v", tbl.HeaderCol)
+	}
+	fileData, err := e.Doc.EncodeFile()
+	if err != nil || !strings.Contains(fileData, `"version": 18`) {
+		t.Fatalf("v18 HeaderCol EncodeFile got err=%v data=%s", err, fileData)
+	}
+	decoded, err := Decode(fileData)
+	if err != nil || !SameDocument(e.Doc, decoded) {
+		t.Fatalf("v18 Decode round-trip failed: err=%v", err)
+	}
+	v17 := strings.Replace(fileData, `"version": 18`, `"version": 17`, 1)
+	if _, err := Decode(v17); err == nil {
+		t.Fatal("v17 JSON with v18 table fields must fail to decode")
+	}
+
+	// 3. TableStyle transitions, aliases, invalid input ignored, and undo/redo.
+	e.SetTableStyle(tbl.ID, "three-line")
+	if tbl.TableStyle != TableStyleThreeLine {
+		t.Fatalf("TableStyle = %q, want %q", tbl.TableStyle, TableStyleThreeLine)
+	}
+	e.SetTableStyle(tbl.ID, "unknown-style")
+	if tbl.TableStyle != TableStyleThreeLine {
+		t.Fatalf("invalid TableStyle should be ignored, got %q", tbl.TableStyle)
+	}
+	e.SetTableStyle(tbl.ID, "zebra")
+	if tbl.TableStyle != TableStyleStriped {
+		t.Fatalf("zebra alias should normalize to striped, got %q", tbl.TableStyle)
+	}
+	e.Undo()
+	tbl = e.Doc.Blocks[0]
+	if tbl.TableStyle != TableStyleThreeLine {
+		t.Fatalf("Undo TableStyle got %q, want %q", tbl.TableStyle, TableStyleThreeLine)
+	}
+	e.Redo()
+	tbl = e.Doc.Blocks[0]
+	if tbl.TableStyle != TableStyleStriped {
+		t.Fatalf("Redo TableStyle got %q, want %q", tbl.TableStyle, TableStyleStriped)
+	}
+
+	// 4. sliceTableRange preserves TableStyle always and HeaderCol only when col 0 is included.
+	fullSlice := sliceTableRange(tbl, CellRange{Row0: 0, Col0: 0, Row1: 2, Col1: 2})
+	if fullSlice == nil || !fullSlice.HeaderCol || fullSlice.TableStyle != TableStyleStriped {
+		t.Fatalf("full range extract lost HeaderCol/TableStyle: %+v", fullSlice)
+	}
+	subSlice := sliceTableRange(tbl, CellRange{Row0: 0, Col0: 1, Row1: 2, Col1: 2})
+	if subSlice == nil || subSlice.HeaderCol || subSlice.TableStyle != TableStyleStriped {
+		t.Fatalf("col 1..2 extract should drop HeaderCol and keep TableStyle: %+v", subSlice)
+	}
+
+	// 5. Validation rejects v18 fields on wrong block kind or invalid style name.
+	badCol := New()
+	badCol.Blocks[0].HeaderCol = true
+	if err := badCol.Validate(); err == nil {
+		t.Fatal("HeaderCol on paragraph must fail Validate")
+	}
+	badStyleKind := New()
+	badStyleKind.Blocks[0].TableStyle = TableStyleThreeLine
+	if err := badStyleKind.Validate(); err == nil {
+		t.Fatal("TableStyle on paragraph must fail Validate")
+	}
+	badStyleVal := &Document{Format: "arcmd", Version: CurrentVersion, Blocks: []*Block{Table(2, 2)}}
+	badStyleVal.Blocks[0].TableStyle = "neon-rainbow"
+	if err := badStyleVal.Validate(); err == nil {
+		t.Fatal("unknown TableStyle must fail Validate")
+	}
+
+	// 6. Clearing HeaderCol and TableStyle drops EncodeFile back to v15.
+	e.SetTableHeaderCol(tbl.ID, false)
+	e.SetTableStyle(tbl.ID, "default")
+	if tbl.HeaderCol || tbl.TableStyle != "" {
+		t.Fatalf("clearing v18 fields failed: headerCol=%v style=%q", tbl.HeaderCol, tbl.TableStyle)
+	}
+	if backV15, err := e.Doc.EncodeFile(); err != nil || !strings.Contains(backV15, `"version": 15`) {
+		t.Fatalf("cleared table should encode back as v15: err=%v data=%s", err, backV15)
+	}
+}
+
+func TestReplaceCrossRowTableCellRangeKeepsUnselectedCells(t *testing.T) {
+	newSample := func() (*Engine, *Block) {
+		tbl := Table(3, 4)
+		vals := [][]string{
+			{"编号", "B 列", "C 列", "D 列"},
+			{"061", "B061", "C061", "D061"},
+			{"062", "B062", "C062", "D062"},
+		}
+		for r, row := range vals {
+			for c, text := range row {
+				tbl.Children[r].Children[c].Runs = []Run{{Text: text}}
+			}
+		}
+		e := NewEngine(&Document{Format: "arcmd", Version: CurrentVersion, Blocks: []*Block{tbl}})
+		return e, e.Doc.Blocks[0]
+	}
+
+	cellTexts := func(tbl *Block) [][]string {
+		out := make([][]string, len(tbl.Children))
+		for r, row := range tbl.Children {
+			out[r] = make([]string, len(row.Children))
+			for c, cell := range row.Children {
+				out[r][c] = cell.Text()
+			}
+		}
+		return out
+	}
+
+	// 1. Delete / Cut across first column (061 -> 062) leaves B/C/D untouched and undo restores.
+	for _, tc := range []struct {
+		name string
+		r0   int
+		c0   int
+		r1   int
+		c1   int
+		text string
+		want [][]string
+	}{
+		{
+			name: "forward single column delete",
+			r0:   1, c0: 0, r1: 2, c1: 0, text: "",
+			want: [][]string{
+				{"编号", "B 列", "C 列", "D 列"},
+				{"", "B061", "C061", "D061"},
+				{"", "B062", "C062", "D062"},
+			},
+		},
+		{
+			name: "reverse single column type",
+			r0:   2, c0: 0, r1: 1, c1: 0, text: "X",
+			want: [][]string{
+				{"编号", "B 列", "C 列", "D 列"},
+				{"X", "B061", "C061", "D061"},
+				{"", "B062", "C062", "D062"},
+			},
+		},
+		{
+			name: "reverse diagonal 2x2 rect delete",
+			r0:   1, c0: 2, r1: 2, c1: 1, text: "",
+			want: [][]string{
+				{"编号", "B 列", "C 列", "D 列"},
+				{"061", "", "", "D061"},
+				{"062", "", "", "D062"},
+			},
+		},
+		{
+			name: "reverse diagonal 2x2 rect type anchors top-left",
+			r0:   2, c0: 1, r1: 1, c1: 2, text: "NEW",
+			want: [][]string{
+				{"编号", "B 列", "C 列", "D 列"},
+				{"061", "NEW", "", "D061"},
+				{"062", "", "", "D062"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, tbl := newSample()
+			before := cellTexts(tbl)
+			from, _ := e.LeafByID(tbl.Children[tc.r0].Children[tc.c0].ID)
+			to, _ := e.LeafByID(tbl.Children[tc.r1].Children[tc.c1].ID)
+			start, end := from.Start, to.End
+			if from.Start > to.Start {
+				start, end = from.End, to.Start
+			}
+			e.SetSelection(start, end)
+			e.Replace(e.Anchor, e.Caret, tc.text)
+
+			got := cellTexts(e.Doc.Blocks[0])
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if err := e.Doc.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			topLeftLeaf, _ := e.LeafByID(e.Doc.Blocks[0].Children[min(tc.r0, tc.r1)].Children[min(tc.c0, tc.c1)].ID)
+			if e.Caret != topLeftLeaf.Start+Len(tc.text) {
+				t.Fatalf("caret = %d, want %d", e.Caret, topLeftLeaf.Start+Len(tc.text))
+			}
+
+			e.Undo()
+			if restored := cellTexts(e.Doc.Blocks[0]); !reflect.DeepEqual(restored, before) {
+				t.Fatalf("undo got %q, want %q", restored, before)
+			}
+		})
+	}
+
+	// 2. Merged cell crossing the rectangle edge expands the cleared area without clearing outside cells.
+	e, tbl := newSample()
+	e.MergeCells(tbl.ID, CellRange{Row0: 1, Col0: 1, Row1: 2, Col1: 2})
+	tbl = e.Doc.Blocks[0]
+	from, _ := e.LeafByID(tbl.Children[1].Children[0].ID)
+	to, _ := e.LeafByID(tbl.Children[2].Children[1].ID) // covered by (1,1), falls back below
+	if to.Block == nil || to.Block.ID != tbl.Children[2].Children[1].ID {
+		// Select from (1,0) to (1,1) anchor spanning rows 1..2 cols 1..2.
+		to, _ = e.LeafByID(tbl.Children[1].Children[1].ID)
+	}
+	e.SetSelection(from.Start, to.End)
+	e.Replace(e.Anchor, e.Caret, "")
+	wantMerged := [][]string{
+		{"编号", "B 列", "C 列", "D 列"},
+		{"", "", "", "D061"},
+		{"", "", "", "D062"},
+	}
+	if got := cellTexts(e.Doc.Blocks[0]); !reflect.DeepEqual(got, wantMerged) {
+		t.Fatalf("merged range delete got %q, want %q", got, wantMerged)
+	}
+
+	// 3. Pasting a styled single paragraph onto a reverse-diagonal rectangle puts styling in top-left.
+	e, tbl = newSample()
+	from, _ = e.LeafByID(tbl.Children[1].Children[2].ID)
+	to, _ = e.LeafByID(tbl.Children[2].Children[1].ID)
+	e.SetSelection(from.Start, to.End)
+	frag := New()
+	frag.Blocks[0].Runs = []Run{{Text: "Hi", Style: Style{Bold: true}}}
+	e.Paste(frag)
+	tbl = e.Doc.Blocks[0]
+	wantPaste := [][]string{
+		{"编号", "B 列", "C 列", "D 列"},
+		{"061", "Hi", "", "D061"},
+		{"062", "", "", "D062"},
+	}
+	if got := cellTexts(tbl); !reflect.DeepEqual(got, wantPaste) {
+		t.Fatalf("paste got %q, want %q", got, wantPaste)
+	}
+	topLeft := tbl.Children[1].Children[1]
+	if len(topLeft.Runs) != 1 || !topLeft.Runs[0].Style.Bold {
+		t.Fatalf("expected bold pasted run in top-left cell, got %+v", topLeft.Runs)
 	}
 }

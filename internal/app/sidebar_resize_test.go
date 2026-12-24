@@ -34,6 +34,7 @@ func TestSidebarDragResizeClampResetPeekAndLibrary(t *testing.T) {
 		t.Fatalf("prefs default %v and sidebarWidth %v disagree", prefs.DefaultSidebarWidth, sidebarWidth)
 	}
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	tt.Resize(1200, 760)
 	if err := vault.Write(root(a), "report-engine-unified-extra.md", "# 长文件名\n"); err != nil {
 		t.Fatal(err)
@@ -274,6 +275,7 @@ func TestSidebarDragResizeClampResetPeekAndLibrary(t *testing.T) {
 
 func TestWideSidebarDelaysAutoUnfold(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	tt.Frame()
 	a.setSidebarWidth(400)
 	tt.Frame()
@@ -306,6 +308,7 @@ func TestWideSidebarDelaysAutoUnfold(t *testing.T) {
 
 func TestSidebarResizeReflowsFavoriteTiles(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	sp := a.state.ActiveSpace()
 	a.state.Favorites = nil
 	for _, name := range []string{"First", "Second", "Third", "Fourth"} {
@@ -353,6 +356,7 @@ func TestSidebarResizeReflowsFavoriteTiles(t *testing.T) {
 
 func TestSidebarClampedClickPreservesPreferredWidth(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	a.setSidebarWidth(prefs.MaxSidebarWidth)
 	tt.Resize(900, 760)
 	tt.Advance(slide)
@@ -374,6 +378,7 @@ func TestSidebarClampedClickPreservesPreferredWidth(t *testing.T) {
 func TestSidebarResizeSnapshot(t *testing.T) {
 	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render the sidebar resize")
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	if err := vault.Write(root(a), "report-engine-unified-extra.md", "# 长文件名\n\n正文。\n"); err != nil {
 		t.Fatal(err)
 	}

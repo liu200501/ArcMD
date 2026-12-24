@@ -84,6 +84,28 @@ func EstimateTextBounds(text string, fontSize float32) (w, h float32) {
 	return maxW + 12, float32(len(lines))*lineH + 6
 }
 
+// ConnectorLabelPoint is where the label of an arrow or line is centered: the
+// middle of its bounds, or of its longest leg when straight legs lead around
+// that middle and would leave the label beside the line.
+func ConnectorLabelPoint(el *Element) (float32, float32) {
+	cx, cy := ElementBounds(el).Center()
+	if len(el.Points) < 3 || el.Smooth && !el.Elbowed {
+		return cx, cy
+	}
+	x, y, longest := cx, cy, float32(0)
+	for i, b := range el.Points[1:] {
+		a := el.Points[i]
+		ax, ay, bx, by := el.X+a[0], el.Y+a[1], el.X+b[0], el.Y+b[1]
+		if pointSegDist(cx, cy, ax, ay, bx, by) < 4 {
+			return cx, cy
+		}
+		if d := float32(math.Hypot(float64(bx-ax), float64(by-ay))); d > longest {
+			x, y, longest = (ax+bx)/2, (ay+by)/2, d
+		}
+	}
+	return x, y
+}
+
 // ElementBounds returns the normalized axis-aligned bounding box of el.
 func ElementBounds(el *Element) Box {
 	if el == nil {

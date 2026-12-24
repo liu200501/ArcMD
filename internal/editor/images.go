@@ -203,9 +203,11 @@ func (e *Editor) InvalidateImage(src string) {
 	if e.images != nil {
 		delete(e.images, src)
 	}
-	if v := &e.imageViewer; v.open && v.pending != nil && v.gallery[v.pending.index].src == src {
-		e.loadGalleryImage(*v.pending)
+	if src == "" || src == e.Doc.Cover {
+		e.header.coverImage = nil
+		e.header.coverRes = ImageResource{}
 	}
+	e.imageViewer.InvalidateImage(src, e.images)
 	e.invalidateImageLayouts(src)
 	e.ready = false
 	e.invalidate()
@@ -315,6 +317,7 @@ func (e *Editor) ClearImages() {
 	}
 	clear(e.books)
 	e.books = nil
+	e.clearWebLinkCache()
 	for _, section := range e.noteSections {
 		if section.editor != nil {
 			section.editor.ClearImages()
@@ -503,84 +506,38 @@ type imageAction struct {
 	bounds     ui.Rect
 }
 
-type galleryImageItem struct {
-	name, src string
-	local     bool
-}
-
-type galleryRequest struct {
-	index, step int
-	updates     *ui.Signal[uint64]
-}
-
-type imageViewer struct {
-	open, actual bool
-	zoom         float32
-	pan          ui.Point
-	shownScale   float32
-	shownPan     ui.Point
-	zoomAtTime   time.Time
-	openedAt     time.Time
-	origin       ui.Rect
-	name         string
-	bitmap       *ui.Bitmap
-	bitmapDark   *ui.Bitmap
-	frames       []*ui.Bitmap
-	delays       []time.Duration
-	loopCount    uint16
-	width        int
-	height       int
-	svg          *ui.SVG
-	svgDark      *ui.SVG
-	scroll       scrollPosition
-	gallery      []galleryImageItem
-	galleryIndex int
-	pending      *galleryRequest
-	lightboxOpts Options
-}
-
-func (v *imageViewer) hasVisual() bool {
-	if v.bitmap != nil {
-		w, h := v.bitmap.Size()
-		if w > 0 && h > 0 {
-			return true
+// SetImageCaption updates the caption text of image block id in a single
+// undoable edit, shared by inline caption editing and the ImageViewer caption bar.
+func (e *Editor) SetImageCaption(id, caption string) bool {
+	if e == nil || e.ReadOnly || id == "" {
+		return false
+	}
+	leaf, ok := e.Engine.LeafByID(id)
+	if !ok || leaf.Block == nil || !isPictureBlock(leaf.Block) {
+		return false
+	}
+	e.UnmarkText()
+	e.Engine.Edit(func() {
+		if l, ok := e.Engine.LeafByID(id); ok && l.Block != nil {
+			l.Block.Runs = []document.Run{{Text: caption}}
 		}
-	}
-	if v.svg != nil {
-		_, _, ok := validSVGDimensions(v.svg.Size())
-		return ok
-	}
-	return false
-}
-
-func (v *imageViewer) svgFor(dark bool) *ui.SVG {
-	if dark && v.svgDark != nil {
-		return v.svgDark
-	}
-	return v.svg
-}
-
-func (v *imageViewer) bitmapFor(dark bool) *ui.Bitmap {
-	if dark && v.bitmapDark != nil {
-		return v.bitmapDark
-	}
-	return v.bitmap
-}
-
-func (v *imageViewer) intrinsicSize() (float32, float32) {
-	if v.bitmap != nil {
-		if v.width > 0 && v.height > 0 {
-			return float32(v.width), float32(v.height)
+	})
+	if strings.TrimSpace(caption) != "" {
+		if e.captionedImages == nil {
+			e.captionedImages = make(map[string]bool)
 		}
-		w, h := v.bitmap.Size()
-		return float32(w), float32(h)
+		e.captionedImages[id] = true
+	} else {
+		delete(e.captionedImages, id)
 	}
-	if v.svg != nil {
-		if vw, vh, ok := validSVGDimensions(v.svg.Size()); ok {
-			return vw, vh
-		}
+	if e.imageCaptionID == id {
+		e.imageCaptionID = ""
 	}
-	return 0, 0
+	delete(e.cache, id)
+	delete(e.heightHints, id)
+	e.ready = false
+	e.sync()
+	return true
 }
 
 // ReplaceImage preserves the current composition and makes the replacement a
@@ -1682,36 +1639,36 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 			}
 
 			// 3. Edit & replace.
-			canCrop := o.CropImage != nil && f.resource.Local && f.resource.Bitmap != nil && len(f.resource.Frames) == 0
-			canTransform := o.TransformImage != nil && f.resource.Local && f.resource.Bitmap != nil && len(f.resource.Frames) == 0
+			canCrop := o.EditImage != nil && !e.ReadOnly && f.resource.Local && f.resource.Bitmap != nil && len(f.resource.Frames) == 0
+			canTransform := !e.ReadOnly && o.EditImage != nil && f.resource.Local && f.resource.Bitmap != nil && len(f.resource.Frames) == 0
 			if !e.ReadOnly {
 				m.Separator()
-				GlassMenuItem(m, iconPencil, i18n.T("编辑图片说明…")).OnClick(func() {
+				GlassMenuItem(m, iconMessageSquareText, i18n.T("编辑图片说明…")).OnClick(func() {
 					e.FocusBlock(id)
 					e.imageCaptionID, e.ready, e.RequestFocus = id, false, true
 				})
 				if canCrop {
-					GlassMenuItem(m, iconFrame, i18n.T("裁剪图片…")).OnClick(func() {
+					GlassMenuItem(m, iconCrop, i18n.T("裁剪图片…")).OnClick(func() {
 						e.openCropper(id, src, f.resource.Bitmap)
 					})
 				}
 				if canTransform {
 					GlassSubmenuItem(m, iconRotateCw, i18n.T("旋转与翻转"), func(sub *PopupMenu) {
 						GlassMenuItem(sub, iconRotateCw, i18n.T("顺时针旋转 90°")).OnClick(func() {
-							o.TransformImage(id, -1, src, ImageRotateCW)
+							o.transformImage(id, -1, src, ImageRotateCW)
 						})
 						GlassMenuItem(sub, iconRotateCcw, i18n.T("逆时针旋转 90°")).OnClick(func() {
-							o.TransformImage(id, -1, src, ImageRotateCCW)
+							o.transformImage(id, -1, src, ImageRotateCCW)
 						})
 						GlassMenuItem(sub, iconRefreshCW, i18n.T("旋转 180°")).OnClick(func() {
-							o.TransformImage(id, -1, src, ImageRotate180)
+							o.transformImage(id, -1, src, ImageRotate180)
 						})
 						sub.Separator()
 						GlassMenuItem(sub, iconFlipHorizontal, i18n.T("水平翻转")).OnClick(func() {
-							o.TransformImage(id, -1, src, ImageFlipH)
+							o.transformImage(id, -1, src, ImageFlipH)
 						})
 						GlassMenuItem(sub, iconFlipVertical, i18n.T("垂直翻转")).OnClick(func() {
-							o.TransformImage(id, -1, src, ImageFlipV)
+							o.transformImage(id, -1, src, ImageFlipV)
 						})
 					})
 				}
@@ -1731,12 +1688,12 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 				m.Separator()
 				if f.resource.Local {
 					if o.RevealImage != nil {
-						GlassMenuItem(m, iconExternalLink, i18n.T("在文件夹中显示")).OnClick(func() {
+						GlassMenuItem(m, iconFolderOpen, i18n.T("在文件夹中显示")).OnClick(func() {
 							o.RevealImage(src)
 						})
 					}
 					if o.OpenImageExternal != nil {
-						GlassMenuItem(m, iconFolderOpen, i18n.T("用默认应用打开")).OnClick(func() {
+						GlassMenuItem(m, iconExternalLink, i18n.T("用默认应用打开")).OnClick(func() {
 							o.OpenImageExternal(src)
 						})
 					}
@@ -1775,85 +1732,88 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 				}
 			}
 		})
-		if !e.ReadOnly && !f.inImageRow && isPictureBlock(row.leaf.Block) && r.W >= 180 && r.H >= 72 {
-			t := c.Theme()
-			pill := ui.Row().Key(key+":align-pill").
-				Style(style.Position(style.Absolute), style.Left(r.X+8), style.Top(r.Y+8), style.Height(28), style.Padding(2), style.Gap(2), style.Align(style.Center),
-					style.Radius(14), style.Background(e.page.Popover), style.BorderWidth(1), style.BorderColor(e.page.TableLine))
-			pillHover := hoverSignal(pill)
-			pill.Hidden(func() bool {
-				e.mount.revision.Get()
-				if e.imgDrag.active {
-					return true
-				}
-				return !pictureHover.Get() && !pillHover.Get() && !picture.Focused() && !e.hovered(r, 0) && !pill.FocusWithin()
-			})
-			curAlign := row.leaf.Block.Align
-			pill.Children(func() {
-				for _, opt := range []struct {
-					key, val, tip string
-					icon          *ui.SVG
-				}{
-					{"left", "", i18n.T("左对齐"), iconAlignLeft},
-					{"center", "center", i18n.T("居中"), iconAlignCenter},
-					{"right", "right", i18n.T("右对齐"), iconAlignRight},
-				} {
-					active := (opt.val == "" && (curAlign == "" || curAlign == "left")) || curAlign == opt.val
-					btn := ui.ButtonBase().Key(key+":align:"+opt.key).
-						Style(style.Width(24), style.Height(22), style.Radius(11), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).
-						Label(opt.tip).Tooltip(opt.tip).KeepFocus()
-					if active {
-						btn.Style(style.Background(e.page.Hover))
-					}
-					btn.Style(style.Hover(style.Background(e.page.Hover)))
-					btn.Style(style.FocusVisible(style.BorderWidth(2), style.BorderColor(style.Palette.Accent)))
-					ink := e.page.Caption
-					if active {
-						ink = t.Accent
-					}
-					btn.Children(func() {
-						ui.Icon(opt.icon).Style(style.FontSize(13), style.TextColor(ink))
-					})
-					val := opt.val
-					btn.OnClick(func() {
-						e.seedImageMotion(nil)
-						e.SetBlockAlign(id, val)
-						e.Focus()
-						e.invalidate()
-					})
-				}
-			})
+		type imageHUDKey struct {
+			dark         bool
+			menu, accent style.Color
 		}
-		if r.W >= 100 && r.H >= 56 {
-			button := e.imageButton(key+":"+"zoom", i18n.T("放大查看"), ui.Rect{X: r.X + r.W - 82, Y: r.Y + 8, W: 74, H: 28})
-			buttonHover := hoverSignal(button)
-			button.Style(style.Background(e.page.Popover)).Hidden(func() bool {
-				e.mount.revision.Get()
-				if e.imgDrag.active {
-					return true
-				}
-				return !pictureHover.Get() && !buttonHover.Get() && !picture.Focused() && !e.hovered(r, 0) && !button.FocusWithin()
-			})
-			button.OnClick(func() {
-				open()
-			})
-		}
-		if f.expandable && r.W >= 100 && r.H >= 72 {
-			toggleLabel := i18n.T("展开完整图片")
-			if !f.compact {
-				toggleLabel = i18n.T("收起图片")
+		ui.DynamicOn(func() imageHUDKey {
+			e.mount.revision.Get()
+			th := c.Theme()
+			var acc style.Color
+			if th != nil {
+				acc = th.Accent
 			}
-			tw, _ := textlayout.ShapeText(toggleLabel, style.Of(style.Font("system-ui"), style.FontSize(13)), 0).Size()
-			bw := min(r.W-16, max(float32(96), tw+28))
-			btn := e.imageButton(key+":"+"expand", toggleLabel, ui.Rect{X: r.X + (r.W-bw)/2, Y: r.Y + r.H - 36, W: bw, H: 28}).KeepFocus()
-			btn.Style(style.Background(e.page.Popover.Alpha(0.92))).Hidden(func() bool {
-				e.mount.revision.Get()
-				return e.imgDrag.active
-			})
-			btn.OnClick(func() {
-				e.ToggleImageExpand(id)
-			})
-		}
+			return imageHUDKey{dark: th != nil && th.Dark, menu: e.page.MenuAccent, accent: acc}
+		}, func(imageHUDKey) {
+			hudLook := ImageHUDLookOf(c.Theme(), e.page)
+			if !e.ReadOnly && !f.inImageRow && isPictureBlock(row.leaf.Block) && r.W >= 180 && r.H >= 72 {
+				pill := ImageHUDGroup(key+":align-pill", hudLook).
+					Style(style.Position(style.Absolute), style.Left(r.X+8), style.Top(r.Y+8))
+				pillHover := hoverSignal(pill)
+				pill.Hidden(func() bool {
+					e.mount.revision.Get()
+					if e.imgDrag.active {
+						return true
+					}
+					return !pictureHover.Get() && !pillHover.Get() && !picture.Focused() && !e.hovered(r, 0) && !pill.FocusWithin()
+				})
+				curAlign := row.leaf.Block.Align
+				pill.Children(func() {
+					for _, opt := range []struct {
+						key, val, tip string
+						icon          *ui.SVG
+					}{
+						{"left", "", i18n.T("左对齐"), iconAlignLeft},
+						{"center", "center", i18n.T("居中"), iconAlignCenter},
+						{"right", "right", i18n.T("右对齐"), iconAlignRight},
+					} {
+						active := (opt.val == "" && (curAlign == "" || curAlign == "left")) || curAlign == opt.val
+						btn := ImageHUDSegment(key+":align:"+opt.key, opt.icon, opt.tip, hudLook, active)
+						val := opt.val
+						btn.OnClick(func() {
+							e.seedImageMotion(nil)
+							e.SetBlockAlign(id, val)
+							e.Focus()
+							e.invalidate()
+						})
+					}
+				})
+			}
+			if r.W >= 72 && r.H >= 52 {
+				zoomPill := ImageHUDGroup(key+":zoom-pill", hudLook).
+					Style(style.Position(style.Absolute), style.Left(r.X+r.W-36), style.Top(r.Y+8))
+				zoomHover := hoverSignal(zoomPill)
+				zoomPill.Hidden(func() bool {
+					e.mount.revision.Get()
+					if e.imgDrag.active {
+						return true
+					}
+					return !pictureHover.Get() && !zoomHover.Get() && !picture.Focused() && !e.hovered(r, 0) && !zoomPill.FocusWithin()
+				})
+				zoomPill.Children(func() {
+					btn := ImageHUDSegment(key+":zoom", iconMaximize, i18n.T("放大查看"), hudLook, false)
+					btn.OnClick(func() {
+						open()
+					})
+				})
+			}
+			if f.expandable && r.W >= 100 && r.H >= 72 {
+				toggleLabel := i18n.T("展开完整图片")
+				if !f.compact {
+					toggleLabel = i18n.T("收起图片")
+				}
+				tw, _ := textlayout.ShapeText(toggleLabel, style.Of(style.Font("system-ui"), style.FontSize(12.5), style.FontWeight(500)), 0).Size()
+				bw := min(r.W-16, max(float32(96), tw+28))
+				btn := ImageHUDButton(key+":"+"expand", nil, toggleLabel, hudLook, ImageHUDButtonOpts{KeepFocus: true})
+				btn.Style(style.Position(style.Absolute), style.Left(r.X+(r.W-bw)/2), style.Top(r.Y+r.H-36), style.Width(bw)).Hidden(func() bool {
+					e.mount.revision.Get()
+					return e.imgDrag.active
+				})
+				btn.OnClick(func() {
+					e.ToggleImageExpand(id)
+				})
+			}
+		})
 	})
 	// Keep the captured resize handles mounted when shaping changes the
 	// image rectangle during a drag.
@@ -1892,197 +1852,6 @@ func (e *Editor) editImageCaption() {
 			e.imageCaptionID, e.ready = b.ID, false
 		}
 	}
-}
-
-func (e *Editor) imagePreview() {
-	c := ui.Current()
-	v := &e.imageViewer
-	if !v.open || !v.hasVisual() {
-		*v = imageViewer{}
-		return
-	}
-
-	w, h := c.Size().Get().Width, c.Size().Get().Height
-	w, h = max(200, w-48), max(160, h-48)
-	open := ui.NewSignal(true)
-	ui.Watch(open.Get, func(on, _ bool) {
-		if !on {
-			v.open = false
-			e.invalidate()
-		}
-	})
-	ui.DialogBase(open, func(backdrop, panel ui.Element) {
-		updates := ui.NewSignal(uint64(0))
-		changed := func() { updates.Set(updates.Peek() + 1) }
-		panel.Key("image-preview")
-		backdrop.Style(style.Background(e.page.Scrim)).Style(style.Of(ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Opacity: true, Pose: true}), style.Enter(style.Opacity(0))))
-		panel.Style(style.Width(w), style.Height(h)).Style(style.Padding(12)).Style(style.Gap(10)).Style(style.Radius(12)).Style(style.Background(style.Palette.Background)).Label(i18n.T("图片预览")).
-			Style(style.Of(ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 165 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Opacity: true, Pose: true}), style.Enter(style.Opacity(0), style.Scale(0.97))))
-		ui.Row().Style(style.Height(32), style.Gap(8), style.Align(style.Center)).Children(func() {
-			ui.Text(func() string { updates.Get(); return v.name }).Style(style.Grow(1), style.MinWidth(0), style.MaxLines(1), style.FontSize(14), style.FontWeight(600))
-			if len(v.gallery) > 1 {
-				ui.Button("‹").Label(i18n.T("上一张")).Tooltip(i18n.T("上一张") + " (←)").OnClick(func() {
-					e.switchLightboxImage(-1, updates)
-				})
-				ui.Text(func() string {
-					updates.Get()
-					if v.pending != nil {
-						return fmt.Sprintf("%d / %d…", v.pending.index+1, len(v.gallery))
-					}
-					return fmt.Sprintf("%d / %d", v.galleryIndex+1, len(v.gallery))
-				}).Style(style.FontSize(12))
-				ui.Button("›").Label(i18n.T("下一张")).Tooltip(i18n.T("下一张") + " (→)").OnClick(func() {
-					e.switchLightboxImage(1, updates)
-				})
-			}
-			ui.Button(func() string {
-				updates.Get()
-				if v.actual {
-					return i18n.T("适应窗口")
-				}
-				return i18n.T("原始大小")
-			}).OnClick(func() {
-				defer changed()
-				v.actual = !v.actual
-
-				v.scroll = scrollPosition{}
-				v.zoom, v.pan = 0, ui.Point{}
-			})
-			vw, vh := w-24, h-66
-			ui.Button("−").Label(i18n.T("缩小图片")).OnClick(func() {
-				defer changed()
-				v.zoomAt(v.scaleFor(vw, vh)/1.15, vw/2, vh/2, vw, vh)
-			})
-			ui.Text(func() string { updates.Get(); return fmt.Sprintf("%.0f%%", v.scaleFor(vw, vh)*100) }).Style(style.FontSize(12), style.Width(42))
-			ui.Button("+").Label(i18n.T("放大图片")).OnClick(func() {
-				defer changed()
-				v.zoomAt(v.scaleFor(vw, vh)*1.15, vw/2, vh/2, vw, vh)
-			})
-			ui.Button(i18n.T("关闭")).Tooltip(i18n.T("关闭 (Esc)")).OnClick(func() {
-				open.Set(false)
-			})
-		})
-		e.imageCanvas(w-24, h-66, updates)
-	})
-
-}
-
-func (e *Editor) switchLightboxImage(delta int, updates *ui.Signal[uint64]) {
-	v := &e.imageViewer
-	if len(v.gallery) <= 1 {
-		return
-	}
-	base := v.galleryIndex
-	if v.pending != nil {
-		base = v.pending.index
-	}
-	next := (base + delta + len(v.gallery)) % len(v.gallery)
-	if next == v.galleryIndex {
-		if v.pending != nil {
-			v.pending = nil
-			if updates != nil {
-				updates.Set(updates.Peek() + 1)
-			}
-		}
-		return
-	}
-	e.loadGalleryImage(galleryRequest{next, delta, updates})
-}
-
-// Only the displayed picture owns pixels. Reuse the document's local decoder
-// for evicted pictures, keeping the current one visible until it succeeds.
-func (e *Editor) loadGalleryImage(req galleryRequest) {
-	v := &e.imageViewer
-	v.pending = nil
-	n := len(v.gallery)
-	for ; req.index != v.galleryIndex; req.index = (req.index + req.step + n) % n {
-		item := v.gallery[req.index]
-		res := e.images[item.src]
-		if !res.HasVisual() && item.local && v.lightboxOpts.LoadImage != nil {
-			res = v.lightboxOpts.LoadImage(item.src)
-			if res.Loading {
-				v.pending = &req // InvalidateImage resumes this request.
-				if req.updates != nil {
-					req.updates.Set(req.updates.Peek() + 1)
-				}
-				return
-			}
-		}
-		if !res.HasVisual() {
-			continue // removed or corrupt file, or a remote no longer cached
-		}
-		v.galleryIndex = req.index
-		v.showImage(item.name, item.src, res)
-		v.zoom, v.actual, v.pan = 0, false, ui.Point{}
-		v.shownScale, v.shownPan, v.origin = 0, ui.Point{}, ui.Rect{}
-		if req.updates != nil {
-			req.updates.Set(req.updates.Peek() + 1)
-		}
-		return
-	}
-	if req.updates != nil {
-		req.updates.Set(req.updates.Peek() + 1)
-	}
-}
-
-func (v *imageViewer) showImage(name, src string, res ImageResource) {
-	bmp := res.Bitmap
-	if load := v.lightboxOpts.LoadRawImage; load != nil && res.Local && bmp != nil && len(res.Frames) == 0 {
-		bw, bh := bmp.Size()
-		if (res.Width > bw || res.Height > bh) && res.Width > 0 && res.Height > 0 {
-			if raw := load(src); raw != nil {
-				bmp = ui.NewBitmap(raw)
-			}
-		}
-	}
-	v.name, v.bitmap, v.bitmapDark = name, bmp, res.BitmapDark
-	v.frames, v.delays, v.loopCount = res.Frames, res.Delays, res.LoopCount
-	v.width, v.height = res.Width, res.Height
-	v.svg, v.svgDark = res.SVGFor(false), res.SVGFor(true)
-}
-
-func (e *Editor) openImageLightbox(blockID, name string, res ImageResource, origin ui.Rect, src string, o Options) {
-	c := ui.Current()
-	var gallery []galleryImageItem
-	galleryIdx := 0
-	matched := false
-	for i := range e.rows {
-		r := e.indexedRow(i)
-		if r.picture != nil && r.leaf.Block != nil && isPictureBlock(r.leaf.Block) {
-			resource := r.picture.resource
-			local := resource.Local && !isRemoteHTTPImageURL(r.leaf.Block.URL)
-			canLoad := local && o.LoadImage != nil && (resource.Deferred || resource.Loading)
-			if !resource.HasVisual() && !canLoad {
-				continue
-			}
-			if blockID != "" && r.leaf.Block.ID == blockID {
-				galleryIdx = len(gallery)
-				matched = true
-			}
-			gallery = append(gallery, galleryImageItem{
-				name:  r.picture.name,
-				src:   r.leaf.Block.URL,
-				local: local,
-			})
-		}
-	}
-	if !matched {
-		for i, item := range gallery {
-			if item.src == src && item.name == name {
-				galleryIdx = i
-				break
-			}
-		}
-	}
-	e.imageViewer = imageViewer{
-		open:         true,
-		origin:       origin,
-		openedAt:     c.Now(),
-		gallery:      gallery,
-		galleryIndex: galleryIdx,
-		lightboxOpts: o,
-	}
-	e.imageViewer.showImage(name, src, res)
 }
 
 func imageBlockMarkdown(b *document.Block) string {

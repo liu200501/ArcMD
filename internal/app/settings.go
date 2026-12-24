@@ -831,6 +831,16 @@ func (a *App) settingsWindow(pal settingsLook) {
 		title = i18n.T("窗口与托盘")
 	}
 	settingsSection(pal, title, "")
+	topTabsOnFold := a.topTabsOnFoldEnabled()
+	settingsToggleRow(
+		pal,
+		"sidebar-top-tabs",
+		i18n.T("收起侧边栏时显示顶部标签栏"),
+		i18n.T("收起侧边栏时将当前空间文档与文件夹切换为顶部标签栏，开启后替代左侧边缘自动弹出。"),
+		&topTabsOnFold,
+		func() { a.setTopTabsOnFold(topTabsOnFold) },
+	)
+	settingsDivider(pal)
 	autoPeek := a.sidebarAutoPeekEnabled()
 	hint := i18n.T("指针移至窗口左边缘时浮出侧边栏。关闭后可通过工具栏按钮手动展开。")
 	if key := a.keyLabel("sidebar"); key != "" {

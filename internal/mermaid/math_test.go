@@ -130,8 +130,19 @@ func TestMermaidMathParsingAcrossDiagramTypes(t *testing.T) {
 		"$$\n\\nabla f(x) = 0\n$$",
 	}
 	found := map[string]bool{}
+	// A node's title and details are separate labels of one shape.
+	texts := map[int]string{}
 	for _, lb := range flowDiag.Labels {
-		found[lb.Text] = true
+		if lb.Shape == 0 {
+			found[lb.Text] = true
+		} else if texts[lb.Shape] == "" {
+			texts[lb.Shape] = lb.Text
+		} else {
+			texts[lb.Shape] += "\n" + lb.Text
+		}
+	}
+	for _, text := range texts {
+		found[text] = true
 	}
 	for _, want := range wantSub {
 		if !found[want] {

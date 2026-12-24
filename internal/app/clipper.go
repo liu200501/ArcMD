@@ -1108,7 +1108,7 @@ func (a *App) relocateClipAssetsToPerDoc(sp *space.Space, docDir, docRel, md str
 		if chosen == "" {
 			return raw
 		}
-		if a.countLocalImageReferences(sp, canonicalPath(srcFull)) == 0 {
+		if !a.hasLocalImageReferences(sp, canonicalPath(srcFull)) {
 			_ = os.Remove(srcFull)
 			movedSrcDirs = append(movedSrcDirs, filepath.Dir(srcFull))
 		}

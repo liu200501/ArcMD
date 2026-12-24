@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -196,18 +197,28 @@ func TestAttachmentCommandPreservesSourceAndCopiesAsset(t *testing.T) {
 	if err := os.WriteFile(source, data.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	var data2 bytes.Buffer
+	img2 := image.NewRGBA(image.Rect(0, 0, 24, 16))
+	img2.SetRGBA(0, 0, color.RGBA{200, 40, 40, 255})
+	if err := png.Encode(&data2, img2); err != nil {
+		t.Fatal(err)
+	}
+	source2 := filepath.Join(t.TempDir(), "picture one.png")
+	if err := os.WriteFile(source2, data2.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	a.doc.ed.SetSelection(a.doc.ed.Len(), a.doc.ed.Len())
-	a.pickFiles = func(done func([]string)) { done([]string{source, source}) }
+	a.pickFiles = func(done func([]string)) { done([]string{source, source, source2}) }
 	a.pickImages()
 	tt.Frame()
-	if !strings.HasPrefix(a.doc.text(), before) || !strings.Contains(a.doc.text(), "assets/picture-one-2.png") {
+	if !strings.HasPrefix(a.doc.text(), before) || strings.Count(a.doc.text(), "assets/picture-one.png") != 2 || !strings.Contains(a.doc.text(), "assets/picture-one-2.png") {
 		t.Fatal(a.doc.text())
 	}
-	for _, name := range []string{"picture-one.png", "picture-one-2.png"} {
-		stored, err := os.ReadFile(filepath.Join(root(a), "assets", name))
-		if err != nil || !bytes.Equal(stored, data.Bytes()) {
-			t.Fatal("asset copy failed", err)
-		}
+	if stored, err := os.ReadFile(filepath.Join(root(a), "assets", "picture-one.png")); err != nil || !bytes.Equal(stored, data.Bytes()) {
+		t.Fatal("asset copy failed", err)
+	}
+	if stored, err := os.ReadFile(filepath.Join(root(a), "assets", "picture-one-2.png")); err != nil || !bytes.Equal(stored, data2.Bytes()) {
+		t.Fatal("second distinct asset copy failed", err)
 	}
 	if a.doc.loadImage("assets/picture-one.png") == nil {
 		t.Fatal("local image was not decoded")

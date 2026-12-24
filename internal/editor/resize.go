@@ -130,38 +130,43 @@ func (e *Editor) materializeAnchor() resizeAnchor {
 	return e.resizeAnchor()
 }
 
+// reanchorScroll moves the page to nextY because its content moved, carrying
+// any scroll in progress along so that it still ends at the same content.
+func (e *Editor) reanchorScroll(nextY float32) {
+	dy := nextY - e.Scroll.Y()
+	if abs32(dy) <= 0.01 {
+		return
+	}
+	if scroller := e.Scroll.drawingIn; scroller.Valid() {
+		// The container is already laid out. Correct it now so the next
+		// wheel delta adds to the anchor before the next frame.
+		scroller.ScrollTo(e.Scroll.X(), nextY)
+		e.Scroll.paintY = nextY
+		if e.scrollGlide.active {
+			e.scrollGlide.to = max(0, e.scrollGlide.to+dy)
+			e.scrollGlide.lastY = max(0, e.scrollGlide.lastY+dy)
+			e.scrollGlide.pending = max(0, e.scrollGlide.pending+dy)
+		}
+	} else {
+		e.Scroll.SetY(nextY)
+		if e.scrollGlide.active {
+			e.scrollGlide.to = max(0, e.scrollGlide.to+dy)
+			e.scrollGlide.pending = nextY
+		}
+	}
+	if e.outlineState.jump.id != "" {
+		e.outlineState.jump.from = max(0, e.outlineState.jump.from+dy)
+		e.outlineState.jump.to = max(0, e.outlineState.jump.to+dy)
+		e.outlineState.jump.last = max(0, e.outlineState.jump.last+dy)
+	}
+}
+
 func (e *Editor) restoreResizeAnchor(anchor resizeAnchor) {
 	if anchor.id == "" {
 		return
 	}
 	apply := func(r *row) {
-		nextY := max(0, r.rect.Y+min(anchor.offset, max(0, r.rect.H-1)))
-		dy := nextY - e.Scroll.Y()
-		if abs32(dy) <= 0.01 {
-			return
-		}
-		if scroller := e.Scroll.drawingIn; scroller.Valid() {
-			// The container is already laid out. Correct it now so the next
-			// wheel delta adds to the anchor before the next frame.
-			scroller.ScrollTo(e.Scroll.X(), nextY)
-			e.Scroll.paintY = nextY
-			if e.scrollGlide.active {
-				e.scrollGlide.to = max(0, e.scrollGlide.to+dy)
-				e.scrollGlide.lastY = max(0, e.scrollGlide.lastY+dy)
-				e.scrollGlide.pending = max(0, e.scrollGlide.pending+dy)
-			}
-		} else {
-			e.Scroll.SetY(nextY)
-			if e.scrollGlide.active {
-				e.scrollGlide.to = max(0, e.scrollGlide.to+dy)
-				e.scrollGlide.pending = nextY
-			}
-		}
-		if e.outlineState.jump.id != "" {
-			e.outlineState.jump.from = max(0, e.outlineState.jump.from+dy)
-			e.outlineState.jump.to = max(0, e.outlineState.jump.to+dy)
-			e.outlineState.jump.last = max(0, e.outlineState.jump.last+dy)
-		}
+		e.reanchorScroll(max(0, r.rect.Y+min(anchor.offset, max(0, r.rect.H-1))))
 	}
 	if idx, ok := e.rowIDs[anchor.id]; ok {
 		apply(e.indexedRow(idx))

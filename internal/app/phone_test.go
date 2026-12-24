@@ -242,6 +242,20 @@ func TestPhoneInputAndSuspend(t *testing.T) {
 	}
 }
 
+func TestPhoneCollapseAllFolders(t *testing.T) {
+	a, tt := phoneTest(t, 320, 664)
+	if err := vault.Write(root(a), "Projects/Plans/Trip.md", "# Trip\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	phoneTap(t, tt, "Projects")
+	phoneTap(t, tt, "Plans")
+	phoneTap(t, tt, "收起所有文件夹")
+	if len(a.state.ActiveSpace().Expanded) != 0 || tt.HasText("Plans") || tt.HasText("Trip") {
+		t.Fatalf("nested folders remained open: %q", tt.Texts())
+	}
+}
+
 func TestPhoneFoldersAndDaily(t *testing.T) {
 	a, tt := phoneTest(t, 390, 824)
 	phoneTap(t, tt, "空间菜单")

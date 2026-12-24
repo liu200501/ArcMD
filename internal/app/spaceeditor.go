@@ -467,9 +467,13 @@ func swatches(f *spaceForm, ink style.Color, phone bool, width float32) {
 func (a *App) waveSlider(value *float64, ink style.Color) {
 	level := ui.NewSignal(*value)
 	ui.Watch(func() float64 { a.watchModel(); return *value }, func(v, _ float64) { level.Set(v) })
-	ui.Watch(level.Get, func(v, _ float64) { *value = v; a.modelChanged() })
 	s := ui.SliderBase(level, 0, 1).Key("intensity").Style(style.Height(40), style.Grow(1), style.Padding(0, 6, 0, 6)).Label(i18n.T("强度")).FocusRing(false).
 		Tooltip(i18n.T("强度"))
+	ui.Watch(level.Get, func(v, _ float64) {
+		*value = v
+		s.Repaint()
+		a.modelChanged()
+	})
 
 	s.Draw(func(p *ui.Painter, r ui.Rect) {
 		v := float32(level.Peek())

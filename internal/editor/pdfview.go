@@ -944,6 +944,7 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 	root.OnShortcut(ui.Cmd, ui.Key0, func() {
 		v.SetFitMode(PDFFitWidth)
 	})
+	var scrollbars uiscroll.Handle
 	navigate := func(mod ui.Modifiers, key ui.Key, run func()) {
 		root.OnShortcut(mod, key, func() {
 			if !v.FindOpen && !v.PageInputOpen {
@@ -952,13 +953,37 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 		})
 	}
 	for _, k := range []ui.Key{ui.KeyLeft, ui.KeyPageUp} {
-		navigate(0, k, func() { v.StepPage(-1) })
+		navigate(0, k, func() {
+			prev := v.CurrentPage
+			v.StepPage(-1)
+			if v.CurrentPage != prev {
+				scrollbars.NotifyScroll(0, -1)
+			}
+		})
 	}
 	for _, k := range []ui.Key{ui.KeyRight, ui.KeyPageDown} {
-		navigate(0, k, func() { v.StepPage(1) })
+		navigate(0, k, func() {
+			prev := v.CurrentPage
+			v.StepPage(1)
+			if v.CurrentPage != prev {
+				scrollbars.NotifyScroll(0, 1)
+			}
+		})
 	}
-	first := func() { v.GoToPage(0, false) }
-	last := func() { v.GoToPage(v.PageCount()-1, false) }
+	first := func() {
+		prev := v.CurrentPage
+		v.GoToPage(0, false)
+		if v.CurrentPage != prev {
+			scrollbars.NotifyScroll(0, -1)
+		}
+	}
+	last := func() {
+		prev := v.CurrentPage
+		v.GoToPage(v.PageCount()-1, false)
+		if v.CurrentPage != prev {
+			scrollbars.NotifyScroll(0, 1)
+		}
+	}
 	navigate(0, ui.KeyHome, first)
 	navigate(ui.Cmd, ui.KeyUp, first)
 	navigate(0, ui.KeyEnd, last)
@@ -979,7 +1004,10 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 		stageSize := stage.Size()
 		stage.Children(func() {
 			scroll := ui.ScrollView().Style(s.Overflow(s.ScrollBoth), s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter), s.PaddingBottom(uiscroll.Gutter)).Key("pdf-scroll").Focusable().FocusRing(false).Role(ui.RoleRegion).Label(i18n.T("PDF 阅读器"))
-			uiscroll.Attach(scroll, uiscroll.Options{Vertical: true, Horizontal: true, Track: v.Scroll.Track()})
+			// Listen for wheel events on stage rather than scroll so
+			// handleCanvasInput.Gestures(scroll) does not overwrite uiscroll's
+			// OnScroll callback while Cmd+wheel zoom still consumes events first.
+			scrollbars = uiscroll.AttachHost(scroll, stage, uiscroll.Options{Vertical: true, Horizontal: true, Track: v.Scroll.Track()})
 			scroll.Children(func() {
 				canvas := ui.Box().Key("pdf-canvas").Style(s.NoShrink(true), s.Cursor(func() s.CursorShape {
 					v.observe()
@@ -1118,7 +1146,7 @@ func PDFView(v *PDFViewer, opts PDFOptions) ui.Element {
 				})
 			})
 			handleCanvasInput := canvasinput.Handler(func(ev canvasinput.Event) bool {
-				return v.handleViewportInput(ev, v.lastViewH, opts)
+				return v.handleViewportInput(ev, v.lastViewH, opts, scrollbars)
 			})
 			handleCanvasInput.Keys(scroll)
 			handleCanvasInput.Gestures(scroll)
@@ -1274,7 +1302,7 @@ func (v *PDFViewer) paintPages(p *ui.Painter, bounds ui.Rect, scrollY, viewH flo
 	_ = t
 }
 
-func (v *PDFViewer) handleViewportInput(ev canvasinput.Event, viewH float32, opts PDFOptions) bool {
+func (v *PDFViewer) handleViewportInput(ev canvasinput.Event, viewH float32, opts PDFOptions, scrollbars uiscroll.Handle) bool {
 
 	if ev.Kind == canvasinput.Scroll && ev.Mods&ui.Cmd != 0 {
 		// ⌘ + wheel zooms smoothly.
@@ -1316,16 +1344,20 @@ func (v *PDFViewer) handleViewportInput(ev canvasinput.Event, viewH float32, opt
 		}
 	case ui.KeyUp:
 		v.Scroll.SetY(max(0, v.Scroll.Y()-72))
+		scrollbars.NotifyScroll(0, -72)
 		return true
 	case ui.KeyDown:
 		v.Scroll.SetY(min(v.Scroll.MaxY(), v.Scroll.Y()+72))
+		scrollbars.NotifyScroll(0, 72)
 		return true
 	case ui.KeySpace:
 		step := max(160, viewH*0.82)
 		if shift {
 			v.Scroll.ScrollTo(v.Scroll.X(), max(0, v.Scroll.Y()-step), ui.Animation{Duration: 180 * time.Millisecond})
+			scrollbars.NotifyScroll(0, -step)
 		} else {
 			v.Scroll.ScrollTo(v.Scroll.X(), min(v.Scroll.MaxY(), v.Scroll.Y()+step), ui.Animation{Duration: 180 * time.Millisecond})
+			scrollbars.NotifyScroll(0, step)
 		}
 		return true
 	}

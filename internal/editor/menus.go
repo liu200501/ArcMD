@@ -81,6 +81,7 @@ var insertions = []insertion{
 	{name: "时序图", kind: "mermaid-seq", search: "mermaid sequence diagram shixutu sxt", icon: iconSequence, tint: "teal", category: "diagrams"},
 	{name: "状态图", kind: "mermaid-state", search: "mermaid state statediagram diagram zhuangtaitu ztt", icon: iconState, tint: "teal", category: "diagrams"},
 	{name: "时间线图", kind: "mermaid-timeline", search: "mermaid timeline diagram shijianxian sjx shijianxiantu sjxt", icon: iconTimeline, tint: "teal", category: "diagrams"},
+	{name: "实体关系图", kind: "mermaid-er", search: "mermaid er erdiagram entity relation diagram shitiguanxitu stgxt er图", icon: iconER, tint: "teal", category: "diagrams"},
 	{name: "手绘白板", kind: "whiteboard", search: "whiteboard excalidraw sketch canvas draw baiban bb shouhui sh", icon: iconWhiteboard, tint: "indigo", md: "```excalidraw", category: "diagrams"},
 	{name: "关联数据库视图", kind: "db-link", search: "database linked view db guanlianshitu glst shujuku sjk", icon: iconDatabase, tint: "blue", md: "<!-- arcmd-db:view -->", category: "database"},
 	{name: "内嵌数据库", kind: "db-new", search: "database embed inline db neiqianshujuku nqsjk", icon: iconDatabase, tint: "teal", category: "database"},
@@ -127,6 +128,7 @@ var (
 			{kind: "mermaid-seq"},
 			{kind: "mermaid-state"},
 			{kind: "mermaid-timeline"},
+			{kind: "mermaid-er"},
 			{kind: "whiteboard"},
 		},
 		"database": {
@@ -425,15 +427,15 @@ func (e *Editor) gridCell(key string, it insertion, selected, active, pointerAcc
 	return cell
 }
 
-// iconGrid lays cells out six to a row, spread across the menu.
-func iconGrid[T any](items []T, cell func(i int, item T)) {
+// iconGrid spreads a fixed number of cells across each row of the menu.
+func iconGrid[T any](items []T, columns int, cell func(i int, item T)) {
 	ui.Column().Style(mygostyle.Gap(4), mygostyle.Padding(0, 2, 0, 2), mygostyle.Margin(0, 0, 4, 0)).Children(func() {
-		for start := 0; start < len(items); start += gridCols {
+		for start := 0; start < len(items); start += columns {
 			ui.Row().Key(start).Style(mygostyle.Justify(mygostyle.SpaceBetween)).Children(func() {
-				for i := start; i < min(start+gridCols, len(items)); i++ {
+				for i := start; i < min(start+columns, len(items)); i++ {
 					cell(i, items[i])
 				}
-				for i := len(items); i < start+gridCols; i++ {
+				for i := len(items); i < start+columns; i++ {
 					ui.Box().Key(i).Style(mygostyle.Width(30), mygostyle.Height(28))
 				}
 			})
@@ -964,6 +966,9 @@ func (e *Editor) slashKeys(ev canvasinput.Event) bool {
 // none for a table or rule; code and callouts lose the kinds that cannot
 // hold them.
 func turnItems(b *document.Block) []insertion {
+	if b.IsQuoteContainer() {
+		return nil
+	}
 	var out []insertion
 	switch b.Kind {
 	case "paragraph", "heading", "bullet", "numbered", "task", "quote", "code", "callout":
@@ -972,7 +977,7 @@ func turnItems(b *document.Block) []insertion {
 	}
 	for _, it := range insertions {
 		switch {
-		case it.kind == "rule" || it.kind == "table" || it.kind == "columns" || it.kind == "image" || it.kind == "pdf" || it.kind == "mermaid-flow" || it.kind == "mermaid-seq" || it.kind == "mermaid-state" || it.kind == "mermaid-timeline" || it.kind == "whiteboard" || it.kind == "db-link" || it.kind == "db-new":
+		case it.kind == "rule" || it.kind == "table" || it.kind == "columns" || it.kind == "image" || it.kind == "pdf" || it.kind == "mermaid-flow" || it.kind == "mermaid-seq" || it.kind == "mermaid-state" || it.kind == "mermaid-timeline" || it.kind == "mermaid-er" || it.kind == "whiteboard" || it.kind == "db-link" || it.kind == "db-new":
 		case b.Kind == "code" && it.kind == "callout":
 		case b.Kind == "callout" && (it.kind == "code" || it.kind == "quote"):
 		default:
@@ -1005,7 +1010,7 @@ func (e *Editor) blockMenuHeight(b *document.Block) float32 {
 		h += 34
 	}
 	if b.Kind == "table" {
-		h += 34
+		h += 102
 		if document.TableHasCustomSize(b) {
 			h += 34
 		}
@@ -1036,6 +1041,9 @@ func blockSideMenuHeight(b *document.Block, sub string) float32 {
 	}
 	if sub == "listnum" {
 		return 114
+	}
+	if sub == "tablestyle" {
+		return 154
 	}
 	h := float32(80)
 	if b.Kind != "code" && b.Kind != "callout" && b.Kind != "rule" && b.Kind != "table" && b.Kind != "columns" {
@@ -1087,7 +1095,7 @@ func (e *Editor) blockMenu(surface ui.Element) {
 				ui.ScrollView().Key("block-menu-scroll").Style(mygostyle.MaxHeight(maxH - 2)).TrackScroll(e.menuScroll.Track()).Children(func() {
 					ui.Column().Style(mygostyle.Padding(6), mygostyle.Gap(2)).Children(func() {
 						if items := turnItems(b); len(items) > 0 {
-							iconGrid(items, func(_ int, it insertion) {
+							iconGrid(items, gridCols, func(_ int, it insertion) {
 								e.gridCell("turn:"+it.label(), it, false, sameKind(b, it), true, pal).OnClick(func() {
 									e.Engine.FocusBlock(id)
 									e.sync()
@@ -1124,6 +1132,10 @@ func (e *Editor) blockMenu(surface ui.Element) {
 							hover(e.glassMenuRow("bm-table-header", iconTableHeader, mygostyle.Color{}, i18n.T("标题行"), "", glassRowOpts{checked: document.TableHasHeader(b)}, pal), "").OnClick(func() {
 								act(func() { e.Engine.SetTableHeader(id, b.NoHeader) })()
 							})
+							hover(e.glassMenuRow("bm-table-header-col", iconTableHeaderCol, mygostyle.Color{}, i18n.T("标题列"), "", glassRowOpts{checked: document.TableHasHeaderCol(b)}, pal), "").OnClick(func() {
+								act(func() { e.Engine.SetTableHeaderCol(id, !b.HeaderCol) })()
+							})
+							hover(e.glassMenuRow("bm-table-style", tableStyleIcon(b.TableStyle), mygostyle.Color{}, i18n.T("表格样式"), "›", glassRowOpts{subOpen: e.menuSub == "tablestyle"}, pal), "tablestyle")
 							if document.TableHasCustomSize(b) {
 								hover(e.glassMenuRow("bm-table-auto-widths", iconRotateCcw, mygostyle.Color{}, tableResetSizeLabel(b), "", glassRowOpts{}, pal), "").OnClick(func() {
 									act(func() { e.Engine.ResetTableSize(id) })()
@@ -1223,6 +1235,8 @@ func (e *Editor) blockMenu(surface ui.Element) {
 					if document.AllowsBlockBackground(b.Kind) {
 						rowOffset += 34
 					}
+				} else if e.menuSub == "tablestyle" {
+					rowOffset += 102
 				}
 				sideX := x + menuWidth + 4
 				if sideX+menuWidth > windowW-8 {
@@ -1273,6 +1287,14 @@ func (e *Editor) blockMenu(surface ui.Element) {
 								e.blockBgSwatches(b.Background, func(name string) {
 									act(func() { e.Engine.SetBlockBackground(id, name) })()
 								})
+							case "tablestyle":
+								curStyle := document.NormalizeTableStyle(b.TableStyle)
+								for _, item := range tableStyleItems() {
+									stVal := item.value
+									e.glassMenuRow("bm-ts-"+stVal, item.icon, mygostyle.Color{}, item.label, "", glassRowOpts{checked: curStyle == stVal}, pal).OnClick(func() {
+										act(func() { e.Engine.SetTableStyle(id, stVal) })()
+									})
+								}
 							case "listnum":
 								_, curNum, prevNum, adjacent := e.listNumInfo(id)
 								if prevNum > 0 && (!adjacent || b.Start > 0) {
@@ -1619,7 +1641,7 @@ func (e *Editor) blocksMenu(surface ui.Element, handle *blockHandle) {
 	var items []insertion
 	for _, it := range insertions {
 		switch it.kind {
-		case "paragraph", "heading", "bullet", "numbered", "task", "quote", "toggle":
+		case "paragraph", "heading", "bullet", "numbered", "task", "quote", "callout", "code", "toggle":
 			items = append(items, it)
 		}
 	}
@@ -1633,8 +1655,10 @@ func (e *Editor) blocksMenu(surface ui.Element, handle *blockHandle) {
 			}
 		}
 	}
-	rows := (len(items) + gridCols - 1) / gridCols
-	// Keep compact height so short viewports fit every row without clipping.
+	// Seven 30 DIP buttons fit in the existing panel and keep all thirteen
+	// conversions in two rows, leaving the move actions visible in short windows.
+	const cols = 7
+	rows := (len(items) + cols - 1) / cols
 	menuH := float32(307 + rows*32)
 	if canBg {
 		menuH += 34
@@ -1661,9 +1685,9 @@ func (e *Editor) blocksMenu(surface ui.Element, handle *blockHandle) {
 						ui.Row().Style(mygostyle.Height(26), mygostyle.Padding(0, 10), mygostyle.Align(mygostyle.Center)).Children(func() {
 							ui.Textf(i18n.T("已选 %d 个内容块"), len(ids)).Style(mygostyle.FontSize(12), mygostyle.FontWeight(500), mygostyle.TextColor(pal.muted))
 						})
-						iconGrid(items, func(_ int, it insertion) {
+						iconGrid(items, cols, func(_ int, it insertion) {
 							e.gridCell("turn-all:"+it.label(), it, false, false, true, pal).OnClick(func() {
-								e.Engine.SetBlocksKind(ids, it.kind, it.level)
+								e.SetBlockKind(it.kind, it.level)
 								done()
 							})
 						})

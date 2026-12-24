@@ -433,4 +433,102 @@ func TestIssueFixesSnapshot(t *testing.T) {
 		}
 		savePNG(t, filepath.Join(dir, "mermaid-timeline-sections.png"), tt)
 	}
+
+	// 6. Mermaid erDiagram (light & dark themes + rich LR/cardinalities).
+	{
+		erMD := "# 三表关系（逻辑，非物理外键）\n\n```mermaid\nerDiagram\n" +
+			"    shop_tree_daily ||--o{ report_shop_daily : \"同一account+stat_date的shop_id归属/名称/地区\"\n" +
+			"    shop_tree_daily ||--o{ report_user_daily : \"同一account+stat_date的shop_id归属/名称\"\n" +
+			"    report_user_daily {\n" +
+			"        UInt64 account_id PK\n" +
+			"        Date stat_date PK\n" +
+			"        String user_id PK\n" +
+			"        String user_name\n" +
+			"        String shop_id FK\n" +
+			"        UInt8 active\n" +
+			"        String status\n" +
+			"        UInt64 ctime\n" +
+			"    }\n" +
+			"    report_shop_daily {\n" +
+			"        UInt64 account_id PK\n" +
+			"        String report_code PK\n" +
+			"        String shop_id PK,FK\n" +
+			"        Date stat_date PK\n" +
+			"        Float64 value\n" +
+			"        UInt64 ctime\n" +
+			"    }\n" +
+			"    shop_tree_daily {\n" +
+			"        UInt64 account_id PK,FK\n" +
+			"        String shop_id PK,FK\n" +
+			"        Date stat_date PK\n" +
+			"        String parent_id\n" +
+			"        String shop_name\n" +
+			"        String abs_path\n" +
+			"        String region\n" +
+			"        UInt16 shop_level\n" +
+			"        UInt64 ctime\n" +
+			"    }\n```\n"
+		for _, dark := range []bool{false, true} {
+			mode := "light"
+			if dark {
+				mode = "dark"
+			}
+			a, tt := newTestApp(t)
+			tt.Resize(1200, 960)
+			tt.SetDark(dark)
+			if err := vault.Write(root(a), "ERDiagram.md", erMD); err != nil {
+				t.Fatal(err)
+			}
+			a.refreshTree()
+			a.open("ERDiagram.md")
+			for range 3 {
+				tt.Frame()
+				tt.Advance(200 * time.Millisecond)
+			}
+			savePNG(t, filepath.Join(dir, "mermaid-er-"+mode+".png"), tt)
+		}
+
+		richERMD := "# 电商领域 ER 图\n\n```mermaid\nerDiagram\n" +
+			"    direction LR\n" +
+			"    CUSTOMER ||--o{ ORDER : \"下单\"\n" +
+			"    ORDER ||--|{ ORDER_ITEM : \"包含明细\"\n" +
+			"    PRODUCT |o..o{ ORDER_ITEM : \"关联商品\"\n" +
+			"    EMPLOYEE |o..o| EMPLOYEE : \"直属汇报\"\n" +
+			"    CUSTOMER {\n" +
+			"        bigint id PK\n" +
+			"        varchar(64) name\n" +
+			"        varchar(128) email UK\n" +
+			"    }\n" +
+			"    ORDER {\n" +
+			"        bigint id PK\n" +
+			"        bigint customer_id FK\n" +
+			"        decimal(10, 2) amount\n" +
+			"    }\n" +
+			"    ORDER_ITEM {\n" +
+			"        bigint id PK\n" +
+			"        bigint order_id FK\n" +
+			"        bigint product_id FK\n" +
+			"        int quantity\n" +
+			"    }\n" +
+			"    PRODUCT {\n" +
+			"        bigint id PK\n" +
+			"        string sku UK\n" +
+			"    }\n" +
+			"    EMPLOYEE {\n" +
+			"        bigint id PK\n" +
+			"        bigint manager_id FK\n" +
+			"    }\n```\n"
+		a, tt := newTestApp(t)
+		tt.Resize(1280, 920)
+		if err := vault.Write(root(a), "ERRich.md", richERMD); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshTree()
+		a.open("ERRich.md")
+		for range 3 {
+			tt.Frame()
+			tt.Advance(200 * time.Millisecond)
+		}
+		savePNG(t, filepath.Join(dir, "mermaid-er-rich.png"), tt)
+	}
 }

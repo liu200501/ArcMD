@@ -190,6 +190,7 @@ func TestHistory(t *testing.T) {
 
 func TestSidebarFolds(t *testing.T) {
 	a, tt := newTestApp(t)
+	a.setTopTabsOnFold(false)
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(time.Second)
 	tt.Frame()

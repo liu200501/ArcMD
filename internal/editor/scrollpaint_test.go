@@ -2,12 +2,14 @@ package editor
 
 import (
 	"fmt"
+	"image"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/canvasinput"
 	"github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -308,5 +310,141 @@ func TestCodeLineNumberCacheReusedAcrossScroll(t *testing.T) {
 	afterEntry, ok := e.codeLineStarts[codeBlk.ID]
 	if !ok || afterEntry.stamp != savedEntry.stamp || &afterEntry.starts[0] != &savedEntry.starts[0] {
 		t.Fatal("expected codeLineStarts cache entry to be reused across scroll")
+	}
+}
+
+func diffPixelsInStrip(base, cur *image.RGBA, x0, x1, y0, y1 int) int {
+	b := cur.Bounds()
+	x0 = max(x0, b.Min.X)
+	x1 = min(x1, b.Max.X)
+	y0 = max(y0, b.Min.Y)
+	y1 = min(y1, b.Max.Y)
+	changed := 0
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			if cur.RGBAAt(x, y) != base.RGBAAt(x, y) {
+				changed++
+			}
+		}
+	}
+	return changed
+}
+
+func TestScrollbarVisibleOnMouseWheelAfterClickAndFade(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		paragraphs int
+	}{
+		{"ordinary", 60},
+		{"virtualized", virtualizeLeafThreshold + 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := document.New()
+			doc.Blocks = nil
+			for i := range tc.paragraphs {
+				doc.Blocks = append(doc.Blocks, document.NewBlock("paragraph", fmt.Sprintf("Paragraph %d for scrollbar visibility regression check.", i)))
+			}
+			e := FromOwnedDocument(doc)
+			th := *ui.LightTheme()
+			th.Background = style.RGB(255, 255, 255)
+			th.Accent = style.Hex("#2563EB")
+			th.ScrollbarStyle = uiscroll.StyleFor(th.Accent, th.Text, false, true)
+
+			const w, h = 800, 640
+			tt := ui.NewTester(func() {
+				ui.Themed(&th).Style(style.Width(w), style.Height(h), style.Background(style.RGB(255, 255, 255))).Children(func() {
+					View(e, Options{Width: w, Theme: &th})
+				})
+			}, w, h)
+			tt.Frame()
+
+			if e.Scroll.MaxY() <= 200 {
+				t.Fatalf("expected scrollable document, got maxY=%v", e.Scroll.MaxY())
+			}
+
+			baseline := tt.Image()
+			gutterPixels := func() int {
+				return diffPixelsInStrip(baseline, tt.Image(), w-int(uiscroll.Gutter), w, 0, h-int(uiscroll.Gutter))
+			}
+			at := ui.Point{X: 350, Y: 280}
+
+			// 1. First mouse wheel notch must summon the vertical scrollbar.
+			tt.MoveTo(at)
+			tt.Wheel(at, 0, 120, false, 0)
+			tt.Advance(100 * time.Millisecond)
+			tt.Frame()
+			if e.Scroll.Y() <= 0 {
+				t.Fatalf("expected mouse wheel to scroll down, got y=%v", e.Scroll.Y())
+			}
+			if px := gutterPixels(); px == 0 {
+				t.Fatal("expected vertical scrollbar visible on first mouse wheel scroll")
+			}
+
+			// 2. Clicking content and waiting past FadeDelay + FadeDuration hides the scrollbar.
+			tt.ClickAt(at)
+			tt.Advance(uiscroll.FadeDelay + uiscroll.FadeDuration + 200*time.Millisecond)
+			tt.Frame()
+			if px := gutterPixels(); px != 0 {
+				t.Fatalf("expected scrollbar faded out after clicking content and waiting, got %d pixels", px)
+			}
+
+			// 3. Scrolling down again with mouse wheel must re-reveal the scrollbar.
+			yBefore := e.Scroll.Y()
+			tt.Wheel(at, 0, 120, false, 0)
+			tt.Advance(100 * time.Millisecond)
+			tt.Frame()
+			if e.Scroll.Y() <= yBefore {
+				t.Fatalf("expected second wheel down to move scrollY from %v, got %v", yBefore, e.Scroll.Y())
+			}
+			if px := gutterPixels(); px == 0 {
+				t.Fatal("expected scrollbar to reappear on mouse wheel down after fade-out")
+			}
+
+			// 4. Wait for fade-out again, then scroll up with mouse wheel.
+			tt.Advance(uiscroll.FadeDelay + uiscroll.FadeDuration + 200*time.Millisecond)
+			tt.Frame()
+			if px := gutterPixels(); px != 0 {
+				t.Fatalf("expected scrollbar faded out before wheel up, got %d pixels", px)
+			}
+			yBefore = e.Scroll.Y()
+			tt.Wheel(at, 0, -120, false, 0)
+			tt.Advance(100 * time.Millisecond)
+			tt.Frame()
+			if e.Scroll.Y() >= yBefore {
+				t.Fatalf("expected wheel up to move scrollY from %v, got %v", yBefore, e.Scroll.Y())
+			}
+			if px := gutterPixels(); px == 0 {
+				t.Fatal("expected scrollbar to reappear on mouse wheel up after fade-out")
+			}
+
+			// 5. PageDown after fade-out also reveals the scrollbar.
+			tt.Advance(uiscroll.FadeDelay + uiscroll.FadeDuration + 200*time.Millisecond)
+			tt.Frame()
+			if px := gutterPixels(); px != 0 {
+				t.Fatalf("expected scrollbar faded out before PageDown, got %d pixels", px)
+			}
+			tt.ClickAt(at)
+			tt.Key(0, ui.KeyPageDown)
+			tt.Advance(100 * time.Millisecond)
+			tt.Frame()
+			if px := gutterPixels(); px == 0 {
+				t.Fatal("expected PageDown to reveal vertical scrollbar")
+			}
+
+			// 6. Read-only Space page scroll after fade-out also reveals the scrollbar.
+			tt.Advance(uiscroll.FadeDelay + uiscroll.FadeDuration + 200*time.Millisecond)
+			tt.Frame()
+			if px := gutterPixels(); px != 0 {
+				t.Fatalf("expected scrollbar faded out before read-only Space, got %d pixels", px)
+			}
+			e.SetReadOnly(true)
+			e.Focus()
+			tt.Frame()
+			tt.Key(0, ui.KeySpace)
+			tt.Frame()
+			if px := gutterPixels(); px == 0 {
+				t.Fatal("expected read-only Space scroll to reveal vertical scrollbar")
+			}
+		})
 	}
 }

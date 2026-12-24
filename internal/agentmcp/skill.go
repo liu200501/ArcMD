@@ -307,7 +307,7 @@ arcmd doc restore -id "<trashID>"
 ### Hand-Drawn Excalidraw Whiteboards (` + "`.excalidraw.svg`" + `)
 Never hand-craft base64 SVG metadata. Let ArcMD synthesize Rough hand-drawn strokes and connector bindings from Mermaid or declarative JSON, and optionally embed right into a document:
 ` + "```sh" + `
-# 1) Convert Mermaid flowchart/sequenceDiagram into an editable hand-drawn whiteboard + embed into a doc:
+# 1) Convert Mermaid flowchart/sequenceDiagram/stateDiagram-v2/erDiagram into an editable hand-drawn whiteboard + embed into a doc:
 arcmd board write -space "研发规范" -path "assets/agent-flow.excalidraw.svg" -embed "Q4 规划.md" -caption "Agent 调用链路" -mermaid <<'EOF'
 flowchart LR
   A[本地 Agent] -->|MCP / CLI| B{ArcMD 控制层}

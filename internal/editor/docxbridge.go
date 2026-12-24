@@ -204,10 +204,10 @@ func RenderMermaidPNG(src string, width float32, theme *ui.Theme, page Page, sca
 			fy := r.Y + (r.H-dh)/2
 			if finalDiagScale != 1 {
 				p.Transform(ui.Scaling(finalDiagScale, finalDiagScale).Around(fx, fy), func() {
-					ed.paintMermaidDiagram(p, diag, fx, fy, t)
+					ed.paintMermaidDiagram(p, diag, fx, fy, t, flowFocus{})
 				})
 			} else {
-				ed.paintMermaidDiagram(p, diag, fx, fy, t)
+				ed.paintMermaidDiagram(p, diag, fx, fy, t, flowFocus{})
 			}
 		})
 	}, canvasW, canvasH, effScale)

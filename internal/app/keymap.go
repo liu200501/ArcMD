@@ -44,6 +44,7 @@ func zoomInDefaults() []editor.Combo {
 // settings list them.
 var bindings = []binding{
 	{id: "palette", label: "命令栏", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyK), combo(ui.Cmd, ui.KeyL), combo(ui.Cmd, ui.KeyP)}},
+	{id: "all-commands", label: "显示所有命令", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyP)}},
 	{id: "new-doc", label: "新建文档", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyN)}},
 	{id: "new-board", label: "新建白板", defaults: []editor.Combo{combo(ui.Cmd|ui.Alt, ui.KeyB)}},
 	{id: "new-database", label: "新建数据库", defaults: []editor.Combo{combo(ui.Cmd|ui.Alt, ui.KeyG)}},
@@ -81,6 +82,7 @@ var bindings = []binding{
 	{id: "prev-bookmark", label: "上一个书签", defaults: []editor.Combo{combo(ctrlCmd(), ui.KeyUp)}},
 	{id: "next-bookmark", label: "下一个书签", defaults: []editor.Combo{combo(ctrlCmd(), ui.KeyDown)}},
 	{id: "ask", label: "向当前空间提问（问答）", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyJ)}},
+	{id: "git", label: "Git 版本控制", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyG)}},
 	{id: "comments", label: "批注栏"},
 	{id: "history", label: "版本历史", defaults: []editor.Combo{combo(ui.Cmd|ui.Alt, ui.KeyY)}},
 	{id: "export-pdf", label: "导出 PDF", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyE)}},
@@ -178,7 +180,7 @@ func (a *App) combos(id string) []editor.Combo {
 	b, _ := bindingOf(id)
 	// An older preferences file may already assign a newly introduced
 	// shortcut to a different command. Leave that explicit choice in charge.
-	if (id == "inline-color" || id == "reveal") && a.prefs != nil && len(b.defaults) > 0 {
+	if (id == "inline-color" || id == "reveal" || id == "all-commands") && a.prefs != nil && len(b.defaults) > 0 {
 		for _, raw := range a.prefs.Keys {
 			if c, ok := editor.ParseCombo(raw); ok && c == b.defaults[0] {
 				return nil

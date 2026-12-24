@@ -146,6 +146,7 @@ func (a *App) favorites(forceStrip bool, grid *ui.Memo[favoriteGrid], height *ui
 		// adds a row.
 		box := ui.Box().Key("favorites-grid").Label(i18n.T("收藏"))
 		box.Style(s.Height(height.Get))
+		a.sideFavorites.viewport = box
 		a.favoritesDrag(box, resting)
 		dragging := false
 		box.Children(func() {
@@ -234,14 +235,13 @@ func (a *App) favoritesDrag(box ui.Element, resting []int) {
 // It reports whether the tile is being dragged.
 func (a *App) favoriteTile(i int, f space.Favorite, grid *ui.Memo[favoriteGrid], slot int, hidden bool) bool {
 	c := ui.Current()
-	t := spaceTheme(a.baseTheme(c), a.look)
 	sp := a.state.Get(f.Space)
 	title := vault.Title(f.Path)
 	tip := title
 	if sp != nil && sp != a.state.ActiveSpace() {
 		tip = title + " · " + sp.Name
 	}
-	open := !a.updates.whatsNewOpen && a.doc != nil && a.doc.space == sp && a.doc.rel == f.Path
+	open := a.favoriteOpen(f)
 	position := func() ui.Point { return grid.Get().position(slot) }
 	width := func() float32 { return grid.Get().tileW }
 	tile := ui.Box().Key("favorite:"+f.Space+"/"+f.Path).Style(s.Position(s.Absolute),
@@ -261,7 +261,9 @@ func (a *App) favoriteTile(i int, f space.Favorite, grid *ui.Memo[favoriteGrid],
 		a.modelChanged()
 	})
 	hovered := hoverState(tile)
-	tile.Style(s.Background(func() s.Color { return favoriteFill(t, open, hovered.Get() && !dragging.Get()) })).Style(s.TextColor(s.Palette.Text))
+	tile.Style(s.Background(a.navColor(func(t *ui.Theme) s.Color {
+		return favoriteFill(t, open, hovered.Get() && !dragging.Get())
+	})), s.TextColor(s.Palette.Text))
 	ui.Watch(func() bool { return hovered.Get() && !dragging.Get() }, func(over, _ bool) {
 		if over && sp != nil {
 			// The favorites' tiles sit in the sidebar's margin, so the card
@@ -274,20 +276,42 @@ func (a *App) favoriteTile(i int, f space.Favorite, grid *ui.Memo[favoriteGrid],
 		}
 	})
 	if open {
-		tile.Style(s.BorderWidth(2), s.BorderColor(favoriteRim(t)))
+		tile.Style(s.BorderWidth(2), s.BorderColor(a.navColor(favoriteRim)))
 	}
-	tile.Style(s.Opacity(func() float32 { return b2f(!hidden && !dragging.Get()) }))
+	a.sideFavorites.register(place{f.Space, f.Path}, tile)
+	navAlpha := func() float32 {
+		a.watchModel()
+		u := a.navMorph.favoriteOpacity(f, false)
+		if u == 0 || u == 1 {
+			return u
+		}
+		// Favorites outside the strip join the cascade in grid order.
+		delay := .4 * float32(slot) / float32(max(1, grid.Get().n-1))
+		return smooth(seg(u, delay, delay+.6))
+	}
+	navHidden := func() bool { return navAlpha() == 0 }
+	tile.Style(ui.LivePose(func() s.Transform {
+		if u := navAlpha(); u > 0 && u < 1 {
+			return s.Transform{X: width() * .6 * (1 - u), Y: -favoriteTileH * .4 * (1 - u)}
+		}
+		return s.Transform{}
+	}), ui.LiveOpacity(func() float32 {
+		if hidden || dragging.Get() {
+			return 0
+		}
+		return navAlpha()
+	})).IgnoreInput(navHidden).AccessHidden(navHidden)
 	tile.Children(func() {
 		if leadingEmoji(title) != "" {
 			fileIcon(f.Path, title, favoriteIcon)
 			return
 		}
 		ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(2), s.Padding(0, 5, 0, 5), s.MaxWidth(width)).Children(func() {
-			fileIcon(f.Path, title, 16)
+			fileIconWithInk(f.Path, title, 16, a.navColor(docIconInk))
 			ui.Text(docName(title)).Style(s.FontSize(10), s.TextColor(s.Palette.Text.Alpha(0.76)), s.SingleLine(true), s.MaxWidth(func() float32 { return max(12, width()-10) }))
 		})
 	})
-	if sp != nil && a.renameSpace == sp.ID && a.renaming == f.Path {
+	if (!a.folded() || !a.topTabsActive()) && sp != nil && a.renameSpace == sp.ID && a.renaming == f.Path {
 		// A favorite in the active space also has its row in the tree, which
 		// is kept while renaming. Only the other space's tile, with no row
 		// here, hosts the field; two auto-focused fields would blur each
@@ -296,11 +320,28 @@ func (a *App) favoriteTile(i int, f space.Favorite, grid *ui.Memo[favoriteGrid],
 			a.renameUnder(tile)
 		}
 	}
+	a.favoriteActions(c, tile, f)
+	return dragging.Get()
+}
+
+func (a *App) favoriteOpen(f space.Favorite) bool {
+	return !a.updates.whatsNewOpen && a.doc != nil && a.doc.space.ID == f.Space && a.doc.rel == f.Path
+}
+
+// Both presentations operate on the document's own space, including
+// when a favorite from a different space has the same relative path.
+func (a *App) favoriteActions(c *ui.Context, tile ui.Element, f space.Favorite) {
+	sp := a.state.Get(f.Space)
 	a.contextMenu(tile, func(m *editor.PopupMenu) {
 		a.holdSidebarMenu()
 		menuItem(m, iconColumns2, i18n.T("在分屏中打开")).Disabled(sp == nil || a.doc == nil && a.split == nil).OnClick(func() {
 			a.openSplit(sp, f.Path, false, false)
 		})
+		if sp != nil && sp == a.state.ActiveSpace() {
+			menuItem(m, iconPin, i18n.T("置顶")).OnClick(func() {
+				a.togglePin(sp, f.Path)
+			})
+		}
 		menuItem(m, iconPencil, i18n.T("重命名…")).Disabled(sp == nil).OnClick(func() {
 			a.renameIn(sp, f.Path)
 		})
@@ -331,7 +372,6 @@ func (a *App) favoriteTile(i int, f space.Favorite, grid *ui.Memo[favoriteGrid],
 	tile.OnClick(func() {
 		a.openFavorite(f)
 	})
-	return dragging.Get()
 }
 
 // renameUnder edits a favorite's name in a field floating under its tile,
@@ -381,12 +421,12 @@ func (a *App) favoritesStrip(has, forceTarget bool) {
 			return baseH
 		}),
 		ui.Animate(&ui.Transition{Animation: listAnim, Height: true}),
-		s.Dynamic(func() s.Attr {
+		s.Background(a.navColor(func(t *ui.Theme) s.Color {
 			if targeted() {
-				return s.Background(hoverFill(spaceTheme(a.baseTheme(ui.Current()), a.look)))
+				return hoverFill(t)
 			}
-			return s.Attr{}
-		}),
+			return s.Transparent
+		})),
 	).Draw(func(p *ui.Painter, r ui.Rect) {
 		if targeted() {
 			p.StrokeDashed(ui.Rect{X: r.X + 0.5, Y: r.Y + 0.5, W: r.W - 1, H: r.H - 1}, s.Palette.TextMuted.Alpha(0.6), 10, 1)

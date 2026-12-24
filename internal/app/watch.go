@@ -223,13 +223,24 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 	removedLocks := false
 	var treeNodes []*vault.Node
 	treeLoaded := false
-	cardsTouched, cardAssetsTouched := false, false
+	cardsTouched, cardMarkdownTouched, cardFullReset := false, false, false
+	var touchedCardAssets []string
 	var touchedCommentSidecars map[string]bool
 	for _, e := range events {
 		if e.Path == "." || within(e.Path, cards.DirName) || within(e.OldPath, cards.DirName) {
 			cardsTouched = true
-			if e.Path == "." || !vault.IsMarkdown(e.Path) && !vault.IsMarkdown(e.OldPath) {
-				cardAssetsTouched = true
+			if e.Path == "." {
+				cardFullReset = true
+				cardMarkdownTouched = true
+			} else if vault.IsMarkdown(e.Path) || vault.IsMarkdown(e.OldPath) {
+				cardMarkdownTouched = true
+			} else {
+				if within(e.Path, cards.DirName) {
+					touchedCardAssets = append(touchedCardAssets, e.Path)
+				}
+				if e.OldPath != "" && within(e.OldPath, cards.DirName) {
+					touchedCardAssets = append(touchedCardAssets, e.OldPath)
+				}
 			}
 		}
 		ep := filepath.ToSlash(e.Path)
@@ -298,9 +309,37 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 		a.saveState()
 	}
 	if cardsTouched && a.cardIndex != nil {
-		if cardAssetsTouched {
+		cachedAssetChanged := false
+		noteAssetChanged := false
+		if cardFullReset {
 			a.releaseNoteResource(a.cardImgDocs[id])
 			delete(a.cardImgDocs, id)
+			cachedAssetChanged = true
+			noteAssetChanged = true
+		} else if len(touchedCardAssets) > 0 {
+			// Surgically clear ONLY the specific modified card asset(s) instead
+			// of destroying the entire space's decoded card image cache. Writing
+			// an unrelated sibling copy (e.g. annotated copy) leaves all card
+			// covers untouched and avoids re-decode storms or blank frames.
+			holder := a.cardImgDocs[id]
+			for _, rel := range touchedCardAssets {
+				full, err := vault.Resolve(sp.Root, rel)
+				if err != nil {
+					continue
+				}
+				// Embedded notes own separate resources. A fresh grid bitmap
+				// cannot establish that an embedded cover has been refreshed.
+				noteAssetChanged = true
+				if holder != nil && a.wroteRecently(full) && holder.isCachedImageFresh(full, full) {
+					continue
+				}
+				if holder != nil && holder.hasCachedImage(full) {
+					holder.clearImageCache(full)
+					cachedAssetChanged = true
+				}
+			}
+		}
+		if noteAssetChanged {
 			for key, entry := range a.noteCache {
 				if res := entry.resource; res != nil && res.space == sp && cards.IsCardPath(res.rel) {
 					a.noteRevision++
@@ -311,8 +350,16 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 		}
 		// An in-place cover save already updated the index. Verify the
 		// actual bytes before treating a watch event as our own echo.
-		if len(events) != 1 || !a.indexedCardWrite(sp, events[0]) {
-			a.refreshCards()
+		if cardMarkdownTouched {
+			if len(events) != 1 || !a.indexedCardWrite(sp, events[0]) {
+				a.refreshCards()
+			}
+		} else if cachedAssetChanged {
+			if a.isImageViewerActive() {
+				a.cardImgDirty = true
+			} else {
+				a.cardGen++
+			}
 		}
 	}
 	if structural {
@@ -332,6 +379,7 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 	if len(events) > 0 {
 		a.invalidatePageDBCache(id)
 		a.refreshOpenDatabases(id)
+		a.onGitSpaceChanged(id)
 	}
 	if len(touchedCommentSidecars) > 0 {
 		for _, d := range docs {

@@ -179,6 +179,12 @@ func (e *Editor) paintHeader(p *ui.Painter, bounds ui.Rect) {
 	e.paintFrontmatter(p, bounds)
 }
 
+// hasPictureCover reports whether the page currently displays a picture cover
+// (rather than no cover or a gradient) with decoded visuals ready to zoom.
+func (e *Editor) hasPictureCover() bool {
+	return e.Doc.Cover != "" && !strings.HasPrefix(e.Doc.Cover, "gradient:") && e.header.coverRes.HasVisual()
+}
+
 // headerShown reports whether the pointer is at the top of the page, where
 // the header offers its buttons.
 func (e *Editor) headerShown() bool {
@@ -210,12 +216,12 @@ func (e *Editor) headerButton(key string, icon *ui.SVG, label string, solid bool
 // headerControls are the header's buttons, in the surface's coordinates:
 // add an icon or a cover above the title, change or remove the cover on
 // it, and the icon itself, which opens its picker.
-func (e *Editor) headerControls() {
+func (e *Editor) headerControls(surface ui.Element, o Options) {
 	if e.printing || e.hideHeader {
 		return
 	}
 	h := &e.header
-	if h.iconRect.H > 0 {
+	if !e.ReadOnly && h.iconRect.H > 0 {
 		b := ui.ButtonBase().Key("page-icon").Style(style.Position(style.Absolute), style.Left(h.iconRect.X), style.Top(h.iconRect.Y), style.Radius(8), style.Cursor(style.CursorPointer)).Style(style.Width(h.iconRect.W), style.Height(h.iconRect.H)).
 			Label(i18n.T("更换图标")).Tooltip(i18n.T("更换图标")).KeepFocus()
 		b.OnClick(func() {
@@ -226,27 +232,47 @@ func (e *Editor) headerControls() {
 	if !e.headerShown() {
 		return
 	}
-	if h.moving {
+	if !e.ReadOnly && h.moving {
 		e.coverMover()
 		return
 	}
-	if h.coverRect.H > 0 && (e.hovered(h.coverRect, 0) || h.coverOpen) {
+	isPictureCover := e.Doc.Cover != "" && !strings.HasPrefix(e.Doc.Cover, "gradient:") && h.coverRes.HasVisual()
+	if h.coverRect.H > 0 && (e.hovered(h.coverRect, 0) || h.coverOpen) && (!e.ReadOnly || isPictureCover) {
+		hudLook := ImageHUDLookOf(ui.Current().Theme(), e.page)
 		ui.Row().Key("cover-buttons").Style(style.Position(style.Absolute), style.Right(e.rightPadding), style.Top(h.coverRect.H-40), style.Gap(6)).Children(func() {
-			if h.coverMovable() {
-				e.headerButton("cover-move", iconMoveVertical, i18n.T("调整位置"), true).OnClick(func() {
-					h.moving, h.movingY, h.coverOpen, h.iconOpen = true, e.Doc.CoverY, false, false
+			if isPictureCover {
+				ImageHUDButton("cover-zoom", iconMaximize, i18n.T("放大查看"), hudLook, ImageHUDButtonOpts{KeepFocus: true}).OnClick(func() {
+					sb := e.surfaceBounds(surface)
+					origin := ui.Rect{
+						X: sb.X + h.coverRect.X,
+						Y: sb.Y + h.coverRect.Y,
+						W: h.coverRect.W,
+						H: h.coverRect.H,
+					}
+					e.openImageLightbox(coverGalleryID, imageName(e.Doc.Cover), h.coverRes, origin, e.Doc.Cover, o)
 					e.invalidate()
 				})
 			}
-			e.headerButton("cover-change", iconImage, i18n.T("更换封面"), true).OnClick(func() {
-				h.coverOpen, h.iconOpen = !h.coverOpen, false
-				e.invalidate()
-			})
-			e.headerButton("cover-remove", iconTrash, i18n.T("移除封面"), true).OnClick(func() {
-				e.Engine.SetCover("")
-				h.coverOpen = false
-			})
+			if !e.ReadOnly {
+				if h.coverMovable() {
+					ImageHUDButton("cover-move", iconMove, i18n.T("调整位置"), hudLook, ImageHUDButtonOpts{KeepFocus: true}).OnClick(func() {
+						h.moving, h.movingY, h.coverOpen, h.iconOpen = true, e.Doc.CoverY, false, false
+						e.invalidate()
+					})
+				}
+				ImageHUDButton("cover-change", iconImage, i18n.T("更换封面"), hudLook, ImageHUDButtonOpts{KeepFocus: true}).OnClick(func() {
+					h.coverOpen, h.iconOpen = !h.coverOpen, false
+					e.invalidate()
+				})
+				ImageHUDButton("cover-remove", iconTrash, i18n.T("移除封面"), hudLook, ImageHUDButtonOpts{KeepFocus: true}).OnClick(func() {
+					e.Engine.SetCover("")
+					h.coverOpen = false
+				})
+			}
 		})
+	}
+	if e.ReadOnly {
+		return
 	}
 	hasFM := strings.TrimSpace(e.Doc.Frontmatter) != "" || h.fmEditing
 	canAddFM := !e.hideFrontmatter && !hasFM
@@ -409,7 +435,8 @@ func (e *Editor) closeHeader() bool {
 func (e *Editor) coverMover() {
 	h := &e.header
 	r := h.coverRect
-	pad := ui.Box().Key("cover-mover").Style(style.Position(style.Absolute), style.Left(r.X), style.Top(r.Y), style.Cursor(style.CursorGrab)).Style(style.Width(r.W), style.Height(r.H)).
+	hudLook := ImageHUDLookOf(ui.Current().Theme(), e.page)
+	pad := ui.Box().Key("cover-mover").Style(style.Position(style.Absolute), style.Left(r.X), style.Top(r.Y), style.Cursor(style.CursorGrab), style.BorderWidth(1.5), style.BorderColor(hudLook.Accent.Alpha(0.85))).Style(style.Width(r.W), style.Height(r.H)).
 		Role(ui.RoleSlider).Label(i18n.T("封面位置")).KeepFocus()
 	pad.Style(style.Pressed(style.Cursor(style.CursorGrabbing)))
 	dragBy(pad, func(_, dy float32) {
@@ -421,19 +448,23 @@ func (e *Editor) coverMover() {
 		}
 	}, nil)
 	pad.Children(func() {
-		ui.Box().Key("cover-mover-hint").Style(style.Position(style.Absolute), style.Left(r.W/2-90), style.Top(r.H/2-16), style.Radius(16), style.Align(style.Center), style.Justify(style.Center), style.Background(e.page.Scrim)).Style(style.Width(180), style.Height(32)).
-			Children(func() {
-				ui.Text(i18n.T("拖动图片以调整位置")).Style(style.FontSize(13), style.TextColor(e.page.OnScrim))
-			})
+		ImageHUDHint("cover-mover-hint", iconMove, i18n.T("拖动图片以调整位置"), hudLook, false).
+			Style(style.Position(style.Absolute), style.Left(max(12, e.padding)), style.Top(12))
 	})
 	ui.Row().Key("cover-buttons").Style(style.Position(style.Absolute), style.Right(e.rightPadding), style.Top(r.H-40), style.Gap(6)).Children(func() {
-		e.headerButton("cover-save", iconCheck, i18n.T("保存位置"), true).OnClick(func() {
-			h.moving = false
-			e.Engine.SetCoverY(h.movingY)
-		})
-		e.headerButton("cover-cancel", iconClose, i18n.T("取消"), true).OnClick(func() {
-			h.moving = false
-			e.invalidate()
-		})
+		CoverPositionBar("cover", hudLook, false,
+			func() {
+				h.movingY = 0
+				e.repaintSurfaces()
+			},
+			func() {
+				h.moving = false
+				e.invalidate()
+			},
+			func() {
+				h.moving = false
+				e.Engine.SetCoverY(h.movingY)
+			},
+		)
 	})
 }

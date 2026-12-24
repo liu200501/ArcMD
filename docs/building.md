@@ -80,8 +80,10 @@ pass `--appimage-extract-and-run` on systems without FUSE.
 
 [CI and packages](../.github/workflows/build.yml) runs on pull requests, pushes to
 `main` / `master`, version tags (`v*`), and **Actions → CI and packages → Run
-workflow**. It checks formatting, runs `go vet` and the full test suite on
-macOS, then builds these packages with `CGO_ENABLED=0`:
+workflow**. The full test suite runs on macOS and Windows as separate jobs, and a
+release waits for both. A Linux runner checks formatting and runs `go vet` for
+Linux, macOS, and Windows; once it passes, CI builds these packages with
+`CGO_ENABLED=0`:
 
 | Platform | Architecture | Downloads |
 | --- | --- | --- |

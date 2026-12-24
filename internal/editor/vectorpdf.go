@@ -276,13 +276,16 @@ func (e *Editor) exportVectorDecorations(
 			vp.Line(x, py(d.rect.Y+12.5), x+w, py(d.rect.Y+12.5), 1*sc, pdfRGBA(pg.Rule), false)
 
 		case "cell":
-			stripe := !d.header && d.rowIdx >= 1 && d.rowIdx%2 == 1 && d.tone == "" && pg.TableStripe.A > 0
-			if d.header || stripe || pg.CellFills[d.tone].A > 0 {
-				vp.PushClip(px(d.table.X), py(d.table.Y), pw(d.table.W), ph(d.table.H), 8*sc)
-				if d.header {
+			pal := tableStylePalette(pg, t)
+			hdrFill := tableCellShowsHeaderFill(d)
+			stripe := tableCellShowsStripeFill(d, pg)
+			if hdrFill || stripe || pg.CellFills[d.tone].A > 0 {
+				rad := float64(tableCornerRadius(d.tableStyle)) * sc
+				vp.PushClip(px(d.table.X), py(d.table.Y), pw(d.table.W), ph(d.table.H), rad)
+				if hdrFill {
 					vp.FillRect(x, y, w, h, 0, pdfRGBA(pg.TableHeader))
 				} else if stripe {
-					vp.FillRect(x, y, w, h, 0, pdfRGBA(pg.TableStripe))
+					vp.FillRect(x, y, w, h, 0, pdfRGBA(pal.stripe))
 				}
 				if fill, ok := pg.CellFills[d.tone]; ok && fill.A > 0 {
 					vp.FillRect(x, y, w, h, 0, pdfRGBA(fill))
@@ -291,7 +294,20 @@ func (e *Editor) exportVectorDecorations(
 			}
 
 		case "table":
-			vp.StrokeRect(x, y, w, h, 8*sc, 1*sc, pdfRGBA(pg.TableLine), false)
+			pal := tableStylePalette(pg, t)
+			switch d.tableStyle {
+			case document.TableStyleHorizontal:
+				sw, col := float64(1), pal.line
+				if d.hasHeaderRow && len(d.rows) <= 2 {
+					sw, col = 1.5, pal.horizHeaderRule
+				}
+				vp.Line(x, y+h, x+w, y+h, sw*sc, pdfRGBA(col), false)
+			case document.TableStyleThreeLine:
+				vp.Line(x, y+1*sy, x+w, y+1*sy, 2*sc, pdfRGBA(pal.threeStrong), false)
+				vp.Line(x, y+h-1*sy, x+w, y+h-1*sy, 2*sc, pdfRGBA(pal.threeStrong), false)
+			default:
+				vp.StrokeRect(x, y, w, h, 8*sc, 1*sc, pdfRGBA(pal.line), false)
+			}
 		}
 	}
 
@@ -301,11 +317,12 @@ func (e *Editor) exportVectorDecorations(
 			continue
 		}
 		x, y, w, h := px(d.rect.X), py(d.rect.Y), pw(d.rect.W), ph(d.rect.H)
-		if d.right {
-			vp.Line(x+w, y, x+w, y+h, 1*sc, pdfRGBA(pg.TableLine), false)
+		pal := tableStylePalette(pg, t)
+		if sw, col, ok := tableCellRightRule(d, pal); ok {
+			vp.Line(x+w, y, x+w, y+h, float64(sw)*sc, pdfRGBA(col), false)
 		}
-		if d.below {
-			vp.Line(x, y+h, x+w, y+h, 1*sc, pdfRGBA(pg.TableLine), false)
+		if sw, col, ok := tableCellBelowRule(d, pal); ok {
+			vp.Line(x, y+h, x+w, y+h, float64(sw)*sc, pdfRGBA(col), false)
 		}
 	}
 }
@@ -772,6 +789,10 @@ func (e *Editor) exportVectorMermaid(
 	py := func(y float32) float64 { return float64(docY+y*scale-top+paperMargin) * sy }
 	lineScale := sc * float64(scale)
 
+	if len(diag.Ops) > 0 {
+		exportFlowchart(vp, &diag, px, py, lineScale, t, &pg)
+		diag.Shapes, diag.Paths = nil, nil
+	}
 	for _, s := range diag.Shapes {
 		if s.Role == mermaid.RoleSubgraph || s.Role == mermaid.RoleFragment {
 			exportMermaidShape(vp, s, px, py, sx*float64(scale), sy*float64(scale), lineScale, t, pg, blue, yellow)
@@ -790,6 +811,9 @@ func (e *Editor) exportVectorMermaid(
 		fg := t.Text
 		if lb.Role == mermaid.RoleSubgraph || lb.Role == mermaid.RoleFragment {
 			fg = pg.Caption
+		}
+		if lb.Ink.Kind != mermaid.InkNone {
+			fg = flowInk(lb.Ink, t, &pg)
 		}
 		if lb.Pill {
 			vp.FillRect(px(lb.X-4), py(lb.Y-1), float64((lb.W+8)*scale)*sx, float64((lb.H+2)*scale)*sy, 4*lineScale, pdfRGBA(t.Background.Alpha(0.92)))
@@ -1219,7 +1243,7 @@ func (e *Editor) exportVectorRowText(
 
 		// Pass 2: styled text runs, emoji sprites, underlines, strikethroughs.
 		for _, sg := range segs {
-			style := e.pdfTextStyleFor(font, sg.span)
+			style := e.pdfRowTextStyle(font, sg.span, r.tableHeader)
 			sz := mygostyle.Resolve(sg.span.Style).FontSize()
 			if sz <= 0 {
 				sz = font.Size
@@ -1250,7 +1274,41 @@ func (e *Editor) exportVectorRowText(
 						}
 						rc.X, rc.W = minX, maxX-minX
 					}
-					vp.DrawText(substr, px(r.x-scrollX+rc.X), py(baseline), pw(rc.W), float64(sz)*sy, style, pdfRGBA(col))
+					decX0, decX1 := rc.X, rc.X+rc.W
+					glyphRuns := r.layout.GlyphRuns(ui.TextInputRange{Start: chunk.start, End: chunk.end})
+					hasRTL := false
+					for _, gr := range glyphRuns {
+						if gr.RTL {
+							hasRTL = true
+							break
+						}
+					}
+					if !chunk.emoji && !hasRTL && len(glyphRuns) > 0 {
+						pdfRuns := make([]pdf.TextRun, 0, len(glyphRuns))
+						for _, gr := range glyphRuns {
+							gs := ui.UTF16ByteOffset(blockText, gr.Start)
+							ge := ui.UTF16ByteOffset(blockText, gr.End)
+							if ge <= gs {
+								continue
+							}
+							pdfRuns = append(pdfRuns, pdf.TextRun{
+								Text:      blockText[gs:ge],
+								X:         px(r.x - scrollX + gr.X),
+								W:         pw(gr.W),
+								BaselineY: py(r.y + gr.Baseline),
+							})
+						}
+						if len(pdfRuns) > 0 {
+							vp.DrawPositionedText(pdfRuns, py(baseline), float64(sz)*sy, style, pdfRGBA(col))
+							decX0 = glyphRuns[0].X
+							lastGR := glyphRuns[len(glyphRuns)-1]
+							decX1 = max(decX0, lastGR.X+lastGR.W)
+						} else {
+							vp.DrawText(substr, px(r.x-scrollX+rc.X), py(baseline), pw(rc.W), float64(sz)*sy, style, pdfRGBA(col))
+						}
+					} else {
+						vp.DrawText(substr, px(r.x-scrollX+rc.X), py(baseline), pw(rc.W), float64(sz)*sy, style, pdfRGBA(col))
+					}
 					if chunk.emoji {
 						e.drawEmojiSprite(vp, substr, sz, col, px(r.x-scrollX+rc.X), py(r.y+rc.Y), sx, sy)
 					}
@@ -1260,7 +1318,7 @@ func (e *Editor) exportVectorRowText(
 							dc = col
 						}
 						lw := max(0.75, float64(sz)*0.065*sy)
-						x0, x1 := px(r.x-scrollX+rc.X), px(r.x-scrollX+rc.X+rc.W)
+						x0, x1 := px(r.x-scrollX+decX0), px(r.x-scrollX+decX1)
 						if mygostyle.Resolve(sg.span.Style).Underline() {
 							uy := py(baseline + sz*0.14)
 							vp.Line(x0, uy, x1, uy, lw, pdfRGBA(dc), false)
@@ -1436,6 +1494,14 @@ func (e *Editor) pdfTextStyleFor(base textlayout.Font, sp ui.Span) pdf.TextStyle
 		st.Family = pdf.FontBodyLatin
 	} else if e.pdfBodyFont && family == bodyFamily(e.fontFamily) {
 		st.Family = pdf.FontBody
+	}
+	return st
+}
+
+func (e *Editor) pdfRowTextStyle(base textlayout.Font, sp ui.Span, tableHeader bool) pdf.TextStyle {
+	st := e.pdfTextStyleFor(base, sp)
+	if tableHeader && int(mygostyle.Resolve(sp.Style).FontWeight()) >= 500 {
+		st.Bold = true
 	}
 	return st
 }

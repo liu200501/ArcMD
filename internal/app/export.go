@@ -102,6 +102,16 @@ figure.arcmd-mermaid .arcmd-diagram-dark { display: none; }
 table { border-collapse: collapse; margin: .8em 0; }
 th, td { border: 1px solid #dee0e3; padding: 6px 12px; text-align: left; }
 th { background: #f5f6f7; }
+table[data-style="horizontal"] th, table[data-style="horizontal"] td { border: none; border-bottom: 1px solid #dee0e3; background: transparent; }
+table[data-style="horizontal"]:not([data-header="false"]) tr:first-child th { border-bottom: 1.5px solid #c9cdd4; }
+table[data-style="three-line"] { border-top: 2px solid #1f2329; border-bottom: 2px solid #1f2329; }
+table[data-style="three-line"] th, table[data-style="three-line"] td { border: none; background: transparent; }
+table[data-style="three-line"]:not([data-header="false"]) tr:first-child th { border-bottom: 1px solid #646a73; }
+table[data-style="striped"] { border: 1px solid #dee0e3; }
+table[data-style="striped"] th, table[data-style="striped"] td { border-left: none; border-right: none; }
+table[data-style="striped"][data-header-col="true"] th[scope="row"], table[data-style="striped"][data-header-col="true"] tr:first-child th:first-child { border-right: 1px solid #dee0e3; }
+table[data-style="striped"]:not([data-header="false"]) tbody tr:nth-child(odd):not(:first-child) td { background: #f8f8f9; }
+table[data-style="striped"][data-header="false"] tbody tr:nth-child(even) td { background: #f8f8f9; }
 img { max-width: 100%; border-radius: 8px; }
 hr { border: 0; border-top: 1px solid #dee0e3; margin: 1.5em 0; }
 details { margin: .5em 0; }
@@ -117,6 +127,15 @@ li > .arcmd-bg { margin: 0; }
   blockquote { border-color: #3a3b40; color: #a6a8ad; }
   figure.arcmd-figure figcaption { color: #a6a8ad; }
   th, td, hr { border-color: #3a3b40; }
+  table[data-style="horizontal"] th, table[data-style="horizontal"] td { background: transparent; border-bottom-color: #3a3b40; }
+  table[data-style="horizontal"]:not([data-header="false"]) tr:first-child th { border-bottom-color: #555a64; }
+  table[data-style="three-line"] { border-top-color: #d5d8df; border-bottom-color: #d5d8df; }
+  table[data-style="three-line"] th, table[data-style="three-line"] td { background: transparent; }
+  table[data-style="three-line"]:not([data-header="false"]) tr:first-child th { border-bottom-color: #6e7480; }
+  table[data-style="striped"] { border-color: #3a3b40; }
+  table[data-style="striped"][data-header-col="true"] th[scope="row"], table[data-style="striped"][data-header-col="true"] tr:first-child th:first-child { border-right-color: #3a3b40; }
+  table[data-style="striped"]:not([data-header="false"]) tbody tr:nth-child(odd):not(:first-child) td { background: #252629; }
+  table[data-style="striped"][data-header="false"] tbody tr:nth-child(even) td { background: #252629; }
   a { color: #6b9bff; }
 }
 ` + customFonts + `

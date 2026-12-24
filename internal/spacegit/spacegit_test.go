@@ -1,0 +1,405 @@
+package spacegit
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+)
+
+func writeTestFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readTestFile(t *testing.T, root, rel string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestInitGitignoreAndCommit(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, dir, "README.md", "# Hello\nline 1\n")
+	writeTestFile(t, dir, ".arcmd/history/snap.json", "{}")
+
+	if IsRepo(dir) {
+		t.Fatal("expected non-repo initially")
+	}
+	if err := Init(dir); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if !IsRepo(dir) {
+		t.Fatal("expected repo after Init")
+	}
+	gi := readTestFile(t, dir, ".gitignore")
+	if !strings.Contains(gi, ".arcmd/") || !strings.Contains(gi, ".DS_Store") {
+		t.Fatalf("unexpected .gitignore: %q", gi)
+	}
+
+	snap, err := Status(dir)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !snap.HasHead || snap.Branch != "main" {
+		t.Fatalf("unexpected head/branch: %+v", snap)
+	}
+	if len(snap.Changes) != 0 {
+		t.Fatalf("expected clean tree after initial commit, got %+v", snap.Changes)
+	}
+
+	writeTestFile(t, dir, "README.md", "# Hello\nline 1\nline 2\nline 3\n")
+	writeTestFile(t, dir, "notes/a.md", "new note\n")
+	writeTestFile(t, dir, ".arcmd/cache.json", "ignored")
+
+	snap, err = Status(dir)
+	if err != nil {
+		t.Fatalf("Status dirty: %v", err)
+	}
+	if len(snap.Changes) != 2 {
+		t.Fatalf("expected 2 changes (excluding .arcmd), got %+v", snap.Changes)
+	}
+	if snap.TotalAdded < 3 {
+		t.Fatalf("expected >=3 added lines, got %d", snap.TotalAdded)
+	}
+
+	c, err := CommitAll(dir, "Add notes", "Detailed note body", "Alice", "alice@example.com")
+	if err != nil {
+		t.Fatalf("CommitAll: %v", err)
+	}
+	if c.Title != "Add notes" || c.Body != "Detailed note body" || c.Author != "Alice" {
+		t.Fatalf("unexpected commit: %+v", c)
+	}
+	if _, err := CommitAll(dir, "Empty", "", "Alice", "alice@example.com"); !errors.Is(err, ErrNothingToCommit) {
+		t.Fatalf("expected ErrNothingToCommit, got %v", err)
+	}
+}
+
+func TestRewindBranchesAndTimelineLanes(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, dir, "doc.md", "v1\n")
+	if err := Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	tl0, err := BuildTimeline(dir, 20)
+	if err != nil || len(tl0.Nodes) != 1 {
+		t.Fatalf("expected 1 node, got %+v err=%v", tl0, err)
+	}
+	c1 := tl0.Nodes[0].Hash
+
+	writeTestFile(t, dir, "doc.md", "v2\n")
+	if _, err := CommitAll(dir, "Second", "", "Alice", "a@e.com"); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, dir, "doc.md", "v3\n")
+	if _, err := CommitAll(dir, "Third", "", "Alice", "a@e.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dirty worktree blocks rewind.
+	writeTestFile(t, dir, "doc.md", "dirty\n")
+	if _, err := RewindToCommit(dir, c1); !errors.Is(err, ErrDirtyWorktree) {
+		t.Fatalf("expected ErrDirtyWorktree, got %v", err)
+	}
+	writeTestFile(t, dir, "doc.md", "v3\n")
+
+	branch, err := RewindToCommit(dir, c1)
+	if err != nil {
+		t.Fatalf("RewindToCommit: %v", err)
+	}
+	if branch != "checkpoint-2" {
+		t.Fatalf("expected checkpoint-2, got %q", branch)
+	}
+	if got := readTestFile(t, dir, "doc.md"); got != "v1\n" {
+		t.Fatalf("expected v1 after rewind, got %q", got)
+	}
+
+	writeTestFile(t, dir, "doc.md", "v1-alt\n")
+	if _, err := CommitAll(dir, "Alt path", "", "Alice", "a@e.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	tl, err := BuildTimeline(dir, 20)
+	if err != nil {
+		t.Fatalf("BuildTimeline: %v", err)
+	}
+	if tl.BranchCount != 2 {
+		t.Fatalf("expected 2 branches, got %d", tl.BranchCount)
+	}
+	if tl.MaxLane < 1 {
+		t.Fatalf("expected side lane >= 1 after rewind fork, got %d", tl.MaxLane)
+	}
+	var headFound, oldMainOnSide bool
+	for _, n := range tl.Nodes {
+		if n.IsHead {
+			headFound = true
+			if n.Lane != 0 || !n.OnActiveBranch {
+				t.Fatalf("HEAD should be on lane 0 active branch, got %+v", n)
+			}
+		}
+		if n.Title == "Third" && n.Lane > 0 && !n.OnActiveBranch && n.IsStoppedTip {
+			oldMainOnSide = true
+		}
+	}
+	if !headFound || !oldMainOnSide {
+		t.Fatalf("timeline lanes wrong: headFound=%v oldMainOnSide=%v nodes=%+v", headFound, oldMainOnSide, tl.Nodes)
+	}
+}
+
+func TestRemotePushPullAutoMergeAndConflict(t *testing.T) {
+	ctx := context.Background()
+	bareDir := t.TempDir()
+	if _, err := git.PlainInitWithOptions(bareDir, &git.PlainInitOptions{
+		InitOptions: git.InitOptions{DefaultBranch: plumbing.NewBranchReferenceName("main")},
+		Bare:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cloneA := t.TempDir()
+	cloneB := t.TempDir()
+	writeTestFile(t, cloneA, "shared.md", "line1\nline2\nline3\nline4\n")
+	if err := Init(cloneA); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetRemote(cloneA, "origin", bareDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Push(ctx, cloneA, RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatalf("Push A: %v", err)
+	}
+
+	// Clone B from bare repo.
+	if _, err := git.PlainClone(cloneB, false, &git.CloneOptions{URL: bareDir}); err != nil {
+		t.Fatalf("Clone B: %v", err)
+	}
+
+	// 1. Fast-forward pull.
+	writeTestFile(t, cloneA, "shared.md", "line1\nline2\nline3\nline4\nfromA\n")
+	if _, err := CommitAll(cloneA, "A adds line", "", "Alice", "a@e.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Push(ctx, cloneA, RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	resFF, err := Pull(ctx, cloneB, RemoteConfig{Name: "origin"})
+	if err != nil || !resFF.FastForwarded {
+		t.Fatalf("expected fast-forward pull, got res=%+v err=%v", resFF, err)
+	}
+	if !strings.Contains(readTestFile(t, cloneB, "shared.md"), "fromA") {
+		t.Fatal("missing fromA after fast-forward")
+	}
+
+	// 2. Diverged non-conflicting auto 3-way merge.
+	writeTestFile(t, cloneA, "shared.md", "line1-A\nline2\nline3\nline4\nfromA\n")
+	if _, err := CommitAll(cloneA, "A edits top", "", "Alice", "a@e.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Push(ctx, cloneA, RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, cloneB, "shared.md", "line1\nline2\nline3\nline4\nfromA\nbottom-B\n")
+	if _, err := CommitAll(cloneB, "B edits bottom", "", "Bob", "b@e.com"); err != nil {
+		t.Fatal(err)
+	}
+	resMerge, err := Pull(ctx, cloneB, RemoteConfig{Name: "origin"})
+	if err != nil || !resMerge.AutoMerged {
+		t.Fatalf("expected auto 3-way merge, got res=%+v err=%v", resMerge, err)
+	}
+	merged := readTestFile(t, cloneB, "shared.md")
+	if !strings.Contains(merged, "line1-A") || !strings.Contains(merged, "bottom-B") {
+		t.Fatalf("unexpected merged content: %q", merged)
+	}
+
+	// 3. Conflicting pull produces PendingMerge with snippets and resolves cleanly.
+	if _, err := Push(ctx, cloneB, RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Pull(ctx, cloneA, RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, cloneA, "shared.md", "CONFLICT-A\nline2\nline3\nline4\nfromA\nbottom-B\n")
+	if _, err := CommitAll(cloneA, "A conflict", "", "Alice", "a@e.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Push(ctx, cloneA, RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, cloneB, "shared.md", "CONFLICT-B\nline2\nline3\nline4\nfromA\nbottom-B\n")
+	if _, err := CommitAll(cloneB, "B conflict", "", "Bob", "b@e.com"); err != nil {
+		t.Fatal(err)
+	}
+	resConflict, err := Pull(ctx, cloneB, RemoteConfig{Name: "origin"})
+	if err != nil {
+		t.Fatalf("Pull conflict: %v", err)
+	}
+	if len(resConflict.Conflicts) != 1 {
+		t.Fatalf("expected 1 conflict, got %+v", resConflict)
+	}
+	if len(resConflict.Conflicts[0].Snippets) == 0 {
+		t.Fatalf("expected conflict snippets, got %+v", resConflict.Conflicts[0])
+	}
+	if _, err := CommitAll(cloneB, "Should fail", "", "Bob", "b@e.com"); !errors.Is(err, ErrUnresolvedConflicts) {
+		t.Fatalf("expected ErrUnresolvedConflicts, got %v", err)
+	}
+
+	// Resolve conflict and finalize two-parent merge commit.
+	writeTestFile(t, cloneB, "shared.md", "CONFLICT-RESOLVED\nline2\nline3\nline4\nfromA\nbottom-B\n")
+	rem, err := MarkConflictResolved(cloneB, "shared.md")
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("MarkConflictResolved: rem=%v err=%v", rem, err)
+	}
+	mc, err := CommitAll(cloneB, "Merge resolved", "", "Bob", "b@e.com")
+	if err != nil {
+		t.Fatalf("CommitAll merge: %v", err)
+	}
+	if !mc.IsMerge || len(mc.Parents) != 2 {
+		t.Fatalf("expected 2-parent merge commit, got %+v", mc)
+	}
+	if pm, _ := LoadPendingMerge(cloneB); pm != nil {
+		t.Fatalf("expected PendingMerge cleared after merge commit")
+	}
+}
+
+func TestAbortMergeRollbackAndBinaryConflict(t *testing.T) {
+	ctx := context.Background()
+	bareDir := t.TempDir()
+	if _, err := git.PlainInitWithOptions(bareDir, &git.PlainInitOptions{
+		InitOptions: git.InitOptions{DefaultBranch: plumbing.NewBranchReferenceName("main")},
+		Bare:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cloneA := t.TempDir()
+	cloneB := t.TempDir()
+	binV1 := "\x89PNG\r\n\x1a\n\x00\x01V1"
+	binA := "\x89PNG\r\n\x1a\n\x00\x02REMOTE"
+	binB := "\x89PNG\r\n\x1a\n\x00\x03LOCAL"
+
+	writeTestFile(t, cloneA, "note.md", "base\n")
+	writeTestFile(t, cloneA, "logo.png", binV1)
+	if err := Init(cloneA); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetRemote(cloneA, "origin", bareDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Push(ctx, cloneA, RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := git.PlainClone(cloneB, false, &git.CloneOptions{URL: bareDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remote modifies logo.png and adds a brand-new file remote-only.md.
+	writeTestFile(t, cloneA, "logo.png", binA)
+	writeTestFile(t, cloneA, "remote-only.md", "from remote\n")
+	if _, err := CommitAll(cloneA, "Remote update", "", "Alice", "a@e.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Push(ctx, cloneA, RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Local modifies logo.png differently.
+	writeTestFile(t, cloneB, "logo.png", binB)
+	if _, err := CommitAll(cloneB, "Local binary update", "", "Bob", "b@e.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Pull(ctx, cloneB, RemoteConfig{Name: "origin"})
+	if err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if len(res.Conflicts) != 1 || !res.Conflicts[0].Binary {
+		t.Fatalf("expected 1 binary conflict, got %+v", res.Conflicts)
+	}
+	// AbortMerge must delete remote-only.md and restore cloneB cleanly.
+	if err := AbortMerge(cloneB); err != nil {
+		t.Fatalf("AbortMerge: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cloneB, "remote-only.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected remote-only.md cleaned up on AbortMerge, stat err=%v", err)
+	}
+	if got := readTestFile(t, cloneB, "logo.png"); got != binB {
+		t.Fatalf("expected local binary preserved after AbortMerge, got %q", got)
+	}
+
+	// Pull again and resolve binary conflict by choosing remote version.
+	res2, err := Pull(ctx, cloneB, RemoteConfig{Name: "origin"})
+	if err != nil || len(res2.Conflicts) != 1 {
+		t.Fatalf("second Pull: res=%+v err=%v", res2, err)
+	}
+	rem, err := ResolveBinaryConflict(cloneB, "logo.png", true)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("ResolveBinaryConflict: rem=%v err=%v", rem, err)
+	}
+	if got := readTestFile(t, cloneB, "logo.png"); got != binA {
+		t.Fatalf("expected exact remote binary bytes written, got %q", got)
+	}
+	if _, err := CommitAll(cloneB, "Merge binary", "", "Bob", "b@e.com"); err != nil {
+		t.Fatalf("CommitAll after binary resolve: %v", err)
+	}
+}
+
+func TestDiscardBranchOpsAndPathSecurity(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, dir, "a.md", "original\n")
+	if err := Init(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Path traversal blocked.
+	if err := DiscardFile(dir, "../escape.md"); err == nil {
+		t.Fatal("expected path traversal blocked in DiscardFile")
+	}
+
+	// Modify tracked file and add untracked file, then discard both.
+	writeTestFile(t, dir, "a.md", "modified\n")
+	writeTestFile(t, dir, "scratch.md", "temp\n")
+	if err := DiscardFile(dir, "a.md"); err != nil {
+		t.Fatalf("DiscardFile tracked: %v", err)
+	}
+	if got := readTestFile(t, dir, "a.md"); got != "original\n" {
+		t.Fatalf("expected original content restored, got %q", got)
+	}
+	if err := DiscardFile(dir, "scratch.md"); err != nil {
+		t.Fatalf("DiscardFile untracked: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "scratch.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected untracked file removed, err=%v", err)
+	}
+
+	// Create and delete branch.
+	if err := CreateBranch(dir, "feature/test"); err != nil {
+		t.Fatalf("CreateBranch: %v", err)
+	}
+	if err := DeleteBranch(dir, "feature/test"); err == nil {
+		t.Fatal("expected deleting active branch to fail")
+	}
+	if err := SwitchBranch(dir, "main"); err != nil {
+		t.Fatalf("SwitchBranch main: %v", err)
+	}
+	if err := DeleteBranch(dir, "feature/test"); err != nil {
+		t.Fatalf("DeleteBranch inactive: %v", err)
+	}
+
+	if got := ExpandHomePath("~/ssh_key"); strings.HasPrefix(got, "~/") {
+		t.Fatalf("expected ~ expanded, got %q", got)
+	}
+}

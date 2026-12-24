@@ -245,24 +245,8 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 				children := blocks(index, "paragraph", indent)
 				if quoteStartsWithRawAlert(parseText, parsed, index) {
 					if color, emoji, align, ok := alertMetadata(children); ok {
-						for _, child := range children {
-							if len(child.Children) > 0 || (child.Kind != "quote" && child.Kind != "paragraph") {
-								continue
-							}
-							child.Kind, child.Color, child.Emoji = "callout", color, emoji
-							child.Background = ""
-							if align != "" {
-								child.Align = align
-							}
-						}
-						if len(children) > 1 && children[0].Kind == "callout" && children[0].Text() == "" {
-							if len(children[0].Comments) == 0 {
-								children = children[1:]
-							} else if len(children[1].Children) == 0 && document.AllowsInlineComments(children[1].Kind) {
-								children[1].Comments = document.MergeComments(children[0].Comments, 0, children[1].Comments)
-								children = children[1:]
-							}
-						}
+						b.Kind, b.Color, b.Emoji, b.Align = "callout", color, emoji, align
+						children = alertBlocks(children, b)
 					} else {
 						children = quotedBlocks(children, b.ID, indent)
 					}
@@ -358,7 +342,7 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 						// Keep the marker in the list's semantic span. Otherwise a
 						// saved chunk can restore it after Backspace exits the list.
 						children = append(children, &document.Block{ID: nextID(), Kind: itemKind, Indent: d})
-					} else if len(children) > 0 && children[0].Kind == "blockquote" {
+					} else if len(children) > 0 && children[0].IsQuoteContainer() {
 						// A quote opening an item still needs the outer list marker.
 						marker := &document.Block{ID: nextID(), Kind: itemKind, Indent: d}
 						recordSpan(marker, it.Start, parsed.Block(item+1).Start)
@@ -385,7 +369,7 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 							if !forSearch {
 								child.MapList = &document.ListPlacement{Depth: d}
 							}
-							if child.Kind == "math" || child.Kind == "paragraph" || child.Kind == "blockquote" {
+							if child.Kind == "math" || child.Kind == "paragraph" || child.IsQuoteContainer() {
 								child.Indent = min(12, d+1)
 							}
 						}
@@ -2929,6 +2913,13 @@ func importRunsAndCommentsWithBreak(in []parser.Inline, inSrc string, base docum
 			case parser.Strikethrough:
 				next.Strike = true
 			case parser.Link:
+				// A URL printed inside an HTML anchor may be autolinked again.
+				// Keep the outer destination and decode its escaped display text.
+				if style.Web != (document.WebLink{}) && node.Start >= 0 && node.End <= len(inSrc) && node.End > node.Start {
+					acc.add(html.UnescapeString(inSrc[node.Start:node.End]), style)
+					i = end
+					continue
+				}
 				if safeLinkURL(node.Dest) {
 					next.Link = strings.TrimSpace(node.Dest)
 				}
@@ -3708,6 +3699,10 @@ func joinsListAt(blocks []*document.Block, i int) bool {
 }
 
 func renderMarkdownBlockList(blocks []*document.Block) string {
+	return renderBlockList(blocks, false)
+}
+
+func renderBlockList(blocks []*document.Block, quoted bool) string {
 	numberedSeq := map[int]int{}
 	numberedDelim := map[int]byte{}
 	listCols := map[int]int{}
@@ -3722,7 +3717,13 @@ func renderMarkdownBlockList(blocks []*document.Block) string {
 			clear(listCols)
 			clear(numberedSeq)
 			clear(numberedDelim)
-			items = append(items, item{isEmptyPara: true})
+			// Repeated bare quote markers separate paragraphs but do not
+			// represent editable blank lines to a CommonMark reader.
+			if quoted {
+				items = append(items, item{text: "<br>"})
+			} else {
+				items = append(items, item{isEmptyPara: true})
+			}
 			i++
 			continue
 		}
@@ -3939,7 +3940,7 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 			text = formatBlockWrapperOpen(align, b.Indent, b.Background) + "\n\n" + text + "\n\n</div>"
 		}
 	case "blockquote":
-		body := strings.TrimSuffix(renderMarkdownBlockList(b.Children), "\n")
+		body := strings.TrimSuffix(renderBlockList(b.Children, true), "\n")
 		text = "> " + strings.ReplaceAll(body, "\n", "\n> ")
 		isList = padCols > 0
 	case "callout":
@@ -3957,6 +3958,15 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 		name := alertNames[b.Color]
 		if name == "" {
 			name = "NOTE"
+		}
+		if len(b.Children) > 0 {
+			// Separate the marker from the body so even a list starting at
+			// a number other than one can open the alert.
+			inline = "\n" + strings.TrimSuffix(renderBlockList(b.Children, true), "\n")
+			if prefix != "" {
+				prefix += "\n> "
+			}
+			isList = padCols > 0
 		}
 		text = "> [!" + name + "]\n> " + prefix + strings.ReplaceAll(inline, "\n", "\n> ")
 	case "code":
@@ -4166,7 +4176,7 @@ func normCellVAlign(v string) string {
 }
 
 func isSimpleMarkdownTable(b *document.Block) bool {
-	if len(b.Widths) != 0 || b.TableWidth > 0 || b.NoHeader || len(b.Children) == 0 {
+	if len(b.Widths) != 0 || b.TableWidth > 0 || b.NoHeader || b.HeaderCol || b.TableStyle != "" || len(b.Children) == 0 {
 		return false
 	}
 	head := b.Children[0].Children
@@ -4220,12 +4230,20 @@ func exportPipeTable(b *document.Block) string {
 func exportRichHTMLTable(b *document.Block) string {
 	var out strings.Builder
 	hasHeader := document.TableHasHeader(b)
+	hasHeaderCol := document.TableHasHeaderCol(b)
+	tableStyle := document.NormalizeTableStyle(b.TableStyle)
 	var tblAttrs []string
 	if b.TableWidth > 0 {
 		tblAttrs = append(tblAttrs, fmt.Sprintf(`style="width:%.0fpx"`, b.TableWidth))
 	}
 	if !hasHeader {
 		tblAttrs = append(tblAttrs, `data-header="false"`)
+	}
+	if hasHeaderCol {
+		tblAttrs = append(tblAttrs, `data-header-col="true"`)
+	}
+	if tableStyle != "" {
+		tblAttrs = append(tblAttrs, `data-style="`+tableStyle+`"`)
 	}
 	if len(tblAttrs) > 0 {
 		out.WriteString("<table " + strings.Join(tblAttrs, " ") + ">\n")
@@ -4265,16 +4283,19 @@ func exportRichHTMLTable(b *document.Block) string {
 		} else {
 			out.WriteString("<tr>")
 		}
-		for _, cell := range row.Children {
+		for j, cell := range row.Children {
 			if covered[cell] {
 				continue
 			}
+			var attrs []string
+			var styles []string
 			tag := "td"
 			if hasHeader && i == 0 {
 				tag = "th"
+			} else if hasHeaderCol && j == 0 {
+				tag = "th"
+				attrs = append(attrs, `scope="row"`)
 			}
-			var attrs []string
-			var styles []string
 			cols, rows := document.Span(cell)
 			if cols > 1 {
 				attrs = append(attrs, fmt.Sprintf(`colspan="%d"`, cols))
@@ -4503,6 +4524,8 @@ func renderMarkdownRuns(runs []document.Run, before, after rune, inKbd bool) str
 			}
 			if !safeLinkURL(val) {
 				chunk = inner
+			} else if r.Style.Web != (document.WebLink{}) {
+				chunk = webLinkHTML(val, r.Style.Web.Display(), exportHTMLRuns(sub, false))
 			} else if hasSizedImg {
 				chunk = `<a href="` + html.EscapeString(val) + `">` + inner + "</a>"
 			} else {
@@ -4832,18 +4855,57 @@ func escapeWikiInner(inner string, forceEscapeHL bool) string {
 // alertNames are the GitHub alerts that carry callout colors in Markdown.
 var alertNames = map[string]string{"": "NOTE", "green": "TIP", "purple": "IMPORTANT", "yellow": "WARNING", "red": "CAUTION"}
 
-// A quoted list needs a shared parent so its markers, nested items and
-// continuation paragraphs stay editable and serialize inside the same quote.
+// Paragraphs separated by a quoted blank line share a parent. A blank line
+// outside the quote starts a different parser node and stays independent.
 func quotedBlocks(children []*document.Block, id string, indent int) []*document.Block {
-	if slices.ContainsFunc(children, func(b *document.Block) bool { return isList(b.Kind) || b.Kind == "blockquote" }) {
-		for _, child := range children {
-			child.Indent = max(0, child.Indent-indent)
-		}
-		return []*document.Block{{ID: id, Kind: "blockquote", Indent: indent, Children: children}}
+	if len(children) > 1 || len(children) == 1 && (isList(children[0].Kind) || children[0].IsQuoteContainer()) {
+		return quoteContainer(&document.Block{ID: id, Kind: "blockquote", Indent: indent}, children)
 	}
 	for _, child := range children {
 		if child.Kind == "paragraph" {
 			child.Kind = "quote"
+		}
+	}
+	return children
+}
+
+func quoteContainer(parent *document.Block, children []*document.Block) []*document.Block {
+	for _, child := range children {
+		child.Indent = max(0, child.Indent-parent.Indent)
+	}
+	parent.Children = children
+	return []*document.Block{parent}
+}
+
+func alertBlocks(children []*document.Block, alert *document.Block) []*document.Block {
+	// The alert marker may occupy a paragraph of its own. Retain any
+	// comments on that line even when the next block cannot carry them.
+	if len(children) > 1 && children[0].Text() == "" {
+		if len(children[0].Comments) == 0 {
+			children = children[1:]
+		} else if len(children[1].Children) == 0 && document.AllowsInlineComments(children[1].Kind) {
+			children[1].Comments = document.MergeComments(children[0].Comments, 0, children[1].Comments)
+			children = children[1:]
+		}
+	}
+	// Preserve the existing handling of alerts containing standalone media,
+	// tables or source blocks, which have their own top-level controls.
+	structured := len(children) > 1 || isList(children[0].Kind) || children[0].Kind == "heading"
+	for _, child := range children {
+		if child.Kind != "paragraph" && child.Kind != "heading" && !isList(child.Kind) && !child.IsQuoteContainer() {
+			structured = false
+		}
+	}
+	if structured {
+		return quoteContainer(alert, children)
+	}
+	for _, child := range children {
+		if child.Kind == "quote" || child.Kind == "paragraph" {
+			child.Kind, child.Color, child.Emoji = "callout", alert.Color, alert.Emoji
+			child.Background = ""
+			if alert.Align != "" {
+				child.Align = alert.Align
+			}
 		}
 	}
 	return children
@@ -5611,7 +5673,7 @@ func sameBlockSemantics(a, b *document.Block) bool {
 		a.Color != b.Color || a.Emoji != b.Emoji ||
 		a.Background != b.Background || a.ColSpan != b.ColSpan || a.RowSpan != b.RowSpan ||
 		a.ImageWidth != b.ImageWidth || a.ImageHeight != b.ImageHeight || a.NoteLabel != b.NoteLabel ||
-		a.TableWidth != b.TableWidth || a.NoHeader != b.NoHeader || a.RowHeight != b.RowHeight {
+		a.TableWidth != b.TableWidth || a.NoHeader != b.NoHeader || a.HeaderCol != b.HeaderCol || a.TableStyle != b.TableStyle || a.RowHeight != b.RowHeight {
 		return false
 	}
 	if a.Kind == "toggle" && a.Folded != b.Folded {
@@ -5690,6 +5752,11 @@ func fnvMixStyle(h uint64, st document.Style) uint64 {
 	h = fnvMixByte(h, flags)
 	h = fnvMixString(h, st.Script)
 	h = fnvMixString(h, st.Link)
+	if st.Web.Display().Card {
+		h = fnvMixByte(h, 1)
+	}
+	h = fnvMixString(h, st.Web.Display().Summary)
+	h = fnvMixString(h, st.Web.Display().Label)
 	h = fnvMixString(h, st.Color)
 	h = fnvMixString(h, st.Highlight)
 	h = fnvMixString(h, st.Background)
@@ -5752,6 +5819,12 @@ func blockSemanticHash(b *document.Block) uint64 {
 	} else {
 		h = fnvMixByte(h, 0)
 	}
+	if b.HeaderCol {
+		h = fnvMixByte(h, 1)
+	} else {
+		h = fnvMixByte(h, 0)
+	}
+	h = fnvMixString(h, b.TableStyle)
 	rowH := b.RowHeight
 	if rowH == 0 {
 		rowH = 0

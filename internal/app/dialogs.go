@@ -128,6 +128,7 @@ func (a *App) finishSpaceEdit() {
 
 // revealSidebar docks the sidebar, where the space form is.
 func (a *App) revealSidebar() {
+	a.navMorph.reset()
 	a.setSidebarHidden(false)
 	a.narrowShown = true
 	a.focus = false

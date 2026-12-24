@@ -8,6 +8,7 @@ import (
 
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
+	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -182,5 +183,256 @@ func TestInlineColorPresetsAndShortcuts(t *testing.T) {
 	}
 	if len(a.prefs.InlineColorPresets) != 0 {
 		t.Fatal("恢复默认后仍有覆盖")
+	}
+}
+
+func TestInlineColorCustomSnapshot(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Frame()
+	ed := a.doc.ed
+	ed.Focus()
+	ed.SetSelection(0, 7)
+	tt.Frame()
+	before := ed.Version()
+	click := func(name string) {
+		t.Helper()
+		if err := tt.Click(name); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	snap := func(name string) {
+		settle(tt)
+		if dir := os.Getenv("ARCMD_SNAPSHOT"); dir != "" {
+			savePNG(t, filepath.Join(dir, name+".png"), tt)
+		}
+	}
+	click("文字颜色")
+	click("编辑配色")
+	click("常用配色 2")
+	click("自定义字色")
+	snap("inline-picker")
+	input := func(label, value string) {
+		t.Helper()
+		click(label)
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Type(value)
+		tt.Frame()
+	}
+	input("HEX", "#7A0D00")
+	snap("inline-hex")
+	click("完成")
+	click("自定义背景色")
+	input("HEX", "#FFCC99")
+	input("不透明度 (%)", "47")
+	snap("inline-alpha")
+	click("保存")
+	if ed.Version() != before {
+		t.Fatal("editing presets changed the document")
+	}
+	stored, err := a.prefStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	preset := stored.InlineColorPresets[2]
+	if preset.Color == nil || *preset.Color != "#7A0D00" || preset.Background == nil || *preset.Background != "#FFCC9978" {
+		t.Fatalf("incorrect saved colors: %v", stored.InlineColorPresets)
+	}
+	click("常用配色 2")
+	if st := ed.CurrentStyle(); st.Color != "#7A0D00" || st.Background != "#FFCC9978" {
+		t.Fatal(st)
+	}
+	tt.Key(ui.Cmd, ui.KeyZ)
+	if ed.CurrentStyle().Color != "" {
+		t.Fatal("undo did not restore the text")
+	}
+}
+
+func TestInlineColorNarrowDarkSnapshot(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.state.ActiveSpace().SetTheme(space.Theme{Colors: []string{"#7394B5"}, Appearance: space.AppearanceDark, Intensity: .6})
+	tt.SetDark(true)
+	tt.Resize(480, 660)
+	settle(tt)
+	ed := a.doc.ed
+	ed.Focus()
+	ed.SetSelection(0, 7)
+	tt.Frame()
+	ed.OpenInlineColors()
+	tt.Frame()
+	if err := tt.Click("自定义背景色"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if _, ok := tt.Find("清除颜色"); ok {
+		t.Fatal("narrow window did not switch panels")
+	}
+	if r, ok := tt.Find("HEX"); !ok || r.X < 0 || r.X+r.W > 480 {
+		t.Fatal("missing field", r)
+	}
+	if dir := os.Getenv("ARCMD_SNAPSHOT"); dir != "" {
+		savePNG(t, filepath.Join(dir, "inline-color-narrow.png"), tt)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !tt.HasText("清除颜色") || tt.HasText("HEX") {
+		t.Fatal("Escape did not return to the palette", tt.Texts())
+	}
+}
+
+func TestInlineColorEditMenuSnapshot(t *testing.T) {
+	for _, appearance := range []string{space.AppearanceLight, space.AppearanceDark} {
+		t.Run(appearance, func(t *testing.T) {
+			a, tt := newTestApp(t)
+			dark := appearance == space.AppearanceDark
+			// Keep the system and the paper opposite to expose mixed menu themes.
+			a.state.ActiveSpace().SetTheme(space.Theme{Colors: []string{"#7394B5"}, Appearance: appearance, Intensity: .6})
+			tt.SetDark(!dark)
+			settle(tt)
+			ed := a.doc.ed
+			ed.Focus()
+			ed.SetSelection(0, 7)
+			tt.Frame()
+			ed.OpenInlineColors()
+			tt.Frame()
+			if err := tt.Click("自定义背景色"); err != nil {
+				t.Fatal(err)
+			}
+			settle(tt)
+			tt.SetClipboard("#7A0D00")
+			if err := tt.RightClick("HEX"); err != nil {
+				t.Fatal(err)
+			}
+			settle(tt)
+			if dir := os.Getenv("ARCMD_SNAPSHOT"); dir != "" {
+				savePNG(t, filepath.Join(dir, "inline-menu-"+appearance+".png"), tt)
+			}
+			r, ok := tt.Find("粘贴")
+			if !ok {
+				r, ok = tt.Find("Paste")
+			}
+			if !ok {
+				t.Fatal("missing Paste command")
+			}
+			bg := tt.Image().RGBAAt(int(r.X+r.W-8), int(r.Y+r.H/2))
+			if (bg.G < 128) != dark {
+				t.Fatalf("Paste menu background %v does not match %s paper", bg, appearance)
+			}
+		})
+	}
+}
+
+func TestInlineColorPickerInteraction(t *testing.T) {
+	for _, name := range []string{"blank", "paste", "unchanged", "preset", "resize"} {
+		t.Run(name, func(t *testing.T) {
+			a, tt := newTestApp(t)
+			tt.Frame()
+			ed := a.doc.ed
+			ed.Focus()
+			ed.SetSelection(0, 7)
+			tt.Frame()
+			before := ed.Version()
+			click := func(label string) {
+				t.Helper()
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				tt.Frame()
+			}
+			click("文字颜色")
+			if name == "preset" {
+				click("编辑配色")
+			}
+			click("自定义字色")
+			settle(tt)
+			switch name {
+			case "blank":
+				tt.Type("#7A0D00")
+				tt.Frame()
+				r, ok := tt.Find("色相")
+				if !ok {
+					t.Fatal("missing hue slider")
+				}
+				// Try the preview chip, the gap above the track, and the label below the field.
+				hex, ok := tt.Find("HEX")
+				if !ok {
+					t.Fatal("missing HEX field")
+				}
+				for _, pt := range []ui.Point{
+					{X: r.X + r.W + 22, Y: r.Y + r.H},
+					{X: r.X + 12, Y: r.Y - 3},
+					{X: hex.X + hex.W/2, Y: hex.Y + hex.H + 7},
+				} {
+					tt.ClickAt(pt)
+					tt.Frame()
+					if !tt.HasText("HEX") || ed.Anchor != 0 || ed.Caret != 7 {
+						t.Fatalf("press at %v dismissed the picker or changed the selection", pt)
+					}
+				}
+			case "paste":
+				tt.SetClipboard("#7A0D00")
+				if err := tt.RightClick("HEX"); err != nil {
+					t.Fatal(err)
+				}
+				settle(tt)
+				if tt.HasText("粘贴") {
+					click("粘贴")
+				} else {
+					click("Paste")
+				}
+				settle(tt)
+				if !tt.HasText("HEX") {
+					t.Fatal("context menu dismissed the picker")
+				}
+			case "unchanged":
+				click("自定义字色")
+				if ed.Version() != before || ed.CurrentStyle().Color != "" || !tt.HasText("清除颜色") {
+					t.Fatal("untouched picker changed text or dismissed the palette", ed.CurrentStyle())
+				}
+				click("背景色：浅黄")
+				click("文字颜色")
+				click("自定义背景色")
+				click("应用颜色")
+				if ed.CurrentStyle().Background != "light-yellow" {
+					t.Fatal("named background was replaced", ed.CurrentStyle())
+				}
+				return
+			case "preset":
+				if b, ok := tt.AccessNamed("保存"); !ok || !b.Disabled {
+					t.Fatal("opening the picker made the preset dirty")
+				}
+				click("完成")
+				click("背景色：浅蓝")
+				click("保存")
+				preset := a.prefs.InlineColorPresets[1]
+				if preset.Color != nil || preset.Background == nil || *preset.Background != "light-blue" {
+					t.Fatal("unchanged text color was written", preset)
+				}
+				return
+			case "resize":
+				tt.Type("#7A0D00")
+				tt.Frame()
+				click("G")
+				tt.Key(ui.Cmd, ui.KeyA)
+				tt.Type("1")
+				tt.Frame()
+				for _, width := range []float32{1100, 480, 1200} {
+					tt.Resize(width, 690)
+					settle(tt)
+					if tt.HasText("清除颜色") != (width > 480) {
+						t.Fatalf("wrong palette visibility at %.0f", width)
+					}
+					if !tt.Focused("G") {
+						t.Fatalf("green channel lost focus at %.0f", width)
+					}
+				}
+				tt.Type("3")
+				tt.Frame()
+			}
+			click("应用颜色")
+			if st := ed.CurrentStyle(); st.Color != "#7A0D00" || ed.Anchor != 0 || ed.Caret != 7 {
+				t.Fatal("lost custom input or selection", st, ed.Anchor, ed.Caret)
+			}
+		})
 	}
 }

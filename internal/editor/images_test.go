@@ -164,16 +164,33 @@ func TestMissingImageCardWrapsAndActionsWork(t *testing.T) {
 
 func TestImagePreviewKeyboardAndEscape(t *testing.T) {
 	bitmap := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1200, 1600)))
-	e, tt := imageTester("![description](photo.png)", 900, ImageResource{Bitmap: bitmap, BitmapDark: bitmap}, nil, nil)
+	e, tt := imageTester("![description](photo.png)", 900, ImageResource{Bitmap: bitmap, BitmapDark: bitmap, Local: true}, nil, nil)
 	if err := tt.Click("查看图片：photo.png"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Key(0, ui.KeyEnter)
-	if !e.imageViewer.open || !tt.HasText("原始大小") {
+	if !e.imageViewer.open {
 		t.Fatal("preview did not open")
 	}
-	if err := tt.Click("原始大小"); err != nil || !e.imageViewer.actual {
-		t.Fatal("actual size", err)
+	if _, ok := tt.Find("放大图片"); !ok {
+		t.Fatal("missing bottom bar zoom-in control")
+	}
+	if _, ok := tt.Find("旋转与翻转"); !ok {
+		t.Fatal("missing bottom bar rotate/flip control")
+	}
+	if err := tt.Click("旋转与翻转"); err != nil {
+		t.Fatalf("open rotate/flip bar failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("顺时针旋转 90°"); err != nil || e.imageViewer.rotation != 90 {
+		t.Fatalf("rotate failed: err=%v rotation=%d", err, e.imageViewer.rotation)
+	}
+	if err := tt.Click("旋转与翻转"); err != nil {
+		t.Fatalf("close rotate/flip bar failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("重置"); err != nil || e.imageViewer.rotation != 0 || e.imageViewer.zoom != 0 {
+		t.Fatalf("reset failed: err=%v rotation=%d zoom=%v", err, e.imageViewer.rotation, e.imageViewer.zoom)
 	}
 	tt.Key(0, ui.KeyEscape)
 	if e.imageViewer.open {

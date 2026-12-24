@@ -366,7 +366,7 @@ func Tools() []Tool {
 			InputSchema: objSchema(map[string]any{
 				"space":        strProp("Space name or ID (defaults to the active Space)."),
 				"path":         strProp("Target whiteboard path (e.g. 'Diagrams/Arch.excalidraw.svg' or 'assets/arch.excalidraw.svg'). Automatically appends .excalidraw.svg if needed."),
-				"mermaid":      strProp("Optional Mermaid flowchart/graph or sequenceDiagram to auto-layout as hand-drawn Excalidraw elements."),
+				"mermaid":      strProp("Optional Mermaid flowchart/graph, sequenceDiagram, stateDiagram-v2 or erDiagram to auto-layout as hand-drawn Excalidraw elements."),
 				"elements":     map[string]any{"type": "array", "description": "Optional declarative elements: [{id, type: rectangle|diamond|ellipse|stadium|cylinder|hexagon|cloud|star|callout|note|frame|text|arrow|line, text, name, x, y, width, height, color: ink|gray|red|orange|green|blue|purple, fillColor, fillStyle: hachure|cross-hatch|solid|none, strokeStyle: solid|dashed|dotted, from, to, link, frameId}].", "items": map[string]any{"type": "object"}},
 				"append":       boolProp("Append/merge elements into an existing whiteboard instead of replacing all elements."),
 				"embedInDoc":   strProp("Optional .md document path in the same Space where ![caption](relURL) will be inserted if not already present."),

@@ -158,11 +158,13 @@ type App struct {
 	// Knowledge cards index, modal/picker state, and virtual image holders (cards.go).
 	cardIndex       *cards.Index
 	cardGen         uint64
+	cardImgDirty    bool
 	cardUI          cardLibraryState
 	cardModal       cardModalState
 	cardPicker      cardPickerState
 	cardDeleteModal cardDeleteModalState
 	cardImgDocs     map[string]*document
+	cardLightbox    editor.ImageViewer
 
 	cfg                 Config
 	startupPending      string
@@ -226,7 +228,7 @@ type App struct {
 	// frame; dropped whenever files change.
 	imgResolved map[imageKey]resolvedImage
 	imgRefGen   uint64
-	imgRefCache map[string]cachedImageRefCount
+	imgRefCache imageRefIndex
 	// selfWrites remembers the files ArcMD just wrote, so its own asset
 	// writes do not trigger attachment relinking.
 	selfWrites map[string]time.Time
@@ -241,6 +243,14 @@ type App struct {
 	// over the content while the pointer is at the window's edge.
 	sidebarHidden bool
 	sidebarResize sidebarResize
+	// navMorph coordinates the staggered flight transition between the left
+	// sidebar and the top tab bar (navmorph.go).
+	navMorph                    navMorphState
+	topTabScroll                uistate.ScrollPosition
+	topExpandedFolder           map[string]string
+	topTabs, sideRows           navAnchors
+	topFavScroll                uistate.ScrollPosition
+	topFavorites, sideFavorites navAnchors
 	// windowWidth is the last known window width, so layout can clamp the
 	// sidebar outside a view callback without calling ui.Current.
 	windowWidth float32
@@ -281,7 +291,9 @@ type App struct {
 	// rightbar is the right-side panel of search, outline and backlinks
 	// (rightbar.go).
 	rightbar rightbarState
-	// rightPanelShown is the animated width of whichever right-side dock (QA or comments) is visible.
+	// gitPanel is the built-in Git right drawer (gitpanel.go, gitrail.go, gitanim.go).
+	gitPanel gitPanelState
+	// rightPanelShown is the animated width of whichever right-side dock (QA, comments, or Git) is visible.
 	rightPanelShown float32
 	lastRightPanel  uint8
 	// pager is the strip of spaces the sidebar pages along (spaceswitch.go),
@@ -477,6 +489,7 @@ type App struct {
 	webClipSess        *mygo.Session
 	webClipFetch       func(context.Context, string) (clipper.WebClipPage, error)
 	webClipImageClient *http.Client
+	webLinkClient      *http.Client
 	openWebClipLogin   func(string)
 	dbThumbCache       map[string]cachedImage
 	dbThumbOrder       []string
@@ -592,6 +605,9 @@ func New(cfg Config) (*App, error) {
 	a.initPlugins()
 	a.reloadPlugins()
 	a.syncTree()
+	if !cfg.Phone {
+		a.syncGitSpace()
+	}
 	a.loadReadingPositions()
 	skipRestore := false
 	if guard := a.startupGuardPath(); guard != "" {
@@ -1416,7 +1432,6 @@ func (a *App) probeImageResourceFor(d *document, url string) editor.ImageResourc
 func (a *App) invalidateResolvedImages() {
 	a.imgResolved = nil
 	a.imgRefGen++
-	clear(a.imgRefCache)
 	a.invalidateNoteTargets()
 }
 
@@ -1435,7 +1450,6 @@ func (a *App) refreshTree() {
 	a.treeEpoch++
 	a.treeFor = ""
 	a.imgRefGen++
-	clear(a.imgRefCache)
 	a.invalidatePageDBCache("")
 	a.invalidateNoteTargets()
 	a.syncTree()
@@ -2347,6 +2361,7 @@ func (a *App) switchSpaceOnly(id string) bool {
 		a.clearPicks("")
 	}
 	a.finishSpaceEdit()
+	a.clearPreview()
 	a.closeWhatsNew()
 	a.home.closeOverlays()
 	a.home.justCaptured = ""
@@ -2365,6 +2380,7 @@ func (a *App) switchSpaceOnly(id string) bool {
 	a.renaming = ""
 	a.openAfterRename = ""
 	a.syncTree()
+	a.syncGitSpace()
 	a.ensureSplitRestored(next)
 	a.pager.swipe = 0
 	a.pagerSettle(a.spaceIndex(id), from)

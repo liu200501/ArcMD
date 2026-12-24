@@ -195,3 +195,73 @@ func TestAttachHostScrollsAndDragsVirtualList(t *testing.T) {
 		t.Fatalf("expected dragging virtual list scrollbar thumb to scroll significantly: before=%v after=%v", beforeDrag, state.Y())
 	}
 }
+
+func TestHandleNotifyScrollShiftWheelAndBarScroll(t *testing.T) {
+	state := ui.NewScrollState()
+	th := *ui.LightTheme()
+	th.Background = style.RGB(255, 255, 255)
+	th.Accent = style.Hex("#2563EB")
+	th.ScrollbarStyle = StyleFor(th.Accent, th.Text, false, true)
+
+	var handle Handle
+	tt := ui.NewTester(func() {
+		ui.Themed(&th).Style(style.Width(200), style.Height(200), style.Background(style.RGB(255, 255, 255))).Children(func() {
+			wrap := ui.Column().Key("dual:wrap").Style(style.Width(200), style.Height(200))
+			wrap.Children(func() {
+				sv := ui.ScrollView().Key("dual").Style(style.Grow(1), style.MinHeight(0), style.MinWidth(0), style.Overflow(style.ScrollBoth))
+				sv.Children(func() {
+					ui.Box().Style(style.Width(800), style.Height(800), style.Background(style.RGB(255, 255, 255)))
+				})
+				handle = Attach(sv, Options{Vertical: true, Horizontal: true, Track: state})
+			})
+		})
+	}, 200, 200)
+	tt.Frame()
+
+	vPixels := func() int {
+		px, _, _ := countNonWhiteInStrip(tt.Image(), 190, 200, 0, 190)
+		return px
+	}
+	hPixels := func() int {
+		px, _, _ := countNonWhiteInStrip(tt.Image(), 0, 190, 190, 200)
+		return px
+	}
+	fadeOut := func() {
+		tt.MoveTo(ui.Point{X: 50, Y: 50})
+		tt.Advance(FadeDelay + FadeDuration + 100*time.Millisecond)
+		tt.Frame()
+		if vPixels() != 0 || hPixels() != 0 {
+			t.Fatalf("expected both scrollbars faded out, got v=%d h=%d", vPixels(), hPixels())
+		}
+	}
+
+	// 1. Shift + vertical wheel on a dual-axis container reveals the horizontal bar, not vertical.
+	tt.Wheel(ui.Point{X: 100, Y: 100}, 0, 120, false, ui.Shift)
+	tt.Advance(150 * time.Millisecond)
+	tt.Frame()
+	if hPixels() == 0 {
+		t.Fatal("expected Shift+wheel to reveal horizontal scrollbar")
+	}
+	if vPixels() != 0 {
+		t.Fatalf("expected Shift+wheel not to flash vertical scrollbar, got %d pixels", vPixels())
+	}
+	fadeOut()
+
+	// 2. Handle.NotifyScroll explicitly summons the scrollbar even without wheelHost.OnScroll.
+	handle.NotifyScroll(0, 120)
+	tt.Frame()
+	if vPixels() == 0 {
+		t.Fatal("expected Handle.NotifyScroll(0, 120) to reveal vertical scrollbar")
+	}
+	fadeOut()
+
+	// 3. Wheeling directly over the gutter bar scrolls and reveals the scrollbar without prior hover.
+	tt.Wheel(ui.Point{X: 196, Y: 100}, 0, 120, false, 0)
+	tt.Frame()
+	if state.Y() <= 0 {
+		t.Fatalf("expected wheel on vertical bar to scroll, got y=%v", state.Y())
+	}
+	if vPixels() == 0 {
+		t.Fatal("expected wheel directly on vertical bar to reveal scrollbar")
+	}
+}

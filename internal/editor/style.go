@@ -81,6 +81,7 @@ type Page struct {
 	Tokens     CodeTokens
 	Callouts   map[string]Callout
 	Whiteboard WhiteboardStyle
+	Diagram    DiagramStyle
 
 	// Typography, table alignment and custom color tokens from style.json.
 	BoldWeight        int
@@ -343,6 +344,7 @@ func pageOf(p Page, t *ui.Theme) Page {
 			p.Callouts[tone] = Callout{Fill: hue.Alpha(.08), Border: hue.Alpha(.25), Icon: hue}
 		}
 	}
+	p.Diagram.fillDefaults(&p, t)
 	wb := &p.Whiteboard
 	set(&wb.Canvas, t.Background)
 	set(&wb.Grid, t.Text.Alpha(.09))
@@ -438,6 +440,7 @@ func samePage(a, b Page) bool {
 		maps.Equal(a.CellFills, b.CellFills) &&
 		maps.Equal(a.Covers, b.Covers) &&
 		maps.Equal(a.Callouts, b.Callouts) &&
+		a.Diagram == b.Diagram &&
 		sameWhiteboardStyle(a.Whiteboard, b.Whiteboard)
 }
 

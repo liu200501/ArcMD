@@ -14,7 +14,7 @@ func dbGlassMenuBtnOptions(base ...ui.PopoverMenuButtonOptions) ui.PopoverMenuBu
 	if len(base) != 0 {
 		out = base[0]
 	}
-	out.Panel = uimenu.Panel(ui.Current().Theme())
+	out.Panel = uimenu.Panel()
 	out.Item = s.Of(s.Height(30), s.Radius(8), s.Padding(0, 10))
 	return out
 }

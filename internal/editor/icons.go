@@ -20,6 +20,7 @@ var (
 	iconCode             = lucide(`<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>`)
 	iconSearch           = lucide(`<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>`)
 	iconSparkles         = lucide(`<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>`)
+	iconLinkCard         = lucide(`<rect width="18" height="7" x="3" y="3" rx="1"/><rect width="9" height="7" x="3" y="14" rx="1"/><rect width="5" height="7" x="16" y="14" rx="1"/>`)
 	iconLink             = lucide(`<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`)
 	iconRemoveFormatting = lucide(`<path d="M4 7V4h16v3"/><path d="M5 20h6"/><path d="M13 4 8 20"/><path d="m15 15 5 5"/><path d="m20 15-5 5"/>`)
 	iconPlus             = lucide(`<path d="M5 12h14"/><path d="M12 5v14"/>`)
@@ -27,6 +28,8 @@ var (
 	iconChevron          = lucide(`<path d="m6 9 6 6 6-6"/>`)
 	iconChevronUp        = lucide(`<path d="m18 15-6-6-6 6"/>`)
 	iconChevronRight     = lucide(`<path d="m9 18 6-6-6-6"/>`)
+	iconZoomIn           = lucide(`<circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/>`)
+	iconZoomOut          = lucide(`<circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/>`)
 	iconChevronsLeft     = lucide(`<path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/>`)
 	iconChevronsRight    = lucide(`<path d="m6 17 5-5-5-5"/><path d="m13 17 5-5-5-5"/>`)
 	iconOutline          = lucide(`<path d="M21 5H3"/><path d="M15 12H3"/><path d="M17 19H3"/>`)
@@ -79,7 +82,13 @@ var (
 	iconImage     = lucide(`<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>`)
 )
 
-var iconTableHeader = lucide(`<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/>`)
+var (
+	iconTableHeader          = lucide(`<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/>`)
+	iconTableHeaderCol       = lucide(`<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>`)
+	iconTableStyleHorizontal = lucide(`<path d="M3 6h18"/><path d="M3 12h18"/><path d="M3 18h18"/>`)
+	iconTableStyleThreeLine  = lucide(`<path d="M3 5h18" stroke-width="2.6"/><path d="M3 9.5h18" stroke-width="1.3"/><path d="M3 19h18" stroke-width="2.6"/>`)
+	iconTableStyleStriped    = lucide(`<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/>`)
+)
 
 // Icons of the block menu.
 var (
@@ -106,6 +115,7 @@ var (
 	iconSplit         = lucide(`<path d="M8 19H5c-1 0-2-1-2-2V7c0-1 1-2 2-2h3"/><path d="M16 5h3c1 0 2 1 2 2v10c0 1-1 2-2 2h-3"/><path d="M12 4v16"/><path d="m10 15-3-3 3-3"/><path d="m14 9 3 3-3 3"/>`)
 	iconSlash         = lucide(`<path d="M4 20 20 4"/>`)
 	iconSmile         = lucide(`<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/>`)
+	iconMove          = lucide(`<path d="M12 2v20"/><path d="m15 19-3 3-3-3"/><path d="m19 9 3 3-3 3"/><path d="M2 12h20"/><path d="m5 9-3 3 3 3"/><path d="m9 5 3-3 3 3"/>`)
 	iconMoveVertical  = lucide(`<path d="M12 2v20"/><path d="m8 18 4 4 4-4"/><path d="m8 6 4-4 4 4"/>`)
 	iconSigma         = lucide(`<path d="M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2"/>`)
 	iconWrapText      = lucide(`<path d="M3 6h18"/><path d="M3 12h15a3 3 0 1 1 0 6h-4"/><polyline points="16 16 14 18 16 20"/><path d="M3 18h7"/>`)
@@ -113,6 +123,7 @@ var (
 	iconSequence      = lucide(`<path d="M6 4v16"/><path d="M18 4v16"/><path d="M6 9h12"/><path d="m14 6 4 3-4 3"/><path d="M18 15H6"/><path d="m10 12-4 3 4 3"/>`)
 	iconState         = lucide(`<circle cx="12" cy="4.5" r="2.5"/><path d="m10.2 6.3-3.9 3.9"/><circle cx="4.5" cy="12" r="2.5"/><path d="M7 12h10"/><circle cx="19.5" cy="12" r="2.5"/><path d="m13.8 17.7 3.9-3.9"/><circle cx="12" cy="19.5" r="2.5"/>`)
 	iconTimeline      = lucide(`<path d="M3 12h1"/><circle cx="6" cy="12" r="2"/><path d="M8 12h2"/><circle cx="12" cy="12" r="2"/><path d="M14 12h2"/><circle cx="18" cy="12" r="2"/><path d="M20 12h1"/><path d="M6 10V5"/><path d="M12 14v5"/><path d="M18 10V5"/>`)
+	iconER            = lucide(`<rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><path d="M10 6.5h4a2 2 0 0 1 2 2V14"/><path d="M3 6.5h7"/><path d="M14 17.5h7"/>`)
 	iconPencil        = lucide(`<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/>`)
 	iconHighlighter   = lucide(`<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>`)
 	iconBookOpen      = lucide(`<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>`)

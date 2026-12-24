@@ -66,6 +66,12 @@ func (p *phoneUI) homeBar() {
 				ui.Text(i18n.T("搜索文档")).Style(s.FontSize(16), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 			})
 			ui.Box().Style(s.Height(19), s.Width(1), s.Background(s.Palette.Text.Alpha(.15)))
+			ui.Show(func() bool {
+				p.watchModel()
+				return p.hasExpandedFolders()
+			}, func() {
+				phoneIcon("collapse-folders", "收起所有文件夹", iconChevronsDownUp, p.collapseAllFolders)
+			})
 			phoneIcon("recent", "继续写作", iconLayers, func() { p.recent.Set(true) }).Style(s.Margin(0, 4, 0, 0))
 		})
 		ui.Row().Style(s.Align(s.Center), s.Height(54)).Children(func() {

@@ -321,15 +321,50 @@ func attachmentLinkBlock(name, rel string) *model.Block {
 }
 
 // copyAsset copies the file at src into the folder assets beside the
-// documents of dir, under a name not taken yet, and returns its URL from
-// them, and its bytes.
+// documents of dir, reusing an existing identical file inside the destination
+// folder (or src itself when already located there) instead of duplicating it,
+// and returns its URL from dir and its bytes.
 func (a *App) copyAsset(dir, src string) (string, []byte, error) {
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return "", nil, err
 	}
-	rel, err := a.writeAsset(dir, filepath.Base(src), data)
+	rel, err := a.storeAsset(a.doc, dir, filepath.Base(src), data, src)
 	return rel, data, err
+}
+
+// createNumberedAsset never replaces an existing file. Only imports may
+// reuse an identical regular file. Edits always need an independent copy.
+func createNumberedAsset(dir, base string, data []byte, reuse bool) (string, bool, error) {
+	if !filepath.IsLocal(base) || filepath.Base(base) != base || base == "." {
+		return "", false, vault.ErrOutside
+	}
+	ext := vault.FileExt(base)
+	stem := strings.TrimSuffix(base, ext)
+	for i := 1; ; i++ {
+		name := base
+		if i > 1 {
+			name = fmt.Sprintf("%s-%d%s", stem, i, ext)
+		}
+		full := filepath.Join(dir, name)
+		info, err := os.Lstat(full)
+		if err == nil {
+			if reuse && info.Mode().IsRegular() && info.Size() == int64(len(data)) {
+				if old, err := os.ReadFile(full); err == nil && bytes.Equal(old, data) {
+					return full, false, nil
+				}
+			}
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", false, err
+		}
+		err = fsutil.CreateFileAtomic(full, data, 0644)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return full, err == nil, err
+	}
 }
 
 // writeAsset writes data into the folder assets beside the documents of
@@ -340,62 +375,59 @@ func (a *App) writeAsset(dir, name string, data []byte) (string, error) {
 }
 
 func (a *App) writeAssetFor(d *document, dir, name string, data []byte) (string, error) {
+	return a.storeAsset(d, dir, name, data, "")
+}
+
+func (a *App) storeAsset(d *document, dir, name string, data []byte, src string) (string, error) {
+	return a.storeAssetTracked(d, dir, name, data, src, nil)
+}
+
+func (a *App) storeAssetTracked(d *document, dir, name string, data []byte, src string, createdFiles *assetCopies) (string, error) {
 	root, nameOnDisk, err := fileLocation(d.space, d.rel)
 	if err != nil {
 		return "", err
 	}
-	// Attachments go beside the document unless the space names a folder of
-	// its own; an external space always keeps them beside the open file.
-	// The URL is relative to the document, so the Markdown also shows the
-	// picture in GitHub, VS Code and the HTML export.
-	var existingURLs []string
-	if d.ed != nil {
-		existingURLs = d.ed.ImageURLs()
+	var urls []string
+	if !d.space.IsExternal() && d.space.DocSubdirAssets && attachmentFolder(d.space) != "" && d.ed != nil {
+		urls = d.ed.ImageURLs()
 		if d.ed.Doc != nil && d.ed.Doc.Cover != "" {
-			existingURLs = append(existingURLs, d.ed.Doc.Cover)
+			urls = append(urls, d.ed.Doc.Cover)
 		}
 	}
-	writeDir, urlDir := path.Join(dir, assetsDir), assetsDir
-	folderMode := false
 	if d.space.IsExternal() {
-		writeDir = path.Join(path.Dir(nameOnDisk), assetsDir)
-	} else {
-		dest := resolveDocAssetDest(d.space, dir, d.rel, existingURLs...)
-		writeDir, urlDir, folderMode = dest.writeDir, dest.urlDir, dest.folderMode
+		dir = path.Dir(nameOnDisk)
 	}
-	base := assetName(name)
-	ext := vault.FileExt(base)
-	stem := strings.TrimSuffix(base, ext)
-	for i := 1; ; i++ {
-		name := base
-		if i > 1 {
-			name = fmt.Sprintf("%s-%d%s", stem, i, ext)
-		}
-		rel := path.Join(urlDir, name)
-		full, err := vault.Resolve(root, path.Join(writeDir, name))
+	dest := resolveDocAssetDest(d.space, dir, d.rel, urls...)
+	// A configured "." is the space root. Resolve expects a child path.
+	folder := root
+	if dest.writeDir != "." {
+		folder, err = vault.Resolve(root, dest.writeDir)
 		if err != nil {
 			return "", err
 		}
-		if _, err := os.Lstat(full); err == nil {
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return "", err
-		}
-		if err := fsutil.CreateFileAtomic(full, data, 0o644); err != nil {
-			if errors.Is(err, fs.ErrExist) {
-				continue // taken meanwhile
-			}
-			return "", err
-		}
-		a.markSelfWrite(full)
-		if folderMode {
-			rel = docRelativeURL(dir, path.Join(urlDir, name))
-		} else {
-			rel = escapeImagePath(rel)
-		}
-		return rel, nil
 	}
+	base := assetName(name)
+	// Preserve the actual filename when the source already lives here.
+	if src != "" && canonicalPath(filepath.Dir(src)) == canonicalPath(folder) {
+		if info, err := os.Lstat(src); err == nil && info.Mode().IsRegular() {
+			base = filepath.Base(src)
+		}
+	}
+	full, created, err := createNumberedAsset(folder, base, data, src != "")
+	if err != nil {
+		return "", err
+	}
+	if created {
+		a.markSelfWrite(full)
+		if createdFiles != nil {
+			*createdFiles = append(*createdFiles, full)
+		}
+	}
+	rel := path.Join(dest.urlDir, filepath.Base(full))
+	if dest.folderMode {
+		return docRelativeURL(dir, rel), nil
+	}
+	return escapeImagePath(rel), nil
 }
 
 // assetName is a file's name as a URL can hold it without escapes:

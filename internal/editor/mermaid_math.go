@@ -243,10 +243,7 @@ func renderMermaidSVGLabel(l mermaid.LabelOp, pal mermaid.Palette) (string, bool
 	if len(ml.objects) == 0 {
 		return "", false
 	}
-	fg := pal.Text
-	if l.Role == mermaid.RoleSubgraph || l.Role == mermaid.RoleFragment {
-		fg = pal.Caption
-	}
+	fg := pal.LabelColor(l)
 	const errCol = "#dc2626"
 
 	var b strings.Builder

@@ -26,9 +26,11 @@ type dragged struct{ space, rel string }
 // (28 compact, 32 standard, 40 comfortable), with matching corner radius,
 // icon size and font size.
 const (
-	rowIndent = 16
-	rowGap    = 1
-	rowInset  = 8 // the rows' margin from the sidebar's edges
+	rowIndent                  = 16
+	rowGap                     = 1
+	rowInset                   = 8                   // the rows' margin from the sidebar's edges
+	sidebarScrollInset float32 = 2                   // keeps the scrollbar thumb [dock-10, dock-4] clear of sidebar-resize [dock-4, dock+4]
+	rowEndInset                = uiscroll.Gutter + 4 // right margin: keeps row highlights and 3 DIP shadows [<= dock-11] clear of the 6 DIP hovered scrollbar
 
 	sidebarVirtualThreshold = 160
 	sidebarVirtualOverscan  = 480
@@ -282,12 +284,12 @@ func (a *App) sidebar(floating bool) {
 		}
 		top.Children(func() {
 			ui.Spacer()
-			label := i18n.T("收起侧边栏")
-			if floating {
-				label = i18n.T("固定侧边栏")
-			}
-			iconButton("toggle-sidebar", iconSidebar, label, a.withKey(label, "sidebar"), false).OnClick(func() {
-				a.toggleSidebar()
+			ui.Show(func() bool { a.watchModel(); return floating || !a.sharedNavToggle() }, func() {
+				label := i18n.T("收起侧边栏")
+				if floating {
+					label = i18n.T("固定侧边栏")
+				}
+				iconButton("toggle-sidebar", iconSidebar, label, a.withKey(label, "sidebar"), false).OnClick(a.toggleSidebar)
 			})
 		})
 		if sp == nil {
@@ -328,8 +330,7 @@ func (a *App) sidebar(floating bool) {
 						drop     favDrop
 						over     bool
 						renaming string
-						dark     bool
-						darkness int
+						hintDark bool
 					}
 					ui.DynamicOn(func() gridState {
 						a.watchModel()
@@ -338,8 +339,8 @@ func (a *App) sidebar(floating bool) {
 							doc:      a.doc,
 							over:     topFavOver.Get(),
 							renaming: a.renaming,
-							dark:     a.look.Dark,
-							darkness: int(a.look.darkness*100 + 0.5),
+							// Only the empty hint still chooses its colors at mount.
+							hintDark: len(a.state.Favorites) == 0 && a.look.Dark,
 						}
 						if a.favDrop != nil {
 							k.drop = *a.favDrop
@@ -436,12 +437,13 @@ func (a *App) spaceColumn(sp *space.Space, isLive func() bool, header, favShown 
 		ui.Column().Key("tree-wrap").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
 			var tree ui.Element
 			ui.Column().Key("tree-scroll-box").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
-				tree = ui.ScrollView().Key("tree").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, uiscroll.Gutter, 2, rowInset))
-				uiscroll.Attach(tree, uiscroll.Options{Vertical: true, Track: sess.tree.Track()})
+				tree = ui.ScrollView().Key("tree").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, rowEndInset, 2, rowInset))
+				uiscroll.Attach(tree, uiscroll.Options{Vertical: true, Track: sess.tree.Track(), Insets: style.Edges{Right: sidebarScrollInset}})
 			})
 			restingPins := len(pins)
 			highlight := 0
 			if live {
+				a.sideRows.viewport = tree
 				if !a.modalBlocksSidebarKeys() {
 					over := ui.NewSignal(false)
 					tree.OnFileDragOver(func(in bool) { over.Set(in); a.fileDropTarget(in, fileDropSidebar, "", sp.Name); tree.Repaint() })
@@ -673,7 +675,7 @@ func (a *App) spaceColumn(sp *space.Space, isLive func() bool, header, favShown 
 				})
 			})
 			ui.Show(sticky, func() {
-				footer := ui.Box().Key("new-doc-sticky").Style(style.Padding(6, uiscroll.Gutter, 0, rowInset), style.NoShrink(true))
+				footer := ui.Box().Key("new-doc-sticky").Style(style.Padding(6, rowEndInset, 0, rowInset), style.NoShrink(true))
 				footer.Draw(func(p *ui.Painter, r ui.Rect) {
 					if sess.tree.Y() < sess.tree.MaxY()-1 {
 						p.Fill(ui.Rect{X: r.X + 4, Y: r.Y, W: max(0, r.W-8), H: 1}, separator(t), 0)
@@ -707,8 +709,8 @@ func (a *App) spaceColumn(sp *space.Space, isLive func() bool, header, favShown 
 		// Cra's column: the header 8 DIPs under the favorites when shown, or
 		// aligned flush with the main card's top edge when favorites are hidden.
 		// The file tree owns its own horizontal padding (rowInset on the left,
-		// uiscroll.Gutter on the right) so row highlights and focus rings never
-		// clip against the scroll viewport or collide with the floating scrollbar.
+		// rowEndInset on the right) so row highlights, shadows, and focus rings
+		// never clip against the scroll viewport or collide with the floating scrollbar.
 		ui.Column().Key("column").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
 			if header {
 				pad := ui.Column().Key("header-pad").Style(style.Padding(0, rowInset, 0, rowInset))
@@ -750,9 +752,7 @@ func (a *App) spaceColumn(sp *space.Space, isLive func() bool, header, favShown 
 				}
 			}, func(ts treeState) {
 				if ts.folder != "" {
-					ui.Column().Key("external-folder-pad").Style(style.Grow(1), style.MinHeight(0), style.Padding(0, rowInset, 0, rowInset)).Children(func() {
-						a.externalFolderSidebar(sp, ts.folder)
-					})
+					a.externalFolderSidebar(sp, ts.folder)
 					return
 				}
 				if !ts.virtualized {
@@ -772,7 +772,7 @@ func (a *App) spaceColumn(sp *space.Space, isLive func() bool, header, favShown 
 					if label == "" {
 						return
 					}
-					btn := ui.ButtonBase().Key("external-folder-switch").Style(style.Height(28), style.Margin(2, rowInset, 4, rowInset), style.Padding(0, 10), style.Radius(8), style.Gap(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).
+					btn := ui.ButtonBase().Key("external-folder-switch").Style(style.Height(28), style.Margin(2, rowEndInset, 4, rowInset), style.Padding(0, 10), style.Radius(8), style.Gap(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).
 						FocusRingOffset(-1.5).Label(i18n.T(label))
 					btn.Style(style.Hover(style.Background(hoverFill(th()))))
 					btn.Children(func() {
@@ -1260,10 +1260,11 @@ func (a *App) spaceColumnPersistent(sp *space.Space, live bool, pinHeight *ui.An
 	ui.Column().Key("tree-wrap").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
 		var tree ui.Element
 		ui.Column().Key("tree-scroll-box").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
-			tree = ui.ScrollView().Key("tree").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, uiscroll.Gutter, 2, rowInset))
-			uiscroll.Attach(tree, uiscroll.Options{Vertical: true, Track: sess.tree.Track()})
+			tree = ui.ScrollView().Key("tree").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, rowEndInset, 2, rowInset))
+			uiscroll.Attach(tree, uiscroll.Options{Vertical: true, Track: sess.tree.Track(), Insets: style.Edges{Right: sidebarScrollInset}})
 		})
 		if live {
+			a.sideRows.viewport = tree
 			if !a.modalBlocksSidebarKeys() {
 				over := ui.NewSignal(false)
 				tree.OnFileDragOver(func(in bool) { over.Set(in); a.fileDropTarget(in, fileDropSidebar, "", sp.Name); tree.Repaint() })
@@ -1405,7 +1406,7 @@ func (a *App) spaceColumnPersistent(sp *space.Space, live bool, pinHeight *ui.An
 			ui.Box().Style(style.Height(6))
 		})
 		ui.Show(sticky, func() {
-			footer := ui.Box().Key("new-doc-sticky").Style(style.Padding(6, uiscroll.Gutter, 0, rowInset), style.NoShrink(true))
+			footer := ui.Box().Key("new-doc-sticky").Style(style.Padding(6, rowEndInset, 0, rowInset), style.NoShrink(true))
 			footer.Draw(func(p *ui.Painter, r ui.Rect) {
 				if sess.tree.Y() < sess.tree.MaxY()-1 {
 					p.Fill(ui.Rect{X: r.X + 4, Y: r.Y, W: max(0, r.W-8), H: 1}, separator(a.columnTheme(c, sp)), 0)
@@ -1704,6 +1705,40 @@ func monogram(title string) string {
 	return "·"
 }
 
+// Space.Expanded also holds database view lists. Check the node so that
+// even a folder named like a database folds without closing any views.
+func (a *App) folderExpansion(rel string) bool {
+	n := vault.Find(a.tree, rel)
+	return n != nil && n.Dir
+}
+
+func (a *App) hasExpandedFolders() bool {
+	sp := a.state.ActiveSpace()
+	if f := a.visibleExternalFolder(sp); f != nil {
+		return len(f.expanded) > 0
+	}
+	return sp != nil && slices.ContainsFunc(sp.Expanded, a.folderExpansion)
+}
+
+// Collapse the whole tree in one update, including children of closed
+// folders and rows outside the scroll viewport.
+func (a *App) collapseAllFolders() {
+	if !a.hasExpandedFolders() {
+		return
+	}
+	a.dismissPreview()
+	a.clearPicks("")
+	sp := a.state.ActiveSpace()
+	if f := a.visibleExternalFolder(sp); f != nil {
+		clear(f.expanded)
+		f.updateVisible()
+		a.modelChanged()
+		return
+	}
+	sp.Expanded = slices.DeleteFunc(sp.Expanded, a.folderExpansion)
+	a.saveState()
+}
+
 // spaceHeader is the space's header as Cra measures Arc's: 36 DIPs with
 // 12 DIP corners, the icon in a 26 DIP box 5 in, the name 36 in at 13
 // semibold in the secondary ink. Under the pointer it fills, a chevron
@@ -1785,6 +1820,26 @@ func (a *App) spaceHeader(sp *space.Space, live bool) {
 		}
 		var more ui.Element
 		if live {
+			ui.Show(func() bool {
+				a.watchModel()
+				return a.hasExpandedFolders()
+			}, func() {
+				label := i18n.T("收起所有文件夹")
+				btn := ui.ButtonBase().Key("collapse-folders").Label(label).Tooltip(label).
+					Style(style.Width(24), style.Height(24), style.Radius(8), style.Cursor(style.CursorPointer)).
+					KeepFocus().OnClick(a.collapseAllFolders)
+				over := hoverState(btn)
+				btn.Style(style.Background(func() style.Color {
+					if !over.Get() {
+						return style.Transparent
+					}
+					a.watchModel()
+					return hoverFill(a.columnTheme(c, sp))
+				}))
+				btn.Children(func() {
+					ui.Icon(iconChevronsDownUp).Style(style.FontSize(16), style.TextColor(style.Palette.Text.Alpha(.72)))
+				})
+			})
 			more = a.iconMenuButton("space-more", iconEllipsis, i18n.T("空间菜单"), i18n.T("空间菜单"), false, func(m *editor.PopupMenu) { a.listMenu(m, sp) })
 		} else {
 			more = iconButton("space-more", iconEllipsis, i18n.T("空间菜单"), i18n.T("空间菜单"), false)
@@ -2075,7 +2130,7 @@ func (a *App) nodeRowWith(sp *space.Space, n *vault.Node, depth int, parent stri
 			r := row.Bounds()
 			cardW := r.W - inset
 			if cardW <= 0 {
-				cardW = a.sidebarPaneWidth() - rowInset - uiscroll.Gutter - inset
+				cardW = a.sidebarPaneWidth() - rowInset - rowEndInset - inset
 			}
 			cardW = max(48, cardW)
 			gx := min(max(a.dragOffset.X, 8), max(8, cardW-8))
@@ -2094,8 +2149,6 @@ func (a *App) nodeRowWith(sp *space.Space, n *vault.Node, depth int, parent stri
 		}
 		a.modelChanged()
 	})
-	// Hide MyGo's pointer copy immediately, independently of row transitions.
-	row.Style(ui.LiveOpacity(func() float32 { return b2f(!dragging.Get()) }))
 	gap := float32(9)
 	if n.Dir {
 		gap = 10
@@ -2238,20 +2291,32 @@ func (a *App) nodeRowWith(sp *space.Space, n *vault.Node, depth int, parent stri
 			a.leavePreviewRow(place{sp.ID, n.Path})
 		}
 	})
-	if rowEls != nil {
-		row.Style(ui.LiveOpacity(func() float32 {
-			a.watchModel()
-			if dragging.Get() {
-				return 0
-			}
-			if a.inDraggedGroup(sp.ID, n.Path) {
-				return 0.45
-			}
-			return 1
-		}))
-	} else if a.inDraggedGroup(sp.ID, n.Path) {
-		row.Style(ui.LiveOpacity(0.45))
+	ui.OnCleanup(func() {
+		if wasHovered {
+			wasHovered = false
+			a.leavePreviewRow(place{sp.ID, n.Path})
+		}
+	})
+	// A row has a single live opacity. Independent bindings for dragging
+	// and navigation would overwrite each other during a hand-off.
+	navOpacity := func() float32 {
+		a.watchModel()
+		if live {
+			return a.navMorph.rowOpacity(sp.ID, n.Path, depth)
+		}
+		return 1
 	}
+	navHidden := func() bool { return navOpacity() == 0 }
+	row.Style(ui.LiveOpacity(func() float32 {
+		if dragging.Get() {
+			return 0
+		}
+		alpha := navOpacity()
+		if a.inDraggedGroup(sp.ID, n.Path) {
+			return .45 * alpha
+		}
+		return alpha
+	})).IgnoreInput(navHidden).AccessHidden(navHidden)
 	// The fill starts after the indent, so the gutter by a folder's rows
 	// stays empty, as Arc's does; the row's own background and selected
 	// text override, which a chosen tree item would take, are cleared so
@@ -2269,6 +2334,9 @@ func (a *App) nodeRowWith(sp *space.Space, n *vault.Node, depth int, parent stri
 			hovered()
 			row.Repaint()
 		})
+	}
+	if live && depth == 0 {
+		a.sideRows.register(place{sp.ID, n.Path}, row)
 	}
 	row.Draw(func(p *ui.Painter, r ui.Rect) {
 		if rowEls != nil {

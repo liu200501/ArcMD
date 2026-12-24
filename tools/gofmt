@@ -10,7 +10,13 @@ goroot=$(GOROOT= GOTOOLCHAIN="go$version" go env GOROOT)
 
 if [ "${1:-}" = "--check" ]; then
     shift
-    unformatted=$("$goroot/bin/gofmt" -l -- "$@")
+    # A checkout can keep an entire SDK (including invalid parser fixtures)
+    # in .git. Keep checking all project files, including untracked sources.
+    if [ "$#" -eq 1 ] && [ "$1" = "." ]; then
+        unformatted=$(find . -name .git -prune -o -type f -name '*.go' -exec "$goroot/bin/gofmt" -l -- {} +)
+    else
+        unformatted=$("$goroot/bin/gofmt" -l -- "$@")
+    fi
     if [ -n "$unformatted" ]; then
         printf '%s\n' "$unformatted" >&2
         echo 'Run ./tools/gofmt -w <files> and stage the formatting changes.' >&2

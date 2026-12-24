@@ -1,14 +1,9 @@
 package app
 
-import mygostyle "github.com/egoist/mygo/style"
-
 import (
 	"bytes"
 	"errors"
-	"image"
-	"image/draw"
 	_ "image/gif"
-	"image/jpeg"
 	"image/png"
 	"math"
 	neturl "net/url"
@@ -16,7 +11,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"unicode"
 
 	"github.com/Ciao1019/ArcMD/internal/bookdoc"
 	"github.com/Ciao1019/ArcMD/internal/editor"
@@ -25,6 +19,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/imagecodec"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
 	"github.com/egoist/mygo"
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -211,9 +206,8 @@ func (a *App) pickReplacementInlineImage(d *document, at int, expected string) {
 	}()
 }
 
-func (a *App) revealImage(d *document, src string) {
-	file, err := d.displayImage(src)
-	if err != nil {
+func (a *App) revealFileInManager(file string) {
+	if file == "" {
 		return
 	}
 	for {
@@ -232,6 +226,14 @@ func (a *App) revealImage(d *document, src string) {
 		}
 		file = filepath.Dir(file)
 	}
+}
+
+func (a *App) revealImage(d *document, src string) {
+	file, err := d.displayImage(src)
+	if err != nil {
+		return
+	}
+	a.revealFileInManager(file)
 }
 
 func (a *App) resolveImageAbsPath(d *document, src string) string {
@@ -550,7 +552,7 @@ func (a *App) trashImageFile(d *document, src string) bool {
 	}
 	// The editor has already removed the image block/run before invoking TrashImageFile.
 	// Refuse if any other reference still points to this file.
-	if a.collectSpaceAttachmentRefs(d.space, false)[targetEval] > 0 {
+	if a.hasLocalImageReferences(d.space, targetEval) {
 		a.notify("图片仍在其他位置被引用，已保留原文件。")
 		return false
 	}
@@ -570,315 +572,4 @@ func (a *App) trashImageFile(d *document, src string) bool {
 	a.refreshTree()
 	a.notify("已删除图片，原文件已移至「最近删除」")
 	return true
-}
-
-func stripImageSuffix(stem string, suffixes ...string) string {
-	for {
-		trimmed := strings.TrimRightFunc(stem, func(r rune) bool {
-			return unicode.IsDigit(r) || r == ' '
-		})
-		trimmed = strings.TrimRight(trimmed, "-")
-		matched := false
-		for _, sfx := range suffixes {
-			if strings.HasSuffix(trimmed, sfx) {
-				stem = strings.TrimSuffix(trimmed, sfx)
-				matched = true
-				break
-			}
-			if strings.HasSuffix(stem, sfx) {
-				stem = strings.TrimSuffix(stem, sfx)
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			break
-		}
-	}
-	if stem == "" {
-		return "image"
-	}
-	return stem
-}
-
-func stripCropSuffix(stem string) string {
-	return stripImageSuffix(stem, "-裁剪", "-cropped")
-}
-
-func stripTransformSuffix(stem string) string {
-	return stripImageSuffix(stem, "-旋转", "-翻转", "-rotated", "-flipped")
-}
-
-func encodeTransformedImage(img image.Image, ext string) ([]byte, error) {
-	var out bytes.Buffer
-	if ext == ".jpg" || ext == ".jpeg" {
-		if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 92}); err != nil {
-			return nil, err
-		}
-		return out.Bytes(), nil
-	}
-	if err := png.Encode(&out, img); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
-}
-
-// writeMutatedImage applies an already-encoded image back into d/expected:
-// when overwriteSafe is true it safely backs up the single-referenced Space
-// file and overwrites in place (converting non-PNG/JPEG formats to PNG);
-// otherwise it writes a new PNG beside the document and updates the URL.
-func (a *App) writeMutatedImage(d *document, id string, inlineAt int, expected, full string, img image.Image, overwriteSafe bool, copySuffix, overwriteMsg, fallbackMsg, failTpl string) bool {
-	if overwriteSafe {
-		if safeFull, relSlash, safeOK := a.canSafelyMutateSpaceImage(d, expected); safeOK {
-			ext := strings.ToLower(filepath.Ext(safeFull))
-			switch ext {
-			case ".png", ".jpg", ".jpeg":
-				encoded, encErr := encodeTransformedImage(img, ext)
-				if encErr != nil {
-					a.notify(failTpl, encErr)
-					return false
-				}
-				kept, keptOK := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
-				if terr := a.trashItem(safeFull); terr != nil {
-					if keptOK {
-						a.bin.Forget(kept)
-					}
-					a.notify("备份原图失败。%v", terr)
-					return false
-				}
-				if werr := fsutil.WriteFileAtomic(safeFull, encoded, 0o644); werr != nil {
-					if keptOK {
-						_, _ = a.bin.Restore(kept, d.space.Root)
-					}
-					a.notify(failTpl, werr)
-					return false
-				}
-				a.markSelfWrite(safeFull)
-				a.invalidateResolvedImages()
-				d.clearImageCache(expected)
-				d.invalidateImage(expected)
-				if overwriteMsg != "" {
-					a.notify("%s", i18n.T(overwriteMsg))
-				}
-				return true
-			default:
-				encoded, encErr := encodeTransformedImage(img, ".png")
-				if encErr != nil {
-					a.notify(failTpl, encErr)
-					return false
-				}
-				stem := stripImageSuffix(strings.TrimSuffix(filepath.Base(safeFull), filepath.Ext(safeFull)), "-裁剪", "-cropped", "-旋转", "-翻转", "-rotated", "-flipped")
-				ok := false
-				a.withDocument(d, func() {
-					rel, werr := a.writeAssetFor(d, path.Dir(d.rel), stem+".png", encoded)
-					if werr != nil {
-						a.notify(failTpl, werr)
-						return
-					}
-					active := d.activeRichEditor()
-					if active == nil || active.ReadOnly {
-						return
-					}
-					if inlineAt >= 0 {
-						ok = active.Engine.ReplaceInlineImage(inlineAt, expected, rel)
-					} else {
-						ok = active.ReplaceImage(id, expected, rel)
-					}
-					if ok {
-						kept, keptOK := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
-						if terr := a.trashItem(safeFull); terr != nil && keptOK {
-							a.bin.Forget(kept)
-						}
-						a.invalidateResolvedImages()
-						d.clearImageCache(expected)
-						d.invalidateImage(expected)
-						d.invalidateImage(rel)
-						if overwriteMsg != "" {
-							a.notify("%s", i18n.T(overwriteMsg))
-						}
-					}
-				})
-				return ok
-			}
-		}
-	}
-
-	encoded, encErr := encodeTransformedImage(img, ".png")
-	if encErr != nil {
-		a.notify(failTpl, encErr)
-		return false
-	}
-	stem := stripImageSuffix(strings.TrimSuffix(filepath.Base(full), filepath.Ext(full)), "-裁剪", "-cropped", "-旋转", "-翻转", "-rotated", "-flipped")
-	name := stem + i18n.T(copySuffix)
-	ok := false
-	a.withDocument(d, func() {
-		rel, werr := a.writeAssetFor(d, path.Dir(d.rel), name, encoded)
-		if werr != nil {
-			a.notify(failTpl, werr)
-			return
-		}
-		active := d.activeRichEditor()
-		if active == nil || active.ReadOnly {
-			return
-		}
-		if inlineAt >= 0 {
-			ok = active.Engine.ReplaceInlineImage(inlineAt, expected, rel)
-		} else {
-			ok = active.ReplaceImage(id, expected, rel)
-		}
-		if ok {
-			a.invalidateResolvedImages()
-			d.clearImageCache(expected)
-			d.invalidateImage(expected)
-			d.invalidateImage(rel)
-			if fallbackMsg != "" {
-				a.notify("%s", i18n.T(fallbackMsg))
-			}
-		}
-	})
-	return ok
-}
-
-func applyImageTransform(src image.Image, op editor.ImageTransform) *image.RGBA {
-	if src == nil {
-		return nil
-	}
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
-		return nil
-	}
-	rgba, ok := src.(*image.RGBA)
-	if !ok || b.Min != (image.Point{}) {
-		rgba = image.NewRGBA(image.Rect(0, 0, w, h))
-		draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
-	}
-	outW, outH := w, h
-	if op == editor.ImageRotateCW || op == editor.ImageRotateCCW {
-		outW, outH = h, w
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, outW, outH))
-	srcPix, dstPix := rgba.Pix, dst.Pix
-	srcStride, dstStride := rgba.Stride, dst.Stride
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			var dx, dy int
-			switch op {
-			case editor.ImageRotateCW:
-				dx, dy = h-1-y, x
-			case editor.ImageRotateCCW:
-				dx, dy = y, w-1-x
-			case editor.ImageRotate180:
-				dx, dy = w-1-x, h-1-y
-			case editor.ImageFlipH:
-				dx, dy = w-1-x, y
-			case editor.ImageFlipV:
-				dx, dy = x, h-1-y
-			default:
-				return nil
-			}
-			si := y*srcStride + x*4
-			di := dy*dstStride + dx*4
-			copy(dstPix[di:di+4], srcPix[si:si+4])
-		}
-	}
-	return dst
-}
-
-func (a *App) transformImage(d *document, id string, inlineAt int, expected string, op editor.ImageTransform) {
-	ed := d.activeRichEditor()
-	if d == nil || ed == nil || ed.ReadOnly || d.loadErr != nil {
-		return
-	}
-	full, err := d.displayImage(expected)
-	if err != nil {
-		a.notify("旋转图片失败。%v", err)
-		return
-	}
-	data, _, ok := readRegularImageFile(full, maxLocalImageBytes)
-	var src image.Image
-	if ok {
-		src, _, err = image.Decode(bytes.NewReader(data))
-	} else {
-		err = errors.New("unreadable image")
-	}
-	if err != nil {
-		a.notify("旋转图片失败。%v", err)
-		return
-	}
-	out := applyImageTransform(src, op)
-	if out == nil {
-		return
-	}
-	isFlip := op == editor.ImageFlipH || op == editor.ImageFlipV
-	suffix := "-旋转.png"
-	overwriteMsg := "已旋转图片（原图已备份到「最近删除」）"
-	if isFlip {
-		suffix = "-翻转.png"
-		overwriteMsg = "已翻转图片（原图已备份到「最近删除」）"
-	}
-	if !a.writeMutatedImage(d, id, inlineAt, expected, full, out, true, suffix, overwriteMsg, "图片被多处引用或位于空间外，已另存为新文件", "旋转图片失败。%v") {
-		return
-	}
-	if op == editor.ImageRotateCW || op == editor.ImageRotateCCW {
-		a.withDocument(d, func() {
-			active := d.activeRichEditor()
-			if active == nil || active.ReadOnly {
-				return
-			}
-			if inlineAt >= 0 {
-				leaf := active.Engine.LeafAt(inlineAt)
-				if leaf.Block != nil {
-					for _, r := range leaf.Block.Runs {
-						if r.IsImage() && r.Image.Width > 0 && r.Image.Height > 0 {
-							active.Engine.SetInlineImageSize(inlineAt, r.Image.Height, r.Image.Width)
-							break
-						}
-					}
-				}
-			} else if leaf, ok := active.Engine.LeafByID(id); ok && leaf.Block != nil && leaf.Block.ImageWidth > 0 && leaf.Block.ImageHeight > 0 {
-				w, h := leaf.Block.ImageWidth, leaf.Block.ImageHeight
-				active.Engine.Edit(func() {
-					if l, ok := active.Engine.LeafByID(id); ok {
-						l.Block.ImageWidth, l.Block.ImageHeight = h, w
-					}
-				})
-			}
-		})
-	}
-}
-
-// cropImage keeps the part r of the picture id of d. When overwrite is true
-// and the picture is a single-reference local file inside the space, it safely
-// backs up the original into Trash/最近删除 and writes the cropped image in
-// place; otherwise it writes a new PNG copy and points the picture at it.
-func (a *App) cropImage(d *document, id, expected string, r image.Rectangle, overwrite bool) {
-	ed := d.activeRichEditor()
-	if d == nil || ed == nil || ed.ReadOnly || d.loadErr != nil {
-		return
-	}
-	full, err := d.displayImage(expected)
-	if err != nil {
-		a.notify("无法裁剪这张图片。%v", err)
-		return
-	}
-	data, _, ok := readRegularImageFile(full, maxLocalImageBytes)
-	var src image.Image
-	if ok {
-		src, _, err = image.Decode(bytes.NewReader(data))
-	} else {
-		err = errors.New("unreadable image")
-	}
-	if err != nil {
-		a.notify("无法裁剪这张图片。%v", err)
-		return
-	}
-	r = r.Intersect(src.Bounds().Sub(src.Bounds().Min)).Add(src.Bounds().Min)
-	if r.Empty() {
-		return
-	}
-	cut := image.NewRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
-	draw.Draw(cut, cut.Bounds(), src, r.Min, draw.Src)
-
-	a.writeMutatedImage(d, id, -1, expected, full, cut, overwrite, "-裁剪.png", "已裁剪并覆盖原图（原图已备份到「最近删除」）", "", "裁剪图片失败。%v")
 }

@@ -65,3 +65,18 @@ func TestHTMLPageStylesCodeAndDiagrams(t *testing.T) {
 		}
 	}
 }
+
+func TestHTMLPageTableStyleCSS(t *testing.T) {
+	page := htmlPage("Tables", `<table data-style="three-line" data-header-col="true"><tbody><tr><th>A</th><th>B</th></tr><tr><th scope="row">1</th><td>2</td></tr></tbody></table>`)
+	for _, want := range []string{
+		`table[data-style="horizontal"] th, table[data-style="horizontal"] td`,
+		`table[data-style="three-line"] { border-top: 2px solid #1f2329; border-bottom: 2px solid #1f2329; }`,
+		`table[data-style="striped"]`,
+		`table[data-style="three-line"] { border-top-color: #d5d8df; border-bottom-color: #d5d8df; }`,
+		`table[data-style="striped"][data-header-col="true"] th[scope="row"]`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("exported htmlPage missing table style CSS %q", want)
+		}
+	}
+}

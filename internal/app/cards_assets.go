@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/cards"
 	"github.com/Ciao1019/ArcMD/internal/editor"
@@ -15,6 +16,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
+	"github.com/egoist/mygo/ui"
 )
 
 // Draft images stay in memory until Save chooses their final space. Only
@@ -129,9 +131,9 @@ func (assets *cardDraftAssets) add(filename string, data []byte, body string) st
 
 // Track only newly created files. Reused attachments can already be in use
 // by another card and must survive a failed save or insertion.
-type cardAssetCopies []string
+type assetCopies []string
 
-func (copies *cardAssetCopies) write(root, dir, name string, data []byte) (string, error) {
+func (copies *assetCopies) write(root, dir, name string, data []byte) (string, error) {
 	rel, made, _, err := publishCopy(root, dir, name, data, true)
 	if made != "" {
 		*copies = append(*copies, made)
@@ -139,13 +141,13 @@ func (copies *cardAssetCopies) write(root, dir, name string, data []byte) (strin
 	return rel, err
 }
 
-func (copies cardAssetCopies) rollback() {
+func (copies assetCopies) rollback() {
 	for _, file := range copies {
 		_ = os.Remove(file)
 	}
 }
 
-func (assets cardDraftAssets) publish(sp *space.Space, body string, copies *cardAssetCopies) (string, map[string]string, error) {
+func (assets cardDraftAssets) publish(sp *space.Space, body string, copies *assetCopies) (string, map[string]string, error) {
 	published := map[string]string{}
 	out, err := mapCardImages(body, func(raw string) (string, error) {
 		data, ok := assets[raw]
@@ -187,7 +189,7 @@ func mapCardImages(body string, change func(string) (string, error)) (string, er
 	return editor.ExportMarkdown(doc), nil
 }
 
-func (a *App) cardBodyForDocument(c *cards.Card, target *document, copies *cardAssetCopies) (string, error) {
+func (a *App) cardBodyForDocument(c *cards.Card, target *document, copies *assetCopies) (string, error) {
 	src := a.state.Get(c.SpaceID)
 	if src == nil {
 		return "", fmt.Errorf("%s", i18n.T("来源文档所在空间不可用"))
@@ -249,6 +251,39 @@ func (a *App) cardBodyForDocument(c *cards.Card, target *document, copies *cardA
 	return body, err
 }
 
+type cardImageViewport struct {
+	frame   time.Time
+	visible map[string]bool
+}
+
+// Keep only the cache key in each tile. Painting an offscreen tile must
+// neither start a decode nor keep an evicted bitmap alive in a draw closure.
+func (a *App) gridCover(c cards.Card) func(*ui.Painter, ui.Rect) *ui.Bitmap {
+	var key string
+	return func(p *ui.Painter, r ui.Rect) *ui.Bitmap {
+		if p.Visible().Intersect(r).Empty() {
+			return nil
+		}
+		holder := a.cardImgDocs[c.SpaceID]
+		var res editor.ImageResource
+		if holder == nil || key == "" || holder.imgCache[key].full == "" {
+			res = a.loadCardImage(c, c.CoverImage, false, &key)
+			holder = a.cardImgDocs[c.SpaceID]
+		} else {
+			res = holder.imgCache[key].resource
+		}
+		if holder != nil && key != "" {
+			v := holder.cardViewport
+			if v.frame != a.now {
+				clear(v.visible)
+				v.frame = a.now
+			}
+			v.visible[key] = true
+		}
+		return res.Bitmap
+	}
+}
+
 // cardCoverImage loads a card's cover image using the existing image resource
 // pipeline so thumbnails render cleanly in the Card Library and Album view.
 func (a *App) cardCoverImage(c cards.Card) editor.ImageResource {
@@ -256,6 +291,10 @@ func (a *App) cardCoverImage(c cards.Card) editor.ImageResource {
 }
 
 func (a *App) cardImageResource(c cards.Card, url string, allowRemote bool) editor.ImageResource {
+	return a.loadCardImage(c, url, allowRemote, nil)
+}
+
+func (a *App) loadCardImage(c cards.Card, url string, allowRemote bool, gridKey *string) editor.ImageResource {
 	if url == "" {
 		return editor.ImageResource{}
 	}
@@ -274,7 +313,26 @@ func (a *App) cardImageResource(c cards.Card, url string, allowRemote bool) edit
 	}
 	holder, ok := a.cardImgDocs[sp.ID]
 	if !ok || holder.space != sp {
-		holder = &document{space: sp, rel: rel, onImageChange: func() { a.cardGen++ }}
+		a.releaseNoteResource(holder)
+		holder = &document{cardViewport: &cardImageViewport{visible: map[string]bool{}}, space: sp, rel: rel, onImageChange: func() {
+			if a.cardLightbox.IsOpen() {
+				a.cardLightbox.InvalidateImage("", nil)
+			}
+			if a.cardUI.detailEd != nil && a.cardUI.detailEd.ImageViewerOpen() {
+				a.cardUI.detailEd.InvalidateImage("")
+			}
+			if a.cardPicker.detailEd != nil && a.cardPicker.detailEd.ImageViewerOpen() {
+				a.cardPicker.detailEd.InvalidateImage("")
+			}
+			// Defer rebuilding the card grid while a lightbox is open so the
+			// blurred backdrop stays smooth, but NEVER drop the refresh: flush
+			// it as soon as the viewer closes so no card tile ever stalls blank.
+			if a.isImageViewerActive() {
+				a.cardImgDirty = true
+				return
+			}
+			a.cardGen++
+		}}
 		a.cardImgDocs[sp.ID] = holder
 	}
 	if isRemoteImageURL(url) {
@@ -285,6 +343,9 @@ func (a *App) cardImageResource(c cards.Card, url string, allowRemote bool) edit
 		// a request to a third-party image host. An open detail can fetch it.
 		full := a.remoteImageCachePath(url)
 		if info, err := os.Stat(full); err == nil && info.Mode().IsRegular() {
+			if gridKey != nil {
+				*gridKey = url
+			}
 			res := holder.imageResourceFrom(full, url, a.asyncPost())
 			res.Local = false
 			return res
@@ -295,5 +356,20 @@ func (a *App) cardImageResource(c cards.Card, url string, allowRemote bool) edit
 	if err != nil {
 		return editor.ImageResource{Problem: editor.ImageInvalid}
 	}
+	if gridKey != nil {
+		*gridKey = full
+	}
 	return holder.imageResourceFrom(full, full, a.asyncPost())
+}
+
+// flushPendingCardImages applies any card image refresh that was deferred while
+// an image viewer was open, ensuring card tiles always show freshly decoded or
+// overwritten bitmaps as soon as the viewer closes.
+func (a *App) flushPendingCardImages() {
+	if !a.cardImgDirty {
+		return
+	}
+	a.cardImgDirty = false
+	a.cardGen++
+	a.modelChanged()
 }

@@ -168,12 +168,23 @@ func (a *App) windowContents(c *ui.Context, lookRev *ui.Signal[uint64]) {
 				if a.library.open {
 					return a.libraryWidth(c.Size().Get().Width)
 				}
+				if a.navMorph.active() {
+					return navProgress(a.navMorph.head.Get()) * a.sidebarPaneWidth()
+				}
 				if a.folded() {
 					return 0
 				}
 				return a.sidebarPaneWidth()
 			}
-			width := ui.AnimateTo(target, ui.Animation{Duration: slide, Ease: ui.EaseOut})
+			width := ui.NewAnimated(ui.Untrack(target), ui.Animation{Duration: slide, Ease: ui.EaseOut})
+			ui.Watch(target, func(w, _ float32) {
+				if a.navMorph.active() {
+					// The shared playhead has already eased this width.
+					width.Jump(w)
+				} else {
+					width.Set(w)
+				}
+			})
 			a.dockWidth = width
 			ui.OnCleanup(func() {
 				if a.dockWidth == width {
@@ -181,7 +192,10 @@ func (a *App) windowContents(c *ui.Context, lookRev *ui.Signal[uint64]) {
 				}
 			})
 			dock := ui.Column().Key("dock").Style(style.NoShrink(true), style.Overflow(style.Clip), style.Width(width.Get)).Hidden(func() bool { return width.Get() < 0.5 })
-			ui.Watch(width.Settled, func(settled, _ bool) { a.dockSliding = !settled; a.modelChanged() })
+			ui.Watch(func() bool {
+				a.watchModel()
+				return !width.Settled() || a.navMorph.active() && a.navMorph.head.Get() < navFlightDur
+			}, func(moving, _ bool) { a.dockSliding = moving; a.modelChanged() })
 			dock.Children(func() {
 				ui.DynamicOn(func() bool { a.watchModel(); return a.library.open }, func(library bool) {
 					if library {
@@ -189,6 +203,13 @@ func (a *App) windowContents(c *ui.Context, lookRev *ui.Signal[uint64]) {
 						return
 					}
 					side := ui.Column().Key("side").Style(style.Width(func() float32 { a.watchModel(); return a.sidebarPaneWidth() }), style.Grow(1), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: librarySlideIn, Ease: ui.EaseOut}, Opacity: true}), style.Enter(style.Opacity(0)))
+					side.Style(ui.LivePose(func() style.Transform {
+						a.watchModel()
+						if a.navMorph.active() {
+							return style.Transform{X: width.Get() - a.sidebarPaneWidth()}
+						}
+						return style.Transform{}
+					}))
 					side.Children(func() { ui.Show(func() bool { return width.Get() > .5 }, func() { a.sidebar(false) }) })
 				})
 			})
@@ -203,8 +224,11 @@ func (a *App) windowContents(c *ui.Context, lookRev *ui.Signal[uint64]) {
 			})
 		})
 	})
+	a.navSidebarToggle()
 	a.mainWindowButtons()
-	a.modalView(func() bool { return a.folded() && !a.library.open && !a.focus && a.sidebarAutoPeekEnabled() }, a.peekSidebar)
+	a.modalView(func() bool {
+		return a.folded() && !a.library.open && !a.focus && !a.topTabsActive() && a.sidebarAutoPeekEnabled()
+	}, a.peekSidebar)
 	ui.DynamicOn(func() bool { a.watchModel(); return a.petEnabled() && !a.tour.open }, func(on bool) {
 		if on {
 			a.petView()
@@ -247,12 +271,14 @@ func (a *App) windowContents(c *ui.Context, lookRev *ui.Signal[uint64]) {
 		}
 	})
 	a.dragOverlayView()
+	a.navMorphOverlayView()
 	a.fileDropOverlayView()
 	a.previewView()
 	a.modalView(func() bool { return a.palette.open }, a.paletteView)
 	a.modalView(func() bool { return a.cardModal.open }, a.cardModalView)
 	a.modalView(func() bool { return a.cardPicker.open }, a.cardPickerView)
 	a.modalView(func() bool { return a.cardDeleteModal.open }, a.cardDeleteModalView)
+	a.modalView(func() bool { return a.cardLightbox.IsOpen() }, a.cardLightboxView)
 	a.modalView(func() bool { return a.newModal.open }, a.newModalView)
 	a.modalView(func() bool { return a.webClipModal.open }, a.webClipModalView)
 	a.updateToast()
@@ -271,6 +297,7 @@ func (a *App) windowContents(c *ui.Context, lookRev *ui.Signal[uint64]) {
 	a.docxExportView()
 	a.pluginDialogs()
 	a.modalView(func() bool { return a.gitChanges.open }, a.gitChangesView)
+	a.modalView(func() bool { return a.gitPanel.remote.open }, a.gitRemoteModalView)
 	a.modalView(func() bool { return a.mergeUI.open }, a.mergeView)
 	a.modalView(func() bool { return a.unsaved.open }, a.unsavedPromptView)
 	a.modalView(func() bool { return a.qa.historyDeleteID != "" }, a.qaHistoryDeleteModal)
@@ -449,6 +476,7 @@ func (a *App) maintainDocuments(c *ui.Context) {
 			}
 			if d.space != nil {
 				a.onDocumentSaved(d.space.ID)
+				a.onGitSpaceChanged(d.space.ID)
 				if !d.isDatabase() {
 					a.refreshOpenDatabases(d.space.ID)
 				}
@@ -496,7 +524,10 @@ func (a *App) shortcuts() {
 				a.clearPicks("")
 			}
 		})
-		a.commandShortcut("palette", func() { a.openPalette() })
+		a.commandShortcut("palette", a.openPalette)
+		a.commandShortcut("all-commands", func() {
+			a.openPaletteWithQuery(commandPrefix)
+		})
 		// Library allows switching workspace modes, while a dialog over it
 		// must keep its keyboard focus and pending edits.
 		modeShortcut := func(id string, run func()) {
@@ -566,6 +597,7 @@ func (a *App) shortcuts() {
 		a.commandShortcut("next-bookmark", func() { a.stepBookmark(1) })
 		a.commandShortcut("history", func() { a.openVersions() })
 		a.commandShortcut("ask", func() { a.toggleQA() })
+		a.commandShortcut("git", func() { a.toggleGitPanel() })
 		a.commandShortcut("export-pdf", func() { a.exportPDF() })
 		a.commandShortcut("reveal", a.revealCurrent)
 		ui.Shortcut(0, ui.KeyBack, func() {
@@ -731,6 +763,10 @@ func (a *App) mainWithDock(dock func() float32) {
 	rbPanel := func() float32 { return rbTarget() * rbProgress.Get() }
 	ui.Watch(rbPanel, func(w, _ float32) { a.rightbar.shown = w })
 	left := func() float32 {
+		a.watchModel()
+		if a.navMorph.active() {
+			return max(0, 8-dock())
+		}
 		if dock() > .5 {
 			return 0
 		}
@@ -750,14 +786,33 @@ func (a *App) mainWithDock(dock func() float32) {
 					return
 				}
 				cardWidth := func() float32 { return c.Size().Get().Width - dock() - left() - right() - 2 - panel() - rbPanel() }
+				// Unmount the strip in the same frame that hands back the
+				// final row. Waiting for the next model revision flashes it.
+				showTabs := ui.NewMemo(func() bool {
+					a.watchNavMorph()
+					return a.topTabsActive()
+				})
 				ui.DynamicOn(func() toolbarState {
 					a.watchModel()
 					rel := ""
 					if a.doc != nil {
 						rel = a.doc.rel
 					}
-					cw := cardWidth()
 					pw := panel()
+					// A tab strip owns its scroll position and measured tabs.
+					// Neither the dock slide nor a pager tint changes its content.
+					if showTabs.Get() {
+						st := toolbarState{topTabs: true, doc: a.doc, rel: rel, news: a.updates.whatsNewOpen, qa: a.qa.open,
+							gitOpen: a.gitPanel.open, gitDirty: len(a.gitPanel.snap.Changes), gitConflicts: a.gitPanelConflictCount(),
+							panel: int(pw + .5), caption: a.captionWidth(), bar: c.TitleBar().Get(),
+							dark:       a.paperLook.Dark,
+							topTreeRev: a.sidebarRevision}
+						if sp := a.state.ActiveSpace(); sp != nil {
+							st.activeSpace = sp.ID
+						}
+						return st
+					}
+					cw := cardWidth()
 					commentsOpen := false
 					commentsCount := 0
 					if a.doc != nil && a.doc.supportsComments() {
@@ -767,12 +822,17 @@ func (a *App) mainWithDock(dock func() float32) {
 					return toolbarState{
 						rel: rel, presentation: a.pagePresentation(a.doc), doc: a.doc, library: a.library.open,
 						folded: a.folded(), news: a.updates.whatsNewOpen, zoom: a.pageZoom(), qa: a.qa.open,
+						gitOpen: a.gitPanel.open, gitDirty: len(a.gitPanel.snap.Changes), gitConflicts: a.gitPanelConflictCount(),
 						commentsOpen: commentsOpen, commentsCount: commentsCount,
 						width: int(cw), panel: int(pw + 0.5), caption: a.captionWidth(), bar: c.TitleBar().Get(),
 						dark: a.look.Dark, darkness: int(a.look.darkness*100 + 0.5),
 					}
 				}, func(state toolbarState) {
 					caption := max(0, state.caption-float32(state.panel))
+					if state.topTabs {
+						a.topTabBar(caption, cardWidth, state.bar)
+						return
+					}
 					a.toolbar(state.library && state.panel == 0 && caption > 0 && state.width < 400, caption, float32(state.width), state.bar)
 				})
 				card := ui.Themed(func() *ui.Theme { a.watchModel(); return a.documentTheme(a.paperDark) }).Key("card").Style(style.Grow(1), style.MinHeight(0), style.Radius(10), style.Overflow(style.Clip))
@@ -806,8 +866,10 @@ func (a *App) mainWithDock(dock func() float32) {
 				a.tourMark("bookmarks", card)
 				card.Children(func() {
 					ui.DynamicOn(func() documentPresentation { return a.pagePresentation(a.doc) }, func(state documentPresentation) { a.documentContent(state.doc, ui.Untrack(cardWidth)) })
+					a.gitDeskSummonButton()
 				})
 			})
+			a.gitBottomDock()
 		})
 		ui.DynamicOn(func() bool { a.watchModel(); return a.rightbar.open && a.state.ActiveSpace() != nil }, func(open bool) {
 			if open {
@@ -896,6 +958,9 @@ type toolbarState struct {
 	library, folded, news bool
 	zoom                  float32
 	qa                    bool
+	gitOpen               bool
+	gitDirty              int
+	gitConflicts          int
 	commentsOpen          bool
 	commentsCount         int
 	width, panel          int
@@ -903,6 +968,9 @@ type toolbarState struct {
 	bar                   ui.TitleBar
 	dark                  bool
 	darkness              int
+	topTabs               bool
+	topTreeRev            uint64
+	activeSpace           string
 }
 
 func (a *App) documentContent(d *document, cardWidth float32) {
@@ -1026,7 +1094,7 @@ func (a *App) toolbar(compact bool, caption, cardWidth float32, bar ui.TitleBar)
 			a.moreMenu()
 			return
 		}
-		if a.folded() {
+		if a.folded() && !a.navMorph.active() {
 			ui.Box().Style(style.Width(bar.Left + 4))
 			iconButtonWithTheme(t, "show-sidebar", iconSidebar, i18n.T("展开侧边栏"), a.withKey(i18n.T("展开侧边栏"), "sidebar"), false).OnClick(func() {
 				a.toggleSidebar()
@@ -1053,7 +1121,7 @@ func (a *App) toolbar(compact bool, caption, cardWidth float32, bar ui.TitleBar)
 		// When the toolbar has enough net width, cap long paths at 80% of the
 		// slot so even very long filenames leave an easy-to-grab drag strip.
 		usable := cardWidth - right
-		if a.folded() {
+		if a.folded() && !a.navMorph.active() {
 			usable -= bar.Left + 4
 		}
 		slot := ui.Row().Key("address-slot").Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Align(style.Center), style.Height(style.Fill))
@@ -1077,6 +1145,7 @@ func (a *App) toolbar(compact bool, caption, cardWidth float32, bar ui.TitleBar)
 		} else {
 			a.documentCornerWidth(a.doc, cardWidth)
 			modelView(a, a.cloudStatus, a.gitToolbarButton)
+			a.gitPanelToolbarButton(t)
 			if a.doc != nil && a.doc.supportsComments() {
 				openCount, _ := a.commentCounts(a.doc)
 				cmtWrap := ui.Box().Key("comments-toolbar-btn-wrap").Style(style.Width(30), style.Height(30), style.Align(style.Center), style.Justify(style.Center))
@@ -1240,14 +1309,18 @@ func iconButtonWithTheme(t *ui.Theme, key string, icon *ui.SVG, label, tip strin
 }
 
 func styleIconButton(b ui.Element, t *ui.Theme, key string, icon *ui.SVG, label, tip string, disabled bool) ui.Element {
+	return styleIconButtonInk(b, t.Text, style.Hover(style.Background(hoverFill(t))), key, icon, label, tip, disabled)
+}
+
+func styleIconButtonInk(b ui.Element, ink style.Color, hover style.Attr, key string, icon *ui.SVG, label, tip string, disabled bool) ui.Element {
 	b.Key(key).Style(style.Width(30), style.Height(30)).Style(style.Radius(8), style.Align(style.Center), style.Justify(style.Center)).Focusable().
 		Label(label).Tooltip(tip).Disabled(disabled)
-	color := t.Text.Alpha(0.72)
+	color := ink.Alpha(0.72)
 	if disabled {
-		color = t.Text.Alpha(0.25)
+		color = ink.Alpha(0.25)
 	} else {
 		b.Style(style.Cursor(style.CursorPointer))
-		b.Style(style.Hover(style.Background(hoverFill(t))))
+		b.Style(hover)
 	}
 	b.Children(func() {
 		ui.Icon(icon).Style(style.FontSize(16), style.TextColor(color))

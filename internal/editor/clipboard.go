@@ -165,6 +165,10 @@ func collectPlainTextBlocks(blocks []*document.Block, out *[]plainTextItem) {
 		if b == nil || b.Kind == "rule" || isAtomicVisualBlock(b) {
 			continue
 		}
+		if b.IsQuoteContainer() {
+			collectPlainTextBlocks(b.Children, out)
+			continue
+		}
 		switch b.Kind {
 		case "table":
 			if len(b.Children) == 0 {
@@ -186,8 +190,6 @@ func collectPlainTextBlocks(blocks []*document.Block, out *[]plainTextItem) {
 			if t != "" {
 				*out = append(*out, plainTextItem{text: t})
 			}
-		case "blockquote":
-			collectPlainTextBlocks(b.Children, out)
 		case "columns":
 			for _, col := range b.Children {
 				collectPlainTextBlocks(col.Children, out)
@@ -438,6 +440,13 @@ func (e *Editor) pasteSelection(read func() string) {
 				return
 			}
 			if rich(doc) {
+				if canPasteMarkdown && style.Link == "" && e.Anchor == e.Caret && len(doc.Blocks) == 1 && doc.Blocks[0].Kind == "paragraph" && len(doc.Blocks[0].Runs) == 1 && webURL(text) {
+					run := doc.Blocks[0].Runs[0]
+					if run.Style.Link == text && run.Text == text && !run.IsImage() && run.Style.Web == (document.WebLink{}) {
+						e.pasteWebURL(text, run.Style)
+						return
+					}
+				}
 				if canPasteMarkdown {
 					doc = markdownFromClipboardCode(doc, text, hasMD)
 				}
@@ -472,16 +481,9 @@ func (e *Editor) pasteSelection(read func() string) {
 				return
 			}
 		}
-		if e.decodePastedURLs && style.Link == "" && e.Anchor == e.Caret {
-			if label := pastedURLLabel(text); label != text {
-				e.UnmarkText()
-				doc := document.New()
-				style.Link = text
-				doc.Blocks[0].Runs[0] = document.Run{Text: label, Style: style}
-				e.Engine.Paste(doc)
-				e.sync()
-				return
-			}
+		if !inLiteral && style.Link == "" && e.Anchor == e.Caret && webURL(text) {
+			e.pasteWebURL(text, style)
+			return
 		}
 		if doc := ImportMarkdown(text); rich(doc) {
 			e.UnmarkText()
@@ -614,6 +616,55 @@ func unwrapSingleCellTable(doc *document.Document) (*document.Document, bool) {
 	out := document.New()
 	out.Blocks = []*document.Block{p}
 	return out, true
+}
+
+// HTML and delimited tables bypass Markdown import. Convert complete TeX
+// spans to the editor's inline syntax without interpreting the rest of the
+// cell as Markdown or changing an existing formula or code sample.
+func pastedCellText(s string) string {
+	if !strings.Contains(s, `\(`) && !strings.Contains(s, `\[`) {
+		return s
+	}
+	var out strings.Builder
+	last := 0
+	for i := 0; i+1 < len(s); {
+		switch s[i] {
+		case '`':
+			i, _ = scanMarkdownBackticks(s, i)
+		case '$':
+			if z, ok := scanMarkdownInlineDollar(s, i); ok {
+				i = z + 1
+			} else {
+				i++
+			}
+		case '\\':
+			open := s[i+1]
+			i += 2
+			if open != '(' && open != '[' {
+				continue
+			}
+			k := findInlineBracketMathClose(s[i:], open)
+			if k < 0 {
+				continue
+			}
+			body := strings.TrimSpace(s[i : i+k])
+			if body != "" && !strings.ContainsAny(s[i:i+k], "\r\n\u2028") {
+				out.WriteString(s[last : i-2])
+				out.WriteByte('$')
+				out.WriteString(body)
+				out.WriteByte('$')
+				last = i + k + 2
+			}
+			i += k + 2
+		default:
+			i++
+		}
+	}
+	if last == 0 {
+		return s
+	}
+	out.WriteString(s[last:])
+	return out.String()
 }
 
 // pastedMath only opts plain clipboard text into Markdown import when a

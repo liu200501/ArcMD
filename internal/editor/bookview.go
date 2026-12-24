@@ -439,6 +439,7 @@ func (v *BookViewer) scrollChapter(delta float32) {
 	ed.scrollGlide = scrollGlideState{}
 	ed.outlineState.jump = outlineJump{}
 	ed.Scroll.SetY(min(ed.outlineState.scrollMax, max(0, ed.Scroll.Y()+delta)))
+	ed.notifyScrollbars(0, delta)
 }
 
 func (v *BookViewer) pageChapter(dir int) {

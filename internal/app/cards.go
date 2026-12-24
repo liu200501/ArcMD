@@ -53,6 +53,7 @@ type cardLibraryState struct {
 	detailEditKey    string
 	detailEditOrig   cards.Card
 	detailEditTitle  string
+	detailAssets     cardDraftAssets
 
 	// Lightweight caches so switching between cards stays instant without
 	// re-parsing Markdown or re-decoding detail editor state.
@@ -185,6 +186,7 @@ type cardPickerState struct {
 	detailEditKey    string
 	detailEditOrig   cards.Card
 	detailEditTitle  string
+	detailAssets     cardDraftAssets
 	detailEdCache    []cardDetailEdCacheEntry
 }
 
@@ -631,7 +633,7 @@ func (a *App) saveCardModal() bool {
 			return false
 		}
 	}
-	var copies cardAssetCopies
+	var copies assetCopies
 	if m.assets != nil && len(*m.assets) > 0 {
 		body, published, err := m.assets.publish(sp, c.Body, &copies)
 		if err != nil {
@@ -1418,6 +1420,7 @@ func (a *App) clearCardDetailEditor() {
 	a.cardUI.detailEdBody = ""
 	a.cardUI.detailEdCover = ""
 	a.cardUI.detailEdBaseVer = 0
+	a.cardUI.detailAssets = nil
 	a.cardUI.detailCoverBlock = nil
 	a.cardUI.detailCoverIdx = -1
 }
@@ -1521,16 +1524,10 @@ func (a *App) ensureCardDetailEditor(c cards.Card, separateCover bool) *editor.E
 
 	doc := editor.ImportMarkdown(c.Body)
 	var coverBlk *model.Block
-	coverIdx := -1
-	if sepURL != "" {
-		for i, blk := range doc.Blocks {
-			if blk != nil && blk.Kind == "image" && blk.URL == sepURL {
-				coverBlk = blk.Clone()
-				coverIdx = i
-				doc.Blocks = slices.Delete(doc.Blocks, i, i+1)
-				break
-			}
-		}
+	coverIdx := cardCoverBlockIndex(doc, sepURL)
+	if coverIdx >= 0 {
+		coverBlk = doc.Blocks[coverIdx].Clone()
+		doc.Blocks = slices.Delete(doc.Blocks, coverIdx, coverIdx+1)
 	}
 	if len(doc.Blocks) == 0 {
 		doc.Blocks = []*model.Block{model.NewBlock("paragraph", "")}
@@ -1548,21 +1545,8 @@ func (a *App) ensureCardDetailEditor(c cards.Card, separateCover bool) *editor.E
 }
 
 func (a *App) detailEditedBody(orig cards.Card) string {
-	// A title-only change must preserve the original Markdown bytes.
-	if a.cardUI.detailEd == nil || a.cardUI.detailEd.Version() == a.cardUI.detailEdBaseVer {
-		return orig.Body
-	}
-	doc := a.cardUI.detailEd.Doc.Clone()
-	if a.cardUI.detailCoverBlock != nil {
-		isBlank := len(doc.Blocks) == 0 || (len(doc.Blocks) == 1 && doc.Blocks[0].Kind == "paragraph" && strings.TrimSpace(doc.Blocks[0].Text()) == "")
-		if isBlank {
-			doc.Blocks = []*model.Block{a.cardUI.detailCoverBlock.Clone()}
-		} else {
-			idx := max(0, min(a.cardUI.detailCoverIdx, len(doc.Blocks)))
-			doc.Blocks = slices.Insert(doc.Blocks, idx, a.cardUI.detailCoverBlock.Clone())
-		}
-	}
-	return strings.TrimRight(editor.ExportMarkdown(doc), "\n")
+	st := &a.cardUI
+	return editedCardBody(orig, st.detailEd, st.detailEdBaseVer, st.detailCoverBlock, st.detailCoverIdx)
 }
 
 // Keep a dirty quick edit in place until the user saves or discards it.
@@ -1613,6 +1597,28 @@ func (a *App) enterCardQuickEdit(c cards.Card) {
 	a.modelChanged()
 }
 
+func (a *App) saveQuickCard(sp *space.Space, orig cards.Card, title, body string, assets cardDraftAssets) (cards.Card, string, error) {
+	var copies assetCopies
+	defer func() { copies.rollback() }()
+	if len(assets) > 0 {
+		published, _, err := assets.publish(sp, body, &copies)
+		if err != nil {
+			return cards.Card{}, "", err
+		}
+		body = published
+	}
+	if err := a.checkCardFile(sp, orig); err != nil {
+		return cards.Card{}, "", err
+	}
+	updated := orig
+	updated.Title, updated.Body = title, body
+	saved, oldRel, err := cards.Save(sp.Root, updated)
+	if err == nil {
+		copies = nil
+	}
+	return saved, oldRel, err
+}
+
 func (a *App) exitCardQuickEdit(save bool) bool {
 	if !a.cardUI.detailEditing {
 		return true
@@ -1633,6 +1639,7 @@ func (a *App) exitCardQuickEdit(save bool) bool {
 	if nextTitle == orig.Title && strings.TrimRight(nextBody, "\n") == strings.TrimRight(orig.Body, "\n") {
 		a.cardUI.detailEditing = false
 		a.cardUI.detailEditKey = ""
+		a.cardUI.detailAssets = nil
 		if a.cardUI.detailEd != nil {
 			a.cardUI.detailEd.SetReadOnly(true)
 		}
@@ -1644,14 +1651,7 @@ func (a *App) exitCardQuickEdit(save bool) bool {
 		a.notify("保存知识卡片失败：%s", i18n.T("请选择一个有效的本地空间"))
 		return false
 	}
-	if err := a.checkCardFile(sp, orig); err != nil {
-		a.notify("保存知识卡片失败：%v", err)
-		return false
-	}
-	updated := orig
-	updated.Title = nextTitle
-	updated.Body = nextBody
-	saved, oldRel, err := cards.Save(sp.Root, updated)
+	saved, oldRel, err := a.saveQuickCard(sp, orig, nextTitle, nextBody, a.cardUI.detailAssets)
 	if err != nil {
 		a.notify("保存知识卡片失败：%v", err)
 		return false
@@ -1744,6 +1744,7 @@ func (a *App) clearCardPickerEditor() {
 	pk.detailEdBody = ""
 	pk.detailEdCover = ""
 	pk.detailEdBaseVer = 0
+	pk.detailAssets = nil
 	pk.detailCoverBlock = nil
 	pk.detailCoverIdx = -1
 }
@@ -1814,6 +1815,7 @@ func (a *App) parkCardPickerEditor() {
 	pk.detailEdBody = ""
 	pk.detailEdCover = ""
 	pk.detailEdBaseVer = 0
+	pk.detailAssets = nil
 	pk.detailCoverBlock = nil
 	pk.detailCoverIdx = -1
 }
@@ -1858,16 +1860,10 @@ func (a *App) ensureCardPickerEditor(c cards.Card, separateCover bool) *editor.E
 
 	doc := editor.ImportMarkdown(c.Body)
 	var coverBlk *model.Block
-	coverIdx := -1
-	if sepURL != "" {
-		for i, blk := range doc.Blocks {
-			if blk != nil && blk.Kind == "image" && blk.URL == sepURL {
-				coverBlk = blk.Clone()
-				coverIdx = i
-				doc.Blocks = slices.Delete(doc.Blocks, i, i+1)
-				break
-			}
-		}
+	coverIdx := cardCoverBlockIndex(doc, sepURL)
+	if coverIdx >= 0 {
+		coverBlk = doc.Blocks[coverIdx].Clone()
+		doc.Blocks = slices.Delete(doc.Blocks, coverIdx, coverIdx+1)
 	}
 	if len(doc.Blocks) == 0 {
 		doc.Blocks = []*model.Block{model.NewBlock("paragraph", "")}
@@ -1886,17 +1882,22 @@ func (a *App) ensureCardPickerEditor(c cards.Card, separateCover bool) *editor.E
 
 func (a *App) pickerEditedBody(orig cards.Card) string {
 	pk := &a.cardPicker
-	if pk.detailEd == nil || pk.detailEd.Version() == pk.detailEdBaseVer {
+	return editedCardBody(orig, pk.detailEd, pk.detailEdBaseVer, pk.detailCoverBlock, pk.detailCoverIdx)
+}
+
+func editedCardBody(orig cards.Card, ed *editor.Editor, base uint64, cover *model.Block, idx int) string {
+	// A title-only change must preserve the original Markdown bytes.
+	if ed == nil || ed.Version() == base {
 		return orig.Body
 	}
-	doc := pk.detailEd.Doc.Clone()
-	if pk.detailCoverBlock != nil {
+	doc := ed.Doc.Clone()
+	if cover != nil {
 		isBlank := len(doc.Blocks) == 0 || (len(doc.Blocks) == 1 && doc.Blocks[0].Kind == "paragraph" && strings.TrimSpace(doc.Blocks[0].Text()) == "")
 		if isBlank {
-			doc.Blocks = []*model.Block{pk.detailCoverBlock.Clone()}
+			doc.Blocks = []*model.Block{cover.Clone()}
 		} else {
-			idx := max(0, min(pk.detailCoverIdx, len(doc.Blocks)))
-			doc.Blocks = slices.Insert(doc.Blocks, idx, pk.detailCoverBlock.Clone())
+			idx := max(0, min(idx, len(doc.Blocks)))
+			doc.Blocks = slices.Insert(doc.Blocks, idx, cover.Clone())
 		}
 	}
 	return strings.TrimRight(editor.ExportMarkdown(doc), "\n")
@@ -1950,6 +1951,7 @@ func (a *App) exitPickerCardQuickEdit(save bool) bool {
 	if nextTitle == orig.Title && strings.TrimRight(nextBody, "\n") == strings.TrimRight(orig.Body, "\n") {
 		pk.detailEditing = false
 		pk.detailEditKey = ""
+		pk.detailAssets = nil
 		if pk.detailEd != nil {
 			pk.detailEd.SetReadOnly(true)
 		}
@@ -1961,14 +1963,7 @@ func (a *App) exitPickerCardQuickEdit(save bool) bool {
 		a.notify("保存知识卡片失败：%s", i18n.T("请选择一个有效的本地空间"))
 		return false
 	}
-	if err := a.checkCardFile(sp, orig); err != nil {
-		a.notify("保存知识卡片失败：%v", err)
-		return false
-	}
-	updated := orig
-	updated.Title = nextTitle
-	updated.Body = nextBody
-	saved, oldRel, err := cards.Save(sp.Root, updated)
+	saved, oldRel, err := a.saveQuickCard(sp, orig, nextTitle, nextBody, pk.detailAssets)
 	if err != nil {
 		a.notify("保存知识卡片失败：%v", err)
 		return false
@@ -2022,7 +2017,7 @@ func (a *App) insertCardIntoDoc(d *document, c cards.Card, asPlain bool) *editor
 		a.notify("当前没有可编辑文档")
 		return nil
 	}
-	var copies cardAssetCopies
+	var copies assetCopies
 	if asPlain || d.space.IsExternal() {
 		body, err := a.cardBodyForDocument(&c, d, &copies)
 		if err != nil {
@@ -2101,7 +2096,7 @@ func (a *App) convertCardEmbedToPlain(d *document, blockID, ref string) {
 		a.notify("找不到对应的知识卡片")
 		return
 	}
-	var copies cardAssetCopies
+	var copies assetCopies
 	body, err := a.cardBodyForDocument(&c, d, &copies)
 	if err != nil {
 		copies.rollback()

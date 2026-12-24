@@ -681,12 +681,12 @@ func (a *App) mdzEditorOptions(width float32, focus, showRail bool, d *document)
 	opts.ReplaceImage = nil
 	opts.ReplaceInlineImage = nil
 	opts.RevealImage = nil
-	opts.CropImage = nil
-	opts.TransformImage = nil
+	opts.EditImage = nil
+	opts.CheckImageRefs = nil
 	opts.ProbeImage = nil
 	opts.TrimImages = nil
 	opts.LoadRawImage = nil
-	opts.CanOverwriteImage = nil
+	opts.ImageRefStatus = nil
 	opts.CopyImage = nil
 	opts.SaveImageAs = nil
 	opts.OpenImageExternal = nil

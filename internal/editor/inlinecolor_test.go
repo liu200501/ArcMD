@@ -190,3 +190,124 @@ func TestInlineColorRejectsLiteralBlocks(t *testing.T) {
 		t.Fatal("混选代码块时发生部分写入")
 	}
 }
+
+func TestCustomInlineColorRoundTrip(t *testing.T) {
+	e := New("**Text**")
+	e.SetSelection(0, e.Len())
+	e.Engine.SetTextColor(new("#7A0D00"), new("#5588CC78"))
+	if err := e.Doc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := e.Doc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := document.Decode(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range []*document.Document{restored, ImportMarkdown(ExportMarkdown(e.Doc)), ImportHTML(ExportHTML(e.Doc))} {
+		if st := doc.Blocks[0].Runs[0].Style; !st.Bold || st.Color != "#7A0D00" || st.Background != "#5588CC78" || st.Highlight != "" {
+			t.Fatal(st, ExportMarkdown(e.Doc))
+		}
+	}
+}
+
+func TestCustomInlineColorPicker(t *testing.T) {
+	e, tt := newTester("hello")
+	focus(e, tt)
+	e.SetSelection(0, 5)
+	tt.Frame()
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	e.OpenInlineColors()
+	tt.Frame()
+	click("自定义字色")
+	if !tt.Focused("HEX") {
+		t.Fatal("HEX field did not take focus")
+	}
+	tt.SetClipboard("#7A0D00")
+	tt.Key(ui.Cmd, ui.KeyV)
+	tt.Frame()
+	if e.colors == nil || e.colors.picker == nil || e.colors.picker.hex() != "#7A0D00" {
+		t.Fatal(tt.Texts(), e.Text())
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if e.colors != nil || e.CurrentStyle().Color != "#7A0D00" || e.Anchor != 0 || e.Caret != 5 {
+		t.Fatal(e.CurrentStyle(), e.Anchor, e.Caret)
+	}
+	e.OpenInlineColors()
+	tt.Frame()
+	click("自定义背景色")
+	for _, label := range []string{"色相", "饱和度与明度", "不透明度"} {
+		r, ok := tt.Find(label)
+		if !ok || r.W < 100 || r.H == 0 {
+			t.Fatal(label, r)
+		}
+		tt.Drag(r.Center(), ui.Point{X: r.X + r.W*.25, Y: r.Y + r.H*.25})
+		tt.Frame()
+	}
+	if c := e.colors.picker.color; c.A != 64 || c.G != 191 {
+		t.Fatal(c)
+	}
+	click("应用颜色")
+	if st := e.CurrentStyle(); st.Background == "" || st.Color != "#7A0D00" {
+		t.Fatal(st)
+	}
+}
+
+func TestInlinePickerChannelsAndCancel(t *testing.T) {
+	e, tt := newTester("hello")
+	focus(e, tt)
+	e.SetSelection(0, 5)
+	e.OpenInlineColors()
+	tt.Frame()
+	if err := tt.Click("自定义字色"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Type("#123abc00")
+	tt.Frame()
+	d := e.colors.picker
+	if d.hex() != "#123ABC00" || d.fields[4].Peek() != "0" {
+		t.Fatal(d.hex())
+	}
+	set := func(label, raw string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Type(raw)
+		tt.Frame()
+	}
+	set("R", "256")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if !d.invalid || !tt.HasText("色值无效") || e.colors == nil {
+		t.Fatal("invalid color was accepted")
+	}
+	set("R", "122")
+	set("G", "13")
+	set("B", "0")
+	set("不透明度 (%)", "100")
+	if d.hex() != "#7A0D00" || d.fields[0].Peek() != d.hex() {
+		t.Fatal(d.hex(), d.fields[0].Peek())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if e.colors == nil || e.colors.picker != nil || e.CurrentStyle().Color != "" || e.Text() != "hello" {
+		t.Fatal("cancel changed the selection or text")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if e.colors != nil {
+		t.Fatal("Escape did not close the color menu")
+	}
+}

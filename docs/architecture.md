@@ -110,14 +110,20 @@ spans and cell backgrounds) and multi-column layouts (`<div class="arcmd-columns
 round-trip losslessly through `internal/editor/markdown.go` while degrading
 cleanly in other Markdown readers. Unmodified top-level blocks retain their
 original author Markdown bytes via `ImportSource` chunk matching. Legacy
-`.arcmd` JSON files (format `"arcmd"`, version `13` with v1–v12 migration and
+`.arcmd` JSON files (format `"arcmd"`, version `21` with v1–v20 migration and
 stable block IDs) remain supported in place for backwards compatibility.
+Saving a file with structured callouts requires at least v20. Link cards and
+custom labels retained while displaying a URL require v21, even inside a
+callout. Ordinary links do not raise the file version.
 `internal/document` contains
 the model, validation, cloning, structural editing and one shared undo history.
 It uses the standard library and can be tested without the UI toolkit.
 
 Text blocks contain runs with bold, italic, underline, strike, code, keycap (`kbd`) and link
-attributes. A blockquote containing a list keeps its editable child blocks.
+attributes. Multi-paragraph blockquotes and callouts share a single parent
+with editable paragraphs and list items. Single-paragraph quotes and callouts
+remain text leaves. Converting paragraphs to code joins them with newlines
+in a single plain-text leaf.
 Tables contain rows and cells. Column groups contain column
 containers and their child blocks. UTF-16 ranges form the native text-service
 view of the tree. A transaction changes the model and selection atomically.
@@ -426,8 +432,42 @@ Immediate Backspace restores the literal syntax and the caret inside it.
 Link destinations use the Markdown importer's parser and URL checks.
 
 Image resizing previews a width outside the document and commits once on
-release; arrow keys resize and Home restores natural size. The preview supports
-5%–800% continuous zoom at the pointer, pan, fit and original-size controls.
+release. The editor and knowledge cards share the native `ImageViewer`.
+`imageviewer.go` owns gallery and editing state, `imageviewer_view.go` renders
+the controls, and `imagehud.go` styles the controls shared with cover positioning.
+Entering an edit cancels pending gallery navigation. Annotation history shares
+immutable stroke prefixes across up to 64 undo steps.
+
+The host implements three operations on `editor.Options`. `ImageRefStatus`
+probes the target without walking the space. `CheckImageRefs` reads the space
+before overwriting, including when the user confirms a shared overwrite.
+`EditImage` commits an `ImageEdit` and returns the resulting URL or an error.
+Crop, rotation, flip and annotation use this contract for both cards and
+documents. A failed commit leaves the edit open. Bitmap annotations require
+native pixels of the expected size for replacement. Only an explicit copy
+can fall back to a rendered preview.
+
+`internal/app/image_refs.go` captures live document state on the window
+thread. A background scan reads disk content and reuses parsed locations
+for unchanged documents by content digest. It resolves paths afresh and
+rebuilds counts. The viewer discards results from a previous session or
+target. A changed document revision, conflicting disk edit or failed scan
+blocks the overwrite. Changed reference lists require confirmation again.
+This check cannot lock out external writers between inspection and commit.
+
+`imageedit.go` handles rendering, backups and document edits. A current-only
+rotation records the new URL and size in one undo step. `cards_imageviewer.go`
+accounts for the separate cover when mapping a visible occurrence back to
+Markdown. It checks the original card snapshot before saving. Both quick
+editors stage images in memory and publish only URLs left in the final body.
+Rollback removes only files created by that operation. An explicit copy is
+independent of the card draft.
+
+Card grids request covers when visible. Card holders trim on decode and
+after seeding edits, using the document cache limits (16 images, 32 MiB of
+bitmap data) with room for visible or in-flight images. An asynchronous
+decode can publish only while its request still owns the cache entry.
+
 Reading font size and line height are global preferences, separate from fixed
 PDF paper metrics. Locking a document or whiteboard records its relative path
 in the owning space's `readOnlyDocs` in the local `spaces.json`. Unlocking

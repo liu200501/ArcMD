@@ -72,6 +72,14 @@ func cardSurfaceBorder(t *ui.Theme, selected bool) style.Color {
 // a responsive masonry grid (or tag-grouped photo album when viewing image
 // cards), faceted search & filters, and a slide-out detail panel.
 func (a *App) libraryCards() {
+	ui.OnCleanup(func() {
+		for _, holder := range a.cardImgDocs {
+			if holder != nil && holder.cardViewport != nil {
+				clear(holder.cardViewport.visible)
+				holder.trimImages(nil)
+			}
+		}
+	})
 	type filters struct {
 		space, kind, tags, source string
 		all                       bool
@@ -611,7 +619,7 @@ func (a *App) libraryCardTile(t *ui.Theme, c cards.Card, cardW float32) {
 		// baselines line up horizontally across rows; flexible fill inside the
 		// standardized 186 DIP frame for pure image cards.
 		if c.CoverImage != "" {
-			res := a.cardCoverImage(c)
+			cover := a.gridCover(c)
 			imgBox := ui.Box().Style(style.AlignSelf(style.Stretch), style.Background(ink.Alpha(0.05)), style.Overflow(style.Clip))
 			if c.Kind == cards.KindImage {
 				imgBox.Style(style.Grow(1), style.MinHeight(112))
@@ -619,8 +627,8 @@ func (a *App) libraryCardTile(t *ui.Theme, c cards.Card, cardW float32) {
 				imgBox.Style(style.Height(cardTileCoverHeight), style.NoShrink(true))
 			}
 			imgBox.Draw(func(p *ui.Painter, r ui.Rect) {
-				if res.Bitmap != nil {
-					editor.PaintCardCover(p, res.Bitmap, r, 0, contain, c.CoverX, c.CoverY)
+				if bitmap := cover(p, r); bitmap != nil {
+					editor.PaintCardCover(p, bitmap, r, 0, contain, c.CoverX, c.CoverY)
 				}
 				if c.Kind == cards.KindImage && !contain {
 					p.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - 46, W: r.W, H: 46}, ui.LinearGradient{
@@ -779,15 +787,15 @@ func (a *App) libraryCardsAlbum(t *ui.Theme, items []cards.Card, cols int) {
 							isSel := func() bool {
 								return a.cardUI.detailOpen && a.cardUI.selectedID == c.ID && a.cardUI.selectedSp == c.SpaceID
 							}
-							res := a.cardCoverImage(c)
+							cover := a.gridCover(c)
 							tile := ui.Box().Key("album-tile:"+c.ID).
 								Style(style.Grow(1), style.MinWidth(0), style.Height(cardTileHeightCompact), style.Radius(12), style.Overflow(style.Clip), style.Background(ink.Alpha(0.06)), style.BorderWidth(1.5), style.BorderColor(func() style.Color { a.watchModel(); return cardSurfaceBorder(t, isSel()) }), style.Cursor(style.CursorPointer), style.Justify(style.End), style.Padding(8, 10)).
 								Style(style.Hover(style.Y(-1.5)), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Pose: true})).
 								FocusRingOffset(-1.5).
 								Focusable().Role(ui.RoleButton).Label(c.Title)
 							tile.Draw(func(p *ui.Painter, r ui.Rect) {
-								if res.Bitmap != nil {
-									editor.PaintCardCover(p, res.Bitmap, r, 0, c.IsCoverContain(), c.CoverX, c.CoverY)
+								if bitmap := cover(p, r); bitmap != nil {
+									editor.PaintCardCover(p, bitmap, r, 0, c.IsCoverContain(), c.CoverX, c.CoverY)
 								}
 								p.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - 42, W: r.W, H: 42}, ui.LinearGradient{
 									Angle: 180,

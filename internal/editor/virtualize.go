@@ -127,6 +127,12 @@ func tableStamp(b *document.Block) runsStamp {
 	if b.NoHeader {
 		hi = fnvMixUint64(hi, 0x7a5c3d1e)
 	}
+	if b.HeaderCol {
+		hi = fnvMixUint64(hi, 0x4f9b2c71)
+	}
+	if b.TableStyle != "" {
+		hi = fnvMixString(hi, b.TableStyle)
+	}
 	for _, w := range b.Widths {
 		lo = fnvMixUint32(lo, math.Float32bits(w))
 	}
@@ -324,12 +330,14 @@ func (e *Editor) cachedTableNaturalWidths(b *document.Block, padX float32) cache
 	}
 	var spans []spanCell
 	hasHeader := document.TableHasHeader(b)
+	hasHeaderCol := document.TableHasHeaderCol(b)
 	for ri, tr := range b.Children {
-		isHeader := hasHeader && ri == 0
+		isHdrRow := hasHeader && ri == 0
 		for ci, cell := range tr.Children {
 			if covered[cell] {
 				continue
 			}
+			isHeader := isHdrRow || (hasHeaderCol && ci == 0)
 			spanCols, _ := document.Span(cell)
 			spanCols = min(spanCols, cols-ci)
 			_ = nrows
@@ -526,6 +534,8 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w, maxTableW, bodyW float3
 		padX, padY, minRow, extra = mapCellX, mapCellY, mapCellMinRow, 2*mapCellY
 	}
 	hasHeader := document.TableHasHeader(b)
+	hasHeaderCol := document.TableHasHeaderCol(b)
+	tableStyle := document.NormalizeTableStyle(b.TableStyle)
 	start := y
 	y += 22
 	top := y
@@ -584,7 +594,7 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w, maxTableW, bodyW float3
 			table := ui.Rect{X: x, Y: top, W: w, H: estInner}
 			var cells []decoration
 			for ri, tr := range b.Children {
-				isHdr := hasHeader && ri == 0
+				isHdrRow := hasHeader && ri == 0
 				for ci, cell := range tr.Children {
 					if ci >= cols || covered[cell] {
 						continue
@@ -593,6 +603,8 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w, maxTableW, bodyW float3
 					if leaf.Block == nil {
 						continue
 					}
+					isHdrCol := hasHeaderCol && ci == 0
+					isHdr := isHdrRow || isHdrCol
 					spanCols, spanRows := document.Span(cell)
 					spanCols, spanRows = min(spanCols, cols-ci), min(spanRows, nrows-ri)
 					rect := ui.Rect{X: colEdges[ci], Y: rowEdges[ri], W: colEdges[ci+spanCols] - colEdges[ci], H: rowEdges[ri+spanRows] - rowEdges[ri]}
@@ -605,11 +617,11 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w, maxTableW, bodyW float3
 						size:         14 * z,
 						tableHeader:  isHdr,
 					})
-					cells = append(cells, decoration{kind: "cell", rect: rect, table: table, header: isHdr, right: ci+spanCols < cols, below: ri+spanRows < nrows, tone: cell.Background, id: cell.ID, ownerID: b.ID, rowIdx: ri, colIdx: ci, rowSpan: spanRows, colSpan: spanCols})
+					cells = append(cells, decoration{kind: "cell", rect: rect, table: table, header: isHdr, headerRow: isHdrRow, headerCol: isHdrCol, hasHeaderRow: hasHeader, hasHeaderCol: hasHeaderCol, tableStyle: tableStyle, right: ci+spanCols < cols, below: ri+spanRows < nrows, tone: cell.Background, id: cell.ID, ownerID: b.ID, rowIdx: ri, colIdx: ci, rowSpan: spanRows, colSpan: spanCols})
 				}
 			}
 			e.decorations = append(e.decorations, cells...)
-			e.decorations = append(e.decorations, decoration{kind: "table", rect: table, id: b.ID, ownerID: b.ID, cols: colEdges, rows: rowEdges})
+			e.decorations = append(e.decorations, decoration{kind: "table", rect: table, hasHeaderRow: hasHeader, hasHeaderCol: hasHeaderCol, tableStyle: tableStyle, id: b.ID, ownerID: b.ID, cols: colEdges, rows: rowEdges})
 			cx := x
 			for col := 0; col < cols; col++ {
 				cx += widths[col]
@@ -635,12 +647,12 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w, maxTableW, bodyW float3
 	rowTop := top
 	for ri, tr := range b.Children {
 		contentH[ri] = 0
-		*header = hasHeader && ri == 0
 		*cellTop = rowTop
 		for ci, cell := range tr.Children {
 			if ci >= cols || covered[cell] {
 				continue
 			}
+			*header = (hasHeader && ri == 0) || (hasHeaderCol && ci == 0)
 			spanCols, spanRows := document.Span(cell)
 			spanCols, spanRows = min(spanCols, cols-ci), min(spanRows, nrows-ri)
 			cw := colEdges[ci+spanCols] - colEdges[ci]
@@ -698,14 +710,16 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w, maxTableW, bodyW float3
 		}
 		r.y += rect.Y + dy
 		r.rect = rect
-		cells = append(cells, decoration{kind: "cell", rect: rect, header: hasHeader && sp.r == 0, right: sp.c+sp.cols < cols, below: sp.r+sp.rows < nrows, tone: sp.cell.Background, id: sp.cell.ID, ownerID: b.ID, rowIdx: sp.r, colIdx: sp.c, rowSpan: sp.rows, colSpan: sp.cols})
+		isHdrRow := hasHeader && sp.r == 0
+		isHdrCol := hasHeaderCol && sp.c == 0
+		cells = append(cells, decoration{kind: "cell", rect: rect, header: isHdrRow || isHdrCol, headerRow: isHdrRow, headerCol: isHdrCol, hasHeaderRow: hasHeader, hasHeaderCol: hasHeaderCol, tableStyle: tableStyle, right: sp.c+sp.cols < cols, below: sp.r+sp.rows < nrows, tone: sp.cell.Background, id: sp.cell.ID, ownerID: b.ID, rowIdx: sp.r, colIdx: sp.c, rowSpan: sp.rows, colSpan: sp.cols})
 	}
 	table := ui.Rect{X: x, Y: top, W: w, H: y - top}
 	for _, d := range cells {
 		d.table = table
 		e.decorations = append(e.decorations, d)
 	}
-	e.decorations = append(e.decorations, decoration{kind: "table", rect: table, id: b.ID, ownerID: b.ID, cols: colEdges, rows: rowEdges})
+	e.decorations = append(e.decorations, decoration{kind: "table", rect: table, hasHeaderRow: hasHeader, hasHeaderCol: hasHeaderCol, tableStyle: tableStyle, id: b.ID, ownerID: b.ID, cols: colEdges, rows: rowEdges})
 	cx := x
 	for col := 0; col < cols; col++ {
 		cx += widths[col]
@@ -806,7 +820,7 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 				m.top, m.bottom = 6*z, 6*z+m.gap
 			}
 		}
-	case "quote":
+	case "quote", "blockquote":
 		m.left, m.top, m.bottom, m.gap = 14*z, 0, 8*z, 8*z
 	case "callout":
 		m.gap = 8 * z
@@ -917,7 +931,7 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 		if style.Link != "" {
 			attrs = append(attrs, mygostyle.TextColor(theme.Accent), mygostyle.Underline(style.Underline), mygostyle.DecorationColor(theme.Accent.Alpha(.35)))
 		}
-		if c, ok := pg.TextColors[style.Color]; ok {
+		if c, ok := inlinePaint(style.Color, pg.TextColors); ok {
 			attrs = append(attrs, mygostyle.TextColor(c), mygostyle.DecorationColor(c))
 		}
 		if !style.Kbd && (style.Highlight != "" || style.Background != "") {
@@ -928,7 +942,7 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 			}
 			if style.Highlight == "light-yellow" && pg.HighlightDefault != (mygostyle.Color{}) {
 				attrs = append(attrs, mygostyle.Background(pg.HighlightDefault), mygostyle.Radius(2))
-			} else if c, ok := pg.Highlights[name]; ok {
+			} else if c, ok := inlinePaint(name, pg.Highlights); ok {
 				attrs = append(attrs, mygostyle.Background(c), mygostyle.Radius(2))
 			}
 		}

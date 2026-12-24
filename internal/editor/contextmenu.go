@@ -559,6 +559,10 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 		e.ctxMenuOpen = v
 		if !v {
 			e.ctxInlineImg = inlineImageContext{}
+			if e.tableSel.ok {
+				// A dismissed menu must leave Escape and Delete with the handles.
+				e.Focus()
+			}
 		}
 		e.invalidate()
 	})
@@ -598,7 +602,7 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 		}
 		t := c.Theme()
 		pal := glassMenuColors(t, e.page)
-		hasSelection := e.Anchor != e.Caret || len(e.blocks.ids) > 0 || e.tableCellSel.ok
+		hasSelection := e.Anchor != e.Caret || len(e.blocks.ids) > 0 || (e.tableCellSel.ok && !e.tableCellSel.focusOnly)
 		noContent := e.Len() == 0 && len(e.blocks.ids) == 0
 
 		// Resolve block background target: multi-block selection or caret block.
@@ -714,7 +718,7 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 					if name == "" {
 						name = imageName(src)
 					}
-					e.openImageLightbox("", name, imgCtx.res, imgCtx.origin, src, o)
+					e.openInlineImageLightbox(imgCtx.at, name, imgCtx.res, imgCtx.origin, src, o)
 				})
 			} else if isRemote && o.ReloadImage != nil {
 				hasViewGroup = true
@@ -806,7 +810,7 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 			}
 
 			// 3. Edit & replace.
-			canTransform := !e.ReadOnly && o.TransformImage != nil && imgCtx.res.Local && imgCtx.res.Bitmap != nil && len(imgCtx.res.Frames) == 0
+			canTransform := !e.ReadOnly && o.EditImage != nil && imgCtx.res.Local && imgCtx.res.Bitmap != nil && len(imgCtx.res.Frames) == 0
 			if !e.ReadOnly && (imgCtx.link != "" || canTransform || o.ReplaceInlineImage != nil) {
 				glassMenuSeparator(pal)
 				if imgCtx.link != "" {
@@ -820,32 +824,32 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 						{
 							it, _ := menuRow(m.Item(), iconRotateCw, s.Color{}, i18n.T("顺时针旋转 90°"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageRotateCW)
+								o.transformImage("", imgCtx.at, src, ImageRotateCW)
 							})
 						}
 						{
 							it, _ := menuRow(m.Item(), iconRotateCcw, s.Color{}, i18n.T("逆时针旋转 90°"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageRotateCCW)
+								o.transformImage("", imgCtx.at, src, ImageRotateCCW)
 							})
 						}
 						{
 							it, _ := menuRow(m.Item(), iconRefreshCW, s.Color{}, i18n.T("旋转 180°"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageRotate180)
+								o.transformImage("", imgCtx.at, src, ImageRotate180)
 							})
 						}
 						glassMenuSeparator(pal)
 						{
 							it, _ := menuRow(m.Item(), iconFlipHorizontal, s.Color{}, i18n.T("水平翻转"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageFlipH)
+								o.transformImage("", imgCtx.at, src, ImageFlipH)
 							})
 						}
 						{
 							it, _ := menuRow(m.Item(), iconFlipVertical, s.Color{}, i18n.T("垂直翻转"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageFlipV)
+								o.transformImage("", imgCtx.at, src, ImageFlipV)
 							})
 						}
 					})
@@ -868,13 +872,13 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 				glassMenuSeparator(pal)
 				if imgCtx.res.Local {
 					if o.RevealImage != nil {
-						revIt, _ := menuRow(m.Item(), iconExternalLink, s.Color{}, i18n.T("在文件夹中显示"), "", false, false)
+						revIt, _ := menuRow(m.Item(), iconFolderOpen, s.Color{}, i18n.T("在文件夹中显示"), "", false, false)
 						revIt.OnClick(func() {
 							o.RevealImage(src)
 						})
 					}
 					if o.OpenImageExternal != nil {
-						openExtIt, _ := menuRow(m.Item(), iconFolderOpen, s.Color{}, i18n.T("用默认应用打开"), "", false, false)
+						openExtIt, _ := menuRow(m.Item(), iconExternalLink, s.Color{}, i18n.T("用默认应用打开"), "", false, false)
 						openExtIt.OnClick(func() {
 							o.OpenImageExternal(src)
 						})
@@ -1039,12 +1043,12 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 			e.Focus()
 		})
 		if !e.ReadOnly {
-			paste, _ := menuRow(m.Item(), iconClipboard, s.Color{}, i18n.T("粘贴"), (Combo{Mods: ui.Cmd, Key: ui.KeyV}).Label(), false, false)
+			paste, _ := menuRow(m.Item(), iconClipboard, s.Color{}, i18n.T("粘贴"), (Combo{Mods: ui.Cmd, Key: ui.KeyV}).Label(), e.tableSel.ok, false)
 			paste.OnClick(func() {
 				e.command("paste", read, write)
 				e.Focus()
 			})
-			pastePlain, _ := menuRow(m.Item(), iconClipboardType, s.Color{}, i18n.T("粘贴为纯文本"), (Combo{Mods: ui.Cmd | ui.Shift, Key: ui.KeyV}).Label(), false, false)
+			pastePlain, _ := menuRow(m.Item(), iconClipboardType, s.Color{}, i18n.T("粘贴为纯文本"), (Combo{Mods: ui.Cmd | ui.Shift, Key: ui.KeyV}).Label(), e.tableSel.ok, false)
 			pastePlain.OnClick(func() {
 				e.command("pasteAndMatchStyle", read, write)
 				e.Focus()
@@ -1066,6 +1070,24 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 						e.Engine.SetTableHeader(tableID, table.NoHeader)
 						e.sync()
 						e.Focus()
+					})
+					hdrColItem, _ := menuRowOpts(m.Item(), iconTableHeaderCol, i18n.T("标题列"), bodyMenuRowOpts{checked: document.TableHasHeaderCol(table)})
+					hdrColItem.OnClick(func() {
+						e.Engine.SetTableHeaderCol(tableID, !table.HeaderCol)
+						e.sync()
+						e.Focus()
+					})
+					curStyle := document.NormalizeTableStyle(table.TableStyle)
+					submenu(tableStyleIcon(curStyle), i18n.T("表格样式"), func(sm *ui.MenuParts) {
+						for _, item := range tableStyleItems() {
+							stRow, _ := menuRowOpts(sm.Item(), item.icon, item.label, bodyMenuRowOpts{checked: curStyle == item.value})
+							stVal := item.value
+							stRow.OnClick(func() {
+								e.Engine.SetTableStyle(tableID, stVal)
+								e.sync()
+								e.Focus()
+							})
+						}
 					})
 					if document.TableHasCustomSize(table) {
 						resetLabel := tableResetSizeLabel(table)
@@ -1267,8 +1289,7 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 			if len(e.blocks.ids) > 0 {
 				e.SelectAllBlocks()
 			} else {
-				e.SetSelection(0, e.Len())
-				e.vertical = false
+				e.selectDocumentText()
 			}
 			e.Focus()
 		})

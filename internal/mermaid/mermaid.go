@@ -1,6 +1,6 @@
 // Package mermaid parses and lays out a core subset of Mermaid diagrams
-// (flowchart/graph, sequenceDiagram, stateDiagram/stateDiagram-v2, and timeline)
-// into pure vector primitives without any UI toolkit dependency.
+// (flowchart/graph, sequenceDiagram, stateDiagram/stateDiagram-v2, timeline,
+// and erDiagram) into pure vector primitives without any UI toolkit dependency.
 package mermaid
 
 import (
@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"strings"
 )
+
+// ErrUnsupportedDiagram is returned when ParseAndLayout encounters a diagram
+// keyword that the native Mermaid renderer does not support yet.
+var ErrUnsupportedDiagram = errors.New("unsupported diagram")
 
 // MeasureFunc measures the rendered width and height (in DIPs) of text at the
 // given font size and weight.
@@ -46,6 +50,7 @@ const (
 	ShapeStartState
 	ShapeEndState
 	ShapeBar
+	ShapeEntity
 )
 
 // EdgeKind selects solid, dashed, or thick stroke styling.
@@ -66,6 +71,10 @@ const (
 	MarkerOpenArrow
 	MarkerCircle
 	MarkerCross
+	MarkerEROne
+	MarkerERZeroOne
+	MarkerEROneMany
+	MarkerERZeroMany
 )
 
 // ShapeOp describes a vector shape in diagram coordinates.
@@ -77,7 +86,7 @@ type ShapeOp struct {
 	W        float32
 	H        float32
 	Radius   float32
-	DividerY float32 // Optional horizontal divider offset from Y (for titled state boxes).
+	DividerY float32 // Optional horizontal divider offset from Y (for titled state/entity boxes).
 	Dashed   bool
 	Fill     [4]uint8 // Optional RGBA tint (Fill[3] > 0); zero uses theme role colors.
 }
@@ -90,6 +99,9 @@ type PathOp struct {
 	StartMarker MarkerKind
 	EndMarker   MarkerKind
 	Role        Role
+	// From and To are the shapes a flowchart edge connects, as 1-based
+	// indices into Diagram.Shapes; 0 means unknown.
+	From, To int
 }
 
 // LabelOp describes a positioned multi-line or single-line text label.
@@ -104,16 +116,26 @@ type LabelOp struct {
 	Align int // 0 center, -1 left, 1 right
 	Role  Role
 	Pill  bool
+	// Ink is the color of a flowchart label; zero leaves it to the role.
+	Ink Ink
+	// Shape and Path are 1-based indices of the shape or edge a flowchart
+	// label belongs to; 0 means none.
+	Shape, Path int
+	// Badge marks a key of an ER attribute. The box behind it is in Ops.
+	Badge bool
 }
 
 // Diagram holds the measured size and drawing primitives of a parsed diagram.
 type Diagram struct {
-	Kind   string // "flowchart", "sequence", "state", or "timeline"
+	Kind   string // "flowchart", "sequence", "state", "timeline", or "er"
 	W      float32
 	H      float32
 	Shapes []ShapeOp
 	Paths  []PathOp
 	Labels []LabelOp
+	// Ops is the finished drawing of a flowchart or ER diagram, in painting
+	// order and without its labels. It is empty for the other kinds.
+	Ops []DrawOp
 }
 
 // ParseAndLayout parses Mermaid source and computes vector coordinates using measure.
@@ -132,8 +154,11 @@ func ParseAndLayout(src string, measure MeasureFunc) (Diagram, error) {
 		return Diagram{}, errors.New("empty diagram")
 	}
 	kw := strings.ToLower(fields[0])
-	if kw == "timeline" {
+	switch kw {
+	case "timeline":
 		return layoutTimeline(cleanLines, fmTitle, measure)
+	case "erdiagram":
+		return layoutERDiagram(cleanLines, fmTitle, measure)
 	}
 	lines := splitStatementLines(cleanLines)
 	switch kw {
@@ -144,7 +169,7 @@ func ParseAndLayout(src string, measure MeasureFunc) (Diagram, error) {
 	case "statediagram-v2", "statediagram":
 		return layoutStateDiagram(lines, measure)
 	default:
-		return Diagram{}, fmt.Errorf("unsupported diagram %q", fields[0])
+		return Diagram{}, fmt.Errorf("%w %q", ErrUnsupportedDiagram, fields[0])
 	}
 }
 

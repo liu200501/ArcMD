@@ -52,12 +52,15 @@ func TestBlockImageContextMenuLocalRemoteBrokenAndReadOnly(t *testing.T) {
 				}
 				return ""
 			},
-			CopyImage:          func(u string) { copiedImg = append(copiedImg, u) },
-			SaveImageAs:        func(u string) { savedImg = append(savedImg, u) },
-			OpenImageExternal:  func(u string) { openedExt = append(openedExt, u) },
-			RevealImage:        func(u string) { revealed = append(revealed, u) },
-			ReplaceImage:       func(id, u string) { replaced = append(replaced, u) },
-			TransformImage:     func(id string, at int, u string, op ImageTransform) { transforms = append(transforms, op) },
+			CopyImage:         func(u string) { copiedImg = append(copiedImg, u) },
+			SaveImageAs:       func(u string) { savedImg = append(savedImg, u) },
+			OpenImageExternal: func(u string) { openedExt = append(openedExt, u) },
+			RevealImage:       func(u string) { revealed = append(revealed, u) },
+			ReplaceImage:      func(id, u string) { replaced = append(replaced, u) },
+			EditImage: func(req ImageEdit) (ImageEditResult, error) {
+				transforms = append(transforms, req.Transform)
+				return ImageEditResult{Src: req.Src}, nil
+			},
 			ReloadImage:        func(u string) { reloaded = append(reloaded, u) },
 			UploadImageToHost:  func(id string, at int, u string) { uploaded = append(uploaded, u) },
 			DownloadImageLocal: func(id string, at int, u string) { downloaded = append(downloaded, u) },
@@ -266,11 +269,14 @@ func TestInlineImageContextMenuAndTextSelectionIsolation(t *testing.T) {
 			CopyImage:          func(u string) { copiedImg = append(copiedImg, u) },
 			SaveImageAs:        func(u string) { savedImg = append(savedImg, u) },
 			ReplaceInlineImage: func(at int, u string) { replacedAt = at },
-			TransformImage:     func(id string, at int, u string, op ImageTransform) { inTrans = append(inTrans, op) },
-			UploadImageToHost:  func(id string, at int, u string) { uploadedAt = at },
-			CanTrashImage:      func(u string) bool { return true },
-			TrashImageFile:     func(u string) bool { trashedPath = u; return true },
-			OpenLink:           func(u string) { openedLink = u },
+			EditImage: func(req ImageEdit) (ImageEditResult, error) {
+				inTrans = append(inTrans, req.Transform)
+				return ImageEditResult{Src: req.Src}, nil
+			},
+			UploadImageToHost: func(id string, at int, u string) { uploadedAt = at },
+			CanTrashImage:     func(u string) bool { return true },
+			TrashImageFile:    func(u string) bool { trashedPath = u; return true },
+			OpenLink:          func(u string) { openedLink = u },
 		})
 	}, 900, 500)
 	focus(e, tt)

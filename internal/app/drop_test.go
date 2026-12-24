@@ -131,9 +131,19 @@ func TestDropImagesWhereTheyFall(t *testing.T) {
 		t.Errorf("undo left %q", got)
 	}
 	// Dropped on the last line, it goes in before it; on the title, first.
+	// Identical content reuses the existing asset rather than creating a duplicate.
 	dropAt(t, a, tt, "Drop", one)
-	if got := blockList(a); got[0] != "image:assets/one-2.png" {
-		t.Errorf("dropped on the title: %q", got)
+	if got := blockList(a); got[0] != "image:assets/one.png" {
+		t.Errorf("dropped same file on the title: %q", got)
+	}
+	// A different file with the same name is numbered instead of overwriting.
+	diffOne := filepath.Join(t.TempDir(), "one.png")
+	if err := os.WriteFile(diffOne, append(bytes.Clone(data), 0x00), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dropAt(t, a, tt, "Drop", diffOne)
+	if got := blockList(a); got[1] != "image:assets/one-2.png" {
+		t.Errorf("dropped different file with same name: %q", got)
 	}
 }
 
@@ -163,8 +173,12 @@ func TestDropAttachesOtherFiles(t *testing.T) {
 	if stored, err := os.ReadFile(filepath.Join(root(a), "assets", "archive.zip")); err != nil || string(stored) != "PK" {
 		t.Fatalf("archive not copied: %v", err)
 	}
-	// A second file of the same name is numbered, still as an attachment.
-	dropAt(t, a, tt, "gamma", archive)
+	// A different file of the same name is numbered, still as an attachment.
+	archive2 := filepath.Join(t.TempDir(), "archive.zip")
+	if err := os.WriteFile(archive2, []byte("PK-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dropAt(t, a, tt, "gamma", archive2)
 	if got := attachmentLinkURL(a); got != "assets/archive-2.zip" {
 		t.Fatalf("second attachment link = %q", got)
 	}

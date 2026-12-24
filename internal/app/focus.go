@@ -1,7 +1,6 @@
 package app
 
 import (
-	"image"
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/bookdoc"
@@ -36,6 +35,7 @@ func (a *App) narrowTick(w float32) {
 	}
 	if narrow != a.narrow {
 		a.narrow, a.narrowShown = narrow, false
+		a.navMorph.reset()
 	}
 }
 
@@ -62,6 +62,7 @@ func (a *App) toggleSidebar() {
 	a.peek = false
 	a.peekLeave = time.Time{}
 	if a.focus {
+		a.navMorph.reset()
 		a.focus = false
 		a.clearLibraryState()
 		a.setSidebarHidden(false)
@@ -74,6 +75,7 @@ func (a *App) toggleSidebar() {
 		return
 	}
 	if a.library.open {
+		a.navMorph.reset()
 		a.clearLibraryState()
 		if a.narrow {
 			a.narrowShown = false
@@ -85,6 +87,7 @@ func (a *App) toggleSidebar() {
 		}
 		return
 	}
+	wasFolded := a.folded()
 	if a.narrow {
 		if a.folded() {
 			a.setSidebarHidden(false)
@@ -95,6 +98,47 @@ func (a *App) toggleSidebar() {
 	} else {
 		a.setSidebarHidden(!a.sidebarHidden)
 	}
+	nowFolded := a.folded()
+	if wasFolded != nowFolded && a.topTabsOnFoldEnabled() && !a.splitViewActive() {
+		a.startNavMorph(nowFolded)
+	}
+}
+
+// topTabsOnFoldEnabled reports whether folding the sidebar transitions into
+// the top tab bar instead of classic pure-fold + left-edge auto-peek.
+func (a *App) topTabsOnFoldEnabled() bool {
+	return a.prefs == nil || !a.prefs.NoTopTabsOnFold
+}
+
+// setTopTabsOnFold enables or disables transitioning into the top tab bar when
+// folding the sidebar, persisting the choice to prefs.json.
+func (a *App) setTopTabsOnFold(on bool) {
+	if a.prefs == nil {
+		return
+	}
+	next := !on
+	if a.prefs.NoTopTabsOnFold == next && !a.navMorph.active() {
+		return
+	}
+	a.prefs.NoTopTabsOnFold = next
+	a.navMorph.reset()
+	clear(a.topExpandedFolder)
+	if on {
+		a.peek = false
+		a.peekLeave = time.Time{}
+	}
+	a.savePrefs()
+	a.modelChanged()
+}
+
+func (a *App) toggleTopTabsOnFold() {
+	a.setTopTabsOnFold(!a.topTabsOnFoldEnabled())
+}
+
+// topTabsActive reports whether the single-row top tab bar should be mounted
+// in place of the standard document address toolbar.
+func (a *App) topTabsActive() bool {
+	return !a.focus && !a.library.open && !a.splitViewActive() && a.topTabsOnFoldEnabled() && (a.folded() || a.navMorph.showsTopBar())
 }
 
 // sidebarAutoPeekEnabled reports whether moving the pointer to the window's
@@ -606,6 +650,7 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 		DocTitle:           docTitle,
 		HideFrontmatter:    hasDB,
 		ShowWordBadge:      true,
+		BottomRightAddon:   a.gitEditorCornerAddonFor(d),
 		Column:             a.prefs.Column(),
 		FullWidth:          a.prefs.FullWidth(),
 		NoAutoPair:         a.prefs.NoAutoPair,
@@ -618,7 +663,7 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 		CodeMaxHeight:      a.prefs.CodeMaxHeight,
 		ImageMaxHeight:     a.prefs.ImageMaxHeight,
 		EmojiSuggest:       suggestEmoji,
-		Resizing:           a.splitResizing || a.qa.resizing || a.dockSliding || a.sidebarResize.dragging,
+		Resizing:           a.splitResizing || a.qa.resizing || a.dockSliding || a.sidebarResize.dragging || a.gitPanel.dragging,
 		Width:              width,
 		Theme:              a.documentTheme(dark),
 		Page:               a.pageStyleFor(d, dark),
@@ -645,10 +690,6 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 		ReplaceImage:       func(id, url string) { a.pickReplacementImage(d, id, url) },
 		ReplaceInlineImage: func(at int, url string) { a.pickReplacementInlineImage(d, at, url) },
 		RevealImage:        func(url string) { a.revealImage(d, url) },
-		CropImage:          func(id, url string, r image.Rectangle, overwrite bool) { a.cropImage(d, id, url, r, overwrite) },
-		TransformImage: func(id string, inlineAt int, url string, op editor.ImageTransform) {
-			a.transformImage(d, id, inlineAt, url, op)
-		},
 		ColorPreset: func(slot int) editor.ColorPreset {
 			return editor.ColorPreset(a.prefs.InlineColorPresets[slot+1])
 		},
@@ -665,7 +706,11 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 			}
 			a.savePrefs()
 		},
-		CanOverwriteImage:     func(url string) bool { _, _, ok := a.canSafelyMutateSpaceImage(d, url); return ok },
+		ImageRefStatus:        func(src string) editor.ImageRefInfo { return a.docImageCapabilities(d, src) },
+		CheckImageRefs:        func(t editor.ImageTarget, done func(editor.ImageRefInfo, error)) { a.checkDocImageRefs(d, t, done) },
+		EditImage:             func(req editor.ImageEdit) (editor.ImageEditResult, error) { return a.applyDocImageEdit(d, req) },
+		ImageDecodeFailed:     a.imageDecodeFailed,
+		OnImageViewerClose:    a.flushPendingCardImages,
 		CopyImage:             func(url string) { a.copyImageToClipboard(d, url) },
 		SaveImageAs:           func(url string) { a.saveImageAs(d, url) },
 		OpenImageExternal:     func(url string) { a.openImageExternal(d, url) },
@@ -675,6 +720,9 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 		UploadImageToHost:     uploadToHost,
 		CanTrashImage:         func(url string) bool { _, _, ok := a.canSafelyMutateSpaceImage(d, url); return ok },
 		TrashImageFile:        func(url string) bool { return a.trashImageFile(d, url) },
+		LoadLink:              a.linkLoader(d),
+		ShowWebLinkDialog:     a.webLinkDialog,
+		CachedLinkIcon:        a.cachedLinkIcon(d),
 		OpenLink:              func(url string) { a.navigateInPane(d, func() { a.followLink(url) }) },
 		CanRevealLink:         func(url string) bool { return a.canRevealAttachment(d, url) },
 		RevealLink:            func(url string) { a.revealImage(d, url) },

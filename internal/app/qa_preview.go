@@ -122,6 +122,8 @@ func qaMermaidKindLabel(kind string) string {
 		return i18n.T("状态图")
 	case "timeline":
 		return i18n.T("时间线图")
+	case "er":
+		return i18n.T("实体关系图")
 	default:
 		return i18n.T("流程图")
 	}
@@ -473,6 +475,10 @@ func qaMermaidBlueCallout(pg editor.Page) editor.Callout {
 }
 
 func paintQAMermaidDiagram(p *ui.Painter, diag mermaid.Diagram, ox, oy float32, t *ui.Theme, pg editor.Page) {
+	if len(diag.Ops) > 0 {
+		editor.PaintFlowchart(p, &diag, ox, oy, t, &pg)
+		return
+	}
 	blue := qaMermaidBlueCallout(pg)
 	yellow := pg.Callouts["yellow"]
 
