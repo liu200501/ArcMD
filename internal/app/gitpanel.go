@@ -38,7 +38,7 @@ type gitPanelState struct {
 	dragStartY     float32
 	dragging       bool
 	tab            uint8 // gitTabCheckpoints or gitTabActivity
-	spaceID        string
+	repoRoot       string
 	snap           spacegit.RepoSnapshot
 	timeline       spacegit.Timeline
 	loadErr        string
@@ -126,17 +126,88 @@ func (a *App) cancelGitOp() {
 	}
 }
 
-// syncGitSpace clears stale badges from the previous Space immediately and
-// refreshes the active Space's Git status summary (even when the panel is closed).
-func (a *App) syncGitSpace() {
-	sp := a.state.ActiveSpace()
-	if a.gitPanel.cancelOp != nil {
-		a.gitPanel.cancelOp()
-		a.gitPanel.cancelOp = nil
+// gitRepoRoot is the single repository root shared by every space: the folder
+// where spaces live (the configured SpacesDir, or cfg.DocumentsDir by default).
+func (a *App) gitRepoRoot() string {
+	root := strings.TrimSpace(a.defaultSpacesDir())
+	if root == "" {
+		return ""
 	}
-	a.gitPanel.opID++
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
-		a.gitPanel.spaceID = ""
+	return filepath.Clean(root)
+}
+
+// spaceForRepoPath resolves a repository-relative path to the non-external
+// space whose root contains it, returning the space and the path inside it.
+func (a *App) spaceForRepoPath(rel string) (*space.Space, string) {
+	root := a.gitRepoRoot()
+	if root == "" || rel == "" {
+		return nil, ""
+	}
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	var best *space.Space
+	bestRoot := ""
+	bestRel := ""
+	for _, sp := range a.state.Spaces {
+		if sp == nil || sp.IsExternal() || sp.Root == "" {
+			continue
+		}
+		r, err := filepath.Rel(sp.Root, full)
+		if err != nil || r == "." || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
+			continue
+		}
+		cleanRoot := filepath.Clean(sp.Root)
+		if best == nil || len(cleanRoot) > len(bestRoot) {
+			best = sp
+			bestRoot = cleanRoot
+			bestRel = filepath.ToSlash(r)
+		}
+	}
+	return best, bestRel
+}
+
+// spaceRelFor converts a repository-relative path into sp's relative path.
+func (a *App) spaceRelFor(sp *space.Space, rel string) string {
+	if sp == nil {
+		return rel
+	}
+	root := a.gitRepoRoot()
+	if root == "" {
+		return rel
+	}
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	r, err := filepath.Rel(sp.Root, full)
+	if err != nil {
+		return rel
+	}
+	return filepath.ToSlash(r)
+}
+
+// reloadOpenDocsForGit reloads every resident document from disk after a Git
+// operation changed the working tree.
+func (a *App) reloadOpenDocsForGit() {
+	for _, d := range a.residentDocuments() {
+		a.withDocument(d, a.checkDisk)
+	}
+}
+
+// refreshTreesAfterGit invalidates cached trees of all spaces and refreshes
+// the active one.
+func (a *App) refreshTreesAfterGit() {
+	clear(a.pageTrees)
+	a.refreshTree()
+}
+
+// syncGitSpace refreshes the shared repository status summary (even when the
+// panel is closed) and resets transient UI only if the repository root moved.
+func (a *App) syncGitSpace() {
+	root := a.gitRepoRoot()
+	if a.gitPanel.repoRoot != root {
+		if a.gitPanel.cancelOp != nil {
+			a.gitPanel.cancelOp()
+			a.gitPanel.cancelOp = nil
+		}
+		a.gitPanel.opID++
+		a.gitPanel.repoRoot = root
 		a.gitPanel.snap = spacegit.RepoSnapshot{}
 		a.gitPanel.timeline = spacegit.Timeline{}
 		a.gitPanel.loadErr = ""
@@ -147,23 +218,17 @@ func (a *App) syncGitSpace() {
 		a.gitPanel.newBranchName = ""
 		a.gitPanel.lastHeadShown = ""
 		a.gitPanel.anim = gitAnimState{}
+		a.gitPanel.remote.stopTest()
+		a.requestGitScrollToBottom()
+	}
+	if root == "" {
+		a.gitPanel.snap = spacegit.RepoSnapshot{}
+		a.gitPanel.timeline = spacegit.Timeline{}
+		a.gitPanel.loadErr = ""
+		a.gitPanel.lastErr = ""
 		a.gitPanel.revision++
 		a.modelChanged()
 		return
-	}
-	if a.gitPanel.spaceID != sp.ID {
-		a.gitPanel.spaceID = sp.ID
-		a.gitPanel.snap = spacegit.RepoSnapshot{}
-		a.gitPanel.timeline = spacegit.Timeline{}
-		a.gitPanel.loadErr = ""
-		a.gitPanel.lastErr = ""
-		a.gitPanel.rewindPending = ""
-		a.gitPanel.expandedHash = ""
-		a.gitPanel.newBranchOpen = false
-		a.gitPanel.newBranchName = ""
-		a.gitPanel.lastHeadShown = ""
-		a.gitPanel.anim = gitAnimState{}
-		a.requestGitScrollToBottom()
 	}
 	a.refreshGitState(a.gitPanel.open)
 }
@@ -253,7 +318,15 @@ func (a *App) openGitPanel() {
 
 func (a *App) onGitSpaceChanged(spaceID string) {
 	sp := a.state.ActiveSpace()
-	if sp == nil || sp.ID != spaceID || sp.IsExternal() {
+	if sp == nil {
+		return
+	}
+	changed := a.state.Get(spaceID)
+	root := a.gitRepoRoot()
+	if changed == nil || changed.IsExternal() || changed.Root == "" || root == "" {
+		return
+	}
+	if rel, err := filepath.Rel(root, changed.Root); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return
 	}
 	if a.gitPanel.refreshQueued {
@@ -276,9 +349,9 @@ func (a *App) refreshGitPanel() {
 }
 
 func (a *App) refreshGitState(withTimeline bool) {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
-		a.gitPanel.spaceID = ""
+	root := a.gitRepoRoot()
+	if root == "" {
+		a.gitPanel.repoRoot = ""
 		a.gitPanel.snap = spacegit.RepoSnapshot{}
 		a.gitPanel.timeline = spacegit.Timeline{}
 		a.gitPanel.loadErr = ""
@@ -286,11 +359,9 @@ func (a *App) refreshGitState(withTimeline bool) {
 		a.modelChanged()
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
-	// Fast-path non-Git spaces synchronously via stat(.git) without spawning goroutines.
+	// Fast-path non-Git repository roots synchronously via stat(.git) without spawning goroutines.
 	if !spacegit.IsRepo(root) {
-		a.gitPanel.spaceID = spaceID
+		a.gitPanel.repoRoot = root
 		a.gitPanel.loadErr = ""
 		a.gitPanel.snap = spacegit.RepoSnapshot{}
 		a.gitPanel.timeline = spacegit.Timeline{}
@@ -313,11 +384,10 @@ func (a *App) refreshGitState(withTimeline bool) {
 		return snap, tl, err
 	}
 	apply := func(snap spacegit.RepoSnapshot, tl spacegit.Timeline, err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
-		a.gitPanel.spaceID = spaceID
+		a.gitPanel.repoRoot = root
 		if err != nil {
 			a.gitPanel.loadErr = err.Error()
 		} else {
@@ -406,16 +476,13 @@ func (a *App) triggerGitWave(hash string, isMerge bool) {
 }
 
 func (a *App) gitInitRepo() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
-	remCfg := a.loadGitRemoteConfig(sp)
+	remCfg := a.loadGitRemoteConfig(root)
 	finish := func(err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -451,8 +518,8 @@ func (a *App) gitInitRepo() {
 }
 
 func (a *App) gitSubmitCommit() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" || !a.gitPanel.snap.IsRepo {
+	root := a.gitRepoRoot()
+	if root == "" || !a.gitPanel.snap.IsRepo {
 		return
 	}
 	if a.gitPanel.anim.busy() {
@@ -502,9 +569,7 @@ func (a *App) gitSubmitCommit() {
 	a.gitPanel.revision++
 	a.modelChanged()
 
-	spaceID := sp.ID
-	root := sp.Root
-	remCfg := a.loadGitRemoteConfig(sp)
+	remCfg := a.loadGitRemoteConfig(root)
 	ctx, opID := a.startGitCancelableOp()
 	run := func() (spacegit.CommitNode, bool, error) {
 		node, err := spacegit.CommitAll(root, title, body, "", "")
@@ -526,8 +591,7 @@ func (a *App) gitSubmitCommit() {
 			a.gitPanel.cancelOp()
 			a.gitPanel.cancelOp = nil
 		}
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -566,8 +630,9 @@ func (a *App) gitSubmitCommit() {
 	finish(node, pushed, err)
 }
 
-func (a *App) finalizeGitMergeCommit(sp *space.Space, mergedRel string) {
-	if sp == nil || sp.Root == "" {
+func (a *App) finalizeGitMergeCommit(mergedRel string) {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
 	now := a.now
@@ -582,11 +647,8 @@ func (a *App) finalizeGitMergeCommit(sp *space.Space, mergedRel string) {
 	a.gitPanel.revision++
 	a.modelChanged()
 
-	spaceID := sp.ID
-	root := sp.Root
 	finish := func(node spacegit.CommitNode, err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err == nil {
@@ -612,8 +674,8 @@ func (a *App) finalizeGitMergeCommit(sp *space.Space, mergedRel string) {
 }
 
 func (a *App) gitPush() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" || !a.gitPanel.snap.IsRepo {
+	root := a.gitRepoRoot()
+	if root == "" || !a.gitPanel.snap.IsRepo {
 		return
 	}
 	if a.gitPanel.anim.busy() {
@@ -633,9 +695,7 @@ func (a *App) gitPush() {
 	a.gitPanel.revision++
 	a.modelChanged()
 
-	remCfg := a.loadGitRemoteConfig(sp)
-	spaceID := sp.ID
-	root := sp.Root
+	remCfg := a.loadGitRemoteConfig(root)
 	ctx, opID := a.startGitCancelableOp()
 	finish := func(res spacegit.PushResult, err error) {
 		if a.gitPanel.opID != opID {
@@ -645,8 +705,7 @@ func (a *App) gitPush() {
 			a.gitPanel.cancelOp()
 			a.gitPanel.cancelOp = nil
 		}
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -677,8 +736,8 @@ func (a *App) gitPush() {
 }
 
 func (a *App) gitPull() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" || !a.gitPanel.snap.IsRepo {
+	root := a.gitRepoRoot()
+	if root == "" || !a.gitPanel.snap.IsRepo {
 		return
 	}
 	if a.gitPanel.anim.busy() {
@@ -699,9 +758,7 @@ func (a *App) gitPull() {
 	a.gitPanel.revision++
 	a.modelChanged()
 
-	remCfg := a.loadGitRemoteConfig(sp)
-	spaceID := sp.ID
-	root := sp.Root
+	remCfg := a.loadGitRemoteConfig(root)
 	ctx, opID := a.startGitCancelableOp()
 	finish := func(res spacegit.PullResult, err error) {
 		if a.gitPanel.opID != opID {
@@ -711,8 +768,7 @@ func (a *App) gitPull() {
 			a.gitPanel.cancelOp()
 			a.gitPanel.cancelOp = nil
 		}
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -727,8 +783,8 @@ func (a *App) gitPull() {
 			a.refreshGitPanel()
 			return
 		}
-		a.reloadOpenDocsForSpace(cur)
-		a.refreshTree()
+		a.reloadOpenDocsForGit()
+		a.refreshTreesAfterGit()
 		a.refreshGitPanel()
 		switch {
 		case len(res.Conflicts) > 0:
@@ -763,15 +819,12 @@ func (a *App) gitPull() {
 }
 
 func (a *App) gitAbortMerge() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
 	finish := func(err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -783,8 +836,8 @@ func (a *App) gitAbortMerge() {
 		}
 		a.gitPanel.anim.phase = gitAnimIdle
 		a.gitPanel.conflictPop = false
-		a.reloadOpenDocsForSpace(cur)
-		a.refreshTree()
+		a.reloadOpenDocsForGit()
+		a.refreshTreesAfterGit()
 		a.refreshGitPanel()
 		a.notify(i18n.T("已放弃合并"))
 	}
@@ -799,15 +852,12 @@ func (a *App) gitAbortMerge() {
 }
 
 func (a *App) gitResolveBinaryConflict(rel string, chooseRemote bool) {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
 	finish := func(remaining []spacegit.MergeConflict, err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -820,14 +870,14 @@ func (a *App) gitResolveBinaryConflict(rel string, chooseRemote bool) {
 		if a.gitPanel.snap.PendingMerge != nil {
 			a.gitPanel.snap.PendingMerge.Conflicts = remaining
 		}
-		a.reloadOpenDocsForSpace(cur)
-		a.refreshTree()
+		a.reloadOpenDocsForGit()
+		a.refreshTreesAfterGit()
 		if len(remaining) > 0 {
 			a.refreshGitPanel()
 			a.notify(i18n.T("已解决「%s」，剩余 %d 处冲突"), path.Base(rel), len(remaining))
 			return
 		}
-		a.finalizeGitMergeCommit(cur, rel)
+		a.finalizeGitMergeCommit(rel)
 	}
 	if post := a.gitAsyncPost(); post != nil {
 		go func() {
@@ -841,15 +891,12 @@ func (a *App) gitResolveBinaryConflict(rel string, chooseRemote bool) {
 }
 
 func (a *App) gitDiscardFile(rel string) {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
 	finish := func(err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -859,13 +906,9 @@ func (a *App) gitDiscardFile(rel string) {
 			a.modelChanged()
 			return
 		}
-		// Reload open buffer from restored disk state or retire deleted untracked doc.
-		for _, d := range a.residentDocuments() {
-			if d.space != nil && d.space.ID == cur.ID && d.rel == rel {
-				a.withDocument(d, a.reload)
-			}
-		}
-		a.refreshTree()
+		// Reload open buffers from restored disk state or retire deleted untracked docs.
+		a.reloadOpenDocsForGit()
+		a.refreshTreesAfterGit()
 		a.refreshGitPanel()
 		a.notify(i18n.T("已放弃「%s」的未提交修改"), path.Base(rel))
 	}
@@ -880,8 +923,8 @@ func (a *App) gitDiscardFile(rel string) {
 }
 
 func (a *App) gitRewind(commitHash string, commitFirst bool) {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
 	if a.gitPanelConflictCount() > 0 || a.gitPanel.anim.busy() {
@@ -895,8 +938,6 @@ func (a *App) gitRewind(commitHash string, commitFirst bool) {
 		return
 	}
 	a.gitPanel.rewindPending = ""
-	spaceID := sp.ID
-	root := sp.Root
 	run := func() (string, error) {
 		if commitFirst {
 			if _, err := spacegit.CommitAll(root, i18n.T("回退前自动检查点"), "", "", ""); err != nil && !errors.Is(err, spacegit.ErrNothingToCommit) {
@@ -906,8 +947,7 @@ func (a *App) gitRewind(commitHash string, commitFirst bool) {
 		return spacegit.RewindToCommit(root, commitHash)
 	}
 	finish := func(newBranch string, err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -923,8 +963,8 @@ func (a *App) gitRewind(commitHash string, commitFirst bool) {
 			a.modelChanged()
 			return
 		}
-		a.reloadOpenDocsForSpace(cur)
-		a.refreshTree()
+		a.reloadOpenDocsForGit()
+		a.refreshTreesAfterGit()
 		a.refreshGitPanel()
 		a.triggerGitWave(commitHash, false)
 		a.notify(i18n.T("已切换到新分支 %s"), newBranch)
@@ -941,16 +981,13 @@ func (a *App) gitRewind(commitHash string, commitFirst bool) {
 }
 
 func (a *App) gitSwitchBranch(name string) {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
 	a.flush()
-	spaceID := sp.ID
-	root := sp.Root
 	finish := func(err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -962,8 +999,8 @@ func (a *App) gitSwitchBranch(name string) {
 			return
 		}
 		a.requestGitScrollToBottom()
-		a.reloadOpenDocsForSpace(cur)
-		a.refreshTree()
+		a.reloadOpenDocsForGit()
+		a.refreshTreesAfterGit()
 		a.refreshGitPanel()
 		a.notify(i18n.T("已切换到分支 %s"), name)
 	}
@@ -978,19 +1015,16 @@ func (a *App) gitSwitchBranch(name string) {
 }
 
 func (a *App) gitCreateBranch() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
 	name := strings.TrimSpace(a.gitPanel.newBranchName)
 	if name == "" {
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
 	finish := func(err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -1016,15 +1050,12 @@ func (a *App) gitCreateBranch() {
 }
 
 func (a *App) gitDeleteBranch(name string) {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
 	finish := func(err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
@@ -1045,17 +1076,25 @@ func (a *App) gitDeleteBranch(name string) {
 }
 
 func (a *App) gitOpenNextConflict() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || a.gitPanel.snap.PendingMerge == nil || len(a.gitPanel.snap.PendingMerge.Conflicts) == 0 {
+	if a.gitPanel.snap.PendingMerge == nil || len(a.gitPanel.snap.PendingMerge.Conflicts) == 0 {
 		return
 	}
 	for _, cf := range a.gitPanel.snap.PendingMerge.Conflicts {
-		if !cf.Binary {
+		if cf.Binary {
+			continue
+		}
+		if sp, _ := a.spaceForRepoPath(cf.Path); sp != nil {
 			a.openMergeForGitConflict(sp, cf)
 			return
 		}
 	}
-	a.notify(i18n.T("二进制文件冲突请在版本控制面板中选择保留本地或采用远端"))
+	for _, cf := range a.gitPanel.snap.PendingMerge.Conflicts {
+		if cf.Binary {
+			a.notify(i18n.T("二进制文件冲突请在版本控制面板中选择保留本地或采用远端"))
+			return
+		}
+	}
+	a.notify(i18n.T("冲突文件不在任何空间文件夹内，请手动处理。"))
 }
 
 func mapGitFileStatus(st spacegit.FileStatus) merge.FileStatus {
@@ -1072,12 +1111,10 @@ func mapGitFileStatus(st spacegit.FileStatus) merge.FileStatus {
 }
 
 func (a *App) gitOpenWorkingDiff(rel string) {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
 	st := merge.StatusModified
 	for _, ch := range a.gitPanel.snap.Changes {
 		if ch.Path == rel {
@@ -1086,15 +1123,18 @@ func (a *App) gitOpenWorkingDiff(rel string) {
 		}
 	}
 	finish := func(oldText, newText string, err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
 			a.notify(i18n.T("无法读取差异：%v"), err)
 			return
 		}
-		a.openGitFileDiff(cur, rel, rel, oldText, newText, st)
+		sp, spaceRel := a.spaceForRepoPath(rel)
+		if sp == nil {
+			spaceRel = rel
+		}
+		a.openGitFileDiff(sp, rel, spaceRel, oldText, newText, st)
 	}
 	if post := a.gitAsyncPost(); post != nil {
 		go func() {
@@ -1108,13 +1148,10 @@ func (a *App) gitOpenWorkingDiff(rel string) {
 }
 
 func (a *App) gitOpenAllWorkingDiffs() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.Root == "" || len(a.gitPanel.snap.Changes) == 0 {
+	root := a.gitRepoRoot()
+	if root == "" || len(a.gitPanel.snap.Changes) == 0 {
 		return
 	}
-	spaceID := sp.ID
-	spName := sp.Name
-	root := sp.Root
 	changes := append([]spacegit.FileChange(nil), a.gitPanel.snap.Changes...)
 	run := func() []gitChangeEntry {
 		var out []gitChangeEntry
@@ -1126,11 +1163,19 @@ func (a *App) gitOpenAllWorkingDiffs() {
 			if err != nil {
 				continue
 			}
+			sp, spaceRel := a.spaceForRepoPath(ch.Path)
+			spaceID, spName := "", ""
+			if sp != nil {
+				spaceID, spName = sp.ID, sp.Name
+			} else {
+				spName = filepath.Base(root)
+				spaceRel = ch.Path
+			}
 			out = append(out, gitChangeEntry{
 				Key:           spaceID + ":wt:" + ch.Path,
 				SpaceID:       spaceID,
 				SpaceName:     spName,
-				Path:          ch.Path,
+				Path:          spaceRel,
 				Status:        mapGitFileStatus(ch.Status),
 				OldText:       oldText,
 				NewText:       newText,
@@ -1141,11 +1186,10 @@ func (a *App) gitOpenAllWorkingDiffs() {
 		return out
 	}
 	finish := func(entries []gitChangeEntry) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID || len(entries) == 0 {
+		if a.gitRepoRoot() != root || len(entries) == 0 {
 			return
 		}
-		a.openGitWorkingChangesModal(cur, entries)
+		a.openGitWorkingChangesModal(entries)
 	}
 	if post := a.gitAsyncPost(); post != nil {
 		go func() {
@@ -1158,26 +1202,27 @@ func (a *App) gitOpenAllWorkingDiffs() {
 }
 
 func (a *App) gitOpenCommitDiff(commitHash, rel string) {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.Root == "" {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
-	spaceID := sp.ID
-	root := sp.Root
 	short := commitHash
 	if len(short) > 7 {
 		short = short[:7]
 	}
 	finish := func(oldText, newText string, err error) {
-		cur := a.state.ActiveSpace()
-		if cur == nil || cur.ID != spaceID {
+		if a.gitRepoRoot() != root {
 			return
 		}
 		if err != nil {
 			a.notify(i18n.T("无法读取差异：%v"), err)
 			return
 		}
-		a.openGitFileDiff(cur, rel+" · "+short, rel, oldText, newText, merge.StatusModified)
+		sp, spaceRel := a.spaceForRepoPath(rel)
+		if sp == nil {
+			spaceRel = rel
+		}
+		a.openGitFileDiff(sp, rel+" · "+short, spaceRel, oldText, newText, merge.StatusModified)
 	}
 	if post := a.gitAsyncPost(); post != nil {
 		go func() {
@@ -1188,17 +1233,6 @@ func (a *App) gitOpenCommitDiff(commitHash, rel string) {
 	}
 	oldText, newText, _, err := spacegit.CommitFileDiff(root, commitHash, rel)
 	finish(oldText, newText, err)
-}
-
-func (a *App) reloadOpenDocsForSpace(sp *space.Space) {
-	if sp == nil {
-		return
-	}
-	for _, d := range a.residentDocuments() {
-		if d.space == sp {
-			a.withDocument(d, a.checkDisk)
-		}
-	}
 }
 
 func (a *App) gitToolbarTooltip() string {
@@ -1242,7 +1276,7 @@ func (a *App) gitPanelToolbarButton(t *ui.Theme) {
 	pal := gitPanelColors(t.Dark, a.look)
 	wrap := ui.Box().Key("git-panel-toolbar-btn-wrap").Style(s.Width(30), s.Height(30), s.Align(s.Center), s.Justify(s.Center))
 	wrap.Children(func() {
-		btn := iconButtonWithTheme(t, "git-panel", iconGitBranch, i18n.T("版本控制"), a.gitToolbarTooltip(), sp == nil || sp.IsExternal())
+		btn := iconButtonWithTheme(t, "git-panel", iconGitBranch, i18n.T("版本控制"), a.gitToolbarTooltip(), sp == nil)
 		if a.gitPanel.open {
 			btn.Style(s.Background(glass(t)))
 		}
@@ -1255,7 +1289,7 @@ func (a *App) topGitToolbarButton(sp *space.Space) {
 	pal := gitPanelColors(a.paperLook.Dark, a.look)
 	wrap := ui.Box().Key("top-git-toolbar-btn-wrap").Style(s.Width(30), s.Height(30), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true))
 	wrap.Children(func() {
-		btn := a.navIconButton("top-git-panel", iconGitBranch, i18n.T("版本控制"), a.gitToolbarTooltip(), sp == nil || sp.IsExternal())
+		btn := a.navIconButton("top-git-panel", iconGitBranch, i18n.T("版本控制"), a.gitToolbarTooltip(), sp == nil)
 		if a.gitPanel.open {
 			btn.Style(s.Background(a.navColor(glass)))
 		}
@@ -1269,7 +1303,7 @@ func (a *App) shouldShowGitSummon() bool {
 	return !a.gitPanel.open && !a.focus && !a.library.open &&
 		!a.updates.whatsNewOpen &&
 		!(a.spaceForm.open && a.spaceForm.id == "") &&
-		sp != nil && !sp.IsExternal()
+		sp != nil
 }
 
 // gitEditorCornerAddonFor returns the inline bottom-right summon pill callback
@@ -1380,7 +1414,7 @@ func (a *App) gitBottomDock() {
 			if progress.Get() <= 0.001 || sp == nil {
 				return ""
 			}
-			return fmt.Sprintf("%s|%v", sp.ID, a.paperDark || a.look.Dark)
+			return fmt.Sprintf("%s|%v", a.gitRepoRoot(), a.paperDark || a.look.Dark)
 		}, func(mountKey string) {
 			if mountKey == "" {
 				return
@@ -1389,7 +1423,7 @@ func (a *App) gitBottomDock() {
 			if sp == nil {
 				return
 			}
-			if (a.gitPanel.spaceID != sp.ID || len(a.gitPanel.timeline.Nodes) == 0 && a.gitPanel.snap.HasHead) && !sp.IsExternal() {
+			if a.gitPanel.repoRoot != a.gitRepoRoot() || (len(a.gitPanel.timeline.Nodes) == 0 && a.gitPanel.snap.HasHead) {
 				a.refreshGitPanel()
 			}
 			a.gitBottomResizeBar(targetH)
@@ -1405,7 +1439,7 @@ func (a *App) gitBottomDock() {
 					a.watchModel()
 					return a.gitPanel.revision
 				}, func(uint64) {
-					a.gitBottomHeader(sp, pal)
+					a.gitBottomHeader(pal)
 				})
 
 				ui.Show(func() bool {
@@ -1419,7 +1453,7 @@ func (a *App) gitBottomDock() {
 					a.watchModel()
 					return !a.gitPanel.snap.IsRepo
 				}, func() {
-					a.gitEmptyRepoView(sp, pal)
+					a.gitEmptyRepoView(pal)
 				})
 
 				ui.Show(func() bool {
@@ -1448,7 +1482,7 @@ func (a *App) gitBottomDock() {
 								}
 							})
 						})
-						a.gitCommitConsolePane(sp, pal)
+						a.gitCommitConsolePane(pal)
 					})
 				})
 			})
@@ -1512,7 +1546,7 @@ func (a *App) gitBottomResizeBar(targetH func() float32) {
 	})
 }
 
-func (a *App) gitBottomHeader(sp *space.Space, pal gitPanelPalette) {
+func (a *App) gitBottomHeader(pal gitPanelPalette) {
 	snap := a.gitPanel.snap
 	busy := a.gitPanel.anim.busy()
 
@@ -1580,7 +1614,7 @@ func (a *App) gitBottomHeader(sp *space.Space, pal gitPanelPalette) {
 		}
 		a.gitSyncIconButton("git-push", iconUpload, i18n.T("推送 (Push)"), pushTip, snap.Ahead, pal, !snap.IsRepo || busy, a.gitPush)
 
-		iconButton("git-remote", iconSettings, i18n.T("远端设置…"), i18n.T("远端与作者设置"), sp.IsExternal()).Style(s.Width(26), s.Height(26)).OnClick(a.openGitRemoteModal)
+		iconButton("git-remote", iconSettings, i18n.T("远端设置…"), i18n.T("远端与作者设置"), false).Style(s.Width(26), s.Height(26)).OnClick(a.openGitRemoteModal)
 		iconButton("git-refresh", iconRefresh, i18n.T("刷新 Git 状态"), i18n.T("刷新 Git 状态"), false).Style(s.Width(26), s.Height(26)).OnClick(a.refreshGitPanel)
 		iconButton("git-close", iconChevronDown, i18n.T("收起版本控制面板"), a.withKey(i18n.T("收起版本控制面板"), "git"), false).Style(s.Width(26), s.Height(26)).OnClick(func() {
 			a.gitPanel.open = false
@@ -1681,17 +1715,17 @@ func (a *App) gitNewBranchBar(pal gitPanelPalette) {
 	})
 }
 
-func (a *App) gitEmptyRepoView(sp *space.Space, pal gitPanelPalette) {
+func (a *App) gitEmptyRepoView(pal gitPanelPalette) {
 	ui.Column().Key("git-empty").Style(s.Grow(1), s.Padding(20), s.Gap(10), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 		ui.Box().Style(s.Width(40), s.Height(40), s.Radius(11), s.Background(pal.branchBadgeBg), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 			ui.Icon(iconGitBranch).Style(s.FontSize(20), s.TextColor(pal.accent))
 		})
-		ui.Text(sp.Name).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(pal.text))
-		ui.Text(i18n.T("将当前空间纳入 Git 版本控制，自动忽略 .arcmd/ 与系统临时文件，支持分支时间线回退与远端同步。")).
+		ui.Text(i18n.T("spaces 文件夹")).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(pal.text))
+		ui.Text(i18n.T("将整个 spaces 文件夹纳入 Git 版本控制，覆盖其中的全部空间；自动忽略各空间的 .arcmd/、.git/ 与系统临时文件，支持分支时间线回退与远端同步。")).
 			Style(s.FontSize(12), s.TextColor(pal.muted), s.TextAlign(s.Center), s.MaxWidth(420))
 		ui.Row().Style(s.Gap(8), s.MarginTop(2)).Children(func() {
-			a.button("git-init-btn", i18n.T("初始化 Git 仓库"), sbtnPrimary, sp.IsExternal()).OnClick(a.gitInitRepo)
-			a.button("git-empty-remote", i18n.T("远端设置…"), sbtnSecondary, sp.IsExternal()).OnClick(a.openGitRemoteModal)
+			a.button("git-init-btn", i18n.T("初始化 Git 仓库"), sbtnPrimary, false).OnClick(a.gitInitRepo)
+			a.button("git-empty-remote", i18n.T("远端设置…"), sbtnSecondary, false).OnClick(a.openGitRemoteModal)
 		})
 	})
 }
@@ -2030,7 +2064,7 @@ func (a *App) gitActivityView(pal gitPanelPalette) {
 						s.Cursor(s.CursorPointer),
 					).Children(func() {
 						ui.Icon(iconAlert).Style(s.FontSize(13), s.TextColor(pal.conflict), s.NoShrink(true))
-						ui.Text(path.Base(conflict.Path)).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(pal.text), s.Grow(1), s.SingleLine(true))
+						ui.Text(conflict.Path).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(pal.text), s.Grow(1), s.SingleLine(true))
 						if conflict.Binary {
 							a.button("git-act-bin-local-"+conflict.Path, i18n.T("保留本地"), sbtnSecondary, false).Style(s.Height(22), s.Padding(0, 8)).OnClick(func() {
 								a.gitResolveBinaryConflict(conflict.Path, false)
@@ -2043,7 +2077,7 @@ func (a *App) gitActivityView(pal gitPanelPalette) {
 						}
 					}).OnClick(func() {
 						if !conflict.Binary {
-							if sp := a.state.ActiveSpace(); sp != nil {
+							if sp, _ := a.spaceForRepoPath(conflict.Path); sp != nil {
 								a.openMergeForGitConflict(sp, conflict)
 							}
 						}
@@ -2149,7 +2183,7 @@ func (a *App) gitFileChip(fc spacegit.FileChange, pal gitPanelPalette, onClick f
 	).Role(ui.RoleButton).Label(fc.Path).Tooltip(fc.Path)
 	chip.Children(func() {
 		ui.Icon(iconFileDiff).Style(s.FontSize(11), s.TextColor(pal.muted), s.NoShrink(true))
-		ui.Text(filepath.Base(fc.Path)).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.text), s.SingleLine(true), s.MaxWidth(150))
+		ui.Text(fc.Path).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.text), s.SingleLine(true), s.MaxWidth(180))
 		if fc.Added > 0 {
 			ui.Textf("+%d", fc.Added).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.addInk))
 		}
@@ -2170,7 +2204,7 @@ func (a *App) gitWorkingFileChip(fc spacegit.FileChange, pal gitPanelPalette) {
 	).Role(ui.RoleButton).Label(fc.Path).Tooltip(fc.Path)
 	chip.Children(func() {
 		ui.Icon(iconFileDiff).Style(s.FontSize(11), s.TextColor(pal.muted), s.NoShrink(true))
-		ui.Text(filepath.Base(fc.Path)).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.text), s.SingleLine(true), s.MaxWidth(150))
+		ui.Text(fc.Path).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.text), s.SingleLine(true), s.MaxWidth(180))
 		if fc.Added > 0 {
 			ui.Textf("+%d", fc.Added).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.addInk))
 		}
@@ -2265,7 +2299,7 @@ func (a *App) gitConflictSnippetCard(pal gitPanelPalette) {
 						})
 					} else {
 						a.button("git-open-cf-"+conflict.Path, i18n.T("合并"), sbtnSecondary, false).Style(s.Height(21), s.Padding(0, 7)).OnClick(func() {
-							if sp := a.state.ActiveSpace(); sp != nil {
+							if sp, _ := a.spaceForRepoPath(conflict.Path); sp != nil {
 								a.openMergeForGitConflict(sp, conflict)
 							}
 						})
@@ -2294,7 +2328,7 @@ func (a *App) gitConflictSnippetCard(pal gitPanelPalette) {
 // gitCommitConsolePane is the right-hand column of the OpenIDEA bottom dock.
 // Upper status pills & file list react to gitPanel.revision, while the bottom
 // composer card remains stably mounted to preserve focus and IME preedit state.
-func (a *App) gitCommitConsolePane(sp *space.Space, pal gitPanelPalette) {
+func (a *App) gitCommitConsolePane(pal gitPanelPalette) {
 	ui.Column().Key("git-composer-wrap").Style(
 		s.Width(gitSidePaneWidth), s.NoShrink(true), s.MinHeight(0),
 		s.Padding(10, 10, 10, 10), s.Gap(8),
@@ -2517,7 +2551,7 @@ func (a *App) gitCommitConsolePane(sp *space.Space, pal gitPanelPalette) {
 						s.BorderWidth(1), s.BorderColor(pal.chipBorder),
 					).Children(func() {
 						ui.Icon(iconFolder).Style(s.FontSize(11), s.TextColor(pal.muted))
-						ui.Text(sp.Name).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.subtle), s.SingleLine(true), s.MaxWidth(76))
+						ui.Text(i18n.T("全部空间")).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.subtle), s.SingleLine(true), s.MaxWidth(76))
 					})
 
 					ui.Row().Key("git-target-seg").Style(

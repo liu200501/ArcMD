@@ -89,6 +89,37 @@ func TestInitGitignoreAndCommit(t *testing.T) {
 	}
 }
 
+func TestNestedSpaceInternalPathsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, dir, "Work/note.md", "hello\n")
+	writeTestFile(t, dir, "Life/plan.md", "plan\n")
+	writeTestFile(t, dir, "Work/.arcmd/history/a.json", "{}")
+	writeTestFile(t, dir, "Life/.arcmd/cache.json", "{}")
+	writeTestFile(t, dir, "Work/.git/HEAD", "ref: refs/heads/main\n")
+	writeTestFile(t, dir, "Life/.DS_Store", "junk")
+
+	if err := Init(dir); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	gi := readTestFile(t, dir, ".gitignore")
+	if !strings.Contains(gi, ".arcmd/") || !strings.Contains(gi, ".git/") {
+		t.Fatalf("unexpected .gitignore: %q", gi)
+	}
+	snap, err := Status(dir)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if len(snap.Changes) != 0 {
+		t.Fatalf("expected nested internal paths ignored, got %+v", snap.Changes)
+	}
+
+	writeTestFile(t, dir, "Work/.arcmd/history/b.json", "{}")
+	writeTestFile(t, dir, "Life/.DS_Store", "changed")
+	if _, err := CommitAll(dir, "Only ignored changes", "", "Alice", "a@e.com"); !errors.Is(err, ErrNothingToCommit) {
+		t.Fatalf("expected ErrNothingToCommit for ignored-only changes, got %v", err)
+	}
+}
+
 func TestRewindBranchesAndTimelineLanes(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, dir, "doc.md", "v1\n")

@@ -18,7 +18,7 @@ const gitRemoteTimeout = 30 * time.Second
 
 type gitRemoteModalState struct {
 	open        bool
-	spaceID     string
+	repoRoot    string
 	remoteName  string
 	url         string
 	authType    spacegit.AuthType
@@ -46,32 +46,78 @@ func (a *App) gitSecrets() prefs.Secrets {
 	return prefs.Secrets{Dir: filepath.Join(a.cfg.ConfigDir, "credentials")}
 }
 
-func gitSecretKey(spaceID, kind string) string {
+// gitSpacesSecretID is the credential scope shared by the whole spaces repo.
+const gitSpacesSecretID = "spaces"
+
+var gitSecretKinds = []string{"remote-url", "auth", "user", "token", "ssh-path", "ssh-pass"}
+
+func gitSecretKey(scope, kind string) string {
 	clean := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
 			return r
 		}
 		return '_'
-	}, spaceID)
+	}, scope)
 	return "git-" + clean + "-" + kind
 }
 
-func (a *App) loadGitRemoteConfig(sp *space.Space) spacegit.RemoteConfig {
+// adoptLegacyGitSecrets copies credentials saved by the old per-space Git panel
+// into the shared spaces repo scope the first time it is used.
+func (a *App) adoptLegacyGitSecrets() {
+	sec := a.gitSecrets()
+	for _, kind := range gitSecretKinds {
+		if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, kind)); err == nil && len(raw) > 0 {
+			return
+		}
+	}
+	candidates := make([]*space.Space, 0, len(a.state.Spaces))
+	active := a.state.ActiveSpace()
+	if active != nil && !active.IsExternal() {
+		candidates = append(candidates, active)
+	}
+	for _, sp := range a.state.Spaces {
+		if sp == nil || sp.IsExternal() || sp.ID == gitSpacesSecretID {
+			continue
+		}
+		if active != nil && sp.ID == active.ID {
+			continue
+		}
+		candidates = append(candidates, sp)
+	}
+	for _, sp := range candidates {
+		found := false
+		for _, kind := range gitSecretKinds {
+			raw, err := sec.Get(gitSecretKey(sp.ID, kind))
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			if err := sec.Set(gitSecretKey(gitSpacesSecretID, kind), raw); err == nil {
+				found = true
+			}
+		}
+		if found {
+			return
+		}
+	}
+}
+
+func (a *App) loadGitRemoteConfig(root string) spacegit.RemoteConfig {
 	cfg := spacegit.RemoteConfig{Name: "origin"}
-	if sp == nil || sp.Root == "" {
+	if root == "" {
 		return cfg
 	}
-	if name, url, err := spacegit.GetRemote(sp.Root); err == nil {
+	if name, url, err := spacegit.GetRemote(root); err == nil {
 		if name != "" {
 			cfg.Name = name
 		}
 		cfg.URL = url
 	}
+	a.adoptLegacyGitSecrets()
 	sec := a.gitSecrets()
-	if raw, err := sec.Get(gitSecretKey(sp.ID, "remote-url")); err == nil && cfg.URL == "" {
+	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "remote-url")); err == nil && cfg.URL == "" {
 		cfg.URL = strings.TrimSpace(string(raw))
 	}
-	if raw, err := sec.Get(gitSecretKey(sp.ID, "auth")); err == nil {
+	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "auth")); err == nil {
 		switch strings.TrimSpace(string(raw)) {
 		case "https":
 			cfg.AuthType = spacegit.AuthHTTPSToken
@@ -79,42 +125,42 @@ func (a *App) loadGitRemoteConfig(sp *space.Space) spacegit.RemoteConfig {
 			cfg.AuthType = spacegit.AuthSSHKey
 		}
 	}
-	if raw, err := sec.Get(gitSecretKey(sp.ID, "user")); err == nil {
+	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "user")); err == nil {
 		cfg.Username = strings.TrimSpace(string(raw))
 	}
-	if raw, err := sec.Get(gitSecretKey(sp.ID, "token")); err == nil {
+	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "token")); err == nil {
 		cfg.Token = string(raw)
 	}
-	if raw, err := sec.Get(gitSecretKey(sp.ID, "ssh-path")); err == nil {
+	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "ssh-path")); err == nil {
 		cfg.SSHKeyPath = strings.TrimSpace(string(raw))
 	}
-	if raw, err := sec.Get(gitSecretKey(sp.ID, "ssh-pass")); err == nil {
+	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "ssh-pass")); err == nil {
 		cfg.SSHPassphrase = string(raw)
 	}
 	return cfg
 }
 
-func (a *App) saveGitRemoteConfig(sp *space.Space, rm *gitRemoteModalState) error {
-	if sp == nil || sp.Root == "" {
+func (a *App) saveGitRemoteConfig(root string, rm *gitRemoteModalState) error {
+	if root == "" {
 		return nil
 	}
 	remName := strings.TrimSpace(rm.remoteName)
 	if remName == "" {
 		remName = "origin"
 	}
-	if spacegit.IsRepo(sp.Root) {
-		if err := spacegit.SetRemote(sp.Root, remName, rm.url); err != nil {
+	if spacegit.IsRepo(root) {
+		if err := spacegit.SetRemote(root, remName, rm.url); err != nil {
 			return err
 		}
-		if err := spacegit.SetAuthor(sp.Root, rm.authorName, rm.authorEmail); err != nil {
+		if err := spacegit.SetAuthor(root, rm.authorName, rm.authorEmail); err != nil {
 			return err
 		}
 	}
 	sec := a.gitSecrets()
 	if u := strings.TrimSpace(rm.url); u != "" {
-		_ = sec.Set(gitSecretKey(sp.ID, "remote-url"), []byte(u))
+		_ = sec.Set(gitSecretKey(gitSpacesSecretID, "remote-url"), []byte(u))
 	} else {
-		_ = sec.Delete(gitSecretKey(sp.ID, "remote-url"))
+		_ = sec.Delete(gitSecretKey(gitSpacesSecretID, "remote-url"))
 	}
 	authStr := "none"
 	switch rm.authType {
@@ -123,37 +169,37 @@ func (a *App) saveGitRemoteConfig(sp *space.Space, rm *gitRemoteModalState) erro
 	case spacegit.AuthSSHKey:
 		authStr = "ssh"
 	}
-	_ = sec.Set(gitSecretKey(sp.ID, "auth"), []byte(authStr))
-	_ = sec.Set(gitSecretKey(sp.ID, "user"), []byte(strings.TrimSpace(rm.username)))
+	_ = sec.Set(gitSecretKey(gitSpacesSecretID, "auth"), []byte(authStr))
+	_ = sec.Set(gitSecretKey(gitSpacesSecretID, "user"), []byte(strings.TrimSpace(rm.username)))
 	if rm.token != "" {
-		_ = sec.Set(gitSecretKey(sp.ID, "token"), []byte(rm.token))
+		_ = sec.Set(gitSecretKey(gitSpacesSecretID, "token"), []byte(rm.token))
 	} else {
-		_ = sec.Delete(gitSecretKey(sp.ID, "token"))
+		_ = sec.Delete(gitSecretKey(gitSpacesSecretID, "token"))
 	}
 	if strings.TrimSpace(rm.sshKeyPath) != "" {
-		_ = sec.Set(gitSecretKey(sp.ID, "ssh-path"), []byte(strings.TrimSpace(rm.sshKeyPath)))
+		_ = sec.Set(gitSecretKey(gitSpacesSecretID, "ssh-path"), []byte(strings.TrimSpace(rm.sshKeyPath)))
 	} else {
-		_ = sec.Delete(gitSecretKey(sp.ID, "ssh-path"))
+		_ = sec.Delete(gitSecretKey(gitSpacesSecretID, "ssh-path"))
 	}
 	if rm.sshPass != "" {
-		_ = sec.Set(gitSecretKey(sp.ID, "ssh-pass"), []byte(rm.sshPass))
+		_ = sec.Set(gitSecretKey(gitSpacesSecretID, "ssh-pass"), []byte(rm.sshPass))
 	} else {
-		_ = sec.Delete(gitSecretKey(sp.ID, "ssh-pass"))
+		_ = sec.Delete(gitSecretKey(gitSpacesSecretID, "ssh-pass"))
 	}
 	return nil
 }
 
 func (a *App) openGitRemoteModal() {
-	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() {
+	root := a.gitRepoRoot()
+	if root == "" {
 		return
 	}
 	a.gitPanel.remote.stopTest()
-	cfg := a.loadGitRemoteConfig(sp)
-	name, email := spacegit.Author(sp.Root)
+	cfg := a.loadGitRemoteConfig(root)
+	name, email := spacegit.Author(root)
 	a.gitPanel.remote = gitRemoteModalState{
 		open:        true,
-		spaceID:     sp.ID,
+		repoRoot:    root,
 		remoteName:  cfg.Name,
 		url:         cfg.URL,
 		authType:    cfg.AuthType,
@@ -297,17 +343,17 @@ func (a *App) gitRemoteModalView() {
 				isTesting, emptyURL := st[0], st[1]
 				ui.Row().Style(s.Gap(8), s.MarginTop(4)).Children(func() {
 					a.button("git-rem-test", i18n.T("测试连接"), sbtnSecondary, isTesting || emptyURL).OnClick(func() {
-						sp := a.state.ActiveSpace()
-						if sp == nil {
+						root := a.gitRepoRoot()
+						if root == "" {
 							return
 						}
-						if !spacegit.IsRepo(sp.Root) {
+						if !spacegit.IsRepo(root) {
 							rm.testOK = false
 							rm.testMsg = i18n.T("请先初始化 Git 仓库后再测试远端连接")
 							a.modelChanged()
 							return
 						}
-						if err := a.saveGitRemoteConfig(sp, rm); err != nil {
+						if err := a.saveGitRemoteConfig(root, rm); err != nil {
 							rm.testOK = false
 							rm.testMsg = err.Error()
 							a.modelChanged()
@@ -319,12 +365,10 @@ func (a *App) gitRemoteModalView() {
 						rm.cancelTest = cancel
 						rm.testMsg = ""
 						a.modelChanged()
-						cfg := a.loadGitRemoteConfig(sp)
-						root := sp.Root
-						spaceID := sp.ID
+						cfg := a.loadGitRemoteConfig(root)
 						finish := func(err error) {
 							cancel()
-							if rm.spaceID != spaceID || !rm.open {
+							if rm.repoRoot != root || !rm.open {
 								return
 							}
 							rm.testing = false
@@ -358,9 +402,8 @@ func (a *App) gitRemoteModalView() {
 					ui.Spacer()
 					a.button("git-rem-cancel", i18n.T("取消"), sbtnGhost, false).OnClick(a.closeGitRemoteModal)
 					a.button("git-rem-save", i18n.T("保存设置"), sbtnPrimary, false).OnClick(func() {
-						sp := a.state.ActiveSpace()
-						if sp != nil {
-							if err := a.saveGitRemoteConfig(sp, rm); err != nil {
+						if root := a.gitRepoRoot(); root != "" {
+							if err := a.saveGitRemoteConfig(root, rm); err != nil {
 								rm.testOK = false
 								rm.testMsg = err.Error()
 								a.modelChanged()

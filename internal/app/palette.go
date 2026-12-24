@@ -630,10 +630,10 @@ func (a *App) appendCommands(out []action) []action {
 	cmd(i18n.T("插件…"), "", a.openPlugins)
 	cmd(i18n.T("同步变更与冲突…"), "", a.openGitChanges)
 	cmd(i18n.T("Git 版本控制"), a.keyLabel("git"), a.toggleGitPanel)
-	if sp := a.state.ActiveSpace(); sp != nil && !sp.IsExternal() {
-		isRepo := a.gitPanel.snap.IsRepo && a.gitPanel.spaceID == sp.ID
-		if a.gitPanel.spaceID != sp.ID && sp.Root != "" {
-			isRepo = spacegit.IsRepo(sp.Root)
+	if root := a.gitRepoRoot(); root != "" {
+		isRepo := a.gitPanel.snap.IsRepo && a.gitPanel.repoRoot == root
+		if a.gitPanel.repoRoot != root {
+			isRepo = spacegit.IsRepo(root)
 		}
 		if isRepo {
 			cmd(i18n.T("Git：提交变更"), "", func() {
