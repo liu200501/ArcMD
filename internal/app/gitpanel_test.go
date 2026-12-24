@@ -662,6 +662,7 @@ func TestGitRemoteConfigAdoptsLegacySpaceSecrets(t *testing.T) {
 	if err := a.saveGitRemoteConfig(repo, &gitRemoteModalState{
 		remoteName: "origin",
 		url:        "https://example.com/new.git",
+		proxy:      "127.0.0.1:10808",
 		authType:   spacegit.AuthHTTPSToken,
 		username:   "bob",
 		token:      "new-token",
@@ -671,5 +672,21 @@ func TestGitRemoteConfigAdoptsLegacySpaceSecrets(t *testing.T) {
 	cfg = a.loadGitRemoteConfig(repo)
 	if cfg.URL != "https://example.com/new.git" || cfg.Username != "bob" || cfg.Token != "new-token" {
 		t.Fatalf("shared remote config not updated: %+v", cfg)
+	}
+	if cfg.Proxy != "http://127.0.0.1:10808" {
+		t.Fatalf("proxy setting = %q, want normalized http://127.0.0.1:10808", cfg.Proxy)
+	}
+	if err := a.saveGitRemoteConfig(repo, &gitRemoteModalState{
+		remoteName: "origin",
+		url:        "https://example.com/new.git",
+		proxy:      "direct",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg = a.loadGitRemoteConfig(repo); cfg.Proxy != "direct" {
+		t.Fatalf("proxy setting = %q, want direct", cfg.Proxy)
+	}
+	if err := a.saveGitRemoteConfig(repo, &gitRemoteModalState{proxy: "ftp://127.0.0.1:21"}); err == nil {
+		t.Fatal("expected invalid proxy scheme to be rejected")
 	}
 }

@@ -120,6 +120,42 @@ func TestNestedSpaceInternalPathsIgnored(t *testing.T) {
 	}
 }
 
+func TestNormalizeProxyAndSetting(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"127.0.0.1:10808", "http://127.0.0.1:10808"},
+		{"http://127.0.0.1:10808", "http://127.0.0.1:10808"},
+		{"socks5://127.0.0.1:1080", "socks5://127.0.0.1:1080"},
+		{"direct", "direct"},
+		{"OFF", "direct"},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeProxy(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeProxy(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"ftp://127.0.0.1:21", "http://"} {
+		if _, err := NormalizeProxy(bad); err == nil {
+			t.Fatalf("NormalizeProxy(%q) expected error", bad)
+		}
+	}
+
+	if s, err := parseGitProxySetting(""); err != nil || s.mode != gitProxyAuto {
+		t.Fatalf("empty setting = %+v, %v; want auto", s, err)
+	}
+	if s, err := parseGitProxySetting("direct"); err != nil || s.mode != gitProxyDirect {
+		t.Fatalf("direct setting = %+v, %v; want direct", s, err)
+	}
+	if s, err := parseGitProxySetting("127.0.0.1:10808"); err != nil || s.mode != gitProxyCustom || s.url == nil || s.url.Host != "127.0.0.1:10808" {
+		t.Fatalf("custom setting = %+v, %v; want custom 127.0.0.1:10808", s, err)
+	}
+}
+
 func TestRewindBranchesAndTimelineLanes(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, dir, "doc.md", "v1\n")

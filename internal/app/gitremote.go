@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ type gitRemoteModalState struct {
 	repoRoot    string
 	remoteName  string
 	url         string
+	proxy       string
 	authType    spacegit.AuthType
 	username    string
 	token       string
@@ -49,7 +51,7 @@ func (a *App) gitSecrets() prefs.Secrets {
 // gitSpacesSecretID is the credential scope shared by the whole spaces repo.
 const gitSpacesSecretID = "spaces"
 
-var gitSecretKinds = []string{"remote-url", "auth", "user", "token", "ssh-path", "ssh-pass"}
+var gitSecretKinds = []string{"remote-url", "proxy", "auth", "user", "token", "ssh-path", "ssh-pass"}
 
 func gitSecretKey(scope, kind string) string {
 	clean := strings.Map(func(r rune) rune {
@@ -117,6 +119,9 @@ func (a *App) loadGitRemoteConfig(root string) spacegit.RemoteConfig {
 	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "remote-url")); err == nil && cfg.URL == "" {
 		cfg.URL = strings.TrimSpace(string(raw))
 	}
+	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "proxy")); err == nil {
+		cfg.Proxy = strings.TrimSpace(string(raw))
+	}
 	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "auth")); err == nil {
 		switch strings.TrimSpace(string(raw)) {
 		case "https":
@@ -148,6 +153,11 @@ func (a *App) saveGitRemoteConfig(root string, rm *gitRemoteModalState) error {
 	if remName == "" {
 		remName = "origin"
 	}
+	proxy, err := spacegit.NormalizeProxy(rm.proxy)
+	if err != nil {
+		return fmt.Errorf(i18n.T("代理地址无效：%v"), err)
+	}
+	rm.proxy = proxy
 	if spacegit.IsRepo(root) {
 		if err := spacegit.SetRemote(root, remName, rm.url); err != nil {
 			return err
@@ -161,6 +171,11 @@ func (a *App) saveGitRemoteConfig(root string, rm *gitRemoteModalState) error {
 		_ = sec.Set(gitSecretKey(gitSpacesSecretID, "remote-url"), []byte(u))
 	} else {
 		_ = sec.Delete(gitSecretKey(gitSpacesSecretID, "remote-url"))
+	}
+	if proxy != "" {
+		_ = sec.Set(gitSecretKey(gitSpacesSecretID, "proxy"), []byte(proxy))
+	} else {
+		_ = sec.Delete(gitSecretKey(gitSpacesSecretID, "proxy"))
 	}
 	authStr := "none"
 	switch rm.authType {
@@ -202,6 +217,7 @@ func (a *App) openGitRemoteModal() {
 		repoRoot:    root,
 		remoteName:  cfg.Name,
 		url:         cfg.URL,
+		proxy:       cfg.Proxy,
 		authType:    cfg.AuthType,
 		username:    cfg.Username,
 		token:       cfg.Token,
@@ -252,6 +268,12 @@ func (a *App) gitRemoteModalView() {
 
 			fieldBox(i18n.T("远端地址 (URL)"), func() {
 				inputStyle(a.textInput(&rm.url).Placeholder("https://github.com/user/repo.git")).Key("git-rem-url")
+			})
+
+			fieldBox(i18n.T("代理地址（可选）"), func() {
+				inputStyle(a.textInput(&rm.proxy).Placeholder(i18n.T("留空自动检测 127.0.0.1:10808，或填 http://127.0.0.1:10808"))).Key("git-rem-proxy")
+				ui.Text(i18n.T("留空：优先系统代理，未开启则自动尝试本机 127.0.0.1:10808；填 direct 禁用代理。")).
+					Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 			})
 
 			fieldBox(i18n.T("认证方式"), func() {
