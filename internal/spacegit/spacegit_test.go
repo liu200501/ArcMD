@@ -89,6 +89,73 @@ func TestInitGitignoreAndCommit(t *testing.T) {
 	}
 }
 
+func TestNestedSpaceInternalPathsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, dir, "Work/note.md", "hello\n")
+	writeTestFile(t, dir, "Life/plan.md", "plan\n")
+	writeTestFile(t, dir, "Work/.arcmd/history/a.json", "{}")
+	writeTestFile(t, dir, "Life/.arcmd/cache.json", "{}")
+	writeTestFile(t, dir, "Work/.git/HEAD", "ref: refs/heads/main\n")
+	writeTestFile(t, dir, "Life/.DS_Store", "junk")
+
+	if err := Init(dir); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	gi := readTestFile(t, dir, ".gitignore")
+	if !strings.Contains(gi, ".arcmd/") || !strings.Contains(gi, ".git/") {
+		t.Fatalf("unexpected .gitignore: %q", gi)
+	}
+	snap, err := Status(dir)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if len(snap.Changes) != 0 {
+		t.Fatalf("expected nested internal paths ignored, got %+v", snap.Changes)
+	}
+
+	writeTestFile(t, dir, "Work/.arcmd/history/b.json", "{}")
+	writeTestFile(t, dir, "Life/.DS_Store", "changed")
+	if _, err := CommitAll(dir, "Only ignored changes", "", "Alice", "a@e.com"); !errors.Is(err, ErrNothingToCommit) {
+		t.Fatalf("expected ErrNothingToCommit for ignored-only changes, got %v", err)
+	}
+}
+
+func TestNormalizeProxyAndSetting(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"127.0.0.1:10808", "http://127.0.0.1:10808"},
+		{"http://127.0.0.1:10808", "http://127.0.0.1:10808"},
+		{"socks5://127.0.0.1:1080", "socks5://127.0.0.1:1080"},
+		{"direct", "direct"},
+		{"OFF", "direct"},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeProxy(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeProxy(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"ftp://127.0.0.1:21", "http://"} {
+		if _, err := NormalizeProxy(bad); err == nil {
+			t.Fatalf("NormalizeProxy(%q) expected error", bad)
+		}
+	}
+
+	if s, err := parseGitProxySetting(""); err != nil || s.mode != gitProxyAuto {
+		t.Fatalf("empty setting = %+v, %v; want auto", s, err)
+	}
+	if s, err := parseGitProxySetting("direct"); err != nil || s.mode != gitProxyDirect {
+		t.Fatalf("direct setting = %+v, %v; want direct", s, err)
+	}
+	if s, err := parseGitProxySetting("127.0.0.1:10808"); err != nil || s.mode != gitProxyCustom || s.url == nil || s.url.Host != "127.0.0.1:10808" {
+		t.Fatalf("custom setting = %+v, %v; want custom 127.0.0.1:10808", s, err)
+	}
+}
+
 func TestRewindBranchesAndTimelineLanes(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, dir, "doc.md", "v1\n")

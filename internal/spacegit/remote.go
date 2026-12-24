@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	stdhttp "net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -30,6 +32,136 @@ import (
 
 var installProxyOnce sync.Once
 
+const localAutoProxyURL = "http://127.0.0.1:10808"
+
+type gitProxyMode uint8
+
+const (
+	gitProxyAuto gitProxyMode = iota
+	gitProxyDirect
+	gitProxyCustom
+)
+
+type gitProxySetting struct {
+	mode gitProxyMode
+	url  *url.URL
+}
+
+type gitProxyCtxKey struct{}
+
+// NormalizeProxy validates and normalizes a Git proxy setting. An empty value
+// means automatic detection, "direct"/"none"/"off" disables proxying, and a
+// bare host:port is treated as an HTTP proxy.
+func NormalizeProxy(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	switch strings.ToLower(s) {
+	case "direct", "none", "off":
+		return "direct", nil
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", err
+	}
+	if u.Host == "" {
+		return "", errors.New("proxy URL needs a host")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return "", fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+	}
+	return u.String(), nil
+}
+
+func parseGitProxySetting(raw string) (gitProxySetting, error) {
+	norm, err := NormalizeProxy(raw)
+	if err != nil {
+		return gitProxySetting{}, err
+	}
+	switch norm {
+	case "":
+		return gitProxySetting{mode: gitProxyAuto}, nil
+	case "direct":
+		return gitProxySetting{mode: gitProxyDirect}, nil
+	}
+	u, err := url.Parse(norm)
+	if err != nil {
+		return gitProxySetting{}, err
+	}
+	return gitProxySetting{mode: gitProxyCustom, url: u}, nil
+}
+
+func gitProxyContext(ctx context.Context, raw string) (context.Context, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	setting, err := parseGitProxySetting(raw)
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, gitProxyCtxKey{}, setting), nil
+}
+
+var (
+	autoProxyMu      sync.Mutex
+	autoProxyChecked time.Time
+	autoProxyURL     *url.URL
+)
+
+func autoDetectLocalProxy() *url.URL {
+	autoProxyMu.Lock()
+	defer autoProxyMu.Unlock()
+	if !autoProxyChecked.IsZero() && time.Since(autoProxyChecked) < 5*time.Second {
+		return autoProxyURL
+	}
+	autoProxyChecked = time.Now()
+	autoProxyURL = nil
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:10808", 300*time.Millisecond)
+	if err != nil {
+		return nil
+	}
+	_ = conn.Close()
+	if u, perr := url.Parse(localAutoProxyURL); perr == nil {
+		autoProxyURL = u
+	}
+	return autoProxyURL
+}
+
+func isLocalProxyHost(host string) bool {
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func gitTransportProxy(req *stdhttp.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
+		return nil, nil
+	}
+	if setting, ok := req.Context().Value(gitProxyCtxKey{}).(gitProxySetting); ok {
+		switch setting.mode {
+		case gitProxyDirect:
+			return nil, nil
+		case gitProxyCustom:
+			return setting.url, nil
+		}
+	}
+	if p, err := sysproxy.Proxy(req); err != nil || p != nil {
+		return p, err
+	}
+	if isLocalProxyHost(req.URL.Hostname()) {
+		return nil, nil
+	}
+	return autoDetectLocalProxy(), nil
+}
+
 func ensureHTTPProxyTransport() {
 	installProxyOnce.Do(func() {
 		var tr *stdhttp.Transport
@@ -38,7 +170,7 @@ func ensureHTTPProxyTransport() {
 		} else {
 			tr = &stdhttp.Transport{}
 		}
-		tr.Proxy = sysproxy.Proxy
+		tr.Proxy = gitTransportProxy
 		hc := &stdhttp.Client{Transport: tr}
 		gitClient := http.NewClient(hc)
 		client.InstallProtocol("http", gitClient)
@@ -77,6 +209,7 @@ const (
 type RemoteConfig struct {
 	Name          string
 	URL           string
+	Proxy         string
 	AuthType      AuthType
 	Username      string
 	Token         string
@@ -202,6 +335,10 @@ func Fetch(ctx context.Context, root string, cfg RemoteConfig) error {
 	if root == "" {
 		return errors.New("empty repository root")
 	}
+	ctx, err := gitProxyContext(ctx, cfg.Proxy)
+	if err != nil {
+		return err
+	}
 	ensureHTTPProxyTransport()
 	unlock := lockRepo(root)
 	defer unlock()
@@ -238,6 +375,10 @@ func fetchUnlocked(ctx context.Context, root string, cfg RemoteConfig) error {
 func Push(ctx context.Context, root string, cfg RemoteConfig) (PushResult, error) {
 	if root == "" {
 		return PushResult{}, errors.New("empty repository root")
+	}
+	ctx, err := gitProxyContext(ctx, cfg.Proxy)
+	if err != nil {
+		return PushResult{}, err
 	}
 	ensureHTTPProxyTransport()
 	unlock := lockRepo(root)
@@ -286,6 +427,10 @@ func Push(ctx context.Context, root string, cfg RemoteConfig) (PushResult, error
 func Pull(ctx context.Context, root string, cfg RemoteConfig) (PullResult, error) {
 	if root == "" {
 		return PullResult{}, errors.New("empty repository root")
+	}
+	ctx, err := gitProxyContext(ctx, cfg.Proxy)
+	if err != nil {
+		return PullResult{}, err
 	}
 	ensureHTTPProxyTransport()
 	unlock := lockRepo(root)

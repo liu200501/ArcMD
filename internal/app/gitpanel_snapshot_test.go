@@ -35,28 +35,29 @@ func TestGitPanelSnapshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, tt := newTestApp(t)
 			spRoot := root(a)
+			repoRoot := a.gitRepoRoot()
 			writeGitTestDoc(t, spRoot, "pricing.md", "# Pricing Page\n\n## Plans\n- Free\n- Pro\n")
 			writeGitTestDoc(t, spRoot, "copy.md", "Keep the annual toggle clear and concise.\n")
-			if err := spacegit.Init(spRoot); err != nil {
+			if err := spacegit.Init(repoRoot); err != nil {
 				t.Fatal(err)
 			}
-			_ = spacegit.SetAuthor(spRoot, "Alice", "alice@example.com")
+			_ = spacegit.SetAuthor(repoRoot, "Alice", "alice@example.com")
 
 			writeGitTestDoc(t, spRoot, "pricing.md", "# Pricing Page\n\n## Plans\n- Free\n- Pro\n- Team\n")
-			c2, err := spacegit.CommitAll(spRoot, "Scaffolded the pricing page", "", "Alice", "alice@example.com")
+			c2, err := spacegit.CommitAll(repoRoot, "Scaffolded the pricing page", "", "Alice", "alice@example.com")
 			if err != nil {
 				t.Fatal(err)
 			}
 			writeGitTestDoc(t, spRoot, "copy.md", "Keep the annual toggle clear and concise.\nHighlight 20% savings right next to it.\n")
-			if _, err := spacegit.CommitAll(spRoot, "Drafted annual plan copy", "Kept the annual toggle — Maya asked for it last week, and put the savings right next to it.", "Copywriter", "copy@example.com"); err != nil {
+			if _, err := spacegit.CommitAll(repoRoot, "Drafted annual plan copy", "Kept the annual toggle — Maya asked for it last week, and put the savings right next to it.", "Copywriter", "copy@example.com"); err != nil {
 				t.Fatal(err)
 			}
 			// Fork off c2 so the graph shows a realistic side branch (checkpoint-2).
-			if _, err := spacegit.RewindToCommit(spRoot, c2.Hash); err != nil {
+			if _, err := spacegit.RewindToCommit(repoRoot, c2.Hash); err != nil {
 				t.Fatal(err)
 			}
 			writeGitTestDoc(t, spRoot, "checkout.md", "Stripe Elements integration\nAnnual toggle enabled\n")
-			c4, err := spacegit.CommitAll(spRoot, "Switched to Stripe Elements", "Cleaned up legacy checkout hooks.", "Builder", "builder@example.com")
+			c4, err := spacegit.CommitAll(repoRoot, "Switched to Stripe Elements", "Cleaned up legacy checkout hooks.", "Builder", "builder@example.com")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -69,15 +70,15 @@ func TestGitPanelSnapshot(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				_ = spacegit.SetRemote(spRoot, "origin", bare)
-				if _, err := spacegit.Push(context.Background(), spRoot, spacegit.RemoteConfig{Name: "origin"}); err != nil {
+				_ = spacegit.SetRemote(repoRoot, "origin", bare)
+				if _, err := spacegit.Push(context.Background(), repoRoot, spacegit.RemoteConfig{Name: "origin"}); err != nil {
 					t.Fatal(err)
 				}
 				other := t.TempDir()
 				if _, err := git.PlainClone(other, false, &git.CloneOptions{URL: bare, ReferenceName: plumbing.NewBranchReferenceName("checkpoint-2"), SingleBranch: true}); err != nil {
 					t.Fatal(err)
 				}
-				writeGitTestDoc(t, other, "pricing.md", "# Pricing v2 (Lena)\n\n## Plans\n- Free\n- Pro\n- Enterprise\n")
+				writeGitTestDoc(t, other, repoPathForSpaceFile(a, "pricing.md"), "# Pricing v2 (Lena)\n\n## Plans\n- Free\n- Pro\n- Enterprise\n")
 				if _, err := spacegit.CommitAll(other, "Rotate pricing tiers", "", "Lena", "lena@example.com"); err != nil {
 					t.Fatal(err)
 				}
@@ -85,7 +86,7 @@ func TestGitPanelSnapshot(t *testing.T) {
 					t.Fatal(err)
 				}
 				writeGitTestDoc(t, spRoot, "pricing.md", "# Pricing v2 (You)\n\n## Plans\n- Free\n- Pro\n- Team\n")
-				if _, err := spacegit.CommitAll(spRoot, "Update pricing header", "", "You", "you@example.com"); err != nil {
+				if _, err := spacegit.CommitAll(repoRoot, "Update pricing header", "", "You", "you@example.com"); err != nil {
 					t.Fatal(err)
 				}
 			} else {

@@ -107,6 +107,7 @@ type threeWayMergeState struct {
 	remoteModUnix    int64
 	hasRemoteMeta    bool
 	gitMerge         bool
+	gitPath          string // repository-relative path for Git merge conflicts
 	diskConflictDoc  *document
 
 	leftTitle  string
@@ -732,17 +733,20 @@ func (a *App) openThreeWayMerge(spaceID, spaceName, rel, conflictCopyRel, baseTe
 }
 
 func (a *App) openGitFileDiff(sp *space.Space, title, rel, oldText, newText string, status merge.FileStatus) {
-	if sp == nil {
-		return
+	spaceID, spaceName := "", ""
+	if sp != nil {
+		spaceID, spaceName = sp.ID, sp.Name
+	} else if root := a.gitRepoRoot(); root != "" {
+		spaceName = filepath.Base(root)
 	}
 	diff := merge.UnifiedDiff(oldText, newText, 3)
 	a.gitChanges.open = true
 	a.gitChanges.singleGitDiff = true
 	a.gitChanges.modalTitle = title
 	a.gitChanges.items = []gitChangeEntry{{
-		Key:           sp.ID + ":" + title,
-		SpaceID:       sp.ID,
-		SpaceName:     sp.Name,
+		Key:           spaceID + ":" + title,
+		SpaceID:       spaceID,
+		SpaceName:     spaceName,
 		Path:          rel,
 		Status:        status,
 		OldText:       oldText,
@@ -754,10 +758,7 @@ func (a *App) openGitFileDiff(sp *space.Space, title, rel, oldText, newText stri
 	a.modelChanged()
 }
 
-func (a *App) openGitWorkingChangesModal(sp *space.Space, entries []gitChangeEntry) {
-	if sp == nil {
-		return
-	}
+func (a *App) openGitWorkingChangesModal(entries []gitChangeEntry) {
 	a.gitChanges.open = true
 	a.gitChanges.singleGitDiff = true
 	a.gitChanges.modalTitle = i18n.T("待提交文件")
@@ -775,14 +776,15 @@ func (a *App) openMergeForGitConflict(sp *space.Space, cf spacegit.MergeConflict
 		a.notify(i18n.T("二进制文件冲突请在版本控制面板中选择保留本地或采用远端"))
 		return
 	}
+	rel := a.spaceRelFor(sp, cf.Path)
 	localText := cf.LocalText
-	if cur, ok := a.currentDocumentText(sp, cf.Path); ok {
+	if cur, ok := a.currentDocumentText(sp, rel); ok {
 		localText = cur
 	}
 	a.openThreeWayMerge(
 		sp.ID,
 		sp.Name,
-		cf.Path,
+		rel,
 		"",
 		cf.BaseText,
 		localText,
@@ -792,6 +794,7 @@ func (a *App) openMergeForGitConflict(sp *space.Space, cf spacegit.MergeConflict
 		nil,
 	)
 	a.mergeUI.gitMerge = true
+	a.mergeUI.gitPath = cf.Path
 }
 
 func (a *App) openMergeForConflict(cf persistedConflict) {
@@ -965,7 +968,11 @@ func (a *App) commitThreeWayMerge() {
 	mergedRel := ms.rel
 
 	if isGitMerge {
-		remaining, err := spacegit.MarkConflictResolved(sp.Root, mergedRel)
+		gitPath := ms.gitPath
+		if gitPath == "" {
+			gitPath = mergedRel
+		}
+		remaining, err := spacegit.MarkConflictResolved(a.gitRepoRoot(), gitPath)
 		if err != nil {
 			a.notify(i18n.T("保存合并结果失败：%v"), err)
 			return
@@ -973,8 +980,8 @@ func (a *App) commitThreeWayMerge() {
 		if a.gitPanel.snap.PendingMerge != nil {
 			a.gitPanel.snap.PendingMerge.Conflicts = remaining
 		}
-		delete(a.pageTrees, sp.ID)
-		a.reloadOpenDocsForSpace(sp)
+		clear(a.pageTrees)
+		a.reloadOpenDocsForGit()
 		a.refreshTree()
 		a.refreshSearch()
 		if len(remaining) > 0 {
@@ -984,13 +991,19 @@ func (a *App) commitThreeWayMerge() {
 				ms.open = false
 				a.openGitPanel()
 			} else {
-				a.openMergeForGitConflict(sp, next)
+				if nextSp, _ := a.spaceForRepoPath(next.Path); nextSp != nil {
+					a.openMergeForGitConflict(nextSp, next)
+				} else {
+					ms.open = false
+					a.openGitPanel()
+					a.notify(i18n.T("冲突文件不在任何空间文件夹内，请手动处理。"))
+				}
 			}
 			a.notify(i18n.T("已保存「%s」，继续合并下一处冲突（剩余 %d 篇）。"), vault.Title(mergedRel), len(remaining))
 			return
 		}
 		ms.open = false
-		a.finalizeGitMergeCommit(sp, mergedRel)
+		a.finalizeGitMergeCommit(gitPath)
 		return
 	}
 
