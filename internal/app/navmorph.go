@@ -222,7 +222,10 @@ func (a *App) topTabNodes(sp *space.Space) []*vault.Node {
 		out = append(out, n)
 	}
 	for _, n := range nodes {
-		if a.hidden(sp, n) {
+		// Favorites live in the favorites strip; locally they also keep
+		// their rows in the sidebar tree, but the top tab strip shows them
+		// only as favorite tiles.
+		if a.hidden(sp, n) || !n.Dir && a.state.IsFavorite(sp.ID, n.Path) {
 			continue
 		}
 		out = append(out, n)
