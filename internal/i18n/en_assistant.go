@@ -183,6 +183,14 @@ func init() {
 		"请将当前文档的内容翻译为英文（若原文为英文则翻译为中文），保留原有格式与专业术语。": "Please translate the current document into English (or into Chinese if it is already in English), preserving formatting and terminology.",
 		"请总结当前选中的内容，提炼核心要点与关键结论。":                   "Please summarize the selected text, highlighting key points and conclusions.",
 		"请总结当前文档的核心内容、关键结论与待办事项。":                   "Please summarize the current document's key points, conclusions, and action items.",
+		"复制公式":        "Copy formula",
+		"复制 LaTeX 公式": "Copy LaTeX formula",
+		"展开详情":        "Details",
+		"提示":          "Tip",
+		"注意":          "Note",
+		"重要":          "Important",
+		"警告":          "Warning",
+		"谨慎":          "Caution",
 	}
 	for k, v := range assistantStrings {
 		if _, exists := en[k]; !exists {

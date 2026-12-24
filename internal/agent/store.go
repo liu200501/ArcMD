@@ -850,6 +850,7 @@ func sanitizeStoredSession(src *StoredSession) StoredSession {
 		cleanHist := make([]Message, 0, len(history))
 		for _, m := range history {
 			m.responses = nil
+			m.anthropic = nil
 			limit := maxStoredTextBytes
 			if m.Role == ToolRole {
 				limit = maxStoredToolMessageBytes

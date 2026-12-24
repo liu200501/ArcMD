@@ -166,7 +166,18 @@ func isLineBreakAt(s string, i int) bool {
 	return s[i] == '\n' || strings.HasPrefix(s[i:], "\u2028")
 }
 
+// Dollar closers cannot follow whitespace or precede a digit. Callers
+// check neighboring dollars separately since those may be literal runs.
+func canCloseInlineDollar(s string, at int) bool {
+	prev, _ := utf8.DecodeLastRuneInString(s[:at])
+	return !unicode.IsSpace(prev) && (at+1 == len(s) || s[at+1] < '0' || s[at+1] > '9')
+}
+
 func scanInlineTokens(s string, disallowed func(int) bool) []inlineToken {
+	// A protected dollar (for example, from \$) cannot form a $$ fence.
+	dollarAt := func(i int) bool {
+		return i >= 0 && i < len(s) && s[i] == '$' && (disallowed == nil || !disallowed(i))
+	}
 	var out []inlineToken
 	for i := 0; i < len(s); {
 		if disallowed != nil && disallowed(i) {
@@ -200,7 +211,7 @@ func scanInlineTokens(s string, disallowed func(int) bool) []inlineToken {
 				}
 			}
 		}
-		if s[i] != '$' || i+1 >= len(s) || s[i+1] == '$' || i > 0 && s[i-1] == '$' {
+		if s[i] != '$' || i+1 >= len(s) || dollarAt(i+1) || dollarAt(i-1) {
 			i++
 			continue
 		}
@@ -230,8 +241,7 @@ func scanInlineTokens(s string, disallowed func(int) bool) []inlineToken {
 			i++
 			continue
 		}
-		last, _ := utf8.DecodeLastRuneInString(s[i+1 : z])
-		if z == i+1 || unicode.IsSpace(last) || z+1 < len(s) && (s[z+1] >= '0' && s[z+1] <= '9' || s[z+1] == '$') {
+		if z == i+1 || !canCloseInlineDollar(s, z) || dollarAt(z+1) {
 			i++
 			continue
 		}
@@ -454,7 +464,11 @@ func (e *Editor) shapeInline(b *document.Block, spans []ui.Span, font textlayout
 			if !ok {
 				continue
 			}
-			obj.label = textlayout.ShapeText(fmt.Sprint(note.number), style.Of(style.Font(font.Family), style.FontSize(font.Size*.72)), 0)
+			noteFont := font.Family
+			if e.latinFontFamily != "" {
+				noteFont = e.latinFontFamily
+			}
+			obj.label = textlayout.ShapeText(fmt.Sprint(note.number), style.Of(style.Font(noteFont), style.FontSize(font.Size*.72)), 0)
 		} else {
 			availW := float32(0)
 			if shape.Width > 0 {
@@ -749,6 +763,19 @@ func (l *textLayout) IndexAt(p ui.Point) int {
 
 func (l *textLayout) SelectionRects(r ui.TextInputRange) []ui.Rect {
 	return l.TextLayout.SelectionRects(ui.TextInputRange{Start: l.visual(r.Start, false), End: l.visual(r.End, true)})
+}
+
+func (l *textLayout) GlyphRuns(r ui.TextInputRange) []textlayout.GlyphRun {
+	runs := l.TextLayout.GlyphRuns(ui.TextInputRange{Start: l.visual(r.Start, false), End: l.visual(r.End, true)})
+	for i := range runs {
+		runs[i].Start = l.model(runs[i].Start)
+		runs[i].End = l.model(runs[i].End)
+	}
+	return runs
+}
+
+func (l *textLayout) HighlightRects(r ui.TextInputRange) []ui.Rect {
+	return l.TextLayout.HighlightRects(ui.TextInputRange{Start: l.visual(r.Start, false), End: l.visual(r.End, true)})
 }
 
 func (l *textLayout) NextBoundary(at int) int {

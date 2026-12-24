@@ -3,6 +3,7 @@ package editor
 import (
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
@@ -16,13 +17,14 @@ import (
 // a unified card with the live centered formula on top and a rounded monospace
 // TeX input bar directly below.
 const (
-	mathSize     = 16 * 1.21 // KaTeX's size relative to the document body.
-	mathMargin   = 18
-	mathPaddingX = 12
-	mathPaddingY = 8
-	mathFenceH   = 20
-	mathPreviewY = 16
-	mathPreviewW = 520
+	mathSize       = 16 * 1.21 // KaTeX's size relative to the document body.
+	mathMargin     = 18
+	mathPaddingX   = 12
+	mathSourcePadX = 20 // 10px card→well inset + 10px inner padding, aligned with "$$".
+	mathPaddingY   = 8
+	mathFenceH     = 20
+	mathPreviewY   = 16
+	mathPreviewW   = 520
 )
 
 // mathFont is the family formulas are set in: a book face, as TeX's.
@@ -89,19 +91,7 @@ type mathGlyph struct {
 	width, ascent, descent, baseline float32
 }
 
-// glyphs keeps a formula run's layout and line metrics for both measurement
-// and painting, which would otherwise each copy the layout's lines.
-func (e *Editor) glyphs(face tex.Face, text string, size float32, italic, bold bool) mathGlyph {
-	if size > 0 {
-		size = float32(math.Round(float64(size)*20)) / 20
-	}
-	key := mathGlyphKey{text, size, face, italic, bold}
-	if glyph, ok := e.mathGlyphs[key]; ok {
-		return glyph
-	}
-	if e.mathGlyphs == nil || len(e.mathGlyphs) > 4096 {
-		e.mathGlyphs = map[mathGlyphKey]mathGlyph{}
-	}
+func shapeMathGlyph(face tex.Face, text string, size float32, italic, bold bool) mathGlyph {
 	// A registration failure still leaves the system serif fallbacks usable.
 	_ = loadMathFonts()
 	family := mathFont
@@ -120,6 +110,74 @@ func (e *Editor) glyphs(face tex.Face, text string, size float32, italic, bold b
 	if lines := layout.Lines(); len(lines) > 0 {
 		glyph.ascent, glyph.descent, glyph.baseline = lines[0].Ascent, lines[0].Descent, lines[0].Baseline
 	}
+	return glyph
+}
+
+var (
+	sharedMathGlyphsMu sync.Mutex
+	sharedMathGlyphs   = map[mathGlyphKey]mathGlyph{}
+)
+
+func cachedSharedMathGlyph(face tex.Face, text string, size float32, italic, bold bool) mathGlyph {
+	if size > 0 {
+		size = float32(math.Round(float64(size)*20)) / 20
+	}
+	key := mathGlyphKey{text, size, face, italic, bold}
+	sharedMathGlyphsMu.Lock()
+	if g, ok := sharedMathGlyphs[key]; ok {
+		sharedMathGlyphsMu.Unlock()
+		return g
+	}
+	sharedMathGlyphsMu.Unlock()
+
+	g := shapeMathGlyph(face, text, size, italic, bold)
+	sharedMathGlyphsMu.Lock()
+	if len(sharedMathGlyphs) > 4096 {
+		clear(sharedMathGlyphs)
+	}
+	sharedMathGlyphs[key] = g
+	sharedMathGlyphsMu.Unlock()
+	return g
+}
+
+func sharedMathMeasurer() tex.Measure {
+	return tex.Measure{
+		Text: func(face tex.Face, text string, sz float32, italic, bold bool) (w, ascent, descent float32) {
+			g := cachedSharedMathGlyph(face, text, sz, italic, bold)
+			return g.width, g.ascent, g.descent
+		},
+		Ink:        mathGlyphInk,
+		GlyphRight: mathGlyphRight,
+	}
+}
+
+// LayoutMath lays out TeX math source using ArcMD's embedded KaTeX fonts and
+// shared glyph metrics so non-editor views (such as the AI assistant sidebar)
+// match the main document renderer without duplicating font or layout code.
+func LayoutMath(src string, size, lineWidth float32) (tex.Box, error) {
+	return tex.LayoutWidth(src, size, lineWidth, sharedMathMeasurer())
+}
+
+// PaintMathScaled draws a laid-out tex.Box directly at the target scale using
+// shared KaTeX glyph layouts and crisp hairline rules.
+func PaintMathScaled(p *ui.Painter, box tex.Box, x, y, scale float32, textColor, errColor style.Color) {
+	paintMathOps(p, box, x, y, scale, textColor, errColor, cachedSharedMathGlyph)
+}
+
+// glyphs keeps a formula run's layout and line metrics for both measurement
+// and painting, which would otherwise each copy the layout's lines.
+func (e *Editor) glyphs(face tex.Face, text string, size float32, italic, bold bool) mathGlyph {
+	if size > 0 {
+		size = float32(math.Round(float64(size)*20)) / 20
+	}
+	key := mathGlyphKey{text, size, face, italic, bold}
+	if glyph, ok := e.mathGlyphs[key]; ok {
+		return glyph
+	}
+	if e.mathGlyphs == nil || len(e.mathGlyphs) > 4096 {
+		e.mathGlyphs = map[mathGlyphKey]mathGlyph{}
+	}
+	glyph := shapeMathGlyph(face, text, size, italic, bold)
 	e.mathGlyphs[key] = glyph
 	return glyph
 }
@@ -294,6 +352,10 @@ func (e *Editor) paintFormula(p *ui.Painter, box tex.Box, x, y float32, t *ui.Th
 // formulas on the same surface crisp on whole screen pixels and preventing
 // fraction rules or radical strokes from thinning below a readable hairline.
 func (e *Editor) paintFormulaScaled(p *ui.Painter, box tex.Box, x, y, scale float32, t *ui.Theme) {
+	paintMathOps(p, box, x, y, scale, t.Text, t.Danger, e.glyphs)
+}
+
+func paintMathOps(p *ui.Painter, box tex.Box, x, y, scale float32, textColor, errColor style.Color, getGlyph func(tex.Face, string, float32, bool, bool) mathGlyph) {
 	if scale <= 0 {
 		return
 	}
@@ -307,10 +369,10 @@ func (e *Editor) paintFormulaScaled(p *ui.Painter, box tex.Box, x, y, scale floa
 	for _, op := range box.Ops {
 		switch op.Kind {
 		case "text":
-			glyph := e.glyphs(op.Face, op.Text, max(4, op.Size*scale), op.Italic, op.Bold)
-			color := t.Text
+			glyph := getGlyph(op.Face, op.Text, max(4, op.Size*scale), op.Italic, op.Bold)
+			color := textColor
 			if op.Error {
-				color = t.Danger
+				color = errColor
 			}
 			glyph.layout.Draw(p, x+op.X*scale, y+op.Y*scale-glyph.baseline, color)
 		case "rule":
@@ -320,17 +382,17 @@ func (e *Editor) paintFormulaScaled(p *ui.Painter, box tex.Box, x, y, scale floa
 			} else {
 				h = hairline(op.H)
 			}
-			p.Fill(ui.Rect{X: x + op.X*scale, Y: y + op.Y*scale, W: w, H: h}, t.Text, 0)
+			p.Fill(ui.Rect{X: x + op.X*scale, Y: y + op.Y*scale, W: w, H: h}, textColor, 0)
 		case "dash-h":
 			op.DashRects(func(rx, ry, w, h float32) {
-				p.Fill(ui.Rect{X: x + rx*scale, Y: y + ry*scale, W: w * scale, H: hairline(h)}, t.Text, 0)
+				p.Fill(ui.Rect{X: x + rx*scale, Y: y + ry*scale, W: w * scale, H: hairline(h)}, textColor, 0)
 			})
 		case "dash-v":
 			op.DashRects(func(rx, ry, w, h float32) {
-				p.Fill(ui.Rect{X: x + rx*scale, Y: y + ry*scale, W: hairline(w), H: h * scale}, t.Text, 0)
+				p.Fill(ui.Rect{X: x + rx*scale, Y: y + ry*scale, W: hairline(w), H: h * scale}, textColor, 0)
 			})
 		case "frame":
-			p.Border(ui.Rect{X: x + op.X*scale, Y: y + op.Y*scale, W: op.W * scale, H: op.H * scale}, t.Text, op.Width*scale, 0)
+			p.Border(ui.Rect{X: x + op.X*scale, Y: y + op.Y*scale, W: op.W * scale, H: op.H * scale}, textColor, op.Width*scale, 0)
 		case "outline":
 			var path ui.Path
 			px := func(u float32) float32 { return x + (op.X+u)*scale }
@@ -347,7 +409,7 @@ func (e *Editor) paintFormulaScaled(p *ui.Painter, box tex.Box, x, y, scale floa
 					path.Close()
 				}
 			}
-			p.FillPath(&path, t.Text)
+			p.FillPath(&path, textColor)
 		case "path":
 			pts := make([][2]float32, len(op.Points))
 			for i, pt := range op.Points {
@@ -357,7 +419,7 @@ func (e *Editor) paintFormulaScaled(p *ui.Painter, box tex.Box, x, y, scale floa
 			if op.Width > 0 && scale < 1 {
 				sw = max(min(op.Width, 0.85), sw)
 			}
-			p.StrokePolyline(pts, sw, t.Text)
+			p.StrokePolyline(pts, sw, textColor)
 		}
 	}
 }

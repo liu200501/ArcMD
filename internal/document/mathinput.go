@@ -2,16 +2,20 @@ package document
 
 import "strings"
 
+func allowsDisplayMath(b *Block) bool {
+	for _, r := range b.Runs {
+		if r.Style.Code || r.Style.Kbd || r.Style.Link != "" || r.Style.NoMath {
+			return false
+		}
+	}
+	return true
+}
+
 // SingleLineDisplayMath extracts the formula from a single-line paragraph
 // fenced by $$ ... $$ on both sides (with at most 3 CommonMark leading spaces).
 func SingleLineDisplayMath(b *Block) (string, bool) {
-	if b == nil || b.Kind != "paragraph" {
+	if b == nil || b.Kind != "paragraph" || !allowsDisplayMath(b) {
 		return "", false
-	}
-	for _, r := range b.Runs {
-		if r.Style.Code || r.Style.Kbd || r.Style.Link != "" || r.Style.NoMath {
-			return "", false
-		}
 	}
 	raw := b.Text()
 	if strings.ContainsAny(raw, "\r\n\u2028") {
@@ -46,7 +50,7 @@ func (e *Engine) enterMath(leaf Leaf) bool {
 	source := b.Text()
 	if b.Kind == "paragraph" {
 		lead := len(source) - len(strings.TrimLeft(source, " "))
-		if lead <= 3 && strings.TrimRight(source[lead:], " \t") == "$$" {
+		if lead <= 3 && strings.TrimRight(source[lead:], " \t") == "$$" && allowsDisplayMath(b) {
 			e.Edit(func() {
 				b.Kind, b.Runs, b.Comments = "math", nil, nil
 				e.Anchor, e.Caret = leaf.Start, leaf.Start

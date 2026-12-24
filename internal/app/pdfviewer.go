@@ -72,6 +72,7 @@ func (d *document) reopenPDF() {
 		return
 	}
 	oldPage, oldFrac := d.pdf.Position()
+	oldZoom, oldFit := d.pdf.ViewState()
 	oldSidebar := d.pdf.SidebarOpen
 	d.pdf.Close()
 	full, err := resolveFile(d.space, d.rel)
@@ -89,8 +90,11 @@ func (d *document) reopenPDF() {
 	pdfDoc, openErr := pdfdoc.Open(full)
 	d.pdf = editor.NewPDFViewer(pdfDoc, openErr)
 	d.pdf.SidebarOpen = oldSidebar
-	if openErr == nil && (oldPage > 0 || oldFrac > 0) {
-		d.pdf.RestorePosition(oldPage, oldFrac)
+	if openErr == nil {
+		d.pdf.RestoreViewState(oldZoom, oldFit)
+		if oldPage > 0 || oldFrac > 0 {
+			d.pdf.RestorePosition(oldPage, oldFrac)
+		}
 	}
 }
 
@@ -224,6 +228,12 @@ func (a *App) pdfOptionsFor(d *document) editor.PDFOptions {
 		Title:      d.title(),
 		Async:      a.win != nil,
 		RevealFile: revealFn,
+		CreateCardFromCrop: func(pngBytes []byte, extractedText string, pageIndex int) {
+			a.openCreateCardFromPDFCrop(d, pngBytes, extractedText, pageIndex)
+		},
+		RelatedCards:    func() []editor.RelatedCardItem { return a.relatedCardItemsForDoc(d) },
+		OpenRelatedCard: a.openRelatedCard,
+		CardGeneration:  a.cardGen,
 	}
 }
 
@@ -316,12 +326,12 @@ func (a *App) openPDFFrom(d *document, rawURL string, split bool) {
 		}
 	}
 	if sp == nil && full != "" {
-		extSp, err := a.externalSpace()
+		extSp, err := a.ensureExternalSpace(!a.rememberExternal())
 		if err != nil {
 			a.notify("无法打开 PDF。%v", err)
 			return
 		}
-		name := extSp.AddExternal(full)
+		name := a.registerExternalFile(extSp, full)
 		a.saveState()
 		sp, rel = extSp, name
 	}

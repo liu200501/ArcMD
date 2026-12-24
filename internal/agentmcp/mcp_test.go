@@ -22,6 +22,7 @@ func TestFormatGuideTopics(t *testing.T) {
 		"<colgroup>",
 		".excalidraw.svg",
 		"arcmd-db:view",
+		"erDiagram",
 	} {
 		if !strings.Contains(all, needle) {
 			t.Fatalf("FormatGuide(all) missing %q", needle)

@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	xhtml "golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 )
@@ -64,6 +65,14 @@ var (
 	}
 )
 
+// inlineCSS only emits validated literals or known palette entries.
+func inlineCSS(value string, palette map[string]string) string {
+	if _, ok := document.ParseInlineHex(value); ok {
+		return value
+	}
+	return palette[value]
+}
+
 func validStyleName(name string, allowed []string) bool {
 	for _, item := range allowed {
 		if item == name {
@@ -77,17 +86,23 @@ func validStyleName(name string, allowed []string) bool {
 // as either a standard <mark> element or a <span> with both inline CSS (for
 // external Markdown viewers) and lossless data-* attributes (for ArcMD).
 func spanTagAndAttrs(s document.Style) (tag, attrs string) {
-	if s.Color == "" && s.Highlight == "light-yellow" && s.Annotation == "" {
+	if s.Color == "" && s.Background == "" && s.Highlight == "light-yellow" && s.Annotation == "" {
 		return "mark", ""
 	}
-	if s.Color == "" && s.Highlight == "" && s.Annotation == "" {
+	if s.Color == "" && s.Background == "" && s.Highlight == "" && s.Annotation == "" {
 		return "", ""
 	}
 	var css []string
 	var data []string
-	if hex := textColorHex[s.Color]; hex != "" {
+	if hex := inlineCSS(s.Color, textColorHex); hex != "" {
 		css = append(css, "color:"+hex)
 		data = append(data, `data-color="`+s.Color+`"`)
+	}
+	if hex := inlineCSS(s.Background, highlightHex); hex != "" {
+		data = append(data, `data-text-bg="`+s.Background+`"`)
+		if s.Highlight == "" {
+			css = append(css, "background-color:"+hex)
+		}
 	}
 	if hex := highlightHex[s.Highlight]; hex != "" {
 		css = append(css, "background-color:"+hex)
@@ -110,7 +125,7 @@ func spanTagAndAttrs(s document.Style) (tag, attrs string) {
 		case "strike", "cross":
 			css = append(css, "text-decoration:line-through "+markHex)
 		case "highlight":
-			if s.Highlight == "" {
+			if s.Highlight == "" && s.Background == "" {
 				bg := "#FFF67A"
 				if s.AnnotationColor != "" {
 					if h := highlightHex["light-"+s.AnnotationColor]; h != "" {
@@ -251,7 +266,25 @@ func matchTextColorCSS(val string, allowLightGray bool) string {
 		}
 		return ""
 	}
+	// Imported rich text keeps its own layout but not every muted designer tint:
+	// snapping a muddy brown/olive body color to the nearest palette swatch made
+	// pasted paragraphs look green. Only vivid colors map to a text swatch; a
+	// document's own Markdown colors keep the previous nearest-color matching.
+	if !allowLightGray && colorSaturation(r, g, b) < 0.5 {
+		return ""
+	}
 	return nearestPaletteColor(r, g, b, textColorHex, document.TextColors)
+}
+
+// colorSaturation is the HSL saturation (0–1) of an RGB color.
+func colorSaturation(r, g, b uint8) float64 {
+	rf, gf, bf := float64(r)/255, float64(g)/255, float64(b)/255
+	hi, lo := max(rf, max(gf, bf)), min(rf, min(gf, bf))
+	if hi == lo {
+		return 0
+	}
+	l := (hi + lo) / 2
+	return (hi - lo) / (1 - math.Abs(2*l-1))
 }
 
 func matchHighlightCSS(val string) string {
@@ -307,8 +340,11 @@ func applyNodeRichStyle(n *xhtml.Node, style document.Style, allowLightGray bool
 			style.Color = c
 		}
 	}
-	if c := attr(n, "data-color"); validStyleName(c, document.TextColors) {
+	if c := attr(n, "data-color"); document.ValidInlineColor(c, document.TextColors) {
 		style.Color = c
+	}
+	if bg := attr(n, "data-text-bg"); document.ValidInlineColor(bg, document.TextHighlights) {
+		style.Background = bg
 	}
 	if h := attr(n, "data-highlight"); validStyleName(h, document.TextHighlights) {
 		style.Highlight = h
@@ -330,7 +366,7 @@ func applyNodeRichStyle(n *xhtml.Node, style document.Style, allowLightGray bool
 			style.Color = c
 		}
 	}
-	if style.Highlight == "" {
+	if style.Highlight == "" && style.Background == "" {
 		bg := props["background-color"]
 		if bg == "" {
 			bg = props["background"]
@@ -373,8 +409,32 @@ func canUseMarkdownDelim(inner string, before, after rune, delim string) bool {
 // exportHTMLRuns renders runs as semantic HTML (for HTML blocks in Markdown and
 // clipboard HTML export), merging shared outer marks across adjacent runs.
 func exportHTMLRuns(runs []document.Run, preserveNoMath bool) string {
+	return exportHTMLRunsWithLatin(runs, preserveNoMath, false)
+}
+
+func exportHTMLRunsWithLatin(runs []document.Run, preserveNoMath, wrapLatin bool) string {
 	runs = document.Compact(runs)
-	return renderHTMLRunSlice(runs, preserveNoMath)
+	return renderHTMLRunSliceWithLatin(runs, preserveNoMath, wrapLatin)
+}
+
+func htmlEscapeWithLatin(text string) string {
+	segs := textlayout.SplitLatinSegments(text)
+	if len(segs) == 0 {
+		return ""
+	}
+	br := strings.NewReplacer("\u2028", "<br>", "\n", "<br>")
+	var out strings.Builder
+	for _, seg := range segs {
+		part := br.Replace(html.EscapeString(text[seg.Start:seg.End]))
+		if seg.Latin {
+			out.WriteString(`<span class="arcmd-latin">`)
+			out.WriteString(part)
+			out.WriteString(`</span>`)
+		} else {
+			out.WriteString(part)
+		}
+	}
+	return out.String()
 }
 
 func formatHTMLImgTag(img document.InlineImage) string {
@@ -405,6 +465,10 @@ func buildHTMLImgTag(img document.InlineImage) string {
 }
 
 func renderHTMLRunSlice(runs []document.Run, preserveNoMath bool) string {
+	return renderHTMLRunSliceWithLatin(runs, preserveNoMath, false)
+}
+
+func renderHTMLRunSliceWithLatin(runs []document.Run, preserveNoMath, wrapLatin bool) string {
 	var out strings.Builder
 	for i := 0; i < len(runs); {
 		r := runs[i]
@@ -415,8 +479,13 @@ func renderHTMLRunSlice(runs []document.Run, preserveNoMath bool) string {
 				i++
 				continue
 			}
-			s := html.EscapeString(r.Text)
-			s = strings.NewReplacer("\u2028", "<br>", "\n", "<br>").Replace(s)
+			var s string
+			if wrapLatin && !r.Style.Code {
+				s = htmlEscapeWithLatin(r.Text)
+			} else {
+				s = html.EscapeString(r.Text)
+				s = strings.NewReplacer("\u2028", "<br>", "\n", "<br>").Replace(s)
+			}
 			if r.Style.Code {
 				s = "<code>" + s + "</code>"
 			}
@@ -439,11 +508,12 @@ func renderHTMLRunSlice(runs []document.Run, preserveNoMath bool) string {
 		for k := i; k < j; k++ {
 			sub[k-i] = clearHTMLMark(runs[k], kind)
 		}
-		inner := renderHTMLRunSlice(sub, preserveNoMath)
+		childLatin := wrapLatin && kind != "kbd"
+		inner := renderHTMLRunSliceWithLatin(sub, preserveNoMath, childLatin)
 		switch kind {
 		case "link":
 			if safeHTMLURL(val) {
-				out.WriteString(`<a href="` + html.EscapeString(val) + `">` + inner + "</a>")
+				out.WriteString(webLinkHTML(val, r.Style.Web.Display(), inner))
 			} else {
 				out.WriteString(inner)
 			}
@@ -488,8 +558,9 @@ func outerHTMLMark(s document.Style) (kind, val string) {
 		return "underline", "1"
 	case s.Script != "":
 		return "script", s.Script
-	case s.Color != "" || s.Highlight != "" || s.Annotation != "":
-		return "span", fmt.Sprintf("%s|%s|%s|%s", s.Color, s.Highlight, s.Annotation, s.AnnotationColor)
+	case s.Color != "" || s.Background != "" || s.Highlight != "" || s.Annotation != "":
+		_, val := hasHTMLMark(s, "span")
+		return "span", val
 	}
 	return "", ""
 }
@@ -511,8 +582,8 @@ func hasHTMLMark(s document.Style, kind string) (bool, string) {
 	case "script":
 		return s.Script != "", s.Script
 	case "span":
-		on := s.Color != "" || s.Highlight != "" || s.Annotation != ""
-		return on, fmt.Sprintf("%s|%s|%s|%s", s.Color, s.Highlight, s.Annotation, s.AnnotationColor)
+		on := s.Color != "" || s.Background != "" || s.Highlight != "" || s.Annotation != ""
+		return on, fmt.Sprintf("%s|%s|%s|%s|%s", s.Color, s.Background, s.Highlight, s.Annotation, s.AnnotationColor)
 	}
 	return false, ""
 }
@@ -521,6 +592,7 @@ func clearHTMLMark(r document.Run, kind string) document.Run {
 	switch kind {
 	case "link":
 		r.Style.Link = ""
+		r.Style.Web = document.WebLink{}
 	case "kbd":
 		r.Style.Kbd = false
 	case "bold":
@@ -534,7 +606,7 @@ func clearHTMLMark(r document.Run, kind string) document.Run {
 	case "script":
 		r.Style.Script = ""
 	case "span":
-		r.Style.Color, r.Style.Highlight = "", ""
+		r.Style.Color, r.Style.Background, r.Style.Highlight = "", "", ""
 		r.Style.Annotation, r.Style.AnnotationColor = "", ""
 	}
 	return r
@@ -770,6 +842,7 @@ func applyElementTagStyle(n *xhtml.Node, style document.Style) document.Style {
 	case atom.A:
 		if href := strings.TrimSpace(attr(n, "href")); safeLinkURL(href) {
 			style.Link = href
+			style.Web = readLinkDisplay(n, href).WebLink()
 		}
 	}
 	return style
@@ -867,10 +940,11 @@ func applyInlineHTMLToken(raw string, stack *[]htmlStyleFrame, style *document.S
 			case atom.Mark:
 				style.Highlight = ""
 			case atom.Span, atom.Font:
-				style.Color, style.Highlight = "", ""
+				style.Color, style.Background, style.Highlight = "", "", ""
 				style.Annotation, style.AnnotationColor = "", ""
 			case atom.A:
 				style.Link = ""
+				style.Web = document.WebLink{}
 			case atom.Kbd:
 				style.Kbd = false
 			case atom.Code, atom.Samp, atom.Tt:

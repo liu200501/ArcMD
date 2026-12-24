@@ -10,6 +10,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
 	"github.com/egoist/mygo/style"
@@ -397,6 +398,15 @@ func paintGrainTint(p *ui.Painter, r ui.Rect, radius float32, tint style.Color, 
 	})
 }
 
+// applySpaceScrollbar tints the theme's scrollbar palette to match the active
+// Space's hue while preserving contrast on both chrome and paper surfaces.
+func applySpaceScrollbar(t *ui.Theme, accent style.Color, onPaper bool) {
+	st := uiscroll.StyleFor(accent, t.Text, t.Dark, onPaper)
+	t.Scrollbar = st.Thumb
+	t.ScrollbarWidth = st.ThumbWidth
+	t.ScrollbarStyle = st
+}
+
 // spaceTheme is the window's chrome in the space's look, as Arc paints its
 // whole window: light or dark as the look is, whatever the system shows,
 // with the look's ink and accent. The document's card uses its own white
@@ -413,6 +423,7 @@ func spaceTheme(base *ui.Theme, l spaceLook) *ui.Theme {
 	t.Focus = acc.Alpha(0.55)
 	t.Selection = acc.Alpha(0.28)
 	t.Radius = 8
+	applySpaceScrollbar(&t, acc, false)
 	return &t
 }
 
@@ -429,6 +440,7 @@ func (a *App) spaceBarTheme(t *ui.Theme) *ui.Theme {
 	lt.Text = ink
 	lt.TextMuted = ink.Alpha(0.64)
 	lt.Accent = style.Hex(space.ToolbarHex(a.look.Accent, false))
+	applySpaceScrollbar(&lt, lt.Accent, false)
 	return &lt
 }
 
@@ -451,6 +463,9 @@ func mixThemes(x, y *ui.Theme, f float32) ui.Theme {
 		{&out.Selection, &x.Selection, &y.Selection}, {&out.Focus, &x.Focus, &y.Focus},
 		{&out.Inverse, &x.Inverse, &y.Inverse}, {&out.InverseText, &x.InverseText, &y.InverseText},
 		{&out.Scrollbar, &x.Scrollbar, &y.Scrollbar},
+		{&out.ScrollbarStyle.Thumb, &x.ScrollbarStyle.Thumb, &y.ScrollbarStyle.Thumb},
+		{&out.ScrollbarStyle.Hover, &x.ScrollbarStyle.Hover, &y.ScrollbarStyle.Hover},
+		{&out.ScrollbarStyle.Active, &x.ScrollbarStyle.Active, &y.ScrollbarStyle.Active},
 	} {
 		*c.out = mixColor(*c.x, *c.y, f)
 	}
@@ -459,8 +474,21 @@ func mixThemes(x, y *ui.Theme, f float32) ui.Theme {
 
 // darknessOf is how dark a theme is, from its background: 0 for a light
 // one, 1 for a dark one, and between while two spaces' looks are mixed.
+// Tinted or translucent surfaces (such as spaceModalTheme or custom paper)
+// are never mid-paging blends between LightTheme and DarkTheme, so they use
+// t.Dark directly rather than letting a colored light backdrop wash light-mode
+// ink into mid-gray.
 func darknessOf(t *ui.Theme) float32 {
+	if t == nil {
+		return 0
+	}
 	b := t.Background
+	if b.A < 255 || t.Surface.A < 255 || max(b.R, max(b.G, b.B))-min(b.R, min(b.G, b.B)) > 6 {
+		if t.Dark {
+			return 1
+		}
+		return 0
+	}
 	l := (float32(b.R) + float32(b.G) + float32(b.B)) / (3 * 255)
 	return min(max((0.9-l)/0.7, 0), 1)
 }
@@ -489,6 +517,34 @@ func accentFill(l spaceLook) style.Color {
 	}
 	c.A = 255
 	for i := 0; i < 16 && 1.05/(relLuminance(c)+0.05) < 4.5; i++ {
+		c = c.Mix(black, 0.06)
+	}
+	return c
+}
+
+// accentInk derives a high-contrast foreground text/icon accent from t.Accent
+// for reading directly on t's surface. Because spaceTheme sets t.Accent to
+// accentFill (darkened for white text on solid buttons), dark surfaces lift it
+// toward white so links, tags, and icons remain crisp on dark cards and modals.
+func accentInk(t *ui.Theme) style.Color {
+	if t == nil {
+		return style.Hex("#2563EB")
+	}
+	c := t.Accent
+	if c.A == 0 {
+		if t.Dark {
+			return style.Hex("#93C5FD")
+		}
+		return style.Hex("#2563EB")
+	}
+	c.A = 255
+	if t.Dark {
+		for i := 0; i < 16 && relLuminance(c) < 0.42; i++ {
+			c = c.Mix(white, 0.12)
+		}
+		return c
+	}
+	for i := 0; i < 16 && 1.05/(relLuminance(c)+0.05) < 4.8; i++ {
 		c = c.Mix(black, 0.06)
 	}
 	return c
@@ -627,7 +683,7 @@ func dragCardColors(t *ui.Theme, l spaceLook) dragCardLook {
 		}
 	}
 	return dragCardLook{
-		fill:      face.Mix(white, 0.86).Alpha(0.97),
+		fill:      face.Mix(white, 0.34).Alpha(0.97),
 		rim:       black.Alpha(0.10),
 		shadow:    black.Alpha(0.16),
 		badgeFill: black.Alpha(0.08),
@@ -780,6 +836,7 @@ func documentTheme(dark bool) *ui.Theme {
 	t.Accent = style.Hex("#336DF4")
 	t.Selection = style.Hex("#1456F02E")
 	t.Focus = t.Accent.Alpha(0.55)
+	applySpaceScrollbar(&t, t.Accent, true)
 	return &t
 }
 
@@ -796,6 +853,7 @@ func darkPaperTheme() *ui.Theme {
 	t.Accent = style.Hex("#4C88FF")
 	t.Selection = style.Hex("#4C88FF4D")
 	t.Focus = t.Accent.Alpha(0.55)
+	applySpaceScrollbar(&t, t.Accent, true)
 	return &t
 }
 
@@ -967,16 +1025,20 @@ func pageStyleWith(dark bool, cfg *prefs.StyleConfig) editor.Page {
 	return p
 }
 
+var cardColors = editor.DefaultCardKindColors()
+
 // pageStyle are the page's colors beyond the theme, from the same Feishu
 // document theme: blue list markers, gray code blocks with line numbers,
 // and callouts tinted with a matching border. Dark paper has its own.
 func pageStyle(dark bool) editor.Page {
 	if dark {
 		p := darkPageStyle()
+		p.CardColors = cardColors
 		p.ImageShadow = style.Hex("#00000026")
 		return p
 	}
 	return editor.Page{
+		CardColors:  cardColors,
 		ImageShadow: style.Hex("#00000014"),
 		MathBorder:  style.Hex("#DEE0E3"),
 		MathShadow:  style.Hex("#0000001F"),
@@ -1038,6 +1100,23 @@ func pageStyle(dark bool) editor.Page {
 		},
 		FindMatch:   style.Hex("#FFF67ACC"),
 		FindCurrent: style.Hex("#FFA53D"),
+		Comment: editor.CommentStyle{
+			Fill:            style.Hex("#F59E0B").Alpha(0.13),
+			Underline:       style.Hex("#D97706").Alpha(0.42),
+			ActiveFill:      style.Hex("#F59E0B").Alpha(0.25),
+			ActiveUnderline: style.Hex("#D97706").Alpha(0.92),
+			OverlapFill:     style.Hex("#F59E0B").Alpha(0.24),
+			OverlapActive:   style.Hex("#F59E0B").Alpha(0.36),
+			DraftFill:       style.Hex("#F59E0B").Alpha(0.22),
+			DraftUnderline:  style.Hex("#D97706").Alpha(0.85),
+			ResolvedFill:    style.Hex("#1F2329").Alpha(0.055),
+			ResolvedLine:    style.Hex("#1F2329").Alpha(0.18),
+			BadgeFill:       style.Hex("#1F2329").Alpha(0.05),
+			BadgeHover:      style.Hex("#1F2329").Alpha(0.10),
+			BadgeActive:     style.Hex("#F59E0B").Alpha(0.16),
+			BadgeInk:        style.Hex("#1F2329").Alpha(0.55),
+			BadgeActiveInk:  style.Hex("#B45309"),
+		},
 		// Text colors and highlights, by document.TextColors and
 		// document.TextHighlights name.
 		TextColors: map[string]style.Color{
@@ -1076,6 +1155,21 @@ func pageStyle(dark bool) editor.Page {
 			"purple": {Fill: style.Hex("#F6F1FE"), Border: style.Hex("#CDB2FA"), Icon: style.Hex("#6425D0")},
 			"yellow": {Fill: style.Hex("#FFF5EB"), Border: style.Hex("#FED4A4"), Icon: style.Hex("#DE7802")},
 			"red":    {Fill: style.Hex("#FEF1F1"), Border: style.Hex("#FBBFBC"), Icon: style.Hex("#D83931")},
+		},
+		// A flowchart gives its subgraphs these tones in turn.
+		Diagram: editor.DiagramStyle{
+			Card:       style.Hex("#FFFFFF"),
+			CardLine:   style.Hex("#DADDE2"),
+			CardShadow: style.Hex("#1F232912"),
+			Edge:       style.Hex("#8A919C"),
+			Tones: [...]editor.DiagramTone{
+				{Fill: style.Hex("#F0F4FF"), Line: style.Hex("#BACEFD"), Ink: style.Hex("#245BDB")},
+				{Fill: style.Hex("#F6F1FE"), Line: style.Hex("#CDB2FA"), Ink: style.Hex("#6425D0")},
+				{Fill: style.Hex("#F0FBEF"), Line: style.Hex("#B7EDB1"), Ink: style.Hex("#23801A")},
+				{Fill: style.Hex("#FFF5EB"), Line: style.Hex("#FED4A4"), Ink: style.Hex("#B26206")},
+				{Fill: style.Hex("#EAF8F7"), Line: style.Hex("#A9E3DD"), Ink: style.Hex("#0F7A70")},
+				{Fill: style.Hex("#F5F6F7"), Line: style.Hex("#DEE0E3"), Ink: style.Hex("#646A73")},
+			},
 		},
 		Whiteboard: editor.WhiteboardStyle{
 			Canvas:       style.Hex("#FFFFFF"),
@@ -1188,6 +1282,23 @@ func darkPageStyle() editor.Page {
 		},
 		FindMatch:   style.Hex("#FFE92859"),
 		FindCurrent: style.Hex("#C9761E"),
+		Comment: editor.CommentStyle{
+			Fill:            style.Hex("#FBBF24").Alpha(0.14),
+			Underline:       style.Hex("#FBBF24").Alpha(0.45),
+			ActiveFill:      style.Hex("#FBBF24").Alpha(0.26),
+			ActiveUnderline: style.Hex("#FBBF24").Alpha(0.95),
+			OverlapFill:     style.Hex("#FBBF24").Alpha(0.24),
+			OverlapActive:   style.Hex("#FBBF24").Alpha(0.38),
+			DraftFill:       style.Hex("#FBBF24").Alpha(0.24),
+			DraftUnderline:  style.Hex("#FBBF24").Alpha(0.90),
+			ResolvedFill:    white.Alpha(0.065),
+			ResolvedLine:    white.Alpha(0.20),
+			BadgeFill:       white.Alpha(0.08),
+			BadgeHover:      white.Alpha(0.14),
+			BadgeActive:     style.Hex("#FBBF24").Alpha(0.20),
+			BadgeInk:        white.Alpha(0.62),
+			BadgeActiveInk:  style.Hex("#FCD34D"),
+		},
 		TextColors: map[string]style.Color{
 			"gray": style.Hex("#8F959E"), "red": style.Hex("#F76964"), "orange": style.Hex("#FF9A2E"), "yellow": style.Hex("#FFC60A"),
 			"green": style.Hex("#51C443"), "blue": style.Hex("#5B93FF"), "purple": style.Hex("#A57CF5"),
@@ -1221,6 +1332,20 @@ func darkPageStyle() editor.Page {
 			"purple": {Fill: style.Hex("#2E2640"), Border: style.Hex("#4B3A76"), Icon: style.Hex("#A57CF5")},
 			"yellow": {Fill: style.Hex("#3B2D21"), Border: style.Hex("#694824"), Icon: style.Hex("#FF9A2E")},
 			"red":    {Fill: style.Hex("#3B2527"), Border: style.Hex("#6B3435"), Icon: style.Hex("#F76964")},
+		},
+		Diagram: editor.DiagramStyle{
+			Card:       style.Hex("#2B2D31"),
+			CardLine:   style.Hex("#43464D"),
+			CardShadow: style.Hex("#00000047"),
+			Edge:       style.Hex("#7C818A"),
+			Tones: [...]editor.DiagramTone{
+				{Fill: style.Hex("#232B3F"), Line: style.Hex("#36476F"), Ink: style.Hex("#8FB4FF")},
+				{Fill: style.Hex("#2C2740"), Line: style.Hex("#4B3F70"), Ink: style.Hex("#BFA3FA")},
+				{Fill: style.Hex("#233029"), Line: style.Hex("#38533F"), Ink: style.Hex("#8BD48A")},
+				{Fill: style.Hex("#352B22"), Line: style.Hex("#5E4830"), Ink: style.Hex("#F2B26B")},
+				{Fill: style.Hex("#20302F"), Line: style.Hex("#33524F"), Ink: style.Hex("#76D0C6")},
+				{Fill: style.Hex("#27282C"), Line: style.Hex("#3A3C42"), Ink: style.Hex("#A2A5AB")},
+			},
 		},
 		Whiteboard: editor.WhiteboardStyle{
 			Canvas:       style.Hex("#1F2023"),
@@ -1502,13 +1627,23 @@ func spaceModalTheme(base *ui.Theme, l spaceLook) *ui.Theme {
 		cp.SurfaceHover = white.Alpha(0.15)
 		cp.SurfacePressed = white.Alpha(0.06)
 		cp.Border = white.Alpha(0.13)
+		cp.Text = white.Alpha(0.94)
+		cp.TextMuted = white.Alpha(0.70)
 	} else {
 		cp.Background = face.Mix(white, 0.44)
 		cp.Surface = white.Alpha(0.54)
 		cp.SurfaceHover = white.Alpha(0.76)
 		cp.SurfacePressed = white.Alpha(0.38)
 		cp.Border = l.text.Alpha(0.12)
+		if l.text.A > 0 {
+			cp.Text = l.text
+			cp.TextMuted = l.text.Alpha(0.66)
+		} else {
+			cp.Text = black.Alpha(0.92)
+			cp.TextMuted = black.Alpha(0.64)
+		}
 	}
+	applySpaceScrollbar(&cp, accentFill(l), false)
 	return &cp
 }
 
@@ -2052,6 +2187,7 @@ func settingsContentTheme(base *ui.Theme, pal settingsLook) *ui.Theme {
 	cp.AccentPressed = pal.accent.Mix(black, 0.14)
 	cp.Focus = pal.accent.Alpha(0.55)
 	cp.Selection = pal.accent.Alpha(0.22)
+	applySpaceScrollbar(&cp, pal.accent, true)
 	return &cp
 }
 
@@ -2841,5 +2977,318 @@ func sponsorColors(t *ui.Theme, l spaceLook) sponsorLook {
 		scanHint:   style.Hex("#59636E"),
 		closeInk:   ink.Alpha(0.65),
 		closeHover: black.Alpha(0.07),
+	}
+}
+
+// phoneField is translucent enough to keep the space gradient continuous
+// across the search bar and its recent-documents button.
+func phoneField(t *ui.Theme) style.Color {
+	return pick(t, white.Alpha(.38), white.Alpha(.10))
+}
+
+type commentPalette struct {
+	cardBg         style.Color
+	cardActiveBg   style.Color
+	cardBorder     style.Color
+	cardActiveRim  style.Color
+	popoverBg      style.Color
+	popoverBorder  style.Color
+	popoverShadow  style.Color
+	text           style.Color
+	muted          style.Color
+	subtle         style.Color
+	line           style.Color
+	threadLine     style.Color
+	quoteBar       style.Color
+	quoteText      style.Color
+	resolvedBg     style.Color
+	resolvedBadge  style.Color
+	resolvedInk    style.Color
+	warnBg         style.Color
+	warnText       style.Color
+	inputBg        style.Color
+	inputBorder    style.Color
+	inputFocusRim  style.Color
+	accent         style.Color
+	onAccent       style.Color
+	sendMutedBg    style.Color
+	sendMutedInk   style.Color
+	segTrack       style.Color
+	segTrackBorder style.Color
+	segActiveBg    style.Color
+	segActiveRim   style.Color
+	segShadow      style.Color
+	hoverBg        style.Color
+	avatarMeBg     style.Color
+	avatarMeInk    style.Color
+	avatarAgentBg  style.Color
+	avatarAgentInk style.Color
+	avatarOtherBg  style.Color
+	avatarOtherInk style.Color
+	btnConfirmBg   style.Color
+	btnCancelBg    style.Color
+}
+
+func commentColors(dark bool, look spaceLook) commentPalette {
+	acc := accentFill(look)
+	if dark {
+		return commentPalette{
+			cardBg:         style.Hex("#26272B"),
+			cardActiveBg:   style.Hex("#2B2C32"),
+			cardBorder:     white.Alpha(0.08),
+			cardActiveRim:  style.Hex("#FBBF24").Alpha(0.42),
+			popoverBg:      style.Hex("#232429"),
+			popoverBorder:  white.Alpha(0.11),
+			popoverShadow:  black.Alpha(0.46),
+			text:           style.Hex("#E3E4E7"),
+			muted:          style.Hex("#9CA3AF"),
+			subtle:         style.Hex("#C5C8CE"),
+			line:           white.Alpha(0.08),
+			threadLine:     white.Alpha(0.16),
+			quoteBar:       style.Hex("#FBBF24"),
+			quoteText:      style.Hex("#A1A6B0"),
+			resolvedBg:     white.Alpha(0.055),
+			resolvedBadge:  style.RGBA(34, 197, 94, 0.14),
+			resolvedInk:    style.Hex("#4ADE80"),
+			warnBg:         style.RGBA(245, 158, 11, 0.14),
+			warnText:       style.Hex("#FBBF24"),
+			inputBg:        style.Hex("#1A1B1E"),
+			inputBorder:    white.Alpha(0.10),
+			inputFocusRim:  acc.Alpha(0.65),
+			accent:         acc,
+			onAccent:       white,
+			sendMutedBg:    white.Alpha(0.10),
+			sendMutedInk:   white.Alpha(0.35),
+			segTrack:       white.Alpha(0.05),
+			segTrackBorder: white.Alpha(0.08),
+			segActiveBg:    white.Alpha(0.14),
+			segActiveRim:   white.Alpha(0.16),
+			segShadow:      black.Alpha(0.24),
+			hoverBg:        white.Alpha(0.08),
+			avatarMeBg:     acc.Alpha(0.24),
+			avatarMeInk:    acc.MixOklab(white, 0.45),
+			avatarAgentBg:  style.Hex("#F59E0B").Alpha(0.20),
+			avatarAgentInk: style.Hex("#FCD34D"),
+			avatarOtherBg:  style.Hex("#10B981").Alpha(0.22),
+			avatarOtherInk: style.Hex("#6EE7B7"),
+			btnConfirmBg:   acc,
+			btnCancelBg:    white.Alpha(0.16),
+		}
+	}
+	return commentPalette{
+		cardBg:         white.Alpha(0.92),
+		cardActiveBg:   white,
+		cardBorder:     black.Alpha(0.075),
+		cardActiveRim:  style.Hex("#D97706").Alpha(0.45),
+		popoverBg:      white,
+		popoverBorder:  black.Alpha(0.09),
+		popoverShadow:  style.RGBA(15, 23, 42, 0.16),
+		text:           style.Hex("#1F2329"),
+		muted:          style.Hex("#8F959E"),
+		subtle:         style.Hex("#646A73"),
+		line:           black.Alpha(0.065),
+		threadLine:     black.Alpha(0.14),
+		quoteBar:       style.Hex("#F59E0B"),
+		quoteText:      style.Hex("#646A73"),
+		resolvedBg:     white.Alpha(0.68),
+		resolvedBadge:  style.RGBA(22, 163, 74, 0.11),
+		resolvedInk:    style.Hex("#15803D"),
+		warnBg:         style.RGBA(217, 119, 6, 0.10),
+		warnText:       style.Hex("#B45309"),
+		inputBg:        style.Hex("#F7F8FA"),
+		inputBorder:    black.Alpha(0.09),
+		inputFocusRim:  acc.Alpha(0.65),
+		accent:         acc,
+		onAccent:       white,
+		sendMutedBg:    black.Alpha(0.08),
+		sendMutedInk:   black.Alpha(0.35),
+		segTrack:       black.Alpha(0.045),
+		segTrackBorder: black.Alpha(0.06),
+		segActiveBg:    white,
+		segActiveRim:   black.Alpha(0.07),
+		segShadow:      style.RGBA(15, 23, 42, 0.08),
+		hoverBg:        black.Alpha(0.06),
+		avatarMeBg:     acc.Alpha(0.14),
+		avatarMeInk:    acc,
+		avatarAgentBg:  style.Hex("#F59E0B").Alpha(0.15),
+		avatarAgentInk: style.Hex("#B45309"),
+		avatarOtherBg:  style.Hex("#059669").Alpha(0.13),
+		avatarOtherInk: style.Hex("#047857"),
+		btnConfirmBg:   acc,
+		btnCancelBg:    black.Alpha(0.18),
+	}
+}
+
+// gitPanelPalette defines the color tokens for the built-in Git right drawer
+// (Checkpoints timeline, Activity stream, diff squares, conflict preview, and
+// the commit/merge animation waves).
+type gitPanelPalette struct {
+	cardBg, cardBorder        style.Color
+	rowHover                  style.Color
+	chipBg, chipBorder        style.Color
+	noteBg, noteBorder        style.Color
+	rewindBg, rewindBorder    style.Color
+	rewindInk                 style.Color
+	composerBg                style.Color
+	composerBorder            style.Color
+	composerFocusRim          style.Color
+	pillBg, pillBorder        style.Color
+	segTrack, segTrackBorder  style.Color
+	segActiveBg, segActiveRim style.Color
+	segShadow                 style.Color
+	text, muted, subtle, line style.Color
+
+	railActive      style.Color
+	railActiveHalo  style.Color
+	railInactive    style.Color
+	railBranches    [4]style.Color
+	accent          style.Color
+	onAccent        style.Color
+	sendMutedBg     style.Color
+	sendMutedInk    style.Color
+	addInk, delInk  style.Color
+	sqAdd, sqDel    style.Color
+	sqEmpty         style.Color
+	conflict        style.Color
+	conflictBg      style.Color
+	conflictBorder  style.Color
+	ready           style.Color
+	readyBg         style.Color
+	readyBorder     style.Color
+	merged          style.Color
+	mergedBg        style.Color
+	mergedBorder    style.Color
+	progressBar     style.Color
+	popoverBg       style.Color
+	popoverBorder   style.Color
+	popoverShadow   style.Color
+	branchBadgeBg   style.Color
+	branchBadgeInk  style.Color
+	branchBadgeSide style.Color
+}
+
+func gitPanelColors(dark bool, look spaceLook) gitPanelPalette {
+	acc := accentFill(look)
+	if dark {
+		return gitPanelPalette{
+			cardBg:           style.Hex("#18191C"),
+			cardBorder:       white.Alpha(0.08),
+			rowHover:         white.Alpha(0.065),
+			chipBg:           white.Alpha(0.065),
+			chipBorder:       white.Alpha(0.09),
+			noteBg:           style.Hex("#141518"),
+			noteBorder:       white.Alpha(0.085),
+			rewindBg:         style.Hex("#26272B"),
+			rewindBorder:     white.Alpha(0.14),
+			rewindInk:        style.Hex("#F3F4F6"),
+			composerBg:       style.Hex("#1C1D20"),
+			composerBorder:   white.Alpha(0.10),
+			composerFocusRim: acc.Alpha(0.65),
+			pillBg:           style.Hex("#232428"),
+			pillBorder:       white.Alpha(0.11),
+			segTrack:         white.Alpha(0.05),
+			segTrackBorder:   white.Alpha(0.08),
+			segActiveBg:      white.Alpha(0.14),
+			segActiveRim:     white.Alpha(0.16),
+			segShadow:        black.Alpha(0.24),
+			text:             style.Hex("#ECEEF2"),
+			muted:            style.Hex("#8B909B"),
+			subtle:           style.Hex("#B3B8C2"),
+			line:             white.Alpha(0.075),
+			railActive:       style.Hex("#3B82F6"),
+			railActiveHalo:   style.Hex("#3B82F6").Alpha(0.28),
+			railInactive:     style.Hex("#4B505A"),
+			railBranches: [4]style.Color{
+				style.Hex("#3B82F6"),
+				style.Hex("#14B8A6"),
+				style.Hex("#8B5CF6"),
+				style.Hex("#F59E0B"),
+			},
+			accent:          style.Hex("#3B82F6"),
+			onAccent:        white,
+			sendMutedBg:     white.Alpha(0.10),
+			sendMutedInk:    white.Alpha(0.38),
+			addInk:          style.Hex("#4ADE80"),
+			delInk:          style.Hex("#F87171"),
+			sqAdd:           style.Hex("#22C55E"),
+			sqDel:           style.Hex("#EF4444"),
+			sqEmpty:         white.Alpha(0.16),
+			conflict:        style.Hex("#F59E0B"),
+			conflictBg:      style.Hex("#F59E0B").Alpha(0.14),
+			conflictBorder:  style.Hex("#F59E0B").Alpha(0.34),
+			ready:           style.Hex("#22C55E"),
+			readyBg:         style.Hex("#22C55E").Alpha(0.14),
+			readyBorder:     style.Hex("#22C55E").Alpha(0.32),
+			merged:          style.Hex("#A855F7"),
+			mergedBg:        style.Hex("#A855F7").Alpha(0.16),
+			mergedBorder:    style.Hex("#A855F7").Alpha(0.36),
+			progressBar:     style.Hex("#22C55E"),
+			popoverBg:       style.Hex("#202126"),
+			popoverBorder:   white.Alpha(0.12),
+			popoverShadow:   black.Alpha(0.45),
+			branchBadgeBg:   style.Hex("#3B82F6").Alpha(0.18),
+			branchBadgeInk:  style.Hex("#93C5FD"),
+			branchBadgeSide: white.Alpha(0.08),
+		}
+	}
+	return gitPanelPalette{
+		cardBg:           white.Alpha(0.95),
+		cardBorder:       black.Alpha(0.08),
+		rowHover:         black.Alpha(0.045),
+		chipBg:           style.Hex("#F4F5F7"),
+		chipBorder:       black.Alpha(0.08),
+		noteBg:           style.Hex("#F8F9FB"),
+		noteBorder:       black.Alpha(0.08),
+		rewindBg:         white,
+		rewindBorder:     black.Alpha(0.12),
+		rewindInk:        style.Hex("#18181B"),
+		composerBg:       white,
+		composerBorder:   black.Alpha(0.10),
+		composerFocusRim: acc.Alpha(0.60),
+		pillBg:           white,
+		pillBorder:       black.Alpha(0.10),
+		segTrack:         black.Alpha(0.045),
+		segTrackBorder:   black.Alpha(0.06),
+		segActiveBg:      white,
+		segActiveRim:     black.Alpha(0.07),
+		segShadow:        style.RGBA(15, 23, 42, 0.08),
+		text:             style.Hex("#18181B"),
+		muted:            style.Hex("#71717A"),
+		subtle:           style.Hex("#52525B"),
+		line:             black.Alpha(0.065),
+		railActive:       style.Hex("#2563EB"),
+		railActiveHalo:   style.Hex("#2563EB").Alpha(0.20),
+		railInactive:     style.Hex("#CBD5E1"),
+		railBranches: [4]style.Color{
+			style.Hex("#2563EB"),
+			style.Hex("#0D9488"),
+			style.Hex("#7C3AED"),
+			style.Hex("#D97706"),
+		},
+		accent:          style.Hex("#2563EB"),
+		onAccent:        white,
+		sendMutedBg:     black.Alpha(0.08),
+		sendMutedInk:    black.Alpha(0.35),
+		addInk:          style.Hex("#15803D"),
+		delInk:          style.Hex("#DC2626"),
+		sqAdd:           style.Hex("#16A34A"),
+		sqDel:           style.Hex("#DC2626"),
+		sqEmpty:         black.Alpha(0.13),
+		conflict:        style.Hex("#D97706"),
+		conflictBg:      style.Hex("#D97706").Alpha(0.12),
+		conflictBorder:  style.Hex("#D97706").Alpha(0.30),
+		ready:           style.Hex("#16A34A"),
+		readyBg:         style.Hex("#16A34A").Alpha(0.11),
+		readyBorder:     style.Hex("#16A34A").Alpha(0.28),
+		merged:          style.Hex("#9333EA"),
+		mergedBg:        style.Hex("#9333EA").Alpha(0.12),
+		mergedBorder:    style.Hex("#9333EA").Alpha(0.28),
+		progressBar:     style.Hex("#16A34A"),
+		popoverBg:       white,
+		popoverBorder:   black.Alpha(0.10),
+		popoverShadow:   style.RGBA(15, 23, 42, 0.16),
+		branchBadgeBg:   style.Hex("#2563EB").Alpha(0.11),
+		branchBadgeInk:  style.Hex("#1D4ED8"),
+		branchBadgeSide: black.Alpha(0.06),
 	}
 }

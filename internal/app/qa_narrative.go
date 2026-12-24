@@ -17,9 +17,19 @@ func (a *App) qaNarrativeRow(turn *qaTurn, index int) {
 	if text == "" {
 		return
 	}
+	spaceID := ""
+	if a != nil && a.state != nil {
+		if sp := a.state.ActiveSpace(); sp != nil {
+			spaceID = sp.ID
+		}
+	}
+	runs := qaParseInlineRuns(text)
+	fade := &qaFade{}
+	idx := 0
 
 	ui.Row().Key("narrative").Style(s.Gap(8), s.Padding(1, 2, 1, 2), s.Align(s.Stretch)).Children(func() {
 		ui.Box().Key("rail").Style(s.Width(2), s.Radius(1), s.Margin(3, 0, 3, 0), s.Background(s.Palette.Border.Alpha(0.65)), s.NoShrink(true))
-		ui.Text(text).Key("text").Style(s.FontSize(13), s.LineHeight(1.6), s.TextColor(s.Palette.TextMuted), s.Shrink(1), s.MinWidth(0)).Selectable()
+		a.qaMarkdownText("text", spaceID, nil, turn, runs, fade, &idx, s.Palette.TextMuted, 13, nil).
+			Style(s.LineHeight(1.6), s.Shrink(1), s.MinWidth(0))
 	})
 }

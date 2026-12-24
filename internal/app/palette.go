@@ -15,6 +15,10 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/search"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/spacegit"
+	"github.com/Ciao1019/ArcMD/internal/uimenu"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
+	"github.com/Ciao1019/ArcMD/internal/uistate"
 	"github.com/Ciao1019/ArcMD/internal/update"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
@@ -22,17 +26,20 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// paletteLimit is how many results the command bar shows.
+// paletteLimit caps named results in the regular command bar.
 const paletteLimit = 9
+
+const commandPrefix = ">"
 
 // palette is the command bar's state.
 type palette struct {
-	open      bool
-	query     string
-	lastQuery string
-	index     int
-	reveal    bool
-	pane      *splitPane // document picker for one split pane
+	open           bool
+	searchDeferred bool
+	query          string
+	lastQuery      string
+	index          int
+	reveal         bool
+	pane           *splitPane // document picker for one split pane
 	// bookmarks lists the bookmarks instead (bookmarks.go); renaming is
 	// the one being named while renameOn, newLabel what is typed.
 	bookmarks     bool
@@ -69,8 +76,20 @@ type action struct {
 type palettePillMatch struct{}
 
 func (a *App) openPalette() {
-	a.palette = palette{open: true}
-	defer a.modelChanged()
+	a.openPaletteWithQuery("")
+}
+
+func (a *App) openPaletteWithQuery(query string) {
+	a.clearPendingDocumentFocus()
+	// Direct command access needs neither document names nor full-text hits.
+	a.palette = palette{open: true, query: query, searchDeferred: strings.HasPrefix(query, commandPrefix)}
+	if !a.palette.searchDeferred {
+		a.preparePaletteSearch()
+	}
+	a.modelChanged()
+}
+
+func (a *App) preparePaletteSearch() {
 	// Other spaces' folders are read again for their documents' names,
 	// and the index takes in what changed since.
 	active := a.state.ActiveSpace()
@@ -193,6 +212,13 @@ func (a *App) actions() []action {
 		id := s.ID
 		out = append(out, action{kind: i18n.T("空间"), title: i18n.T("切换到 ") + s.Name, hint: s.Icon, run: func() { a.switchSpace(id) }})
 	}
+	return a.appendCommands(out)
+}
+
+// appendCommands keeps the same context checks for built-in and plugin
+// commands without walking any document trees in command-only mode.
+func (a *App) appendCommands(out []action) []action {
+	active := a.state.ActiveSpace()
 	cmd := func(title, hint string, run func()) {
 		out = append(out, action{kind: i18n.T("命令"), title: title, hint: hint, run: run})
 	}
@@ -256,6 +282,25 @@ func (a *App) actions() []action {
 	}
 	dir := a.currentDir()
 	cmd(i18n.T("打开文件…"), "", a.chooseExternalFiles)
+	if label := a.externalFolderSwitchLabel(active); label != "" {
+		cmd(i18n.T(label), "", func() { a.toggleExternalFolder(active) })
+	}
+	rememberCmd := i18n.T("打开外部文件时自动记入外部空间")
+	if a.rememberExternal() {
+		rememberCmd = i18n.T("打开外部文件时改为临时打开（不记住）")
+	}
+	cmd(rememberCmd, "", func() {
+		a.prefs.ExternalRemember = !a.prefs.ExternalRemember
+		a.savePrefs()
+	})
+	siblingCmd := i18n.T("打开外部文件时显示同目录文档")
+	if a.prefs != nil && a.prefs.ExternalSiblingFolder {
+		siblingCmd = i18n.T("打开外部文件时隐藏同目录文档")
+	}
+	cmd(siblingCmd, "", func() {
+		a.prefs.ExternalSiblingFolder = !a.prefs.ExternalSiblingFolder
+		a.applyExternalFolderPreference()
+	})
 	if ext := a.state.Get(space.ExternalID); ext != nil {
 		if len(ext.ExternalFiles) > 0 {
 			cmd(i18n.T("清理外部空间中不存在的文件"), "", func() { a.cleanMissingExternal(ext) })
@@ -303,6 +348,9 @@ func (a *App) actions() []action {
 			cmd(i18n.T("重命名空间…"), "", func() { a.editSpaceProperty(active, "name") })
 			cmd(i18n.T("刷新当前空间文件夹"), "", func() { a.refreshSpaceFolder(active, true) })
 			cmd(i18n.T("更换当前空间文件夹…"), "", func() { a.relocateSpaceFolder(active) })
+			if a.doc == nil {
+				cmd(i18n.RevealInFileManager(), a.keyLabel("reveal"), func() { a.revealSpace(active) })
+			}
 			if active.ExternalHistory {
 				cmd(i18n.T("将版本历史保留在空间文件夹内"), "", func() { a.setSpaceExternalHistory(active, false) })
 			} else {
@@ -317,6 +365,22 @@ func (a *App) actions() []action {
 		}
 	}
 	cmd(i18n.T("切换侧边栏"), a.keyLabel("sidebar"), a.toggleSidebar)
+	if a.hasExpandedFolders() {
+		cmd(i18n.T("收起所有文件夹"), "", a.collapseAllFolders)
+	}
+	if a.prefs != nil && a.prefs.SidebarWidth != 0 {
+		cmd(i18n.T("侧边栏：恢复默认宽度"), "", a.resetSidebarWidth)
+	}
+	sidebarAutoPeek := i18n.T("关闭侧边栏自动弹出")
+	if !a.sidebarAutoPeekEnabled() {
+		sidebarAutoPeek = i18n.T("开启侧边栏自动弹出")
+	}
+	cmd(sidebarAutoPeek, "", a.toggleSidebarAutoPeek)
+	topTabsCmd := i18n.T("关闭顶部标签栏")
+	if !a.topTabsOnFoldEnabled() {
+		topTabsCmd = i18n.T("开启顶部标签栏")
+	}
+	cmd(topTabsCmd, "", a.toggleTopTabsOnFold)
 	cmd(i18n.T("资料库"), a.keyLabel("library"), a.toggleLibrary)
 	cmd(i18n.T("所有空间"), a.keyLabel("overview"), a.toggleOverview)
 	if active != nil && !active.IsExternal() {
@@ -429,6 +493,11 @@ func (a *App) actions() []action {
 		minimap = i18n.T("隐藏文档小地图")
 	}
 	cmd(minimap, a.keyLabel("minimap"), a.toggleMinimap)
+	backlinksCmd := i18n.T("隐藏底部反向链接")
+	if a.prefs.HideBacklinks {
+		backlinksCmd = i18n.T("显示底部反向链接")
+	}
+	cmd(backlinksCmd, "", a.toggleBacklinks)
 	petCmd := i18n.T("隐藏小海狸伙伴")
 	if a.prefs.PetHidden {
 		petCmd = i18n.T("显示小海狸伙伴")
@@ -457,7 +526,7 @@ func (a *App) actions() []action {
 	cmd(autosave, "", a.toggleAutosave)
 	if a.doc != nil && a.doc.loadErr == nil {
 		cmd(i18n.T("立即保存"), a.keyLabel("save"), a.saveNow)
-		if a.prefs.NoAutosave && a.doc.dirty() {
+		if a.prefs.NoAutosave && a.doc.hasUnsavedChanges() {
 			danger(i18n.T("放弃未保存的修改"), "", a.discardCurrentEdits)
 		}
 	}
@@ -533,6 +602,25 @@ func (a *App) actions() []action {
 	cmd(i18n.T("浏览器剪藏设置…"), "", func() { a.openSettings(tabAI) })
 	cmd(i18n.T("安装浏览器剪藏连接"), "", a.installClipperHostAction)
 	cmd(i18n.T("书签…"), a.keyLabel("bookmarks"), a.openBookmarks)
+	if sp := a.state.ActiveSpace(); sp != nil && !sp.IsExternal() {
+		cmd(i18n.T("重试恢复评论"), "", a.retryPendingCommentRestores)
+	}
+	if a.doc != nil && a.doc.supportsComments() {
+		cmd(i18n.T("显示/隐藏批注栏"), a.keyLabel("comments"), a.toggleCommentsPanel)
+		if a.canStartComment(a.doc) && a.doc.ed.CanCommentSelection() {
+			cmd(i18n.T("为选中文本添加批注"), "Cmd+Alt+C", func() {
+				a.doc.ed.TriggerCommentSelection()
+			})
+		}
+		if a.doc.comments != nil && a.doc.comments.HasPending() {
+			cmd(i18n.T("重试恢复未保存批注"), "", func() {
+				a.flushCurrent()
+				a.modelChanged()
+			})
+		}
+	}
+	cmd(i18n.T("知识卡片库…"), "", a.openCardsLibrary)
+	cmd(i18n.T("新建知识卡片…"), "", a.openNewCardModal)
 	cmd(i18n.T("按标签浏览"), "#", func() { a.openPalette(); a.palette.query = "#" })
 	cmd(i18n.T("最近删除…"), "", a.openTrash)
 	if len(a.state.Spaces) > 1 {
@@ -540,7 +628,32 @@ func (a *App) actions() []action {
 		cmd(i18n.T("上一个空间"), a.keyLabel("prev-space"), func() { a.stepSpace(-1) })
 	}
 	cmd(i18n.T("插件…"), "", a.openPlugins)
-	cmd(i18n.T("变更与冲突 (Git Diff)…"), "", a.openGitChanges)
+	cmd(i18n.T("同步变更与冲突…"), "", a.openGitChanges)
+	cmd(i18n.T("Git 版本控制"), a.keyLabel("git"), a.toggleGitPanel)
+	if sp := a.state.ActiveSpace(); sp != nil && !sp.IsExternal() {
+		isRepo := a.gitPanel.snap.IsRepo && a.gitPanel.spaceID == sp.ID
+		if a.gitPanel.spaceID != sp.ID && sp.Root != "" {
+			isRepo = spacegit.IsRepo(sp.Root)
+		}
+		if isRepo {
+			cmd(i18n.T("Git：提交变更"), "", func() {
+				a.openGitPanel()
+			})
+			cmd(i18n.T("Git：拉取 (Pull)"), "", func() {
+				a.openGitPanel()
+				a.gitPull()
+			})
+			cmd(i18n.T("Git：推送 (Push)"), "", func() {
+				a.openGitPanel()
+				a.gitPush()
+			})
+		} else {
+			cmd(i18n.T("Git：初始化仓库"), "", func() {
+				a.openGitPanel()
+				a.gitInitRepo()
+			})
+		}
+	}
 	cmd(i18n.T("设置…"), a.keyLabel("settings"), func() { a.openSettings(tabGeneral) })
 	cmd(i18n.T("键盘快捷键"), "", func() { a.openSettings(tabShortcuts) })
 	cmd(i18n.T("关于 ArcMD"), "", func() { a.openSettings(tabAbout) })
@@ -566,7 +679,12 @@ func (a *App) actions() []action {
 		rel := a.doc.rel
 		sp := a.doc.space
 		if sp.IsExternal() {
-			cmd(i18n.T("从外部空间移除"), "", func() { a.forgetExternal(sp, rel) })
+			if sp.IsTemporaryExternal(rel) {
+				cmd(i18n.T("将当前临时文档保留到外部空间"), "", func() { a.keepExternal(sp, rel) })
+				cmd(i18n.T("关闭并忘记当前临时文档"), "", func() { a.forgetExternal(sp, rel) })
+			} else {
+				cmd(i18n.T("从外部空间移除"), "", func() { a.forgetExternal(sp, rel) })
+			}
 		}
 		fav := i18n.T("添加到收藏")
 		if a.state.IsFavorite(sp.ID, rel) {
@@ -592,7 +710,7 @@ func (a *App) actions() []action {
 		}
 		switch {
 		case a.doc.conflict:
-			if !a.doc.isWhiteboard() && !a.doc.isDatabase() {
+			if a.doc.supportsThreeWayMerge() {
 				cmd(i18n.T("三栏合并当前冲突…"), "", func() { a.openMergeForDiskConflict(a.doc) })
 			}
 			cmd(i18n.T("保留我的修改"), "", a.keepMine)
@@ -700,6 +818,13 @@ func (a *App) actions() []action {
 				})
 			}
 		} else {
+			d := a.doc
+			if d.loadErr == nil && d.mindMap == nil {
+				cmd(i18n.T("查找"), a.keyLabel("find"), func() { a.openDocumentFind(d, false) })
+				if !d.ed.ReadOnly {
+					cmd(i18n.T("查找和替换"), a.keyLabel("replace"), func() { a.openDocumentFind(d, true) })
+				}
+			}
 			mode := i18n.T("Markdown 源码模式")
 			if a.doc.source {
 				mode = i18n.T("返回富文本编辑")
@@ -724,7 +849,12 @@ func (a *App) actions() []action {
 				cmd(i18n.T("打印…"), "", a.printDoc)
 			}
 		}
-		cmd(i18n.T("重命名文档"), "", func() { a.renameIn(sp, rel) })
+		cmd(i18n.T("重命名文档"), "", func() {
+			if a.focus || a.library.open || (a.folded() && (!a.sidebarAutoPeekEnabled() || a.topTabsActive())) {
+				a.revealSidebar()
+			}
+			a.renameIn(sp, rel)
+		})
 		cmd(i18n.T("复制当前文档"), "", func() { a.copyEntries(sp, []string{rel}) })
 		if !sp.IsExternal() {
 			cmd(i18n.T("创建当前文档副本"), "", func() { a.duplicateEntry(sp, rel) })
@@ -754,6 +884,13 @@ func (a *App) actions() []action {
 		}
 		if a.doc.loadErr == nil && !a.doc.source && !a.doc.isWhiteboard() && !a.doc.isPDF() && !a.doc.isBook() && !a.doc.isMDZ() && !a.doc.isDatabase() {
 			a.editorActions(cmd)
+		} else if a.doc.loadErr == nil && a.doc.isMDZ() && a.doc.mdz != nil && a.doc.mdz.hasActivePage() {
+			doc := a.doc
+			lock := i18n.T("解锁文档")
+			if doc.mdz.writable {
+				lock = i18n.T("锁定文档（只读）")
+			}
+			cmd(lock, "", func() { a.setDocumentReadOnly(doc, doc.mdz.writable) })
 		}
 		if !a.doc.isWhiteboard() && !a.doc.isPDF() && !a.doc.isBook() && !a.doc.isMDZ() && !a.doc.isDatabase() {
 			if a.doc.loadErr == nil {
@@ -766,8 +903,9 @@ func (a *App) actions() []action {
 			cmd(i18n.T("导出 HTML 网页"), "", a.exportHTML)
 			cmd(i18n.T("导出 MDZip (.mdz)"), "", a.exportMDZ)
 		}
+		doc := a.doc
 		cmd(i18n.T("在新窗口中打开当前文档"), "", func() { a.openInWindow(sp, rel) })
-		cmd(i18n.RevealDocumentInFileManager(), "", func() { a.revealIn(sp, rel) })
+		cmd(i18n.RevealDocumentInFileManager(), a.keyLabel("reveal"), func() { a.revealDocument(doc) })
 	}
 	for _, p := range a.installed {
 		if !p.Enabled {
@@ -785,7 +923,7 @@ func (a *App) actions() []action {
 					continue
 				}
 			case "selection":
-				if a.doc == nil || a.doc.loadErr != nil || a.doc.isWhiteboard() || a.doc.isPDF() || a.doc.isBook() || a.doc.isMDZ() || a.doc.isDatabase() || a.doc.ed == nil {
+				if !pluginRichDoc(a.doc) || a.doc.ed.Composing() {
 					continue
 				}
 				s, e := a.doc.ed.Positions()
@@ -822,12 +960,23 @@ func (a *App) results() []action {
 	if strings.HasPrefix(strings.TrimSpace(q), "#") {
 		return a.tagResults(q)
 	}
+	var candidates []action
+	commandsOnly := a.palette.pane == nil && strings.HasPrefix(q, commandPrefix)
+	if commandsOnly {
+		q = strings.TrimSpace(strings.TrimPrefix(q, commandPrefix))
+		candidates = a.appendCommands(nil)
+		if q == "" {
+			return candidates
+		}
+	} else {
+		candidates = a.actions()
+	}
 	type scored struct {
 		action
 		score int
 	}
 	var ms []scored
-	for _, act := range a.actions() {
+	for _, act := range candidates {
 		var s int
 		var ok bool
 		if act.kind == i18n.T("文档") {
@@ -847,6 +996,12 @@ func (a *App) results() []action {
 		ms = append(ms, scored{act, s})
 	}
 	slices.SortStableFunc(ms, func(x, y scored) int { return y.score - x.score })
+	if commandsOnly {
+		for i, m := range ms {
+			candidates[i] = m.action
+		}
+		return candidates[:len(ms)]
+	}
 	hits := a.textHits(q)
 	limit := paletteLimit
 	if len(hits) > 0 {
@@ -930,6 +1085,103 @@ func (a *App) idleResults() []action {
 	return out[:min(len(out), paletteLimit)]
 }
 
+// paletteInput keeps the field mounted while its command hint changes, so
+// typing, undo and IME composition all stay with the same native input.
+func (a *App) paletteInput(t *ui.Theme, width float32) *ui.TextInputElement {
+	p := &a.palette
+	if p.bookmarks || p.pane != nil {
+		placeholder := i18n.T("选择分屏文档")
+		if p.bookmarks {
+			placeholder = i18n.T("搜索书签")
+		}
+		input := a.textInput(&p.query).Placeholder(placeholder)
+		input.Style(style.FontSize(16), style.Padding(10, 12))
+		return input
+	}
+
+	var input *ui.TextInputElement
+	ui.Column().Children(func() {
+		placeholder := i18n.T("搜索文档、内容或命令")
+		if width < 400 {
+			placeholder = i18n.T("搜索")
+		}
+		draft := ui.NewSignal(p.query)
+		ui.Watch(func() string { a.watchModel(); return p.query }, func(text, _ string) { draft.Set(text) })
+		syncQuery := func() {
+			if text := draft.Peek(); text != p.query {
+				p.query = text
+				if p.searchDeferred && !strings.HasPrefix(text, commandPrefix) {
+					p.searchDeferred = false
+					a.preparePaletteSearch()
+				}
+				a.modelChanged()
+			}
+		}
+		// Undo and redo restore the signal without firing OnChange. Keep
+		// ordinary edits synchronous so Enter sees the current filter.
+		ui.Watch(draft.Get, func(_, _ string) { syncQuery() })
+		input = uimenu.BoundTextInput(draft).OnChange(syncQuery).Placeholder(placeholder)
+		const inset, border, caretGap = 12, 1, 4
+		font := style.FontSize(14)
+		commands := ui.NewMemo(func() bool {
+			a.watchModel()
+			return strings.HasPrefix(p.query, commandPrefix)
+		})
+		// TextRange pads both sides. Offset its leading padding so the
+		// prefix stays aligned without adding spaces to the editable text.
+		input.TextRanges(func() []ui.TextRange {
+			if commands.Get() {
+				return []ui.TextRange{{Start: 0, End: 1, PaddingX: caretGap}}
+			}
+			return nil
+		})
+		input.Style(font, style.Height(41), style.Padding(0, inset), style.PaddingLeft(func() float32 {
+			if commands.Get() {
+				return inset - caretGap
+			}
+			return inset
+		}))
+		ui.Show(func() bool {
+			a.watchModel()
+			return p.query == "" && !input.Composing()
+		}, func() {
+			label := i18n.T("所有命令")
+			ui.Row().Key("palette-all-commands").Label(label).Tooltip(a.withKey(i18n.T("显示所有命令"), "all-commands")).Role(ui.RoleButton).KeepFocus().
+				Style(style.Position(style.Absolute), style.Right(8), style.Top(6), style.Bottom(6),
+					style.Align(style.Center), style.Gap(6), style.Padding(0, 6), style.Radius(5),
+					style.Cursor(style.CursorPointer), style.Hover(style.Background(hoverFill(t)))).
+				OnClick(func() {
+					input.Focus()
+					input.ReplaceText(0, 0, commandPrefix)
+				}).Children(func() {
+				ui.Box().Style(style.Width(18), style.Height(18), style.Radius(5),
+					style.BorderWidth(1), style.BorderColor(t.Text.Alpha(.24)), style.Background(t.Surface)).
+					Draw(func(pt *ui.Painter, r ui.Rect) {
+						// Center the > on the keycap rather than the font baseline.
+						m := r.Center()
+						var key ui.Path
+						key.MoveTo(m.X-3, m.Y-2.75).LineTo(m.X+3, m.Y).LineTo(m.X-3, m.Y+2.75)
+						pt.StrokePath(&key, 1.25, t.TextMuted)
+					})
+				if width >= 220 {
+					ui.Text(label).Style(style.FontSize(12), style.TextColor(t.TextMuted))
+				}
+			})
+		})
+		ui.Show(func() bool {
+			a.watchModel()
+			return p.query == commandPrefix && !input.Composing()
+		}, func() {
+			prefixWidth := ui.Current().ShapeText(commandPrefix, font, 0).Width
+			ui.Row().PassThrough(true).Style(style.Position(style.Absolute), style.Left(inset+border+prefixWidth+2*caretGap), style.Right(inset),
+				style.Top(0), style.Bottom(0), style.Align(style.Center)).Children(func() {
+				ui.Text(i18n.T("输入关键词筛选命令")).PassThrough(true).Style(font, style.TextColor(t.TextMuted), style.SingleLine(true))
+			})
+		})
+	})
+	return input
+}
+
 // paletteView is the command bar, over the dimmed window.
 func (a *App) paletteView() {
 	c := ui.Current()
@@ -938,7 +1190,7 @@ func (a *App) paletteView() {
 		return
 	}
 
-	winW, winH := c.Size().Get().Width, c.Size().Get().Height
+	winW, winH := c.Size().Peek().Width, c.Size().Peek().Height
 	width := min(float32(560), winW-80)
 	var bounds ui.Rect
 	if p.pane != nil && p.pane.bounds.W > 0 {
@@ -958,21 +1210,15 @@ func (a *App) paletteView() {
 		run := func(act action) {
 			a.runPaletteAction(act)
 		}
-		placeholder := i18n.T("搜索文档、内容或执行命令")
-		if p.pane != nil {
-			placeholder = i18n.T("选择分屏文档")
-		}
-		if p.bookmarks {
-			placeholder = i18n.T("搜索书签")
-		}
 		ui.Column().Style(style.Width(width), style.Gap(6)).Children(func() {
-			input := a.textInput(&p.query).Placeholder(placeholder)
-			input.AutoFocus().Label(i18n.T("命令栏")).Style(style.FontSize(16), style.Padding(10, 12))
+			input := a.paletteInput(t, width)
+			input.AutoFocus().Label(i18n.T("命令栏"))
 			input.OnSubmit(func() {
 				if res := a.results(); len(res) > 0 {
 					run(res[min(p.index, len(res)-1)])
 				}
 			})
+			var paletteScroll uistate.ScrollPosition
 			type listState struct {
 				query, confirm   string
 				index            int
@@ -1000,9 +1246,14 @@ func (a *App) paletteView() {
 					ui.Text(empty).Style(style.TextColor(t.TextMuted), style.Padding(10, 12))
 					return
 				}
-				ui.ScrollView().Key("palette-results").Style(style.MaxHeight(max(80, winH-190)), style.MinHeight(0)).Children(func() {
+				var resultsScroll ui.Element
+				ui.Column().Key("palette-results-wrap").Style(style.MaxHeight(max(80, winH-190)), style.MinHeight(0)).Children(func() {
+					resultsScroll = ui.ScrollView().Key("palette-results").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, uiscroll.Gutter, 2, 2))
+					uiscroll.Attach(resultsScroll, uiscroll.Options{Vertical: true, Track: paletteScroll.Track()})
+				})
+				resultsScroll.Children(func() {
 					for i, act := range res {
-						row := ui.Row().Key(i).Style(style.Gap(10), style.Padding(7, 12), style.Radius(7), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(act.title)
+						row := ui.Row().Key(fmt.Sprintf("%s:%s:%d", act.kind, act.title, i)).Style(style.Gap(10), style.Padding(7, 12), style.Radius(7), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(act.title)
 						confirming := act.danger && p.confirm == act.title
 						renamingMark := act.bookmark != nil && p.renameOn && sameBookmark(p.renaming, *act.bookmark)
 						if confirming {
@@ -1076,7 +1327,8 @@ func (a *App) paletteView() {
 
 // editorActions exposes Markdown operations without permanent formatting UI.
 func (a *App) editorActions(cmd func(string, string, func())) {
-	ed := a.doc.ed
+	d := a.doc
+	ed := d.ed
 	after := func(run func()) func() {
 		return func() { run(); ed.Focus() }
 	}
@@ -1084,10 +1336,9 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	if ed.ReadOnly {
 		lock = i18n.T("解锁文档")
 	}
-	cmd(lock, a.keyLabel("reading-mode"), func() { ed.SetReadOnly(!ed.ReadOnly) })
+	cmd(lock, a.keyLabel("reading-mode"), func() { a.setDocumentReadOnly(d, !ed.ReadOnly) })
 	cmd(i18n.T("阅读设置…"), "", func() { a.openSettings(tabAppearance) })
 	cmd(i18n.T("跳转脚注 / 返回正文"), "", func() { ed.FollowFootnote() })
-	cmd(i18n.T("查找"), a.keyLabel("find"), func() { ed.OpenFind(false) })
 	cmd(i18n.T("复制为纯文本"), a.keyLabel("copy-plain"), after(ed.CopyPlainText))
 	if ed.ReadOnly {
 		return
@@ -1100,6 +1351,12 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	cmd(i18n.T(numberingLabel), "", after(func() { ed.SetHeadingNumbering(numbering) }))
 	cmd(i18n.T("查找和替换"), a.keyLabel("replace"), func() { ed.OpenFind(true) })
 	cmd(i18n.T("折叠 / 展开所有代码块"), a.keyLabel("toggle-code-folds"), after(func() { ed.ToggleAllCodeFolds() }))
+	listNumbering := !ed.Doc.ListNumbering
+	listNumberingLabel := "开启多级列表编号"
+	if !listNumbering {
+		listNumberingLabel = "关闭多级列表编号"
+	}
+	cmd(i18n.T(listNumberingLabel), "", after(func() { ed.SetListNumbering(listNumbering) }))
 	for _, n := range []int{500, 1000, 2000, 3000, 5000} {
 		cmd(fmt.Sprintf(i18n.T("字数目标：%d 字"), n), "", after(func() { ed.SetGoal(n) }))
 	}
@@ -1113,6 +1370,7 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	cmd(i18n.T("插入时序图"), "", after(ed.InsertMermaidSequence))
 	cmd(i18n.T("插入状态图"), "", after(ed.InsertMermaidState))
 	cmd(i18n.T("插入时间线图"), "", after(ed.InsertMermaidTimeline))
+	cmd(i18n.T("插入实体关系图"), "", after(ed.InsertMermaidER))
 	cmd(i18n.T("插入手绘白板"), "", after(ed.InsertWhiteboard))
 	cmd(i18n.T("插入脚注"), "", after(ed.InsertFootnote))
 	cmd(i18n.T("上标"), "", after(func() { ed.SetScript("sup") }))
@@ -1132,7 +1390,7 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	}
 	hasDB := false
 	if a.doc != nil {
-		store, _, _, _ := a.owningDatabaseFor(a.doc)
+		store, _, _ := a.owningDatabaseFor(a.doc)
 		hasDB = store != nil
 	}
 	if !hasDB {
@@ -1164,17 +1422,44 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 		if item.key != "" {
 			hint = a.keyLabel(item.key)
 		}
-		cmd(i18n.T("转换为")+item.name, hint, after(func() { ed.Prefix(item.prefix) }))
+		cmd(i18n.T("转换为")+item.name, hint, after(func() {
+			if item.prefix == "> " {
+				ed.SetBlockKind("quote", 0)
+				return
+			}
+			ed.Prefix(item.prefix)
+		}))
 	}
 	cmd(i18n.T("在下方新建段落"), a.keyLabel("newline"), after(func() { ed.Engine.Insert(model.NewBlock("paragraph", "")) }))
+	cmd(i18n.T("上移行"), a.keyLabel("move-line-up"), after(func() { ed.MoveLines(-1) }))
+	cmd(i18n.T("下移行"), a.keyLabel("move-line-down"), after(func() { ed.MoveLines(1) }))
 	cmd(i18n.T("插入链接…"), "", ed.EditLink)
 	cmd(i18n.T("下划线"), a.keyLabel("underline"), after(func() { ed.Wrap("_") }))
+	cmd(i18n.T("高亮"), a.keyLabel("highlight"), after(func() { ed.Wrap("==") }))
+	cmd(i18n.T("文字颜色"), a.keyLabel("inline-color"), func() {
+		if a.doc == d && d.toolbarRichEditor() == ed {
+			ed.OpenInlineColors()
+		}
+	})
+	for i := range 4 {
+		cmd(fmt.Sprintf(i18n.T("常用配色 %d"), i+1), a.keyLabel(fmt.Sprintf("inline-color-%d", i+1)), func() {
+			if a.doc == d && d.toolbarRichEditor() == ed {
+				ed.ApplyColorPreset(i)
+			}
+		})
+	}
 	cmd(i18n.T("清除样式"), a.keyLabel("clear-format"), after(ed.ClearFormatting))
 	cmd(i18n.T("插入表格"), "", after(func() { ed.Engine.Insert(model.Table(3, 3)) }))
 	cmd(i18n.T("插入双栏"), "", after(func() { ed.Engine.Insert(model.Columns()) }))
 	cmd(i18n.T("插入折叠块"), "", after(func() { ed.InsertToggle() }))
 	for _, item := range []struct{ name, kind string }{{i18n.T("插入代码块"), "code"}, {i18n.T("插入高亮块"), "callout"}, {i18n.T("插入分隔线"), "rule"}} {
-		cmd(item.name, "", after(func() { ed.Engine.Insert(model.NewBlock(item.kind, "")) }))
+		cmd(item.name, "", after(func() {
+			if item.kind != "rule" && (ed.Anchor != ed.Caret || len(ed.BlockSelection()) > 0) {
+				ed.SetBlockKind(item.kind, 0)
+				return
+			}
+			ed.Engine.Insert(model.NewBlock(item.kind, ""))
+		}))
 	}
 	for _, item := range []struct{ name, align string }{{i18n.T("左对齐"), "left"}, {i18n.T("居中对齐"), "center"}, {i18n.T("右对齐"), "right"}} {
 		cmd(item.name, "", after(func() { ed.Engine.Align(item.align) }))
@@ -1234,6 +1519,11 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	cmd(i18n.T("插入 PDF…"), "", a.pickPDFs)
 	cmd(i18n.T("插入 EPUB…"), "", a.pickEPUBFiles)
 	cmd(i18n.T("插入 HTML…"), "", a.pickHTMLFiles)
+	cmd(i18n.T("插入知识卡片…"), "", a.openCardPicker)
+	cmd(i18n.T("从选区创建知识卡片…"), "", func() {
+		body, blockID := ed.CardSelectionMarkdown()
+		a.openCreateCardFromSelection(a.doc, body, "", blockID)
+	})
 	if b := ed.Engine.LeafAt(ed.Caret).Block; b.Kind == "code" && !strings.EqualFold(strings.TrimSpace(b.Language), "mermaid") {
 		cmd(i18n.T("代码块：切换自动换行"), "", after(func() { ed.ToggleCodeWrap(b.ID) }))
 	}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/database"
+	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -22,9 +23,12 @@ type Options struct {
 	ReadOnly             bool
 	Embedded             bool
 	HideViewTabs         bool
+	Compact              bool
 	Now                  time.Time
+	NowFn                func() time.Time
 	LoadImage            func(recPath, imgURL string) *ui.Bitmap
 	OnChanged            func(affectedPaths []string)
+	OnRenameTitle        func(newTitle string) error
 	OnOpenRecord         func(rec *database.Record, mode string)
 	OnOpenRelationTarget func(targetDB, ref string)
 	ListSpaceDBs         func() []database.SpaceDBInfo
@@ -33,6 +37,18 @@ type Options struct {
 	OnNotify             func(msg string)
 	OnAfterCreate        func(rec *database.Record)
 	OnPropsToggle        func(collapsed bool)
+}
+
+func (o Options) currentNow() time.Time {
+	if o.NowFn != nil {
+		if t := o.NowFn(); !t.IsZero() {
+			return t
+		}
+	}
+	if !o.Now.IsZero() {
+		return o.Now
+	}
+	return time.Now()
 }
 
 // State holds all transient UI state for one open database view or page
@@ -84,6 +100,19 @@ type State struct {
 	FocusRow int
 	FocusCol int
 
+	FocusRecordID        string
+	focusRowTracked      int
+	focusRevision        *ui.Signal[uint64]
+	TableHandle          ui.Element
+	tableCellHandles     map[tableCellKey]ui.Element
+	focusedCellRect      ui.Rect
+	focusedCellRectKey   tableCellKey
+	tableFocusPending    bool
+	tableIME             tableIMEState
+	imeCompose           *ui.Signal[tableIMEPreview]
+	renderedRevision     uint64
+	PendingFocusRecordID string
+
 	Editing *ui.Signal[bool]
 
 	EditRecordID *ui.Signal[string]
@@ -93,6 +122,8 @@ type State struct {
 	EditText         string
 	EditFocusPending bool
 	EditWasFocused   bool
+	EditCaretEnd     bool
+	EditSelectAll    bool
 
 	EditPopoverOpen *ui.Signal[bool]
 
@@ -121,6 +152,10 @@ type State struct {
 	TabScroll            *ui.ScrollState
 	BoardScrollX         *ui.ScrollState
 	BoardScrollY         *ui.ScrollState
+	boardColScrolls      map[string]*ui.ScrollState
+	viewWidths           map[string]float32
+	lastChartKey         string
+	rebuildingSameView   bool
 	ListScroll           *ui.ListElement[tableItem, string]
 	ListScrollPosition   *ui.ScrollState
 	GalleryScroll        *ui.ScrollState
@@ -258,6 +293,8 @@ type State struct {
 func NewState(store *database.Store) *State {
 	return &State{
 		selectionRevision: ui.NewSignal(uint64(0)), categoryRevision: ui.NewSignal(uint64(0)), formValidation: ui.NewSignal(uint64(0)), formReset: ui.NewSignal(uint64(0)),
+		focusRevision:             ui.NewSignal(uint64(0)),
+		imeCompose:                ui.NewSignal(tableIMEPreview{}),
 		CalendarMiniMonth:         ui.NewSignal(time.Time{}),
 		CalendarCursor:            ui.NewSignal(time.Time{}),
 		TimelineUnscheduledOpen:   ui.NewSignal(false),
@@ -310,6 +347,7 @@ func NewState(store *database.Store) *State {
 		TabScroll:                 ui.NewScrollState(),
 		BoardScrollX:              ui.NewScrollState(),
 		BoardScrollY:              ui.NewScrollState(),
+		boardColScrolls:           make(map[string]*ui.ScrollState),
 		GalleryScroll:             ui.NewScrollState(),
 		CalendarScroll:            ui.NewScrollState(),
 		CalendarTimeScroll:        ui.NewScrollState(),
@@ -326,6 +364,7 @@ func NewState(store *database.Store) *State {
 		TimelineRowScrollPosition: ui.NewScrollState(),
 		FocusRow:                  -1,
 		FocusCol:                  -1,
+		focusRowTracked:           -1,
 		NewPropType:               database.PropText,
 		NewViewType:               database.ViewTable,
 		SelectedIDs:               make(map[string]bool),
@@ -359,6 +398,137 @@ func (s *State) RequestFocus() {
 // such as the Library takes focus before the next mount runs.
 func (s *State) ClearPendingFocus() {
 	s.focusPending = false
+	s.tableFocusPending = false
+}
+
+// BumpTableFocus notifies table cells to re-evaluate the focused cell highlight.
+func (s *State) BumpTableFocus() {
+	if s == nil || s.focusRevision == nil {
+		return
+	}
+	s.focusRevision.Set(s.focusRevision.Peek() + 1)
+}
+
+// SetTableFocus moves the active table cell coordinates and triggers a reactive
+// highlight update.
+func (s *State) SetTableFocus(row, col int) {
+	s.SetTableFocusRecord(row, col, "")
+}
+
+var dismissTableNativeIME = uimenu.DismissNativeIME
+
+func (s *State) syncTableIMEPreview() {
+	if s == nil || s.imeCompose == nil {
+		return
+	}
+	s.imeCompose.Set(s.tableIME.preview())
+}
+
+func (s *State) clearTableIME() {
+	if s == nil {
+		return
+	}
+	hadMarked := s.tableIME.hasMarked()
+	s.tableIME.reset()
+	if s.imeCompose != nil && s.imeCompose.Peek() != (tableIMEPreview{}) {
+		s.imeCompose.Set(tableIMEPreview{})
+	}
+	if hadMarked && dismissTableNativeIME != nil {
+		dismissTableNativeIME()
+	}
+}
+
+// commitTableIMEOnBlur persists any already-committed segments from an in-flight
+// table-level IME session when the grid loses focus before handoff, while
+// discarding unconfirmed preedit text so the original cell value stays intact.
+func (s *State) commitTableIMEOnBlur(opts Options) {
+	if s == nil {
+		return
+	}
+	recID := s.tableIME.recordID
+	propID := s.tableIME.propID
+	raw := s.tableIME.committed
+	s.clearTableIME()
+	if raw == "" || recID == "" || propID == "" || opts.ReadOnly || s.Store == nil || s.Editing.Peek() {
+		return
+	}
+	db := s.Store.SchemaSnapshot()
+	if db == nil {
+		return
+	}
+	prop, idx := db.PropertyByID(propID)
+	if idx < 0 {
+		return
+	}
+	val := database.CoerceValue(*prop, database.TextValue(raw))
+	if prop.Type == database.PropTitle {
+		val = database.TextValue(strings.TrimSpace(raw))
+	}
+	affected, err := s.Store.SetCell(recID, propID, val)
+	if err != nil {
+		if opts.OnNotify != nil {
+			opts.OnNotify(err.Error())
+		}
+		return
+	}
+	if opts.OnChanged != nil {
+		opts.OnChanged(affected)
+	}
+}
+
+func (s *State) isTableIMEComposing() bool {
+	if s == nil {
+		return false
+	}
+	return s.tableIME.hasMarked()
+}
+
+// SetTableFocusRecord moves the active table cell coordinates and records the
+// focused record ID so the selection ring follows the same record when grouping,
+// ungrouping, or sorting changes row indices.
+func (s *State) SetTableFocusRecord(row, col int, recID string) {
+	if s == nil {
+		return
+	}
+	if s.FocusRow != row || s.FocusCol != col || s.FocusRecordID != recID {
+		s.clearTableIME()
+	}
+	s.FocusRow = row
+	s.FocusCol = col
+	s.FocusRecordID = recID
+	s.focusRowTracked = row
+	s.BumpTableFocus()
+}
+
+// ReturnFocusToTable returns keyboard focus to the table grid after committing
+// or cancelling an edit so arrow keys immediately navigate between cells.
+// If the store revision has already advanced past the last rendered frame,
+// tableFocusPending ensures the remounted table grid re-acquires focus.
+func (s *State) ReturnFocusToTable() {
+	if s == nil {
+		return
+	}
+	s.BumpTableFocus()
+	if s.Store != nil && s.Store.Revision() > s.renderedRevision {
+		s.tableFocusPending = true
+	} else {
+		s.tableFocusPending = false
+	}
+	if s.TableHandle.Valid() {
+		s.TableHandle.Focus(ui.FocusOptions{PreventScroll: true})
+	}
+}
+
+// CloseCellPopoverToTable dismisses the active cell popover and returns
+// keyboard focus to the table grid.
+func (s *State) CloseCellPopoverToTable() {
+	if s == nil {
+		return
+	}
+	s.EditPopoverOpen.Set(false)
+	s.ActivePopoverRecordID.Set("")
+	s.ActivePopoverPropID.Set("")
+	s.ReturnFocusToTable()
 }
 
 // Version returns the store's revision so autosave can track database changes.
@@ -418,7 +588,9 @@ func (s *State) SetActiveView(viewID string) {
 	}
 	s.CancelEdit()
 	s.CloseToolbarPopovers()
-	s.FocusRow, s.FocusCol = -1, -1
+	s.tableFocusPending = false
+	s.PendingFocusRecordID = ""
+	s.SetTableFocus(-1, -1)
 	s.FormSubmittedTitle.Set("")
 	s.calZeroWidthRetriedKey = ""
 	s.Motion.drag = dbDragPreview{}
@@ -473,13 +645,17 @@ func (s *State) OpenPropertyConfig(prop database.Property) {
 
 // StartEditCell opens inline text editing for (recordID, propID).
 func (s *State) StartEditCell(recordID, propID, initial string) {
+	s.clearTableIME()
 	s.CloseToolbarPopovers()
+	s.tableFocusPending = false
 	s.EditPopoverOpen.Set(false)
 	s.ActivePopoverRecordID.Set("")
 	s.ActivePopoverPropID.Set("")
 	s.EditText = initial
 	s.EditFocusPending = true
 	s.EditWasFocused = false
+	s.EditCaretEnd = false
+	s.EditSelectAll = false
 	s.EditRecordID.Set(recordID)
 	s.EditPropID.Set(propID)
 	s.Editing.Set(true)
@@ -490,7 +666,9 @@ func (s *State) OpenCellPopover(rec *database.Record, prop database.Property, no
 	if rec == nil {
 		return
 	}
+	s.clearTableIME()
 	s.CloseToolbarPopovers()
+	s.tableFocusPending = false
 	s.Editing.Set(false)
 	s.EditRecordID.Set("")
 	s.EditPropID.Set("")
@@ -521,12 +699,15 @@ func (s *State) OpenCellPopover(rec *database.Record, prop database.Property, no
 
 // CancelEdit aborts any active inline text edit or cell popover without saving.
 func (s *State) CancelEdit() {
+	s.clearTableIME()
 	s.Editing.Set(false)
 	s.EditRecordID.Set("")
 	s.EditPropID.Set("")
 	s.EditText = ""
 	s.EditFocusPending = false
 	s.EditWasFocused = false
+	s.EditCaretEnd = false
+	s.EditSelectAll = false
 	s.EditPopoverOpen.Set(false)
 	s.ActivePopoverRecordID.Set("")
 	s.ActivePopoverPropID.Set("")
@@ -536,6 +717,7 @@ func (s *State) CancelEdit() {
 
 // CommitTextEdit saves the active inline text edit into Store and notifies Options.
 func (s *State) CommitTextEdit(opts Options) {
+	s.clearTableIME()
 	if !s.Editing.Peek() || s.Store == nil {
 		s.CancelEdit()
 		return
@@ -548,6 +730,8 @@ func (s *State) CommitTextEdit(opts Options) {
 	s.EditPropID.Set("")
 	s.EditFocusPending = false
 	s.EditWasFocused = false
+	s.EditCaretEnd = false
+	s.EditSelectAll = false
 
 	db := s.Store.SchemaSnapshot()
 	if db == nil {
@@ -622,6 +806,32 @@ func (s *State) setCellAndNotify(recID, propID string, val database.Value, opts 
 		opts.OnChanged(affected)
 	}
 	return true
+}
+
+func (s *State) boardColScroll(key string) *ui.ScrollState {
+	if s.boardColScrolls == nil {
+		s.boardColScrolls = make(map[string]*ui.ScrollState)
+	}
+	sc, ok := s.boardColScrolls[key]
+	if !ok {
+		sc = ui.NewScrollState()
+		s.boardColScrolls[key] = sc
+	}
+	return sc
+}
+
+// rememberWidth returns w when measured (> 0) and caches it by key so a
+// same-view rebuild does not flash a hardcoded fallback width on frame 0
+// before layout measures the freshly mounted container.
+func (s *State) rememberWidth(key string, w float32) float32 {
+	if w > 0 {
+		if s.viewWidths == nil {
+			s.viewWidths = make(map[string]float32)
+		}
+		s.viewWidths[key] = w
+		return w
+	}
+	return s.viewWidths[key]
 }
 
 func ensureOptionColor(idx int) string {

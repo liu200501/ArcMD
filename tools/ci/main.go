@@ -2,7 +2,9 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,51 +63,86 @@ func checkBackend(imports []string, target string) error {
 	return nil
 }
 
+type releaseFile struct {
+	src string
+	dst string
+}
+
 func collect(root string, c config, platform string) ([]string, error) {
 	goos, goarch, ok := strings.Cut(platform, "/")
 	if !ok {
 		return nil, fmt.Errorf("invalid platform %q", platform)
 	}
 	target := goos + "-" + goarch
-	build, release := filepath.Join(root, "dist", target), filepath.Join(root, "dist/release")
+	buildDir := target
+	if goos == "android" {
+		buildDir = "android"
+	}
+	build, release := filepath.Join(root, "dist", buildDir), filepath.Join(root, "dist/release")
 	if err := os.MkdirAll(release, 0o755); err != nil {
 		return nil, err
 	}
-	var names []string
+	var files []releaseFile
 	switch goos {
 	case "darwin":
-		names = []string{fmt.Sprintf("%s-%s-%s.dmg", c.Slug, c.Version, goarch)}
+		name := fmt.Sprintf("%s-%s-%s.dmg", c.Slug, c.Version, goarch)
+		files = []releaseFile{{src: name, dst: name}}
 	case "windows":
-		names = []string{fmt.Sprintf("%s-setup-%s-%s.exe", c.Slug, c.Version, goarch)}
+		name := fmt.Sprintf("%s-setup-%s-%s.exe", c.Slug, c.Version, goarch)
+		files = []releaseFile{{src: name, dst: name}}
 	case "linux":
 		version := c.Version
 		if base, pre, ok := strings.Cut(version, "-"); ok {
 			version = base + "~" + strings.ReplaceAll(pre, "-", ".")
 		}
-		names = []string{fmt.Sprintf("%s_%s_%s.deb", c.Slug, version, goarch), fmt.Sprintf("%s-%s-%s.tar.gz", c.Slug, c.Version, target)}
+		deb := fmt.Sprintf("%s_%s_%s.deb", c.Slug, version, goarch)
+		tar := fmt.Sprintf("%s-%s-%s.tar.gz", c.Slug, c.Version, target)
+		files = []releaseFile{{src: deb, dst: deb}, {src: tar, dst: tar}}
+	case "android":
+		files = []releaseFile{{
+			src: fmt.Sprintf("%s-%s.apk", c.Slug, c.Version),
+			dst: fmt.Sprintf("%s-%s-%s.apk", c.Slug, c.Version, target),
+		}}
 	default:
 		return nil, fmt.Errorf("unsupported platform %q", platform)
 	}
 	// A successful compiler exit is insufficient when an optional packager is absent.
-	for _, name := range names {
-		info, err := os.Stat(filepath.Join(build, name))
+	for _, f := range files {
+		info, err := os.Stat(filepath.Join(build, f.src))
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			return nil, fmt.Errorf("missing or empty package: %s", filepath.Join(build, name))
+			return nil, fmt.Errorf("missing or empty package: %s", filepath.Join(build, f.src))
 		}
 	}
 	// A build signed for updates also writes the platform's manifest, the
 	// archive it names and deltas from earlier versions, which installed
 	// apps download from the release.
-	updates, err := updateFiles(build, c, target)
-	if err != nil {
-		return nil, err
-	}
-	for _, name := range updates {
-		if !slices.Contains(names, name) {
-			names = append(names, name)
+	if goos != "android" {
+		updates, err := updateFiles(build, c, target)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range updates {
+			if !slices.ContainsFunc(files, func(f releaseFile) bool { return f.src == name }) {
+				files = append(files, releaseFile{src: name, dst: name})
+			}
+		}
+		if cliPkg := cliArchiveName(c, goos, target); cliPkg != "" {
+			cliPath := filepath.Join(build, cliPkg)
+			if info, err := os.Stat(cliPath); err == nil {
+				if !info.Mode().IsRegular() || info.Size() == 0 {
+					return nil, fmt.Errorf("empty standalone CLI package: %s", cliPath)
+				}
+				files = append(files, releaseFile{src: cliPkg, dst: cliPkg})
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
 		}
 	}
 	portable := ""
+	var names []string
+	for _, f := range files {
+		names = append(names, f.dst)
+	}
 	if goos == "windows" {
 		info, err := os.Stat(filepath.Join(build, c.Name+".exe"))
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
@@ -116,8 +153,8 @@ func collect(root string, c config, platform string) ([]string, error) {
 			return nil, err
 		}
 	}
-	for _, name := range names {
-		if err := toolutil.CopyFile(filepath.Join(build, name), filepath.Join(release, name)); err != nil {
+	for _, f := range files {
+		if err := toolutil.CopyFile(filepath.Join(build, f.src), filepath.Join(release, f.dst)); err != nil {
 			return nil, err
 		}
 	}
@@ -258,16 +295,232 @@ func buildArgs(args []string) (target, tag string, err error) {
 	return target, tag, nil
 }
 
+// parseBuildArgs separates the build target, the optional -version tag, and
+// any extra mygo build flags passed through to mygo build.
+func parseBuildArgs(args []string) (target, tag string, extra []string, err error) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return "", "", nil, fmt.Errorf("expected build <platform> [-version <tag>] [mygo-build-flags...]")
+	}
+	target = args[0]
+	rest := args[1:]
+	var versionArgs []string
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
+		switch {
+		case arg == "--":
+			extra = append(extra, rest[i:]...)
+			i = len(rest)
+		case arg == "-version" || arg == "--version":
+			if i+1 >= len(rest) {
+				return "", "", nil, fmt.Errorf("%s needs a tag, as -version v2.0.0", arg)
+			}
+			versionArgs = append(versionArgs, arg, rest[i+1])
+			i++
+		case strings.HasPrefix(arg, "-version="), strings.HasPrefix(arg, "--version="):
+			versionArgs = append(versionArgs, arg)
+		default:
+			extra = append(extra, arg)
+		}
+	}
+	if _, tag, err = buildArgs(append([]string{target}, versionArgs...)); err != nil {
+		return "", "", nil, err
+	}
+	return target, tag, extra, nil
+}
+
+func mygoBuildArgs(version, target string, extra []string) []string {
+	if len(extra) > 0 && extra[0] == "--" {
+		extra = extra[1:]
+	}
+	args := []string{"run", mygo + "/cmd/mygo@" + version, "build", "-platform", target, "-o", "dist"}
+	return append(args, extra...)
+}
+
+func cliArchiveName(c config, goos, target string) string {
+	switch goos {
+	case "android":
+		return ""
+	case "windows":
+		return fmt.Sprintf("%s-cli-%s-%s.zip", c.Slug, c.Version, target)
+	default:
+		return fmt.Sprintf("%s-cli-%s-%s.tar.gz", c.Slug, c.Version, target)
+	}
+}
+
+func packageStandaloneCLIArchive(archivePath, goos, binPath, binArchiveName, licensePath string) (err error) {
+	if goos == "windows" {
+		f, err := os.Create(archivePath)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+		}()
+		zw := zip.NewWriter(f)
+		entries := []struct{ src, name string }{
+			{src: binPath, name: binArchiveName},
+			{src: licensePath, name: "LICENSE"},
+		}
+		for _, e := range entries {
+			info, err := os.Stat(e.src)
+			if err != nil {
+				_ = zw.Close()
+				return err
+			}
+			hdr, err := zip.FileInfoHeader(info)
+			if err != nil {
+				_ = zw.Close()
+				return err
+			}
+			hdr.Name = e.name
+			hdr.Method = zip.Deflate
+			w, err := zw.CreateHeader(hdr)
+			if err != nil {
+				_ = zw.Close()
+				return err
+			}
+			in, err := os.Open(e.src)
+			if err != nil {
+				_ = zw.Close()
+				return err
+			}
+			_, copyErr := io.Copy(w, in)
+			_ = in.Close()
+			if copyErr != nil {
+				_ = zw.Close()
+				return copyErr
+			}
+		}
+		return zw.Close()
+	}
+
+	f, err := os.Create(archivePath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	entries := []struct {
+		src  string
+		name string
+		mode int64
+	}{
+		{src: binPath, name: binArchiveName, mode: 0o755},
+		{src: licensePath, name: "LICENSE", mode: 0o644},
+	}
+	for _, e := range entries {
+		info, err := os.Stat(e.src)
+		if err != nil {
+			_ = tw.Close()
+			_ = gw.Close()
+			return err
+		}
+		hdr := &tar.Header{
+			Name:    e.name,
+			Mode:    e.mode,
+			Size:    info.Size(),
+			ModTime: info.ModTime(),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			_ = tw.Close()
+			_ = gw.Close()
+			return err
+		}
+		in, err := os.Open(e.src)
+		if err != nil {
+			_ = tw.Close()
+			_ = gw.Close()
+			return err
+		}
+		_, copyErr := io.Copy(tw, in)
+		_ = in.Close()
+		if copyErr != nil {
+			_ = tw.Close()
+			_ = gw.Close()
+			return copyErr
+		}
+	}
+	if err := tw.Close(); err != nil {
+		_ = gw.Close()
+		return err
+	}
+	return gw.Close()
+}
+
+func buildStandaloneCLI(root string, c config, platform string) error {
+	goos, goarch, ok := strings.Cut(platform, "/")
+	if !ok {
+		return fmt.Errorf("invalid platform %q", platform)
+	}
+	if goos == "android" {
+		return nil
+	}
+	target := goos + "-" + goarch
+	buildDir := filepath.Join(root, "dist", target)
+	archiveName := cliArchiveName(c, goos, target)
+	archivePath := filepath.Join(buildDir, archiveName)
+	licensePath := filepath.Join(root, "LICENSE")
+
+	var outBin, binArchiveName string
+	var cleanupDir string
+	if goos == "windows" {
+		// Keep arcmd-cli.exe alongside ArcMD.exe in dist/windows-* so the
+		// Windows portable ZIP also bundles a native console CLI companion.
+		outBin = filepath.Join(buildDir, c.Slug+"-cli.exe")
+		binArchiveName = c.Slug + ".exe"
+	} else {
+		cleanupDir = filepath.Join(buildDir, ".cli-stage")
+		if err := os.MkdirAll(cleanupDir, 0o755); err != nil {
+			return err
+		}
+		defer os.RemoveAll(cleanupDir)
+		outBin = filepath.Join(cleanupDir, c.Slug)
+		binArchiveName = c.Slug
+	}
+
+	buildEnv := toolutil.Env(os.Environ(), map[string]string{
+		"GOOS":        goos,
+		"GOARCH":      goarch,
+		"CGO_ENABLED": "0",
+	})
+	if err := toolutil.Run(context.Background(), root, buildEnv, os.Stdout,
+		"go", "build", "-trimpath", "-ldflags=-s -w", "-o", outBin, "./cmd/arcmd-cli",
+	); err != nil {
+		return fmt.Errorf("build standalone CLI for %s: %w", platform, err)
+	}
+	return packageStandaloneCLIArchive(archivePath, goos, outBin, binArchiveName, licensePath)
+}
+
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Println("Usage: go run ./tools/ci version | build <darwin/arm64|darwin/amd64|windows/amd64|linux/amd64|linux/arm64> [-version <tag>]")
+		fmt.Println("Usage: go run ./tools/ci version | build <darwin/amd64|darwin/arm64|windows/amd64|windows/386|linux/amd64|linux/arm64|android/arm64> [-version <tag>] [mygo-build-flags...] | homebrew <version> <checksums-file> <out-dir>")
 		fmt.Println("A release's tag gives the version: -version v2.0.0 builds ArcMD 2.0.0,")
 		fmt.Println("named so in place of mygo.json's version, in the packages and in the app.")
 		return nil
 	}
+	if args[0] == "homebrew" {
+		if len(args) != 4 {
+			return fmt.Errorf("expected homebrew <version> <checksums-file> <out-dir>")
+		}
+		files, err := generateHomebrewTap(args[1], args[2], args[3])
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
+			fmt.Println(f)
+		}
+		return nil
+	}
 	command := args[0]
 	if command != "version" && command != "build" {
-		return fmt.Errorf("expected version or build <platform>")
+		return fmt.Errorf("expected version, build <platform> [-version <tag>] [flags...], or homebrew <version> <checksums-file> <out-dir>")
 	}
 	root, err := toolutil.Root()
 	if err != nil {
@@ -284,7 +537,7 @@ func run(args []string) error {
 		fmt.Println(c.Version)
 		return nil
 	}
-	target, tag, err := buildArgs(args[1:])
+	target, tag, extra, err := parseBuildArgs(args[1:])
 	if err != nil {
 		return err
 	}
@@ -295,7 +548,7 @@ func run(args []string) error {
 		}
 		c.Version = version
 	}
-	if !slices.Contains([]string{"darwin/amd64", "darwin/arm64", "windows/amd64", "windows/386", "linux/amd64", "linux/arm64"}, target) {
+	if !slices.Contains([]string{"darwin/amd64", "darwin/arm64", "windows/amd64", "windows/386", "linux/amd64", "linux/arm64", "android/arm64"}, target) {
 		return fmt.Errorf("unsupported platform %q", target)
 	}
 	goos, arch, _ := strings.Cut(target, "/")
@@ -322,11 +575,22 @@ func run(args []string) error {
 	// this version; the -X after its own flags then puts the same version into
 	// the app, which plugins' engines, MCP and the updater read.
 	ldflags := "-X " + appVersionSymbol + "=" + c.Version
-	if extra := strings.TrimSpace(os.Getenv("MYGO_LDFLAGS")); extra != "" {
-		ldflags = extra + " " + ldflags
+	if extraLd := strings.TrimSpace(os.Getenv("MYGO_LDFLAGS")); extraLd != "" {
+		ldflags = extraLd + " " + ldflags
 	}
 	env = toolutil.Env(os.Environ(), map[string]string{"GOOS": "", "GOARCH": "", "CGO_ENABLED": "0", "MYGO_LDFLAGS": ldflags})
-	if err := toolutil.Run(context.Background(), root, env, os.Stdout, "go", "run", mygo+"/cmd/mygo@"+mygoVersion, "build", "-platform", target, "-version", c.Version, "-o", "dist"); err != nil {
+	mygoArgs := mygoBuildArgs(mygoVersion, target, nil)
+	mygoArgs = append(mygoArgs, "-version", c.Version)
+	if len(extra) > 0 {
+		if extra[0] == "--" {
+			extra = extra[1:]
+		}
+		mygoArgs = append(mygoArgs, extra...)
+	}
+	if err := toolutil.Run(context.Background(), root, env, os.Stdout, "go", mygoArgs...); err != nil {
+		return err
+	}
+	if err := buildStandaloneCLI(root, c, target); err != nil {
 		return err
 	}
 	names, err := collect(root, c, target)
@@ -338,7 +602,6 @@ func run(args []string) error {
 	}
 	return nil
 }
-
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "Packaging failed:", err)

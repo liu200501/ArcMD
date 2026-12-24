@@ -84,6 +84,9 @@ type Message struct {
 	Reasoning string
 	// responses retains ordered wire items for stateless Responses tool loops.
 	responses *responseReplay
+	// anthropic retains ordered wire content blocks (including thinking blocks
+	// and signatures) for stateless Anthropic Messages tool loops.
+	anthropic *anthropicReplay
 	// ChatReplay retains provider-specific Chat Completions metadata (e.g.
 	// thought_signature, reasoning_details) to echo back to the same endpoint.
 	ChatReplay *ChatReplay `json:"chatReplay,omitempty"`
@@ -129,8 +132,8 @@ type Response struct {
 }
 
 // Provider is a model service. Complete streams the reply's text through
-// onDelta as it comes and returns the whole reply; it stops when ctx is
-// done.
+// onDelta (when non-nil) as it comes and returns the whole reply; it stops
+// when ctx is done.
 type Provider interface {
 	Complete(ctx context.Context, req Request, onDelta func(Delta)) (Response, error)
 }
@@ -375,6 +378,7 @@ func (a *Agent) fit(msgs []Message) []Message {
 		budget = DefaultContextChars
 	}
 	responses, _ := a.Provider.(*Responses)
+	anthropic, _ := a.Provider.(*Anthropic)
 	chat, _ := a.Provider.(*ChatCompletions)
 	plainSize := func(m Message) int {
 		size := len(m.Text)
@@ -400,11 +404,16 @@ func (a *Agent) fit(msgs []Message) []Message {
 				protected = i
 			}
 		}
-		if m.responses.matches(responses) {
+		switch {
+		case m.responses.matches(responses):
 			for _, item := range m.responses.items {
 				size += len(item)
 			}
-		} else {
+		case m.anthropic.matches(anthropic):
+			for _, block := range m.anthropic.blocks {
+				size += len(block)
+			}
+		default:
 			size += plainSize(m)
 		}
 	}
@@ -415,6 +424,12 @@ func (a *Agent) fit(msgs []Message) []Message {
 				size -= len(item)
 			}
 			m.responses = nil
+			size += plainSize(*m)
+		} else if m.anthropic.matches(anthropic) {
+			for _, block := range m.anthropic.blocks {
+				size -= len(block)
+			}
+			m.anthropic = nil
 			size += plainSize(*m)
 		}
 	}

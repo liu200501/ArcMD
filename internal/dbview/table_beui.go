@@ -217,10 +217,15 @@ func insertRecordRelative(
 		} else if delta > 0 {
 			afterID = anchorRec.ID
 		}
-		ids := database.SpliceManualOrder(view.ManualOrder, st.Store.Records(), rec.ID, beforeID, afterID)
+		existingOrder := view.ManualOrder
+		if cur := st.ActiveView(); cur != nil && cur.ID == view.ID {
+			existingOrder = cur.ManualOrder
+		}
+		ids := database.SpliceManualOrder(existingOrder, st.Store.Records(), rec.ID, beforeID, afterID)
 		_ = st.Store.SetManualOrder(view.ID, ids)
 	}
 
+	st.PendingFocusRecordID = rec.ID
 	if opts.OnAfterCreate != nil {
 		opts.OnAfterCreate(rec)
 	}
@@ -233,5 +238,6 @@ func insertRecordRelative(
 	}
 	if tp := db.TitleProperty(); tp != nil {
 		st.StartEditCell(rec.ID, tp.ID, rec.Title)
+		st.EditSelectAll = true
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/comments"
 	"github.com/Ciao1019/ArcMD/internal/database"
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
@@ -891,11 +892,8 @@ func (a *App) ctlDocCreate(raw []byte) (any, error) {
 		}
 		if !existed {
 			var tmplDoc *model.Document
-			for _, t := range a.spaceTemplates(sp) {
-				if strings.EqualFold(t.Name, "日记") || strings.EqualFold(t.Name, "Daily") {
-					tmplDoc, _ = readTemplate(sp, t)
-					break
-				}
+			if t, ok := templates.FindDaily(a.spaceTemplates(sp)); ok {
+				tmplDoc, _ = readTemplate(sp, t)
 			}
 			initial := editor.ExportMarkdown(templates.Daily(tmplDoc, now))
 			if strings.TrimSpace(p.Content) != "" {
@@ -1467,6 +1465,7 @@ func (a *App) ctlDocOrganize(raw []byte) (any, error) {
 		Space   string `json:"space"`
 		Op      string `json:"op"`
 		Path    string `json:"path"`
+		Mode    string `json:"mode"`
 		NewName string `json:"newName"`
 		ToSpace string `json:"toSpace"`
 		ToDir   string `json:"toDir"`
@@ -1503,6 +1502,10 @@ func (a *App) ctlDocOrganize(raw []byte) (any, error) {
 		return map[string]any{"space": sp.Name, "path": clean}, nil
 
 	case "open":
+		openMode, ok := ParseOpenViewMode(p.Mode)
+		if !ok {
+			return nil, fmt.Errorf("invalid open mode %q (supported: rich, source, split)", p.Mode)
+		}
 		rel, rErr := normalizeDocRel(sp, targetPath)
 		if rErr != nil {
 			return nil, rErr
@@ -1523,7 +1526,13 @@ func (a *App) ctlDocOrganize(raw []byte) (any, error) {
 			if a.state.ActiveSpace() != sp && !a.state.IsFavorite(sp.ID, rel) {
 				a.switchSpaceOnly(sp.ID)
 			}
-			a.openIn(sp, rel)
+			if openMode != OpenModeDefault {
+				a.openIn(sp, rel, func(d *document) {
+					a.applyDocumentOpenMode(d, openMode)
+				})
+			} else {
+				a.openIn(sp, rel)
+			}
 			if a.residentDocument(sp.ID, rel) == nil {
 				return nil, fmt.Errorf("failed to open %s", rel)
 			}
@@ -1536,7 +1545,11 @@ func (a *App) ctlDocOrganize(raw []byte) (any, error) {
 				return nil, err
 			}
 		}
-		return map[string]any{"space": sp.Name, "path": rel, "opened": true}, nil
+		res := map[string]any{"space": sp.Name, "path": rel, "opened": true}
+		if openMode != OpenModeDefault {
+			res["mode"] = string(openMode)
+		}
+		return res, nil
 
 	case "rename":
 		rel, rErr := normalizeDocRel(sp, targetPath)
@@ -1567,7 +1580,7 @@ func (a *App) ctlDocOrganize(raw []byte) (any, error) {
 		if to != rel {
 			a.moved(sp, rel, to)
 			if vault.IsDocument(rel) {
-				a.relink(vault.Title(rel), vault.Title(to), sources)
+				a.relinkDoc(sp, rel, to, sources)
 			}
 		} else {
 			a.reopenResidentPDFs(sp, rel)
@@ -1610,8 +1623,12 @@ func (a *App) ctlDocOrganize(raw []byte) (any, error) {
 			return nil, mvErr
 		}
 		if copied {
-			if origFull, rErr := resolveFile(sp, rel); rErr == nil {
-				_ = a.trashDocOrItem(sp, rel, origFull)
+			origFull, cleanupErr := resolveFile(sp, rel)
+			if cleanupErr == nil {
+				cleanupErr = a.trashDocOrItem(sp, rel, origFull)
+			}
+			if cleanupErr != nil {
+				return nil, fmt.Errorf("copied to %q but could not trash the original: %w", to, cleanupErr)
 			}
 		}
 		if sp.ID == dst.ID {
@@ -1766,11 +1783,16 @@ func (a *App) ctlDocDelete(raw []byte) (any, error) {
 		if sp == nil {
 			return nil, fmt.Errorf("original Space %q is no longer registered in ArcMD", chosen.SpaceName)
 		}
-		restoredRel, err := a.bin.Restore(*chosen, sp.Root)
+		restoredRel, err := a.restoreTrashItem(sp, *chosen)
+		if restoredRel != "" {
+			a.noteExternalWrite(sp, restoredRel)
+		}
 		if err != nil {
+			if restoredRel != "" {
+				return nil, fmt.Errorf("restored %q, retry restore to finish comments: %w", restoredRel, err)
+			}
 			return nil, err
 		}
-		a.noteExternalWrite(sp, restoredRel)
 		if a.library.open {
 			a.loadLibrary()
 		}
@@ -1815,15 +1837,23 @@ func (a *App) safeTrashInSpace(sp *space.Space, rel string) (map[string]any, err
 	if a.isLiveWindow() && !a.flush() {
 		return nil, errors.New(i18n.T("请先保存文档并解决文件冲突"))
 	}
-	kept, backedUp := a.keepDeleted(sp.ID, sp.Name, sp.Root, rel)
+	kept, backedUp, commentArchID, kErr := a.keepDeletedChecked(sp.ID, sp.Name, sp.Root, rel)
+	if kErr != nil {
+		return nil, kErr
+	}
 	a.releasePDFHandles(sp, rel)
-	if err := a.trashDocOrItem(sp, rel, full); err != nil {
+	itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, full)
+	if err != nil {
 		a.reopenResidentPDFs(sp, rel)
 		if backedUp {
 			_ = a.bin.Forget(kept)
 		}
+		if !sp.IsExternal() && commentArchID != "" {
+			comments.DiscardTrashBackup(sp.Root, commentArchID)
+		}
 		return nil, err
 	}
+	a.recordOSTrashPaths(&kept, backedUp, itemTrashPath, assetsTrashPath)
 	if a.dbPeek.open && ((a.dbPeek.doc != nil && a.dbPeek.doc.space == sp && within(a.dbPeek.doc.rel, rel)) ||
 		(a.dbPeek.dbDoc != nil && a.dbPeek.dbDoc.space == sp && (within(a.dbPeek.dbDoc.rel, rel) || within(a.dbPeek.recordID, rel)))) {
 		a.closeRecordPeek()

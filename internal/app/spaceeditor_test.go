@@ -84,6 +84,40 @@ func TestNewSpaceColorEditor(t *testing.T) {
 	}
 }
 
+func TestNewSpaceIntensityThumbFollowsDrag(t *testing.T) {
+	a, tt := newTestApp(t)
+	if err := tt.Click("新建空间"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	r, ok := tt.Find("强度")
+	if !ok {
+		t.Fatal("missing intensity slider")
+	}
+	point := func(level float32) ui.Point {
+		return ui.Point{X: r.X + 6 + (r.W-12)*level, Y: r.Center().Y}
+	}
+
+	// Press the thumb without changing the value. The theme can update
+	// during the drag even when the slider still shows its previous frame.
+	prev := point(1)
+	thumb := tt.Image().RGBAAt(int(prev.X), int(prev.Y))
+	tt.Press(prev, 0)
+	for _, level := range []float32{0.5, 0.25, 0.75} {
+		next := point(level)
+		tt.MoveTo(next)
+		if got := a.spaceForm.theme.Intensity; got != float64(level) {
+			t.Fatalf("intensity = %v, want %v", got, level)
+		}
+		img := tt.Image()
+		if img.RGBAAt(int(next.X), int(next.Y)) != thumb || img.RGBAAt(int(prev.X), int(prev.Y)) == thumb {
+			t.Fatalf("intensity thumb did not move from x=%v to x=%v", prev.X, next.X)
+		}
+		prev = next
+	}
+	tt.Release(prev)
+}
+
 func TestEditSpacePreviewsAndSavesOnDismiss(t *testing.T) {
 	a, tt := newTestApp(t)
 	sp := a.state.ActiveSpace()

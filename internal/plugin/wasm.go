@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -71,6 +72,29 @@ type WASMHost struct {
 	rt     wazero.Runtime
 	mu     sync.Mutex
 	closed bool
+
+	// proxied caches one Transport per proxy configuration so plugin HTTP calls
+	// reuse keep-alive connections instead of rebuilding a pool (and paying a
+	// TCP + TLS handshake) on every request.
+	proxiedMu sync.Mutex
+	proxied   map[string]*http.Transport
+}
+
+// wasmRuntimeConfig selects the wazero runtime configuration for goos.
+// On darwin, notarized release builds run under the Hardened Runtime without
+// unsigned-executable-memory entitlements. wazero's compiler maps anonymous
+// RW->RX pages without MAP_JIT, which passes its startup mprotect probe on
+// Apple Silicon but triggers SIGKILL (Code Signature Invalid / Invalid Page)
+// when compiled plugin code executes. Using the interpreter avoids dynamic
+// code generation while keeping Hardened Runtime intact.
+func wasmRuntimeConfig(goos string) wazero.RuntimeConfig {
+	var cfg wazero.RuntimeConfig
+	if goos == "darwin" {
+		cfg = wazero.NewRuntimeConfigInterpreter()
+	} else {
+		cfg = wazero.NewRuntimeConfig()
+	}
+	return cfg.WithMemoryLimitPages(wasmMemoryLimitPage).WithCloseOnContextDone(true)
 }
 
 // NewWASMHost initializes a wazero runtime with WASI (no filesystem or sockets)
@@ -83,7 +107,7 @@ func NewWASMHost(ctx context.Context, cfg HostConfig) (*WASMHost, error) {
 		defaultClient := &http.Client{Timeout: 60 * time.Second}
 		cfg.HTTPClient = func() *http.Client { return defaultClient }
 	}
-	rCfg := wazero.NewRuntimeConfig().WithMemoryLimitPages(wasmMemoryLimitPage).WithCloseOnContextDone(true)
+	rCfg := wasmRuntimeConfig(runtime.GOOS)
 	rt := wazero.NewRuntimeWithConfig(ctx, rCfg)
 	if _, err := wasi_snapshot_preview1.Instantiate(ctx, rt); err != nil {
 		_ = rt.Close(ctx)
@@ -117,6 +141,12 @@ func (h *WASMHost) Close() error {
 	}
 	h.closed = true
 	h.mu.Unlock()
+	h.proxiedMu.Lock()
+	for _, tr := range h.proxied {
+		tr.CloseIdleConnections()
+	}
+	h.proxied = nil
+	h.proxiedMu.Unlock()
 	return h.rt.Close(context.Background())
 }
 
@@ -557,6 +587,55 @@ func (h *WASMHost) dispatch(ctx context.Context, inv *invocationState, req HostR
 	}
 }
 
+// clientThroughProxy returns a shallow client copy whose transport routes
+// through req.ProxyURL, or the client unchanged for a direct connection. The
+// proxied transport is cached per proxy configuration so sequential API calls
+// keep their keep-alive connections instead of redoing TCP + TLS every time.
+func (h *WASMHost) clientThroughProxy(client *http.Client, req HostRequest) (*http.Client, error) {
+	raw := strings.TrimSpace(req.ProxyURL)
+	if raw == "" {
+		return client, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("invalid proxy URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5":
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+	}
+	if req.ProxyUsername != "" || req.ProxyPassword != "" {
+		u.User = url.UserPassword(req.ProxyUsername, req.ProxyPassword)
+	} else {
+		u.User = nil
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	tr, ok := base.(*http.Transport)
+	if !ok {
+		return nil, errors.New("proxy requires an HTTP transport")
+	}
+	key := raw + "\x00" + req.ProxyUsername + "\x00" + req.ProxyPassword + "\x00" + fmt.Sprintf("%p", tr)
+	h.proxiedMu.Lock()
+	if h.proxied == nil {
+		h.proxied = map[string]*http.Transport{}
+	}
+	clone, ok := h.proxied[key]
+	if !ok {
+		clone = tr.Clone()
+		clone.Proxy = http.ProxyURL(u)
+		clone.MaxIdleConnsPerHost = 8
+		h.proxied[key] = clone
+	}
+	h.proxiedMu.Unlock()
+	out := *client
+	out.Transport = clone
+	return &out, nil
+}
+
 func (h *WASMHost) doHTTP(ctx context.Context, req HostRequest, body []byte, budget *httpBatchBudget) (HostReply, []byte) {
 	fail := func(code string, err error) (HostReply, []byte) {
 		return HostReply{OK: false, Code: code, Error: err.Error()}, nil
@@ -599,6 +678,11 @@ func (h *WASMHost) doHTTP(ctx context.Context, req HostRequest, body []byte, bud
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	if proxied, perr := h.clientThroughProxy(client, req); perr != nil {
+		return fail(CodeInvalidArgument, perr)
+	} else {
+		client = proxied
 	}
 	// Shallow copy so CheckRedirect guards every hop without mutating a shared client.
 	guarded := *client

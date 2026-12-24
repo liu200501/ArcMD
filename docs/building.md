@@ -13,11 +13,12 @@ CGO_ENABLED=0 go run "github.com/egoist/mygo/cmd/mygo@${mygo_version}" build
 ```
 
 On Apple Silicon Macs, this writes `ArcMD.app` and
-`arcmd-0.8.3-arm64.dmg` into `dist/darwin-arm64/`. The default macOS
-signature is ad hoc, for local testing; distribution requires a Developer ID
-and notarization. Add `-platform darwin/universal` for a package supporting
-both Apple Silicon and Intel Macs. Package metadata lives in `mygo.json`;
-keep its version in sync with `internal/app.Version`.
+`arcmd-0.9.5-arm64.dmg` into `dist/darwin-arm64/`. `mygo.json` configures
+Developer ID signing and Apple notarization (`arcmd-notary`); for local
+unsigned testing without the Developer ID certificate, pass
+`-sign - -skip-notarize`. Add `-platform darwin/universal` for a package
+supporting both Apple Silicon and Intel Macs. Package metadata lives in
+`mygo.json`; keep its version in sync with `internal/app.Version`.
 
 When bumping the version, also update the version badge URL and its
 alt text in both `README.md` (Chinese) and `README.en.md` (English). The README's build badge links
@@ -48,20 +49,50 @@ sudo pacman -U 'dist/linux-amd64/arcmd-<version>-1-x86_64.pkg.tar.zst'
 Launch ArcMD from the desktop menu or with `arcmd`. Upgrade the system
 installation with `pacman -U` and the new package.
 
+## Linux AppImage (x86-64 and ARM64)
+
+Build on a Linux host of the target architecture with Go, Bash, curl, GNU
+coreutils, tar and `file`. For x86-64, run the following commands. On ARM64,
+replace both occurrences of `amd64` with `arm64`.
+
+```sh
+go run ./tools/ci build linux/amd64
+./tools/ci/appimage.sh linux-amd64 "$(go run ./tools/ci version)"
+```
+
+The script takes the portable archive from `dist/release/`, reuses MyGo's
+desktop entry, icon, MIME types and resources, and writes
+`arcmd-<version>-linux-<arch>.AppImage` alongside it. It checks the version,
+architecture and CLI link using `--appimage-extract-and-run` before adding
+the AppImage to the target's SHA-256 manifest.
+
+The script verifies pinned releases of [appimagetool](https://github.com/AppImage/appimagetool/releases/tag/1.9.1)
+and the [Type 2 runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108).
+To package offline after building the tarball, set `APPIMAGE_TOOLS_DIR` to a
+directory containing `appimagetool-<cpu>.AppImage` and `runtime-<cpu>` from
+those releases, where `<cpu>` is `x86_64` or `aarch64`.
+
+The desktop app uses the host's GTK 4.14 or newer. PDF rendering uses
+`libpoppler-glib` or `pdftoppm`. Run the AppImage directly with FUSE, or
+pass `--appimage-extract-and-run` on systems without FUSE.
+
 ## GitHub Actions
 
 [CI and packages](../.github/workflows/build.yml) runs on pull requests, pushes to
 `main` / `master`, version tags (`v*`), and **Actions → CI and packages → Run
-workflow**. It checks formatting, runs `go vet` and the full test suite on
-macOS, then builds these packages with `CGO_ENABLED=0`:
+workflow**. The full test suite runs on macOS and Windows as separate jobs, and a
+release waits for both. A Linux runner checks formatting and runs `go vet` for
+Linux, macOS, and Windows; once it passes, CI builds these packages with
+`CGO_ENABLED=0`:
 
 | Platform | Architecture | Downloads |
 | --- | --- | --- |
 | macOS | Intel (`amd64`) | `.dmg` containing `ArcMD.app` |
 | macOS | Apple Silicon / M series (`arm64`) | `.dmg` containing `ArcMD.app` |
 | Windows | 64-bit (`amd64`) | NSIS installer `.exe` and portable `.zip` |
-| Linux | x86-64 (`amd64`) | `.deb`, `.tar.gz`, and Arch Linux `.pkg.tar.zst` |
-| Linux | ARM64 (`arm64`) | `.deb` and `.tar.gz` |
+| Linux | x86-64 (`amd64`) | `.AppImage`, `.deb`, `.tar.gz`, and Arch Linux `.pkg.tar.zst` |
+| Linux | ARM64 (`arm64`) | `.AppImage`, `.deb`, and `.tar.gz` |
+| Android | ARM64 (`arm64`) | `.apk` |
 
 **Windows 32-bit is currently blocked by the MyGo version pinned in `go.mod`.** Its Windows backend
 only implements `amd64` and `arm64`. A `windows/386` build selects an
@@ -70,10 +101,12 @@ The packaging helper explicitly rejects that target until MyGo implements
 it; CI does not publish an unusable 32-bit installer.
 
 Download `packages-<platform>-<architecture>` from the run's **Artifacts**
-section (retained for 14 days). Each includes SHA-256 checksums. macOS
-packages use ad-hoc signing and are not notarized; Windows packages are
-unsigned. Operating-system code signing and notarization require separate
-certificates; they are independent of the update signing key below.
+section (retained for 14 days). Each includes SHA-256 checksums. Tagged release
+builds and CI runs with Apple signing secrets produce Developer ID signed and
+Apple notarized macOS packages (fork PRs without secrets fall back to ad-hoc
+signing without notarization); Windows packages are unsigned. Operating-system
+code signing and notarization require separate certificates; they are
+independent of the update signing key below.
 
 ## Signed updates
 
@@ -82,6 +115,8 @@ Windows `.exe`/`.zip` installs, and Linux `.tar.gz` portable installs. Linux
 `.deb` and Arch `.pkg.tar.zst` packages split files across `/opt/arcmd` and
 `/usr/share` under the system package manager layout, so in-app updates are
 automatically disabled for them and upgrades are handled by the package manager.
+AppImages mount a read-only filesystem. Quit ArcMD, replace the AppImage
+at the same path and run `chmod +x` on the new file to keep CLI links working.
 
 `mygo.json` contains the public key used to verify application updates.
 Keep the matching private key outside the repository and configure it as
@@ -129,10 +164,34 @@ release. Only the release job has write permission, using GitHub's built-in
 `GITHUB_TOKEN`.
 
 For a validation run without publishing, push a preparation branch and use
-**Run workflow** with that branch selected. Manual runs build all five
+**Run workflow** with that branch selected. Manual runs build all six
 targets and upload Actions artifacts, including the Arch Linux package in the
 `linux-amd64` artifact, but never create a Release. Do not push a version tag
 until publication is intended.
+
+## Homebrew tap
+
+[Ciao1019/homebrew-tap](https://github.com/Ciao1019/homebrew-tap) hosts both the
+macOS desktop cask (`Casks/arcmd.rb`) and the standalone macOS/Linux CLI formula
+(`Formula/arcmd-cli.rb`).
+
+The [tap workflow](https://github.com/Ciao1019/homebrew-tap/actions/workflows/arcmd.yml)
+checks for a new stable ArcMD release every 30 minutes. It uses the tap's
+own GitHub token, verifies all six package hashes against the release assets
+and `SHA256SUMS.txt`, then updates the cask and CLI together. Both macOS
+packages require Ventura (13) or newer. The Linux CLI is unaffected.
+
+To sync immediately, use **Run workflow** on the tap's default branch.
+GitHub can delay scheduled runs or disable them after a long period of
+inactivity. Check the tap workflow for the published version. ArcMD's release
+workflow independently generates a `homebrew-definitions` artifact from
+the stable release for review or manual recovery.
+
+To regenerate the tap files locally from a release `SHA256SUMS.txt`:
+
+```sh
+go run ./tools/ci homebrew 0.9.5 /path/to/SHA256SUMS.txt /path/to/homebrew-tap
+```
 
 To reproduce a CI build locally (Go required):
 
@@ -142,7 +201,8 @@ go run ./tools/ci build linux/amd64
 ```
 
 The Linux helper generates the `PKGBUILD` and collects the Debian package and
-tarball. To produce the Arch `.pkg.tar.zst` locally, run the `makepkg` step in
+tarball. For an AppImage, run the [AppImage packaging step](#linux-appimage-x86-64-and-arm64).
+To produce the Arch `.pkg.tar.zst` locally, run the `makepkg` step in
 [Arch Linux (x86-64)](#arch-linux-x86-64). GitHub Actions runs that step in an
 Arch Linux container.
 

@@ -48,6 +48,85 @@ func TestParseManifest(t *testing.T) {
 	}
 }
 
+func TestParseManifestMenusAndGroupParsing(t *testing.T) {
+	validWithMenus := `{
+	  "id": "dev.arcmd.base64",
+	  "name": "Base64",
+	  "version": "0.1.0",
+	  "runtime": "wasm",
+	  "main": "plugin.wasm",
+	  "contributes": {
+	    "commands": [
+	      {"id": "encode", "title": "Base64 编码选区", "when": "selection"},
+	      {"id": "stamp", "title": "插入时间戳", "when": "document"}
+	    ],
+	    "menus": [
+	      {"command": "encode", "where": "editor/selection", "group": "plugin@10"},
+	      {"command": "stamp", "where": "editor", "group": "plugin@20"},
+	      {"command": "stamp", "where": "files", "group": "other@1"},
+	      {"command": "encode", "where": "space"},
+	      {"command": "stamp", "where": "files"}
+	    ]
+	  }
+	}`
+	m, err := ParseManifest([]byte(validWithMenus))
+	if err != nil {
+		t.Fatalf("manifest with menus and unknown where should parse: %v", err)
+	}
+	if len(m.Contributes.Menus) != 5 {
+		t.Fatalf("menus len = %d, want 5", len(m.Contributes.Menus))
+	}
+	unknown := m.UnknownMenuLocations()
+	if len(unknown) != 2 || unknown[0] != "files" || unknown[1] != "space" {
+		t.Fatalf("UnknownMenuLocations() = %q, want [files space]", unknown)
+	}
+
+	// Unknown command or empty where must be rejected.
+	badMenu := `{
+	  "id": "dev.arcmd.badmenu",
+	  "name": "Bad Menu",
+	  "version": "0.1.0",
+	  "runtime": "wasm",
+	  "main": "plugin.wasm",
+	  "contributes": {
+	    "commands": [{"id": "encode", "title": "Encode"}],
+	    "menus": [
+	      {"command": "missing", "where": "editor"},
+	      {"command": "encode", "where": "   "}
+	    ]
+	  }
+	}`
+	_, err = ParseManifest([]byte(badMenu))
+	if err == nil {
+		t.Fatal("expected bad menu manifest to fail validation")
+	}
+	for _, want := range []string{"unknown command", "where is missing"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+
+	// ParseMenuGroup cases.
+	cases := []struct {
+		in    string
+		group string
+		order int
+		has   bool
+	}{
+		{"plugin@10", "plugin", 10, true},
+		{" plugin @ -5 ", "plugin", -5, true},
+		{"plugin", "plugin", 0, false},
+		{"plugin@abc", "plugin", 0, false},
+		{"", "", 0, false},
+	}
+	for _, tc := range cases {
+		g, o, has := ParseMenuGroup(tc.in)
+		if g != tc.group || o != tc.order || has != tc.has {
+			t.Errorf("ParseMenuGroup(%q) = (%q, %d, %v), want (%q, %d, %v)", tc.in, g, o, has, tc.group, tc.order, tc.has)
+		}
+	}
+}
+
 func zipOf(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -223,5 +302,112 @@ func TestInstallRejectsZipBombAndUint64SizeOverflow(t *testing.T) {
 	}
 	if _, err := os.Stat(dst1); !os.IsNotExist(err) {
 		t.Fatalf("partial output file was not removed on size limit overflow: %v", err)
+	}
+}
+
+func TestCompareVersionsAndAddedPermissions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"0.1.1", "0.2.3", -1},
+		{"0.2.10", "0.2.3", 1},
+		{"v0.2.3", "0.2.3", 0},
+		{"1.0.0", "1.0.0-rc.1", 1},
+		{"1.0.0-alpha.2", "1.0.0-alpha.10", -1},
+		{"1.0.0-1", "1.0.0-alpha", -1},
+		{"1.0.0--1", "1.0.0-2", 1},
+		{"1.0.0-99999999999999999999", "1.0.0-beta", -1},
+		{"100000000000000000000.0.0", "99999999999999999999.0.0", 1},
+		{"1.0.0+build.23", "v1.0.0+different", 0},
+		{"1.0.0-rc.1+build.23", "1.0.0", -1},
+	}
+	for _, tc := range cases {
+		got, err := CompareVersions(tc.a, tc.b)
+		if err != nil || got != tc.want {
+			t.Fatalf("CompareVersions(%q, %q) = (%d, %v), want (%d, nil)", tc.a, tc.b, got, err, tc.want)
+		}
+	}
+	if IsNewerVersion("bad", "0.1.0") || IsNewerVersion("0.1.0", "0.1.0") || !IsNewerVersion("0.2.3", "0.1.1") {
+		t.Fatal("IsNewerVersion returned unexpected result")
+	}
+
+	added := AddedPermissions(
+		[]Permission{PermSpaceRead, PermNetwork},
+		[]Permission{PermNetwork, PermSpaceWrite, PermSecrets, PermSpaceWrite},
+	)
+	if len(added) != 2 || added[0] != PermSpaceWrite || added[1] != PermSecrets {
+		t.Fatalf("AddedPermissions = %v", added)
+	}
+	if len(AddedPermissions([]Permission{PermNetwork, PermSecrets}, []Permission{PermNetwork})) != 0 {
+		t.Fatal("subset permissions should report no added permissions")
+	}
+}
+
+func TestFetchArchiveValidatesManifestAndPreservesDisabledOnUpdate(t *testing.T) {
+	m := NewManager(filepath.Join(t.TempDir(), "plugins"))
+	l1, c1 := serve(t, zipOf(t, map[string]string{ManifestFile: goodManifest, "plugin.wasm": "\x00asm"}))
+	if _, err := m.Install(context.Background(), c1, l1); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetEnabled(l1.ID, false); err != nil {
+		t.Fatal(err)
+	}
+
+	v2Manifest := strings.Replace(goodManifest, `"0.1.0"`, `"0.2.0"`, 1)
+	l2, c2 := serve(t, zipOf(t, map[string]string{ManifestFile: v2Manifest, "plugin.wasm": "\x00asm"}))
+	l2.Version = "0.2.0"
+	raw, man, err := FetchArchive(context.Background(), c2, l2)
+	if err != nil || man.Version != "0.2.0" {
+		t.Fatalf("FetchArchive = (%d bytes, %+v, %v)", len(raw), man, err)
+	}
+	inst, err := m.InstallArchive(raw, l2)
+	if err != nil || inst.Manifest.Version != "0.2.0" || inst.Enabled {
+		t.Fatalf("update did not preserve disabled state: %+v, err=%v", inst, err)
+	}
+}
+
+func TestStagedUpdatePreservesOtherInstallations(t *testing.T) {
+	mgr := NewManager(t.TempDir())
+	prepare := func(id, version string) *StagedInstall {
+		t.Helper()
+		manifest := strings.NewReplacer("dev.arcmd.ai-writer", id, "0.1.0", version).Replace(goodManifest)
+		data := zipOf(t, map[string]string{ManifestFile: manifest, "plugin.wasm": "wasm"})
+		staged, err := mgr.PrepareArchive(data, Listing{ID: id, Version: version, SHA256: hexSum(data)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(staged.Discard)
+		return staged
+	}
+	const id = "dev.example.writer"
+	original, err := prepare(id, "1.0.0").Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepare(id+".old", "1.0.0").Commit(); err != nil {
+		t.Fatal(err)
+	}
+	delayed := prepare(id, "2.0.0")
+	if _, err := prepare(id, "3.0.0").CommitUpdate(original.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := delayed.CommitUpdate(original.Manifest); err == nil {
+		t.Fatal("a stale download replaced a newer installation")
+	}
+	installed, broken, err := mgr.Scan()
+	if err != nil || len(broken) != 0 || len(installed) != 2 {
+		t.Fatalf("unexpected plugin directories: %+v, %+v, %v", installed, broken, err)
+	}
+	for _, p := range installed {
+		if p.Manifest.ID == id && p.Manifest.Version != "3.0.0" {
+			t.Fatalf("newer installation was changed: %+v", p.Manifest)
+		}
+	}
+	if err := mgr.Uninstall(id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := delayed.CommitUpdate(original.Manifest); err == nil {
+		t.Fatal("a stale download reinstalled a removed plugin")
 	}
 }

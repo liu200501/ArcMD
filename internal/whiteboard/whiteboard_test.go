@@ -839,3 +839,21 @@ func TestElbowArrowFaceBindingsAndSameSideRouting(t *testing.T) {
 		t.Fatalf("resized elbow start X = %v, want %v (constant gap)", arr.X, wantX)
 	}
 }
+
+func TestConnectorLabelPointStaysOnTheLine(t *testing.T) {
+	el := NewElement(KindArrow, 100, 100, 200, 80)
+	el.Smooth = false
+	el.Points = [][2]float32{{0, 0}, {200, 0}, {200, 80}}
+	if x, y := ConnectorLabelPoint(el); x != 200 || y != 100 {
+		t.Errorf("label of an L-shaped arrow at %v,%v, want the middle of its long leg", x, y)
+	}
+	el.Points = [][2]float32{{0, 0}, {100, 0}, {100, 80}, {200, 80}}
+	if x, y := ConnectorLabelPoint(el); x != 200 || y != 140 {
+		t.Errorf("label of a Z-shaped arrow at %v,%v, want its center", x, y)
+	}
+	el.Smooth = true
+	el.Points = [][2]float32{{0, 0}, {200, 0}, {200, 80}}
+	if x, y := ConnectorLabelPoint(el); x != 200 || y != 140 {
+		t.Errorf("label of a curve at %v,%v, want the center of its bounds", x, y)
+	}
+}

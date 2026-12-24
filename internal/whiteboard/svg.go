@@ -232,6 +232,9 @@ func writeSVGElement(sb *strings.Builder, scene *Scene, el *Element, pal Palette
 		lineH := fs * 1.3
 		totalH := float32(len(lines)) * lineH
 		cx, cy := b.Center()
+		if el.Kind == KindArrow || el.Kind == KindLine {
+			cx, cy = ConnectorLabelPoint(el)
+		}
 		anchor := "middle"
 		tx := cx
 		startY := cy - totalH/2 + fs*0.85

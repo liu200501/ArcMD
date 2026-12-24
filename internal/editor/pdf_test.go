@@ -2,6 +2,7 @@ package editor
 
 import (
 	"bytes"
+	"image"
 	"image/color"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/pdf"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -398,4 +401,87 @@ func TestPDFScrollSyncsCurrentPageWithoutCanvasRelayout(t *testing.T) {
 	if v.CurrentPage != 1 || !tt.HasText("2 / 3") {
 		t.Fatalf("expected CurrentPage 1 ('2 / 3') after scrolling to page 2, got %d texts=%v", v.CurrentPage, tt.Texts())
 	}
+}
+
+func TestPDFViewerScrollbarRevealsOnWheelAndKeys(t *testing.T) {
+	_, pdfDoc := buildTestPDF(t)
+	v := NewPDFViewer(pdfDoc, nil)
+	defer v.Close()
+
+	th := *ui.LightTheme()
+	th.Background = style.RGB(255, 255, 255)
+	th.Accent = style.Hex("#2563EB")
+	th.ScrollbarStyle = uiscroll.StyleFor(th.Accent, th.Text, false, true)
+
+	const w, h = 1040, 720
+	tt := ui.NewTester(func() {
+		ui.Themed(&th).Style(style.Width(w), style.Height(h), style.Background(style.RGB(255, 255, 255))).Children(func() {
+			PDFView(v, PDFOptions{
+				Theme: &th,
+				Title: "spec.pdf",
+			})
+		})
+	}, w, h)
+	tt.SetLocale("zh-Hans")
+	v.Focus()
+	tt.Frame()
+
+	if v.Scroll.MaxY() <= 200 {
+		t.Fatalf("expected scrollable PDF view, got maxY=%v", v.Scroll.MaxY())
+	}
+
+	gutterDiff := func(a, b *image.RGBA) int {
+		return diffPixelsInStrip(a, b, w-int(uiscroll.Gutter), w, 0, h-int(uiscroll.Gutter))
+	}
+	assertBarVisibleThenFades := func(label string, settle time.Duration) {
+		t.Helper()
+		if settle > 0 {
+			tt.Advance(settle)
+			tt.Frame()
+		}
+		shown := tt.Image()
+		tt.Advance(uiscroll.FadeDelay + uiscroll.FadeDuration + 200*time.Millisecond)
+		tt.Frame()
+		faded := tt.Image()
+		if px := gutterDiff(faded, shown); px == 0 {
+			t.Fatalf("%s: expected vertical scrollbar visible before fade-out", label)
+		}
+	}
+
+	at := ui.Point{X: 520, Y: 360}
+	tt.MoveTo(at)
+
+	// 1. Mouse wheel reveals the vertical scrollbar and scrolls.
+	tt.Wheel(at, 0, 120, false, 0)
+	assertBarVisibleThenFades("mouse wheel", 200*time.Millisecond)
+	if v.Scroll.Y() <= 0 {
+		t.Fatalf("expected mouse wheel to scroll PDF, got y=%v", v.Scroll.Y())
+	}
+
+	// 2. Click PDF content, then trackpad (precise) scroll re-reveals the scrollbar.
+	tt.ClickAt(at)
+	tt.Scroll(at, 0, 120)
+	assertBarVisibleThenFades("trackpad scroll after click", 0)
+
+	// 3. Cmd+wheel zooms without falsely flashing the scrollbar.
+	zoomBefore := v.effectiveZoom()
+	tt.Wheel(at, 0, -120, false, ui.Cmd)
+	tt.Frame()
+	if v.effectiveZoom() <= zoomBefore {
+		t.Fatalf("expected Cmd+wheel to zoom in from %v, got %v", zoomBefore, v.effectiveZoom())
+	}
+	zoomedImg := tt.Image()
+	tt.Advance(uiscroll.FadeDelay + uiscroll.FadeDuration + 200*time.Millisecond)
+	tt.Frame()
+	if px := gutterDiff(tt.Image(), zoomedImg); px != 0 {
+		t.Fatalf("expected Cmd+wheel zoom not to flash scrollbar, got %d transient pixels", px)
+	}
+
+	// 4. Keyboard scroll (Down and Space) reveals the scrollbar after fade-out.
+	tt.ClickAt(at)
+	tt.Key(0, ui.KeyDown)
+	assertBarVisibleThenFades("KeyDown", 0)
+
+	tt.Key(0, ui.KeySpace)
+	assertBarVisibleThenFades("KeySpace", 250*time.Millisecond)
 }

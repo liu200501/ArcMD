@@ -2,6 +2,7 @@ package app
 
 import (
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/pinyin"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/trashbin"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/uistate"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/style"
@@ -36,6 +38,7 @@ type libraryPage int
 
 const (
 	libSpaces libraryPage = iota
+	libCards
 	libPlugins
 	libTrash
 )
@@ -46,6 +49,7 @@ var libraryPages = []struct {
 	icon  *ui.SVG
 }{
 	{libSpaces, "空间", iconSpaces},
+	{libCards, "卡片", iconLayers},
 	{libPlugins, "插件", iconPlugins},
 	{libTrash, "最近删除", iconTrash},
 }
@@ -205,6 +209,8 @@ func (a *App) loadLibrary() {
 			}
 			l.trees[s.ID], l.errs[s.ID] = readTree(s)
 		}
+	case libCards:
+		a.refreshCards()
 	case libTrash:
 		l.items, l.err = a.bin.List(time.Now())
 	case libPlugins:
@@ -258,22 +264,21 @@ func (a *App) openTrash() { a.openLibrary(libTrash) }
 // openPlugins shows the plugins.
 func (a *App) openPlugins() { a.openLibrary(libPlugins) }
 
-// libraryWidth is the sidebar's width with the library in it, the window
-// width wide: the rail and the list, or on the Spaces page as wide as
-// every card needs, leaving the document some room (the cards scroll
-// sideways when they do not fit).
+// libraryWidth is the sidebar's width with the library open: every library page
+// keeps a consistent width so the document peek on the right stays fixed at 25%
+// of the window width without stretching back and forth across tabs.
 func (a *App) libraryWidth(window float32) float32 {
 	base := float32(libraryRail + libraryList)
-	if a.library.page != libSpaces {
+	if window <= 0 {
 		return base
 	}
-	n := float32(len(a.state.Spaces))
-	want := libraryRail + libraryCardLead + n*libraryCardW + max(n-1, 0)*libraryCardGap + libraryPlusGap + libraryPlus + libraryTrail
-	room := float32(libraryPageRoom)
+	room := max(window*0.25, float32(libraryPageRoom))
 	if caption := a.captionWidth(); caption > 0 {
-		room = 8 + 30 + 2 + caption
+		room = max(room, 8+30+2+caption)
 	}
-	return max(base, min(want, window-room))
+	avail := window - room
+	minW := min(base, max(float32(libraryRail+160), window-float32(libraryPageRoom)))
+	return max(minW, avail)
 }
 
 // libraryInk is the library's ink: black on light chrome, white on dark,
@@ -288,6 +293,17 @@ func (a *App) libraryView(width float32) {
 		if a.modalBlocksLibraryEsc() {
 			return
 		}
+		if a.library.page == libCards {
+			if a.cardUI.detailCoverMoving {
+				a.cardUI.detailCoverMoving = false
+				a.modelChanged()
+				return
+			}
+			if a.cardUI.detailEditing {
+				a.exitCardQuickEdit(false)
+				return
+			}
+		}
 		if m := l.move; m != nil && !m.settling {
 			m.canceled = true // Escape gives up a card's drag first
 		} else {
@@ -298,14 +314,12 @@ func (a *App) libraryView(width float32) {
 	row.Style(style.Enter(style.X(-librarySlide)), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: librarySlideIn, Ease: ui.EaseOut}, Pose: true}))
 	row.Children(func() {
 		type railState struct {
-			page     libraryPage
-			dark     bool
-			darkness int
-			bar      ui.TitleBar
+			page libraryPage
+			bar  ui.TitleBar
 		}
 		ui.DynamicOn(func() railState {
 			a.watchModel()
-			return railState{l.page, a.look.Dark, int(a.look.darkness*100 + 0.5), ui.Current().TitleBar().Get()}
+			return railState{l.page, ui.Current().TitleBar().Get()}
 		}, func(s railState) {
 			a.libraryRail(s.bar)
 		})
@@ -317,11 +331,16 @@ func (a *App) libraryView(width float32) {
 			}
 			ui.DynamicOn(func() pageState {
 				a.watchModel()
+				if l.page == libSpaces {
+					return pageState{page: libSpaces}
+				}
 				return pageState{l.page, a.look.Dark, int(a.look.darkness*100 + 0.5)}
 			}, func(s pageState) {
 				switch s.page {
 				case libSpaces:
 					a.librarySpaces()
+				case libCards:
+					a.libraryCards()
 				case libPlugins:
 					a.libraryPlugins()
 				case libTrash:
@@ -337,10 +356,20 @@ func (a *App) libraryView(width float32) {
 // arrow at the foot.
 func (a *App) libraryRail(bar ui.TitleBar) {
 	c := ui.Current()
-	t := spaceTheme(a.baseTheme(c), a.look)
-	ink := libraryInk(t)
+	railTheme := func() *ui.Theme {
+		a.watchModel()
+		if a.chromeTheme != nil {
+			return a.chromeTheme
+		}
+		return spaceTheme(a.baseTheme(c), a.look)
+	}
+	railInk := func() style.Color { return libraryInk(railTheme()) }
 	rail := ui.Column().Key("library-rail").Style(style.Width(libraryRail), style.NoShrink(true), style.Align(style.Center)).DragWindow()
+	ui.Watch(railInk, func(_, _ style.Color) {
+		rail.Repaint()
+	})
 	rail.Draw(func(p *ui.Painter, r ui.Rect) {
+		ink := ui.Untrack(railInk)
 		wash := ui.Rect{X: r.X, Y: r.Y, W: r.W - 1, H: r.H}
 		p.FillGradient(wash, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
 			{Color: ink.Alpha(0.02), At: 0}, {Color: ink.Alpha(0.045), At: 1},
@@ -352,16 +381,22 @@ func (a *App) libraryRail(bar ui.TitleBar) {
 		ui.Spacer()
 		ui.Column().Style(style.Gap(20)).Children(func() {
 			for _, pg := range libraryPages {
-				a.libraryButton(pg.page, i18n.T(pg.title), pg.icon)
+				a.libraryButton(pg.page, i18n.T(pg.title), pg.icon, railInk)
 			}
 		})
 		ui.Spacer()
 		ui.Row().Style(style.AlignSelf(style.Stretch), style.Height(32), style.Margin(0, 0, 8, 8)).Children(func() {
 			b := ui.Box().Key("library-back").Style(style.Width(32), style.Height(32)).Style(style.Radius(8), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).
 				Focusable().Role(ui.RoleButton).Label(i18n.T("退出资料库")).Tooltip(i18n.T("退出资料库 (Esc)"))
-			b.Style(style.Hover(style.Background(hoverFill(t))))
+			backOver := hoverState(b)
+			b.Style(style.Background(func() style.Color {
+				if backOver.Get() {
+					return hoverFill(railTheme())
+				}
+				return style.Transparent
+			}))
 			b.Children(func() {
-				ui.Icon(iconBack).Style(style.FontSize(15), style.TextColor(ink.Alpha(0.6)))
+				ui.Icon(iconBack).Style(style.FontSize(15), style.TextColor(func() style.Color { return railInk().Alpha(0.6) }))
 			})
 			b.OnClick(func() {
 				a.closeLibrary()
@@ -372,36 +407,37 @@ func (a *App) libraryRail(bar ui.TitleBar) {
 
 // libraryButton is a page's button on the rail: its glyph and name, the
 // page shown on a light fill with its glyph in the space's accent.
-func (a *App) libraryButton(page libraryPage, title string, icon *ui.SVG) {
-	c := ui.Current()
-	t := c.Theme()
-	ink := libraryInk(t)
+func (a *App) libraryButton(page libraryPage, title string, icon *ui.SVG, railInk func() style.Color) {
 	chosen := a.library.page == page
 	b := ui.Column().Key("page:"+title).Style(style.Width(libraryButtonW), style.Height(libraryButtonH)).Style(style.Radius(12), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleTab).Label(title).AccessSelected(chosen)
-	if chosen && a.library.page != libTrash {
+	if chosen && a.library.page != libTrash && a.library.page != libCards {
 		// The keys leave the document, which would take Escape, for the
 		// page shown; the trash page's search takes them there.
 		b.AutoFocus()
 	}
-	switch {
-	case chosen:
-		b.Style(style.Background(ink.Alpha(0.07)))
-	default:
-		b.Style(style.Hover(style.Background(ink.Alpha(0.04))))
-	}
+	over := hoverState(b)
+	b.Style(style.Background(func() style.Color {
+		if chosen {
+			return railInk().Alpha(0.07)
+		}
+		if over.Get() {
+			return railInk().Alpha(0.04)
+		}
+		return style.Transparent
+	}))
 	b.Children(func() {
 		ui.Box().Style(style.Height(21))
-		glyph := ink.Alpha(0.6)
 		if chosen {
-			glyph = style.Palette.Accent
+			ui.Icon(icon).Style(style.FontSize(19), style.TextColor(style.Palette.Accent))
+		} else {
+			ui.Icon(icon).Style(style.FontSize(19), style.TextColor(func() style.Color { return railInk().Alpha(0.6) }))
 		}
-		ui.Icon(icon).Style(style.FontSize(19), style.TextColor(glyph))
 		ui.Box().Style(style.Height(9))
 		alpha := float32(0.6)
 		if chosen {
 			alpha = 0.82
 		}
-		ui.Text(title).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(ink.Alpha(alpha)), style.NoWrap(true))
+		ui.Text(title).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(func() style.Color { return railInk().Alpha(alpha) }), style.NoWrap(true))
 	})
 	b.OnClick(func() {
 		if !chosen {
@@ -410,24 +446,70 @@ func (a *App) libraryButton(page libraryPage, title string, icon *ui.SVG) {
 	})
 }
 
+type spaceLookKey struct {
+	baseDark bool
+	lookDark bool
+	solid    bool
+	noise    uint16
+	darkness uint16
+	accent   style.Color
+	text     style.Color
+	muted    style.Color
+	stops    [5]style.Color
+}
+
+func (a *App) spaceLookKeyOf(s *space.Space, c *ui.Context) spaceLookKey {
+	base := a.baseTheme(c)
+	look := lookOf(space.ThemeOf(s), base.Dark)
+	k := spaceLookKey{
+		baseDark: base.Dark,
+		lookDark: look.Dark,
+		solid:    look.Solid,
+		noise:    uint16(look.Noise*1000 + 0.5),
+		darkness: uint16(look.darkness*1000 + 0.5),
+		accent:   look.accent,
+		text:     look.text,
+		muted:    look.muted,
+	}
+	if len(look.stops) > 0 {
+		copy(k.stops[:], resample(look.stops, len(k.stops)))
+	}
+	return k
+}
+
 // librarySpaces is the Spaces page: a card for every space in its own
 // theme, and + making another.
 func (a *App) librarySpaces() {
 	c := ui.Current()
-	t := c.Theme()
-	row := ui.ScrollView().Style(style.Direction(style.Horizontal), style.Overflow(style.ScrollX), style.Grow(1), style.MinHeight(0)).Key("library-cards").TrackScroll(a.library.cards.Track()).
-		FocusGroup(ui.Horizontal)
+	var row ui.Element
+	ui.Column().Key("library-cards-wrap").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+		row = ui.ScrollView().Style(style.Direction(style.Horizontal), style.Overflow(style.ScrollX), style.Grow(1), style.MinHeight(0), style.PaddingBottom(uiscroll.Gutter)).Key("library-cards").
+			FocusGroup(ui.Horizontal)
+		uiscroll.Attach(row, uiscroll.Options{Horizontal: true, Track: a.library.cards.Track()})
+	})
 	// The cards are as tall as the row, which a scroll does not give its
-	// content by itself.
+	// content by itself. Fall back to the window height on the first build
+	// pass before row.Size() is measured so cards do not collapse for one frame.
 	size := row.Size()
-	height := func() float32 { return max(size.Get().Height, 160) }
+	height := func() float32 {
+		if h := size.Get().Height; h > 0 {
+			return max(h, 160)
+		}
+		return max(c.Size().Get().Height, 160)
+	}
 	row.Children(func() {
 		ui.Row().Style(style.Height(height), style.PaddingStart(libraryCardLead), style.PaddingEnd(libraryTrail), style.Padding(libraryInset, 0, libraryInset, 0), style.Gap(libraryCardGap), style.Align(style.Stretch)).Children(func() {
-			// Keep each card and its grip mounted while the pointer moves or
-			// the order changes. A pose moves the held card between its siblings.
+			// Keep each card, its grip and its scroll list mounted while the pointer moves,
+			// the order changes, or TimeGradient ticks. A pose moves the held card between its siblings.
 			ui.For(func() []*space.Space { a.watchModel(); return a.state.Spaces },
 				func(sp *space.Space) string { return sp.ID }, func(sp *space.Space) {
 					card := a.spaceCard(sp)
+					type cardMotion struct {
+						pose style.Transform
+						z    int
+					}
+					var prevMotion cardMotion
+					hasMotion := false
 					ui.Effect(func() {
 						a.watchModel()
 						m := a.library.move
@@ -458,11 +540,16 @@ func (a *App) librarySpaces() {
 								}
 							}
 						}
-						card.Style(style.Pose(pose), style.ZIndex(z))
+						cur := cardMotion{pose: pose, z: z}
+						if !hasMotion || cur != prevMotion {
+							prevMotion = cur
+							hasMotion = true
+							card.Style(style.Pose(pose), style.ZIndex(z))
+						}
 					})
 				})
 			plus := ui.Box().Key("library-new-space").Style(style.Width(libraryPlus), style.Height(libraryPlus)).Style(style.NoShrink(true), style.AlignSelf(style.Center), style.Margin(0, 0, 0, libraryPlusGap-libraryCardGap), style.Radius(libraryPlus/2), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Background(style.Palette.Accent)).Focusable().Role(ui.RoleButton).Label(i18n.T("新建空间")).Tooltip(i18n.T("新建空间"))
-			plus.Style(style.Hover(style.Background(t.Accent.Mix(white, 0.15))))
+			plus.Style(style.Hover(style.Background(style.Palette.AccentHover)))
 			plus.Children(func() { ui.Icon(iconPlus).Style(style.FontSize(16), style.TextColor(white)) })
 			a.contextMenu(plus, func(m *editor.PopupMenu) {
 				menuItem(m, iconPlus, i18n.T("新建空白空间…")).OnClick(func() {
@@ -494,12 +581,16 @@ func (a *App) librarySpaces() {
 // moved is the card the grip drags or one gliding into its slot, which the
 // caller places; the others slide as the slots change.
 func (a *App) spaceCard(s *space.Space) ui.Element {
-	base := a.docTheme
-	look := lookOf(space.ThemeOf(s), base.Dark)
-	t := spaceTheme(base, look)
-	active := s == a.state.ActiveSpace()
+	c := ui.Current()
+	base := a.baseTheme(c)
+	curLook := lookOf(space.ThemeOf(s), base.Dark)
+	cardTheme := ui.NewSignalFunc(spaceTheme(base, curLook), func(a, b *ui.Theme) bool { return reflect.DeepEqual(a, b) })
+	isActive := func() bool {
+		a.watchModel()
+		return s == a.state.ActiveSpace()
+	}
 	canInteract := true
-	card := ui.Themed(t).Key("card-"+s.ID).Style(style.Width(libraryCardW), style.NoShrink(true), style.Radius(14), style.Padding(8), style.Gap(4), style.Overflow(style.Clip)).Role(ui.RoleGroup).Label(s.Name)
+	card := ui.Themed(cardTheme).Key("card-"+s.ID).Style(style.Width(libraryCardW), style.NoShrink(true), style.Radius(14), style.Padding(8), style.Gap(4), style.Overflow(style.Clip)).Role(ui.RoleGroup).Label(s.Name)
 	card.Style(ui.Animate(&ui.Transition{Animation: listAnim, Position: true}))
 	dropOver, dropCross := ui.NewSignal(false), ui.NewSignal(false)
 	if canInteract && !s.IsExternal() {
@@ -511,10 +602,11 @@ func (a *App) spaceCard(s *space.Space) ui.Element {
 		}).OnDragOver(func(d cardDragged, in bool) { dropCross.Set(d.space != s.ID); dropOver.Set(in && canDropOnCard(d, s)) })
 	}
 	over := hoverState(card)
-	cardHovered := func() bool { return canInteract && !active && over.Get() }
-	if canInteract && !active {
-		card.Style(style.Cursor(style.CursorPointer))
+	if canInteract {
 		card.OnClick(func() {
+			if s == a.state.ActiveSpace() {
+				return
+			}
 			a.switchSpace(s.ID)
 			if a.state.ActiveSpace() == s {
 				a.closeLibrary()
@@ -522,44 +614,98 @@ func (a *App) spaceCard(s *space.Space) ui.Element {
 		})
 	}
 	card.Draw(func(p *ui.Painter, r ui.Rect) {
-		look.paint(p, r, 14, false)
+		active := s == a.state.ActiveSpace()
+		curLook.paint(p, r, 14, false)
 		if active {
 			p.Fill(r, white.Alpha(0.22), 14)
 		}
-		if dropOver.Get() {
-			p.Fill(r, t.Accent.Alpha(0.10), 14)
-		} else if cardHovered() {
+		if dropOver.Peek() {
+			p.Fill(r, cardTheme.Peek().Accent.Alpha(0.10), 14)
+		} else if canInteract && !active && over.Peek() {
 			p.Fill(r, white.Alpha(0.08), 14)
 		}
 	})
-	ui.Effect(func() {
+	type cardVisual struct {
+		active   bool
+		hovered  bool
+		dropping bool
+	}
+	readVisual := func() cardVisual {
+		active := isActive()
+		return cardVisual{
+			active:   active,
+			hovered:  canInteract && !active && over.Get(),
+			dropping: dropOver.Get(),
+		}
+	}
+	applyVisual := func(v cardVisual) {
+		t := cardTheme.Peek()
 		switch {
-		case dropOver.Get():
+		case v.dropping:
 			card.Style(style.BorderWidth(2), style.BorderColor(t.Accent.Alpha(0.85)))
-		case active:
+		case v.active:
 			card.Style(style.BorderWidth(2), style.BorderColor(white.Alpha(0.7)))
-		case cardHovered():
+		case v.hovered:
 			card.Style(style.BorderWidth(1.5), style.BorderColor(white.Alpha(0.45)))
 		default:
 			card.Style(style.BorderWidth(1), style.BorderColor(t.Border.Alpha(0.4)))
 		}
-	})
-	{
-		if active {
-			card.Style(style.Shadow(style.BoxShadow{X: 0, Y: 6, Blur: 18, Spread: 0, Color: black.Alpha(0.18)}))
+		if v.active {
+			card.Style(style.Cursor(style.CursorDefault), style.Shadow(style.BoxShadow{X: 0, Y: 6, Blur: 18, Spread: 0, Color: black.Alpha(0.18)}))
 		} else {
-			card.Style(style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: 0, Color: black.Alpha(0.1)}))
+			card.Style(style.Cursor(style.CursorPointer), style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: 0, Color: black.Alpha(0.1)}))
 		}
 	}
+	applyVisual(ui.Untrack(readVisual))
+	ui.Watch(readVisual, func(v, _ cardVisual) {
+		applyVisual(v)
+		card.Repaint()
+	})
+	ui.Watch(func() spaceLookKey {
+		a.watchModel()
+		return a.spaceLookKeyOf(s, c)
+	}, func(spaceLookKey, spaceLookKey) {
+		base := a.baseTheme(c)
+		curLook = lookOf(space.ThemeOf(s), base.Dark)
+		cardTheme.Set(spaceTheme(base, curLook))
+		applyVisual(ui.Untrack(readVisual))
+		card.Repaint()
+	})
 	card.Children(func() {
 		h := ui.Row().Key("head").Style(style.Height(34), style.Padding(0, 8, 0, 8), style.Gap(8), style.Radius(9), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).Label(i18n.T("打开空间 ") + s.Name)
 		hovered := hoverState(h)
-		h.Style(style.Hover(style.Background(hoverFill(t))))
+		h.Style(style.Background(func() style.Color {
+			if hovered.Get() {
+				return hoverFill(cardTheme.Get())
+			}
+			return style.Transparent
+		}))
 		h.Children(func() {
-			spaceGlyph(s.Icon, s.Symbol, s.Name, 15, t.Accent)
-			ui.Text(s.Name).Style(style.FontWeight(650), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
-			edit := iconButton("edit", iconPalette, i18n.T("编辑空间"), i18n.T("编辑空间"), false).Style(style.Width(26), style.Height(26))
-			edit.Style(style.Opacity(func() float32 { return b2f(hovered.Get()) }))
+			type glyphKey struct {
+				icon, symbol, name string
+			}
+			ui.DynamicOn(func() glyphKey {
+				a.watchModel()
+				return glyphKey{s.Icon, s.Symbol, s.Name}
+			}, func(g glyphKey) {
+				spaceGlyph(g.icon, g.symbol, g.name, 15, style.Palette.Accent)
+			})
+			ui.Text(func() string { a.watchModel(); return s.Name }).Style(style.FontWeight(650), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+			edit := ui.Box().Key("edit").Role(ui.RoleButton).Style(style.Width(26), style.Height(26), style.Radius(8), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).
+				Focusable().Label(i18n.T("编辑空间")).Tooltip(i18n.T("编辑空间"))
+			editOver := hoverState(edit)
+			edit.Style(
+				style.Opacity(func() float32 { return b2f(hovered.Get()) }),
+				style.Background(func() style.Color {
+					if editOver.Get() {
+						return hoverFill(cardTheme.Get())
+					}
+					return style.Transparent
+				}),
+			)
+			edit.Children(func() {
+				ui.Icon(iconPalette).Style(style.FontSize(16), style.TextColor(style.Palette.Text.Alpha(0.72)))
+			})
 			edit.OnClick(func() {
 				a.closeLibrary()
 				a.editSpace(s)
@@ -571,46 +717,58 @@ func (a *App) spaceCard(s *space.Space) ui.Element {
 				a.closeLibrary()
 			}
 		})
-		body := ui.ScrollView().Key("body").Style(style.Grow(1), style.MinHeight(0), style.Gap(1))
+		var body ui.Element
+		ui.Column().Key("body-wrap").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+			body = ui.ScrollView().Key("body").Style(style.Grow(1), style.MinHeight(0), style.Gap(1), style.Padding(2, uiscroll.Gutter, 2, 2))
+			uiscroll.Attach(body, uiscroll.Options{Vertical: true})
+		})
 		body.Children(func() {
 			type contents struct {
 				revision uint64
 				first    *vault.Node
 				count    int
 				err      string
+				openDoc  string
+				dark     bool
 			}
 			ui.DynamicOn(func() contents {
 				a.watchModel()
 				vs := a.library.trees[s.ID]
-				v := contents{revision: a.sidebarRevision, count: len(vs), err: errText(a.library.errs[s.ID])}
+				openDoc := ""
+				if a.doc != nil && a.doc.space == s {
+					openDoc = a.doc.rel
+				}
+				v := contents{revision: a.sidebarRevision, count: len(vs), err: errText(a.library.errs[s.ID]), openDoc: openDoc, dark: cardTheme.Get().Dark}
 				if len(vs) > 0 {
 					v.first = vs[0]
 				}
 				return v
 			}, func(contents) {
 				if err := a.library.errs[s.ID]; err != nil {
-					ui.Text(i18n.T("读取文件夹失败。")+err.Error()).Style(style.TextColor(t.Danger), style.FontSize(12), style.Padding(4, 8))
+					ui.Text(i18n.T("读取文件夹失败。")+err.Error()).Style(style.TextColor(style.Palette.Danger), style.FontSize(12), style.Padding(4, 8))
 					return
 				}
 				nodes := a.library.trees[s.ID]
 				if len(nodes) == 0 {
-					ui.Text(i18n.T("暂无文档")).Style(style.FontSize(12), style.TextColor(t.TextMuted), style.Padding(6, 10))
+					ui.Text(i18n.T("暂无文档")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Padding(6, 10))
 				}
 				a.cardNodes(s, nodes, 0)
 			})
 		})
 		ui.Row().Key("foot").Style(style.Height(30), style.Gap(2), style.Align(style.Center)).Children(func() {
-			a.cardGrip(s)
+			grip := a.cardGrip(s, cardTheme)
 			ui.Spacer()
 			ui.Show(dropOver.Get, func() {
-				hint := i18n.T("移到根目录")
-				if dropCross.Get() {
-					hint = i18n.T("移到此空间")
+				hint := func() string {
+					if dropCross.Get() {
+						return i18n.T("移到此空间")
+					}
+					return i18n.T("移到根目录")
 				}
-				ui.Text(hint).Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(t.Accent), style.NoWrap(true))
+				ui.Text(hint).Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(style.Palette.Accent), style.NoWrap(true))
 				ui.Spacer()
 			})
-			a.iconMenuButton("menu", iconEllipsis, s.Name+i18n.T(" 的菜单"), i18n.T("更多"), false, func(m *editor.PopupMenu) {
+			menu := a.menuButton(func(m *editor.PopupMenu) {
 				menuItem(m, iconPalette, i18n.T("编辑空间…")).OnClick(func() {
 					a.closeLibrary()
 					a.editSpace(s)
@@ -639,7 +797,25 @@ func (a *App) spaceCard(s *space.Space) ui.Element {
 						a.loadLibrary()
 					})
 				}
-			}).Style(style.Width(28), style.Height(28))
+			})
+			menu.Key("menu").Style(style.Width(28), style.Height(28), style.Radius(8), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).
+				Focusable().Label(s.Name + i18n.T(" 的菜单")).Tooltip(i18n.T("更多"))
+			menuOver := hoverState(menu)
+			menu.Style(style.Background(func() style.Color {
+				if menuOver.Get() {
+					return hoverFill(cardTheme.Get())
+				}
+				return style.Transparent
+			}))
+			menu.Children(func() {
+				ui.Icon(iconEllipsis).Style(style.FontSize(16), style.TextColor(style.Palette.Text.Alpha(0.72)))
+			})
+			ui.Watch(func() string { a.watchModel(); return s.Name }, func(name, _ string) {
+				card.Label(name)
+				h.Label(i18n.T("打开空间 ") + name)
+				grip.Label(i18n.T("移动空间 ") + name)
+				menu.Label(name + i18n.T(" 的菜单"))
+			})
 		})
 	})
 	return card
@@ -788,7 +964,7 @@ func (a *App) cardDoc(s *space.Space, n *vault.Node, depth int) {
 func (a *App) cardRow(key, label string, depth int) ui.Element {
 	c := ui.Current()
 	t := c.Theme()
-	row := ui.Row().Key(key).Style(style.Height(libraryCardRow), style.NoShrink(true), style.PaddingStart(float32(8+depth*16)), style.PaddingEnd(8), style.Gap(8), style.Radius(8), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().Label(label).Tooltip(label)
+	row := ui.Row().Key(key).Style(style.Height(libraryCardRow), style.NoShrink(true), style.PaddingStart(float32(8+depth*16)), style.PaddingEnd(8), style.Gap(8), style.Radius(8), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().FocusRingOffset(-1.5).Label(label).Tooltip(label)
 	row.Style(style.Hover(style.Background(hoverFill(t))))
 	return row
 }
@@ -798,13 +974,17 @@ func (a *App) cardRow(key, label string, depth int) ui.Element {
 func libraryEmpty(icon *ui.SVG, title, detail string) {
 	c := ui.Current()
 	ink := libraryInk(c.Theme())
-	ui.Column().Key("library-empty").Style(style.Grow(1), style.Padding(0, 16, 0, 16), style.Align(style.Center)).Children(func() {
-		ui.Box().Style(style.Height(168), style.NoShrink(true))
+	ui.Column().Key("library-empty").Style(style.Grow(1), style.MinHeight(0), style.Padding(0, 16, 0, 16), style.Align(style.Center)).Children(func() {
+		// Keep the desktop offset, but let both margins give way equally
+		// when the keyboard leaves only a short area above the tab bar.
+		spacer := func() { ui.Box().Style(style.Height(0), style.Grow(1), style.MaxHeight(168)) }
+		spacer()
 		ui.Icon(icon).Style(style.FontSize(30), style.TextColor(ink.Alpha(0.45)))
 		ui.Box().Style(style.Height(12))
 		ui.Text(title).Style(style.FontSize(16), style.FontWeight(600), style.TextColor(ink.Alpha(0.9)), style.TextAlign(style.Center))
 		ui.Box().Style(style.Height(8))
 		ui.Text(detail).Style(style.FontSize(14), style.TextColor(ink.Alpha(0.7)), style.TextAlign(style.Center), style.MaxWidth(260))
+		spacer()
 	})
 }
 
@@ -815,9 +995,16 @@ func (a *App) libraryTrash() {
 	l := &a.library
 	t := c.Theme()
 	ink := libraryInk(t)
-	ui.Row().Key("trash-search").Style(style.Height(36), style.NoShrink(true), style.Margin(10, 8, 0, 7), style.Radius(10), style.Padding(0, 12, 0, 12), style.Gap(10), style.Align(style.Center), style.Background(librarySearch(t))).Children(func() {
-		ui.Icon(iconSearch).Style(style.FontSize(14), style.TextColor(ink.Alpha(0.5)))
-		a.textInput(&l.query).Placeholder(i18n.T("搜索最近删除…")).Style(style.Grow(1), style.MinWidth(0), style.Height(24), style.Padding(0), style.TextColor(ink.Alpha(0.82)), style.Background(style.Transparent), style.BorderWidth(0), style.BorderColor(style.Transparent), style.FontSize(14)).Label(i18n.T("搜索最近删除")).AutoFocus()
+	barH, barMargin, barRad, barPadX, iconFS, inputH, inputFS := float32(36), style.Margin(10, 8, 0, 7), float32(10), float32(12), float32(14), float32(24), float32(14)
+	if a.cfg.Phone {
+		barH, barMargin, barRad, barPadX, iconFS, inputH, inputFS = 48, style.Margin(4, 4, 8, 4), 16, 14, 18, 32, 15
+	}
+	ui.Row().Key("trash-search").Style(style.Height(barH), style.NoShrink(true), barMargin, style.Radius(barRad), style.Padding(0, barPadX, 0, barPadX), style.Gap(10), style.Align(style.Center), style.Background(librarySearch(t))).Children(func() {
+		ui.Icon(iconSearch).Style(style.FontSize(iconFS), style.TextColor(ink.Alpha(0.5)))
+		field := a.textInput(&l.query).Placeholder(i18n.T("搜索最近删除…")).Style(style.Grow(1), style.MinWidth(0), style.Height(inputH), style.Padding(0), style.TextColor(ink.Alpha(0.82)), style.Background(style.Transparent), style.BorderWidth(0), style.BorderColor(style.Transparent), style.FontSize(inputFS)).Label(i18n.T("搜索最近删除"))
+		if !a.cfg.Phone {
+			field.AutoFocus()
+		}
 	})
 	type listing struct {
 		query, err string
@@ -863,18 +1050,22 @@ func (a *App) libraryTrashRows(l *library, ink style.Color) {
 		return
 	}
 	now := time.Now()
-	ui.ScrollView().Key("trash-list").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
-		day := ""
-		for _, it := range shown {
-			if d := dayLabel(it.Deleted, now); d != day {
-				day = d
-				ui.Row().Key("day:"+d).Style(style.Height(libraryHeaderH), style.NoShrink(true), style.Padding(0, 0, 6, 11), style.Align(style.End)).Children(func() {
-					ui.Text(d).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(ink.Alpha(0.6)))
-				})
+	uiscroll.Wrap("trash-list", uiscroll.Options{Vertical: true},
+		[]style.Attr{style.Grow(1), style.MinHeight(0)},
+		[]style.Attr{style.Padding(2, uiscroll.Gutter, 2, 2)},
+		func() {
+			day := ""
+			for _, it := range shown {
+				if d := dayLabel(it.Deleted, now); d != day {
+					day = d
+					ui.Row().Key("day:"+d).Style(style.Height(libraryHeaderH), style.NoShrink(true), style.Padding(0, 0, 6, 11), style.Align(style.End)).Children(func() {
+						ui.Text(d).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(ink.Alpha(0.6)))
+					})
+				}
+				a.trashRow(it, now)
 			}
-			a.trashRow(it, now)
-		}
-	})
+		},
+	)
 }
 
 // trashRow is a deleted item's row: its icon on a faint tile, its name
@@ -894,41 +1085,83 @@ func (a *App) trashRow(it trashbin.Item, now time.Time) {
 	if dir := path.Dir(it.Path); dir != "." {
 		where += " / " + dir
 	}
-	ui.Row().Key("trash:"+it.ID).Style(style.Height(libraryRowH), style.NoShrink(true), style.Padding(2, 4, 2, 4)).Children(func() {
-		card := ui.Row().Key("card").Style(style.Grow(1), style.MinWidth(0), style.Radius(10), style.PaddingStart(9), style.PaddingEnd(14), style.Gap(10), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(title).Tooltip(where + " / " + name)
-		hovered := hoverState(card)
-		card.Style(style.Hover(style.Background(hoverFill(t))))
-		acted := false
-		card.Children(func() {
-			ui.Box().Style(style.Width(24), style.Height(24)).Style(style.NoShrink(true), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Background(ink.Alpha(0.04))).Children(func() {
-				if it.Dir {
-					ui.Icon(iconFolder).Style(style.FontSize(15), style.TextColor(ink.Alpha(0.55)))
-				} else {
-					fileIcon(it.Path, title, 16)
+	rowH, tileSize, tileRad, folderFS, fileFS, titleFS, subFS := float32(libraryRowH), float32(24), float32(6), float32(15), float32(16), float32(14), float32(12)
+	if a.cfg.Phone {
+		rowH, tileSize, tileRad, folderFS, fileFS, titleFS, subFS = 66, 34, 9, 19, 20, 15.5, 13
+	}
+	renderRow := func(consumeTap func() bool) {
+		ui.Row().Key("trash:"+it.ID).Style(style.Height(rowH), style.NoShrink(true), style.Padding(2, 4, 2, 4)).Children(func() {
+			card := ui.Row().Key("card").Style(style.Grow(1), style.MinWidth(0), style.Radius(10), style.PaddingStart(9), style.PaddingEnd(14), style.Gap(10), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(title).Tooltip(where + " / " + name)
+			hovered := hoverState(card)
+			card.Style(style.Hover(style.Background(hoverFill(t))))
+			acted := false
+			card.Children(func() {
+				ui.Box().Style(style.Width(tileSize), style.Height(tileSize)).Style(style.NoShrink(true), style.Radius(tileRad), style.Align(style.Center), style.Justify(style.Center), style.Background(ink.Alpha(0.04))).Children(func() {
+					if it.Dir {
+						ui.Icon(iconFolder).Style(style.FontSize(folderFS), style.TextColor(ink.Alpha(0.55)))
+					} else {
+						fileIcon(it.Path, title, fileFS)
+					}
+				})
+				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+					ui.Text(docName(title)).Style(style.FontSize(titleFS), style.TextColor(ink.Alpha(0.82)), style.SingleLine(true))
+					ui.Text(where+" · "+strings.TrimSpace(ago(it.Deleted, now))+i18n.T("删除")).Style(style.FontSize(subFS), style.TextColor(ink.Alpha(0.55)), style.SingleLine(true))
+				})
+				if a.cfg.Phone {
+					phoneButton(ui.Box(), "restore:"+it.ID, i18n.T("恢复 ")+name, func() {
+						if consumeTap != nil && consumeTap() {
+							acted = true
+							return
+						}
+						acted = true
+						a.hapticLight()
+						a.restoreDeleted(it)
+					}).Style(style.Width(48), style.NoShrink(true), style.Justify(style.Center)).Children(func() {
+						ui.Icon(iconUndo).Style(style.FontSize(19), style.TextColor(ink.Alpha(.78)))
+					})
+					return
+				}
+				forget := a.trashButton("forget", iconTrash, i18n.T("从列表移除 ")+name, i18n.T("只移除 ArcMD 保留的副本，系统废纸篓中的原件不受影响"), hovered)
+				forget.OnClick(func() {
+					acted = true
+					if err := a.bin.Forget(it); err != nil {
+						a.notify("清理「%s」的评论存储失败：%v", it.Name(), err)
+					}
+					a.library.items, a.library.err = a.bin.List(time.Now())
+					a.modelChanged()
+				})
+				restore := a.trashButton("restore", iconUndo, i18n.T("恢复 ")+name, i18n.T("放回原处"), hovered).Style(style.Margin(0, 0, 0, 10))
+				restore.OnClick(func() {
+					acted = true
+					a.restoreDeleted(it)
+				})
+			})
+			card.OnClick(func() {
+				if consumeTap != nil && consumeTap() {
+					return
+				}
+				if !acted {
+					a.restoreDeleted(it)
 				}
 			})
-			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
-				ui.Text(docName(title)).Style(style.FontSize(14), style.TextColor(ink.Alpha(0.82)), style.SingleLine(true))
-				ui.Text(where+" · "+strings.TrimSpace(ago(it.Deleted, now))+i18n.T("删除")).Style(style.FontSize(12), style.TextColor(ink.Alpha(0.55)), style.SingleLine(true))
-			})
-			forget := a.trashButton("forget", iconTrash, i18n.T("从列表移除 ")+name, i18n.T("只移除 ArcMD 保留的副本，系统废纸篓中的原件不受影响"), hovered)
-			forget.OnClick(func() {
-				acted = true
-				a.bin.Forget(it)
-				a.library.items, a.library.err = a.bin.List(time.Now())
-			})
-			restore := a.trashButton("restore", iconUndo, i18n.T("恢复 ")+name, i18n.T("放回原处"), hovered).Style(style.Margin(0, 0, 0, 10))
-			restore.OnClick(func() {
-				acted = true
-				a.restoreDeleted(it)
-			})
 		})
-		card.OnClick(func() {
-			if !acted {
-				a.restoreDeleted(it)
+	}
+	if a.cfg.Phone {
+		forgetItem := func() {
+			a.hapticWarning()
+			if err := a.bin.Forget(it); err != nil {
+				a.notify("清理「%s」的评论存储失败：%v", it.Name(), err)
 			}
-		})
-	})
+			a.library.items, a.library.err = a.bin.List(time.Now())
+			a.modelChanged()
+		}
+		phoneSwipeRow("trash-swipe:"+it.ID, a.reduceMotion, []phoneSwipeAction{
+			{key: "restore:" + it.ID, label: i18n.T("恢复"), onTap: func() { a.hapticLight(); a.restoreDeleted(it) }},
+			{key: "forget:" + it.ID, label: i18n.T("移除"), destructive: true, onTap: forgetItem},
+		}, renderRow)
+		return
+	}
+	renderRow(nil)
 }
 
 // trashButton is a row's hover button: shown while the row is under the
@@ -969,7 +1202,7 @@ func dayLabel(t, now time.Time) string {
 // Library glyph, as Cra draws it (LibraryGlyph), a quiet square like the
 // toolbar's buttons.
 func (a *App) libraryFootButton(themeOf func() *ui.Theme) ui.Element {
-	b := ui.Box().Key("library").Style(style.Width(30), style.Height(30)).Style(style.NoShrink(true), style.Radius(8), style.Cursor(style.CursorPointer)).Focusable().
+	b := ui.Box().Key("library").Style(style.Width(30), style.Height(30)).Style(style.NoShrink(true), style.Radius(8), style.Cursor(style.CursorPointer)).Focusable().FocusRingOffset(-1.5).
 		Role(ui.RoleButton).Label(i18n.T("资料库")).Tooltip(a.withKey(i18n.T("资料库"), "library")).Checked(a.library.open)
 	ui.Watch(func() bool { a.watchModel(); return a.library.open }, func(open, _ bool) {
 		b.Checked(open)
@@ -982,7 +1215,13 @@ func (a *App) libraryFootButton(themeOf func() *ui.Theme) ui.Element {
 		}
 		return style.Transparent
 	}))
-	b.Draw(func(p *ui.Painter, r ui.Rect) { libraryGlyph(p, r, themeOf().Dark) })
+	ui.Effect(func() {
+		themeOf()
+		b.Repaint()
+	})
+	b.Draw(func(p *ui.Painter, r ui.Rect) {
+		libraryGlyph(p, r, ui.Untrack(func() bool { return themeOf().Dark }))
+	})
 	return b
 }
 

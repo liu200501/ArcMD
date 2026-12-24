@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/sfnt"
@@ -27,6 +28,9 @@ const (
 	FontMath
 	FontMathItalic
 	FontMathAMS
+	FontBody
+	FontBodyLatin
+	FontCode
 )
 
 // TextStyle controls Type 3 / Base-14 font lookup for PDF vector text.
@@ -67,7 +71,7 @@ func (fe *faceEntry) getFont() (*sfnt.Font, error) {
 			ra = f
 		}
 		ext := strings.ToLower(filepath.Ext(fe.path))
-		if ext == ".ttc" || ext == ".otc" {
+		if ext == ".ttc" || ext == ".otc" || len(fe.data) >= 4 && string(fe.data[:4]) == "ttcf" {
 			col, err := sfnt.ParseCollectionReaderAt(ra)
 			if err != nil {
 				fe.loadEr = err
@@ -90,6 +94,7 @@ func (fe *faceEntry) close() {
 
 type fontCandidate struct {
 	path   string
+	index  int
 	family FontFamily
 	bold   bool
 	italic bool
@@ -149,7 +154,11 @@ func discoverSystemFonts() []fontCandidate {
 				seen[p] = true
 				cand, ok := classifyFontFile(p)
 				if ok {
-					out = append(out, cand)
+					if ext == ".ttc" || ext == ".otc" {
+						out = append(out, expandCollectionCandidates(cand)...)
+					} else {
+						out = append(out, cand)
+					}
 				}
 				return nil
 			})
@@ -158,11 +167,125 @@ func discoverSystemFonts() []fontCandidate {
 			if out[i].score != out[j].score {
 				return out[i].score > out[j].score
 			}
-			return out[i].path < out[j].path
+			if out[i].path != out[j].path {
+				return out[i].path < out[j].path
+			}
+			return out[i].index < out[j].index
 		})
 		sysFonts = out
 	})
 	return sysFonts
+}
+
+// expandCollectionCandidates inspects a TrueType/OpenType font collection and
+// selects at most one best subface per (bold, italic) slot so multi-style
+// collections such as Hiragino Sans GB.ttc, Helvetica.ttc, Times.ttc,
+// Menlo.ttc, and Songti.ttc expose their bold and italic faces instead of
+// always stopping at index 0.
+func expandCollectionCandidates(base fontCandidate) []fontCandidate {
+	f, err := os.Open(base.path)
+	if err != nil {
+		return []fontCandidate{base}
+	}
+	defer f.Close()
+	col, err := sfnt.ParseCollectionReaderAt(f)
+	if err != nil || col.NumFonts() <= 1 {
+		return []fontCandidate{base}
+	}
+
+	baseScore := base.score
+	if !base.bold && !base.italic {
+		baseScore -= 4
+	}
+	var (
+		best     [2][2]*fontCandidate
+		bestRank [2][2]int
+		buf      sfnt.Buffer
+	)
+	for i := range col.NumFonts() {
+		sf, err := col.Font(i)
+		if err != nil {
+			continue
+		}
+		full, _ := sf.Name(&buf, sfnt.NameIDFull)
+		sub, _ := sf.Name(&buf, sfnt.NameIDSubfamily)
+		bold, italic, rank, ok := classifyCollectionSubface(full, sub, base.bold, base.italic)
+		if !ok {
+			continue
+		}
+		bi, ii := 0, 0
+		if bold {
+			bi = 1
+		}
+		if italic {
+			ii = 1
+		}
+		if best[bi][ii] == nil || rank > bestRank[bi][ii] {
+			score := baseScore
+			if !bold && !italic {
+				score += 4
+			}
+			c := base
+			c.index = i
+			c.bold = bold
+			c.italic = italic
+			c.score = score
+			best[bi][ii] = &c
+			bestRank[bi][ii] = rank
+		}
+	}
+	var out []fontCandidate
+	for bi := range 2 {
+		for ii := range 2 {
+			if best[bi][ii] != nil {
+				out = append(out, *best[bi][ii])
+			}
+		}
+	}
+	if len(out) == 0 {
+		return []fontCandidate{base}
+	}
+	return out
+}
+
+func classifyCollectionSubface(full, sub string, fallbackBold, fallbackItalic bool) (bold, italic bool, rank int, ok bool) {
+	if strings.HasPrefix(strings.TrimSpace(full), ".") {
+		return false, false, 0, false
+	}
+	lowFull := strings.ToLower(full)
+	lowSub := strings.ToLower(sub)
+	combined := lowFull + " " + lowSub
+	if strings.TrimSpace(combined) == "" {
+		return fallbackBold, fallbackItalic, 1, true
+	}
+	for _, skip := range []string{"light", "thin", "ultralight", "extralight", "hairline", "black", "heavy", "condensed", "narrow", "compressed", "extended", "poster", "hebrew", "arabic"} {
+		if strings.Contains(combined, skip) {
+			return false, false, 0, false
+		}
+	}
+	italic = strings.Contains(combined, "italic") || strings.Contains(combined, "oblique")
+	switch {
+	case strings.Contains(combined, "bold") || strings.Contains(combined, "w6") || strings.Contains(combined, "w7"):
+		bold = true
+		rank = 10
+		if strings.Contains(combined, "semibold") || strings.Contains(combined, "demibold") {
+			rank = 7
+		}
+	case strings.Contains(combined, "medium"):
+		// Prefer true Regular/Bold faces over Medium when a collection has both.
+		bold = false
+		rank = 4
+	default:
+		bold = false
+		rank = 10
+	}
+	if strings.Contains(lowFull, " sc") || strings.Contains(lowFull, "-sc") {
+		rank += 2
+	}
+	if !strings.Contains(lowFull, " ui") {
+		rank += 1
+	}
+	return bold, italic, rank, true
 }
 
 func classifyFontFile(p string) (fontCandidate, bool) {
@@ -177,6 +300,9 @@ func classifyFontFile(p string) (fontCandidate, bool) {
 
 	bold := strings.Contains(base, "bold") || strings.Contains(base, "semibold") || strings.Contains(base, "medium") || strings.Contains(base, "heavy") || strings.Contains(base, "-bd")
 	italic := strings.Contains(base, "italic") || strings.Contains(base, "oblique") || strings.Contains(base, "-it")
+	if b, i, ok := windowsFontStyle(base); ok {
+		bold, italic = b, i
+	}
 
 	score := 0
 	family := FontSans
@@ -222,17 +348,43 @@ func classifyFontFile(p string) (fontCandidate, bool) {
 	return fontCandidate{path: p, family: family, bold: bold, italic: italic, cjk: cjk, score: score}, true
 }
 
+// windowsFontStyle reads the style of a font that comes with Windows from its
+// file name, which marks it with a letter or two after the family: segoeuib.ttf,
+// msyhbd.ttc, arialbi.ttf. Only known families count, because the same letters
+// mean other things elsewhere: simsunb.ttf is SimSun-ExtB, a regular face.
+func windowsFontStyle(base string) (bold, italic, ok bool) {
+	name := strings.TrimSuffix(base, filepath.Ext(base))
+	for _, family := range []string{"segoeui", "msyh", "deng", "arial", "times", "georgia", "consola"} {
+		mark, found := strings.CutPrefix(name, family)
+		if !found {
+			continue
+		}
+		switch mark {
+		case "b", "bd":
+			return true, false, true
+		case "i":
+			return false, true, true
+		case "z", "bi":
+			return true, true, true
+		}
+	}
+	return false, false, false
+}
+
 type type3GlyphKey struct {
-	face *faceEntry
-	gid  sfnt.GlyphIndex
-	r    rune
+	face  *faceEntry
+	gid   sfnt.GlyphIndex
+	r     rune
+	tight bool
+	pad   uint8 // additional advance in multiples of glyphPadStep
 }
 
 type type3Glyph struct {
+	key     type3GlyphKey
 	code    byte
 	unicode string
 	width   float64
-	stream  []byte
+	stream  []byte // bounding box, d1 and outline, shared across advances
 }
 
 type type3Subset struct {
@@ -256,6 +408,10 @@ type glyphRef struct {
 	subset *type3Subset
 	code   byte
 	width  float64 // em-normalized advance in 1000-unit font space
+	minX   float64 // em-normalized ink left bound
+	maxX   float64 // em-normalized ink right bound
+	hasInk bool
+	italic bool // true when resolved from a genuine italic/oblique face
 }
 
 func newFontManager() *fontManager {
@@ -264,9 +420,9 @@ func newFontManager() *fontManager {
 		baseUsed: make(map[string]int),
 	}
 	for _, c := range discoverSystemFonts() {
-		// Expand main style subfaces (at most index 0, plus index 1 for TTC regular/bold checks if needed).
 		fm.sysFaces = append(fm.sysFaces, &faceEntry{
 			path:   c.path,
+			index:  c.index,
 			family: c.family,
 			bold:   c.bold,
 			italic: c.italic,
@@ -299,21 +455,52 @@ func (fm *fontManager) registerFont(family FontFamily, bold, italic bool, data [
 	})
 }
 
+func isPDFBodyLatinRune(r rune) bool {
+	if r <= 0x007F {
+		return r >= 0x0020 && r <= 0x007E
+	}
+	if r >= 0xFF00 && r <= 0xFFEF {
+		return false
+	}
+	return unicode.Is(unicode.Latin, r)
+}
+
 func (fm *fontManager) candidatesFor(style TextStyle) []*faceEntry {
+	return fm.candidatesForRune(style, 'A')
+}
+
+func (fm *fontManager) candidatesForRune(style TextStyle, r rune) []*faceEntry {
 	var out []*faceEntry
 	// Keep the requested weight first within each embedded family. As on
 	// screen, a missing math italic glyph falls back to upright math (Main,
 	// AMS and the size faces) before consulting any installed fonts.
 	appendFamily := func(family FontFamily) {
 		for _, bold := range [...]bool{style.Bold, !style.Bold} {
-			for _, fe := range fm.regFaces {
-				if fe.family == family && fe.bold == bold {
-					out = append(out, fe)
+			for _, italic := range [...]bool{style.Italic, !style.Italic} {
+				for _, fe := range fm.regFaces {
+					if fe.family == family && fe.bold == bold && fe.italic == italic {
+						out = append(out, fe)
+					}
 				}
 			}
 		}
 	}
-	appendFamily(style.Family)
+	deferLatinLast := false
+	switch style.Family {
+	case FontBodyLatin:
+		appendFamily(FontBodyLatin)
+		appendFamily(FontBody)
+	case FontBody:
+		if isPDFBodyLatinRune(r) {
+			appendFamily(FontBodyLatin)
+			appendFamily(FontBody)
+		} else {
+			appendFamily(FontBody)
+			deferLatinLast = true
+		}
+	default:
+		appendFamily(style.Family)
+	}
 	if style.Family == FontMathItalic || style.Family == FontMathAMS {
 		appendFamily(FontMath)
 	}
@@ -323,9 +510,16 @@ func (fm *fontManager) candidatesFor(style TextStyle) []*faceEntry {
 		s  int
 	}
 	var list []scored
+	fallbackFamily := style.Family
+	if fallbackFamily == FontBody || fallbackFamily == FontBodyLatin {
+		fallbackFamily = FontSans
+	} else if fallbackFamily == FontCode {
+		fallbackFamily = FontMono
+	}
+	latin := isPDFBodyLatinRune(r)
 	for _, fe := range fm.sysFaces {
 		s := fe.score
-		if fe.family == style.Family {
+		if fe.family == fallbackFamily {
 			s += 200
 		} else if style.Family == FontMathItalic && fe.family == FontSerif {
 			s += 120
@@ -340,18 +534,37 @@ func (fm *fontManager) candidatesFor(style TextStyle) []*faceEntry {
 		if fe.italic == style.Italic || (style.Family == FontMathItalic && fe.italic) {
 			s += 60
 		}
+		// The editor lays Latin text out with a Latin face. Letters from a CJK
+		// face have other advances and would sit unevenly in those slots.
+		if latin && !fe.cjk {
+			s += 40
+		}
 		list = append(list, scored{fe, s})
 	}
 	sort.SliceStable(list, func(i, j int) bool { return list[i].s > list[j].s })
 	for _, it := range list {
 		out = append(out, it.fe)
 	}
+	if deferLatinLast {
+		appendFamily(FontBodyLatin)
+	}
 	return out
 }
 
 // resolveRune writes a Type 3 glyph with the outline of glyph and maps it to r.
 func (fm *fontManager) resolveRune(r, glyph rune, style TextStyle, allocID func() int) (glyphRef, bool) {
-	cands := fm.candidatesFor(style)
+	return fm.resolveRuneVariant(r, glyph, style, false, allocID)
+}
+
+// resolveCompactRune resolves a sidebearing-trimmed Type 3 glyph (such as a
+// half-width variant of full-width CJK punctuation) when the outline leaves
+// substantial empty bearings. When no trimming applies it reuses the normal glyph.
+func (fm *fontManager) resolveCompactRune(r, glyph rune, style TextStyle, allocID func() int) (glyphRef, bool) {
+	return fm.resolveRuneVariant(r, glyph, style, true, allocID)
+}
+
+func (fm *fontManager) resolveRuneVariant(r, glyph rune, style TextStyle, tight bool, allocID func() int) (glyphRef, bool) {
+	cands := fm.candidatesForRune(style, r)
 	for _, fe := range cands {
 		f, err := fe.getFont()
 		if err != nil || f == nil {
@@ -361,7 +574,7 @@ func (fm *fontManager) resolveRune(r, glyph rune, style TextStyle, allocID func(
 		if err != nil || gid == 0 {
 			continue
 		}
-		key := type3GlyphKey{face: fe, gid: gid, r: r}
+		key := type3GlyphKey{face: fe, gid: gid, r: r, tight: tight}
 		if ref, ok := fm.glyphMap[key]; ok {
 			return ref, true
 		}
@@ -375,8 +588,42 @@ func (fm *fontManager) resolveRune(r, glyph rune, style TextStyle, allocID func(
 			// Skip color bitmap emoji (ErrColoredGlyph) cleanly.
 			continue
 		}
-		stream := buildCharProc(wx, segs)
-		ref := fm.appendGlyph(key, string(r), wx, stream, allocID)
+		shiftX := 0.0
+		if tight {
+			llx, urx, hasInk := segmentsXBounds(segs)
+			if hasInk && wx > 0 {
+				lsb := max(0.0, llx)
+				rsb := max(0.0, wx-urx)
+				const minPad = 30.0
+				keepL := min(lsb, minPad)
+				keepR := min(rsb, minPad)
+				availL := lsb - keepL
+				availR := rsb - keepR
+				avail := availL + availR
+				if avail > 0.15*wx {
+					compactWx := max(wx*0.5, (urx-llx)+keepL+keepR)
+					if compactWx < wx-1.0 {
+						trim := wx - compactWx
+						shiftX = trim * (availL / avail)
+						wx = compactWx
+					} else {
+						tight = false
+					}
+				} else {
+					tight = false
+				}
+			} else {
+				tight = false
+			}
+			if !tight {
+				key = type3GlyphKey{face: fe, gid: gid, r: r}
+				if ref, ok := fm.glyphMap[key]; ok {
+					return ref, true
+				}
+			}
+		}
+		stream, minX, maxX, hasInk := buildCharProc(shiftX, segs)
+		ref := fm.appendGlyph(key, string(r), wx, minX, maxX, hasInk, fe.italic, stream, allocID)
 		return ref, true
 	}
 	if r > 0x7e {
@@ -385,13 +632,13 @@ func (fm *fontManager) resolveRune(r, glyph rune, style TextStyle, allocID func(
 		if ref, ok := fm.glyphMap[fallbackKey]; ok {
 			return ref, true
 		}
-		ref := fm.appendGlyph(fallbackKey, string(r), 1000.0, []byte("1000.0 0 0 0 0 0 d1\n"), allocID)
+		ref := fm.appendGlyph(fallbackKey, string(r), 1000.0, 0, 0, false, false, []byte("0 0 0 0 d1\n"), allocID)
 		return ref, true
 	}
 	return glyphRef{}, false
 }
 
-func (fm *fontManager) appendGlyph(key type3GlyphKey, uni string, width float64, stream []byte, allocID func() int) glyphRef {
+func (fm *fontManager) appendGlyph(key type3GlyphKey, uni string, width, minX, maxX float64, hasInk, italic bool, stream []byte, allocID func() int) glyphRef {
 	var sub *type3Subset
 	if n := len(fm.subsets); n > 0 && len(fm.subsets[n-1].glyphs) < 255 {
 		sub = fm.subsets[n-1]
@@ -408,19 +655,46 @@ func (fm *fontManager) appendGlyph(key type3GlyphKey, uni string, width float64,
 	}
 	sub.lastChar = int(code)
 	sub.glyphs = append(sub.glyphs, type3Glyph{
+		key:     key,
 		code:    code,
 		unicode: uni,
 		width:   width,
 		stream:  stream,
 	})
-	ref := glyphRef{subset: sub, code: code, width: width / 1000.0}
+	ref := glyphRef{
+		subset: sub,
+		code:   code,
+		width:  width / 1000.0,
+		minX:   minX,
+		maxX:   maxX,
+		hasInk: hasInk,
+		italic: italic,
+	}
 	fm.glyphMap[key] = ref
 	return ref
 }
 
+// Quantize extra advance in ems so small differences in kerning and font
+// size share a glyph. The text operator supplies the remaining spacing.
+const glyphPadStep = 1.0 / 16
+
+func (fm *fontManager) paddedGlyph(g type3Glyph, pad uint8, allocID func() int) glyphRef {
+	key := g.key
+	key.pad = pad
+	if cached, ok := fm.glyphMap[key]; ok {
+		return cached
+	}
+	ref := fm.glyphMap[g.key]
+	if !ref.hasInk {
+		return ref
+	}
+	wx := g.width + float64(pad)*glyphPadStep*1000
+	return fm.appendGlyph(key, g.unicode, wx, ref.minX, ref.maxX, ref.hasInk, ref.italic, g.stream, allocID)
+}
+
 func (fm *fontManager) base14For(style TextStyle, allocID func() int) (alias, pdfName string, objID int) {
 	switch style.Family {
-	case FontMono:
+	case FontMono, FontCode:
 		switch {
 		case style.Bold && style.Italic:
 			pdfName = "Courier-BoldOblique"
@@ -462,7 +736,46 @@ func (fm *fontManager) base14For(style TextStyle, allocID func() int) (alias, pd
 	return "/B14_" + strings.ReplaceAll(pdfName, "-", "_"), pdfName, id
 }
 
-func buildCharProc(wx float64, segs sfnt.Segments) []byte {
+func segmentsXBounds(segs sfnt.Segments) (llx, urx float64, hasInk bool) {
+	var curX float64
+	expand := func(x float64) {
+		if !hasInk {
+			llx, urx = x, x
+			hasInk = true
+			return
+		}
+		if x < llx {
+			llx = x
+		}
+		if x > urx {
+			urx = x
+		}
+	}
+	for _, seg := range segs {
+		switch seg.Op {
+		case sfnt.SegmentOpMoveTo, sfnt.SegmentOpLineTo:
+			x := float64(seg.Args[0].X) / 64.0
+			expand(x)
+			curX = x
+		case sfnt.SegmentOpQuadTo:
+			qx := float64(seg.Args[0].X) / 64.0
+			p2x := float64(seg.Args[1].X) / 64.0
+			expand(curX + (2.0/3.0)*(qx-curX))
+			expand(p2x + (2.0/3.0)*(qx-p2x))
+			expand(p2x)
+			curX = p2x
+		case sfnt.SegmentOpCubeTo:
+			expand(float64(seg.Args[0].X) / 64.0)
+			expand(float64(seg.Args[1].X) / 64.0)
+			p3x := float64(seg.Args[2].X) / 64.0
+			expand(p3x)
+			curX = p3x
+		}
+	}
+	return llx, urx, hasInk && urx > llx
+}
+
+func buildCharProc(shiftX float64, segs sfnt.Segments) ([]byte, float64, float64, bool) {
 	var body bytes.Buffer
 	var llx, lly, urx, ury float64
 	hasPts := false
@@ -495,7 +808,7 @@ func buildCharProc(wx float64, segs sfnt.Segments) []byte {
 			if started {
 				body.WriteString("h\n")
 			}
-			x := float64(seg.Args[0].X) / 64.0
+			x := float64(seg.Args[0].X)/64.0 - shiftX
 			y := -float64(seg.Args[0].Y) / 64.0
 			expand(x, y)
 			fmt.Fprintf(&body, "%.2f %.2f m\n", x, y)
@@ -503,16 +816,16 @@ func buildCharProc(wx float64, segs sfnt.Segments) []byte {
 			started = true
 
 		case sfnt.SegmentOpLineTo:
-			x := float64(seg.Args[0].X) / 64.0
+			x := float64(seg.Args[0].X)/64.0 - shiftX
 			y := -float64(seg.Args[0].Y) / 64.0
 			expand(x, y)
 			fmt.Fprintf(&body, "%.2f %.2f l\n", x, y)
 			curX, curY = x, y
 
 		case sfnt.SegmentOpQuadTo:
-			qx := float64(seg.Args[0].X) / 64.0
+			qx := float64(seg.Args[0].X)/64.0 - shiftX
 			qy := -float64(seg.Args[0].Y) / 64.0
-			p2x := float64(seg.Args[1].X) / 64.0
+			p2x := float64(seg.Args[1].X)/64.0 - shiftX
 			p2y := -float64(seg.Args[1].Y) / 64.0
 			c1x := curX + (2.0/3.0)*(qx-curX)
 			c1y := curY + (2.0/3.0)*(qy-curY)
@@ -525,11 +838,11 @@ func buildCharProc(wx float64, segs sfnt.Segments) []byte {
 			curX, curY = p2x, p2y
 
 		case sfnt.SegmentOpCubeTo:
-			c1x := float64(seg.Args[0].X) / 64.0
+			c1x := float64(seg.Args[0].X)/64.0 - shiftX
 			c1y := -float64(seg.Args[0].Y) / 64.0
-			c2x := float64(seg.Args[1].X) / 64.0
+			c2x := float64(seg.Args[1].X)/64.0 - shiftX
 			c2y := -float64(seg.Args[1].Y) / 64.0
-			p3x := float64(seg.Args[2].X) / 64.0
+			p3x := float64(seg.Args[2].X)/64.0 - shiftX
 			p3y := -float64(seg.Args[2].Y) / 64.0
 			expand(c1x, c1y)
 			expand(c2x, c2y)
@@ -543,9 +856,9 @@ func buildCharProc(wx float64, segs sfnt.Segments) []byte {
 	}
 
 	var out bytes.Buffer
-	fmt.Fprintf(&out, "%.1f 0 %.1f %.1f %.1f %.1f d1\n", wx, llx, lly, urx, ury)
+	fmt.Fprintf(&out, "%.1f %.1f %.1f %.1f d1\n", llx, lly, urx, ury)
 	out.Write(body.Bytes())
-	return out.Bytes()
+	return out.Bytes(), llx / 1000.0, urx / 1000.0, hasPts && urx > llx
 }
 
 func flateCompress(data []byte) []byte {
@@ -577,7 +890,8 @@ func (w *Writer) writeFontObjects() {
 		for i, g := range sub.glyphs {
 			pid := w.allocID()
 			procIDs[i] = pid
-			comp := flateCompress(g.stream)
+			// Keep the d1 advance identical to the entry in /Widths.
+			comp := flateCompress(fmt.Appendf(nil, "%.1f 0 %s", g.width, g.stream))
 			w.object(pid, fmt.Sprintf("<< /Filter /FlateDecode /Length %d >>", len(comp)), comp)
 		}
 

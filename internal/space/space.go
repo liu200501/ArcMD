@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -48,6 +49,12 @@ type Space struct {
 	// ExternalFiles maps the built-in external space's local names to the
 	// explicitly opened absolute files. Root holds only private metadata.
 	ExternalFiles map[string]string `json:"externalFiles,omitempty"`
+	// TemporaryExternal marks session-only ExternalFiles entries that must not
+	// be written to spaces.json unless explicitly promoted.
+	TemporaryExternal map[string]bool `json:"-"`
+	// TemporarySpace marks a built-in external space created solely for
+	// temporary external files during the current session.
+	TemporarySpace bool `json:"-"`
 	// Pinned is what version 3 kept of the space's pinned documents; Load
 	// moves it to State.Favorites, which every space shows.
 	Pinned []string `json:"pinned,omitempty"`
@@ -60,6 +67,9 @@ type Space struct {
 	PinsCollapsed bool `json:"pinsCollapsed,omitempty"`
 	// LastOpen is the document shown when the space was left.
 	LastOpen string `json:"lastOpen,omitempty"`
+	// ReadOnlyDocs holds the paths the reader locked locally. Older spaces
+	// have no locks. The files themselves stay unchanged.
+	ReadOnlyDocs map[string]bool `json:"readOnlyDocs,omitempty"`
 	// Expanded lists the folders open in the sidebar.
 	Expanded []string `json:"expanded,omitempty"`
 	// Order is the order the sidebar shows each folder's files and
@@ -291,6 +301,21 @@ func (s *Space) reorderRenamed(from, to string) {
 	}
 }
 
+// IsReadOnly reports whether the reader locked this document in this space.
+func (s *Space) IsReadOnly(rel string) bool { return s != nil && s.ReadOnlyDocs[rel] }
+
+// SetReadOnly remembers only explicit locks, never an entry for an unlocked file.
+func (s *Space) SetReadOnly(rel string, on bool) {
+	if !on {
+		delete(s.ReadOnlyDocs, rel)
+		return
+	}
+	if s.ReadOnlyDocs == nil {
+		s.ReadOnlyDocs = make(map[string]bool)
+	}
+	s.ReadOnlyDocs[rel] = true
+}
+
 // IsExpanded reports whether the folder at rel is open in the sidebar.
 func (s *Space) IsExpanded(rel string) bool { return slices.Contains(s.Expanded, rel) }
 
@@ -318,8 +343,7 @@ func renamer(from, to string) func(string) string {
 // under reports whether p is rel or inside it.
 func under(p, rel string) bool { return p == rel || strings.HasPrefix(p, rel+"/") }
 
-// Renamed follows a file or folder moved from one path to another in the
-// open folders, LastOpen and the attachment folder.
+// Renamed follows a file or folder move in the space's path-based settings.
 func (s *Space) Renamed(from, to string) {
 	s.reorderRenamed(from, to)
 	re := renamer(from, to)
@@ -333,6 +357,11 @@ func (s *Space) Renamed(from, to string) {
 	}
 	for i, p := range s.Pins {
 		s.Pins[i] = re(p)
+	}
+	locks := s.ReadOnlyDocs
+	s.ReadOnlyDocs = nil
+	for p, locked := range locks {
+		s.SetReadOnly(re(p), locked)
 	}
 	for i, p := range s.Expanded {
 		s.Expanded[i] = re(p)
@@ -355,10 +384,14 @@ func (s *Space) Unpin(rel string) {
 	s.Pins = slices.DeleteFunc(s.Pins, func(p string) bool { return p == rel })
 }
 
-// Forget drops rel, and what is under it, from the open folders, LastOpen
-// and the attachment folder, as after it is gone.
+// Forget drops rel and its descendants from the space's path-based settings.
 func (s *Space) Forget(rel string) {
 	s.Pins = slices.DeleteFunc(s.Pins, func(p string) bool { return under(p, rel) })
+	for p := range s.ReadOnlyDocs {
+		if under(p, rel) {
+			delete(s.ReadOnlyDocs, p)
+		}
+	}
 	if s.AttachmentsDir != "" && under(s.AttachmentsDir, rel) {
 		s.AttachmentsDir = ""
 	}
@@ -447,6 +480,7 @@ func (st *State) Renamed(spaceID, from, to string) {
 			st.Bookmarks[i].Path = re(b.Path)
 		}
 	}
+	st.renameBookmarkNoInherit(spaceID, re)
 }
 
 // Forget drops rel of the space with the ID, and what is under it, from the
@@ -467,6 +501,7 @@ func (st *State) Forget(spaceID, rel string) {
 	}
 	st.Favorites = slices.DeleteFunc(st.Favorites, func(f Favorite) bool { return f.Space == spaceID && under(f.Path, rel) })
 	st.Bookmarks = slices.DeleteFunc(st.Bookmarks, func(b Bookmark) bool { return b.Space == spaceID && under(b.Path, rel) })
+	st.forgetBookmarkNoInherit(spaceID, rel)
 }
 
 // MovedAcross follows a file or folder that moved from the path from of
@@ -477,6 +512,11 @@ func (st *State) MovedAcross(fromID, from, toID, to string) {
 	re := renamer(from, to)
 	src, dst := st.Get(fromID), st.Get(toID)
 	if src != nil && dst != nil {
+		for p, locked := range src.ReadOnlyDocs {
+			if under(p, from) {
+				dst.SetReadOnly(re(p), locked)
+			}
+		}
 		for _, p := range src.Expanded {
 			if under(p, from) {
 				dst.SetExpanded(re(p), true)
@@ -519,12 +559,15 @@ func (st *State) MovedAcross(fromID, from, toID, to string) {
 			st.Bookmarks[i].Space, st.Bookmarks[i].Path = toID, re(b.Path)
 		}
 	}
+	st.moveBookmarkNoInherit(fromID, from, toID, re)
 }
 
 // migrate brings a state read from an older version up to date: version 3
 // kept pins in each space, which become the favorites in space order.
 func (st *State) migrate() {
 	for _, s := range st.Spaces {
+		// Only an active lock needs space format v15.
+		maps.DeleteFunc(s.ReadOnlyDocs, func(_ string, locked bool) bool { return !locked })
 		if clean, ok := CleanAttachmentsDir(s.AttachmentsDir); ok {
 			s.AttachmentsDir = clean
 		} else {
@@ -567,6 +610,12 @@ type State struct {
 	FavoritesHintDismissed bool `json:"favoritesHintDismissed,omitempty"`
 	// Bookmarks are the places marked in documents, oldest first.
 	Bookmarks []Bookmark `json:"bookmarks,omitempty"`
+	// BookmarkNoInherit suppresses hash-based bookmark inheritance for
+	// documents whose bookmarks were explicitly cleared by the user.
+	BookmarkNoInherit map[string]string `json:"bookmarkNoInherit,omitempty"`
+	// LastRegularActive tracks the last active non-external space in memory so
+	// temporary external sessions fall back cleanly without saving ExternalID.
+	LastRegularActive string `json:"-"`
 }
 
 // CurrentVersion is the version of the state's JSON format. Version 2
@@ -588,7 +637,9 @@ type State struct {
 // Version 13 adds Space.ExternalHistory for keeping version snapshots outside
 // the space folder.
 // Version 14 adds Space.DocSubdirAssets and Space.AssetsDirName.
-const CurrentVersion = 14
+// Version 15 adds Space.ReadOnlyDocs. A missing map means all documents
+// start unlocked, as they did on startup in earlier versions.
+const CurrentVersion = 15
 
 // ErrNotFound reports a space ID the state does not have.
 var ErrNotFound = errors.New("space: not found")
@@ -622,6 +673,9 @@ func (st *State) SetActive(id string) error {
 		return ErrNotFound
 	}
 	st.Active = id
+	if id != ExternalID {
+		st.LastRegularActive = id
+	}
 	return nil
 }
 
@@ -681,6 +735,7 @@ func (st *State) remove(id string) error {
 	}
 	st.Favorites = slices.DeleteFunc(st.Favorites, func(f Favorite) bool { return f.Space == id })
 	st.Bookmarks = slices.DeleteFunc(st.Bookmarks, func(b Bookmark) bool { return b.Space == id })
+	st.removeSpaceBookmarkNoInherit(id)
 	if st.Active == id {
 		st.Active = ""
 		if len(st.Spaces) > 0 {

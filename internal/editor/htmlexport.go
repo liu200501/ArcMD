@@ -10,7 +10,6 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/mermaid"
-	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -217,6 +216,9 @@ type HTMLStyle struct {
 // the default light or dark theme.
 type HTMLTheme struct {
 	Light, Dark HTMLStyle
+	// LatinFont wraps Latin/ASCII/digit body text segments in <span class="arcmd-latin">
+	// so exported pages can pair a CJK-capable Latin font with a separate body font.
+	LatinFont bool
 }
 
 // ExportHTMLPage renders the body of an exported page in its paper theme:
@@ -236,8 +238,9 @@ func ExportHTMLPage(doc *document.Document, theme HTMLTheme) string {
 // HTML, which has no page style sheet.
 func exportHTML(doc *document.Document, theme *HTMLTheme) string {
 	var blocks func([]*document.Block) string
+	wrapLatin := theme != nil && theme.LatinFont
 	runs := func(rs []document.Run) string {
-		return exportHTMLRuns(rs, false)
+		return exportHTMLRunsWithLatin(rs, false, wrapLatin)
 	}
 	blocks = func(bs []*document.Block) string {
 		var out strings.Builder
@@ -248,8 +251,11 @@ func exportHTML(doc *document.Document, theme *HTMLTheme) string {
 			switch b.Kind {
 			case "heading":
 				tag = fmt.Sprintf("h%d", max(1, min(6, b.Level)))
-			case "quote", "callout":
+			case "quote", "callout", "blockquote":
 				tag = "blockquote"
+				if b.IsQuoteContainer() {
+					body = blocks(b.Children)
+				}
 			case "bullet", "numbered", "task":
 				var list func(int)
 				list = func(depth int) {
@@ -367,39 +373,100 @@ func exportHTML(doc *document.Document, theme *HTMLTheme) string {
 						out.WriteString(`<figure class="arcmd-book"><a href="` + html.EscapeString(b.URL) + `">` + html.EscapeString(imageName(b.URL)) + `</a></figure>`)
 						continue
 					}
-					out.WriteString("<img src=\"" + html.EscapeString(b.URL) + "\" alt=\"" + html.EscapeString(b.Text()) + "\"")
+					caption := strings.TrimSpace(b.Text())
+					showCaption := theme != nil && !isDefaultImageAlt(caption, b.URL)
+					var img strings.Builder
+					img.WriteString("<img src=\"" + html.EscapeString(b.URL) + "\" alt=\"" + html.EscapeString(b.Text()) + "\"")
 					if b.ImageWidth > 0 {
-						fmt.Fprintf(&out, " width=\"%.0f\"", b.ImageWidth)
+						fmt.Fprintf(&img, " width=\"%.0f\"", b.ImageWidth)
 					}
 					if b.ImageHeight > 0 {
-						fmt.Fprintf(&out, " height=\"%.0f\"", b.ImageHeight)
+						fmt.Fprintf(&img, " height=\"%.0f\"", b.ImageHeight)
 					}
-					if b.Align == "left" || b.Align == "right" {
-						out.WriteString(` align="` + b.Align + `"`)
+					if theme == nil && (b.Align == "left" || b.Align == "right") {
+						img.WriteString(` align="` + b.Align + `"`)
 					}
-					out.WriteString(">")
+					img.WriteString(">")
+					if theme != nil {
+						figStyle := ""
+						if b.Align == "center" || b.Align == "right" {
+							figStyle = ` style="text-align:` + b.Align + `"`
+						}
+						figCap := ""
+						if showCaption {
+							capHTML := html.EscapeString(caption)
+							if wrapLatin {
+								capHTML = htmlEscapeWithLatin(caption)
+							}
+							figCap = `<figcaption>` + capHTML + `</figcaption>`
+						}
+						out.WriteString(`<figure class="arcmd-figure"` + figStyle + `>` + img.String() + figCap + `</figure>`)
+					} else if b.Align == "center" {
+						out.WriteString(`<p style="text-align:center">` + img.String() + `</p>`)
+					} else {
+						out.WriteString(img.String())
+					}
 				}
 				continue
 			case "table":
-				out.WriteString("<table><tbody>")
+				hasHeader := document.TableHasHeader(b)
+				hasHeaderCol := document.TableHasHeaderCol(b)
+				tableStyle := document.NormalizeTableStyle(b.TableStyle)
+				var tblAttrs []string
+				if b.TableWidth > 0 {
+					tblAttrs = append(tblAttrs, fmt.Sprintf(`style="width:%.0fpx"`, b.TableWidth))
+				}
+				if !hasHeader {
+					tblAttrs = append(tblAttrs, `data-header="false"`)
+				}
+				if hasHeaderCol {
+					tblAttrs = append(tblAttrs, `data-header-col="true"`)
+				}
+				if tableStyle != "" {
+					tblAttrs = append(tblAttrs, `data-style="`+tableStyle+`"`)
+				}
+				if len(tblAttrs) > 0 {
+					out.WriteString("<table " + strings.Join(tblAttrs, " ") + ">")
+				} else {
+					out.WriteString("<table>")
+				}
+				if len(b.Widths) > 0 {
+					out.WriteString("<colgroup>")
+					for _, w := range b.Widths {
+						fmt.Fprintf(&out, `<col style="width:%.0fpx">`, w)
+					}
+					out.WriteString("</colgroup>")
+				}
+				out.WriteString("<tbody>")
 				covered := document.CoveredCells(b)
 				for i, row := range b.Children {
-					out.WriteString("<tr>")
-					for _, cell := range row.Children {
+					if row.RowHeight > 0 {
+						fmt.Fprintf(&out, `<tr style="height:%.0fpx">`, row.RowHeight)
+					} else {
+						out.WriteString("<tr>")
+					}
+					for j, cell := range row.Children {
 						if covered[cell] {
 							continue
 						}
 						tag := "td"
-						if i == 0 {
+						scopeAttr := ""
+						isHdrRow := hasHeader && i == 0
+						isHdrCol := hasHeaderCol && j == 0
+						isHdr := isHdrRow || isHdrCol
+						if isHdrRow {
 							tag = "th"
+						} else if isHdrCol {
+							tag = "th"
+							scopeAttr = ` scope="row"`
 						}
 						cols, rows := document.Span(cell)
 						styleAttr := ""
+						var styles []string
 						if theme != nil {
-							var styles []string
 							cellAlign := cell.Align
 							if cellAlign == "" {
-								if i == 0 && theme.Light.Page.TableHeaderAlign != "" {
+								if isHdrRow && theme.Light.Page.TableHeaderAlign != "" {
 									cellAlign = theme.Light.Page.TableHeaderAlign
 								} else if theme.Light.Page.TableAlign != "" {
 									cellAlign = theme.Light.Page.TableAlign
@@ -408,14 +475,19 @@ func exportHTML(doc *document.Document, theme *HTMLTheme) string {
 							if cellAlign == "left" || cellAlign == "center" || cellAlign == "right" {
 								styles = append(styles, "text-align:"+cellAlign)
 							}
-							if i == 0 && theme.Light.Page.TableHeaderWeight > 0 {
+							if isHdr && theme.Light.Page.TableHeaderWeight > 0 {
 								styles = append(styles, fmt.Sprintf("font-weight:%d", theme.Light.Page.TableHeaderWeight))
 							}
-							if len(styles) > 0 {
-								styleAttr = ` style="` + strings.Join(styles, ";") + `"`
-							}
+						} else if cell.Align == "left" || cell.Align == "center" || cell.Align == "right" {
+							styles = append(styles, "text-align:"+cell.Align)
 						}
-						fmt.Fprintf(&out, "<%s colspan=\"%d\" rowspan=\"%d\"%s>%s</%s>", tag, cols, rows, styleAttr, runs(cell.Runs), tag)
+						if va := normCellVAlign(cell.VAlign); va != "" {
+							styles = append(styles, "vertical-align:"+va)
+						}
+						if len(styles) > 0 {
+							styleAttr = ` style="` + strings.Join(styles, ";") + `"`
+						}
+						fmt.Fprintf(&out, "<%s%s colspan=\"%d\" rowspan=\"%d\"%s>%s</%s>", tag, scopeAttr, cols, rows, styleAttr, runs(cell.Runs), tag)
 					}
 					out.WriteString("</tr>")
 				}
@@ -472,6 +544,9 @@ func exportHTML(doc *document.Document, theme *HTMLTheme) string {
 			out.WriteString("<" + tag + attrs + ">" + body + "</" + tag + ">")
 		}
 		return out.String()
+	}
+	if theme != nil {
+		return blocks(doc.Blocks)
 	}
 	return "<html><body><!--StartFragment-->" + blocks(doc.Blocks) + "<!--EndFragment--></body></html>"
 }
@@ -606,25 +681,19 @@ func mermaidSVG(src string, theme HTMLTheme) (string, bool) {
 		alt = i18n.T("状态图")
 	case "timeline":
 		alt = i18n.T("时间线图")
+	case "er":
+		alt = i18n.T("实体关系图")
 	}
-	light := mermaid.ExportSVG(diagram, exportMermaidPalette(theme.Light), alt)
-	dark := mermaid.ExportSVG(diagram, exportMermaidPalette(theme.Dark), alt)
+	light := mermaid.ExportSVGWith(diagram, exportMermaidPalette(theme.Light), alt, renderMermaidSVGLabel)
+	dark := mermaid.ExportSVGWith(diagram, exportMermaidPalette(theme.Dark), alt, renderMermaidSVGLabel)
 	return `<span class="arcmd-diagram-light">` + light + `</span><span class="arcmd-diagram-dark">` + dark + `</span>`, true
 }
 
-// exportMermaidMeasure measures a diagram label with the system font the
-// exported page shows, so the SVG's boxes and its text agree; mermaid's
-// default estimate narrows wide letters such as W.
+// exportMermaidMeasure measures a diagram label with the system font and math
+// metrics the exported picture uses, so the SVG's boxes and its text/formulas
+// agree; mermaid's default estimate narrows wide letters such as W.
 func exportMermaidMeasure(text string, size float32, bold bool) (w, h float32) {
-	if text == "" {
-		return 0, size * 1.3
-	}
-	weight := 400
-	if bold {
-		weight = 600
-	}
-	l := textlayout.ShapeText(text, mygostyle.Of(mygostyle.Font(mermaid.FontFamily), mygostyle.FontSize(size), mygostyle.FontWeight(weight)), 0)
-	return l.Size()
+	return MeasureMermaidLabel(text, size, bold)
 }
 
 // exportMermaidPalette colors an exported diagram from the page's own paper
@@ -636,6 +705,10 @@ func exportMermaidPalette(style HTMLStyle) mermaid.Palette {
 	pg := pageOf(style.Page, t)
 	blue := mermaidBlueCallout(pg)
 	yellow := pg.Callouts["yellow"]
+	tones := make([]mermaid.TonePalette, len(pg.Diagram.Tones))
+	for i, tone := range pg.Diagram.Tones {
+		tones[i] = mermaid.TonePalette{Fill: cssColor(tone.Fill), Line: cssColor(tone.Line), Text: cssColor(tone.Ink)}
+	}
 	return mermaid.Palette{
 		Text:             cssColor(t.Text),
 		Caption:          cssColor(pg.Caption),
@@ -652,6 +725,10 @@ func exportMermaidPalette(style HTMLStyle) mermaid.Palette {
 		NoteBorder:       cssColor(yellow.Border),
 		ActivationFill:   cssColor(t.Accent.Alpha(0.18)),
 		ActivationBorder: cssColor(t.Accent.Alpha(0.68)),
+		Card:             cssColor(pg.Diagram.Card),
+		CardLine:         cssColor(pg.Diagram.CardLine),
+		Edge:             cssColor(pg.Diagram.Edge),
+		Tones:            tones,
 	}
 }
 

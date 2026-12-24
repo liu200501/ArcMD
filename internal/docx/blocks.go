@@ -118,12 +118,16 @@ func (e *exporter) renderBlocks(bw *blockWriter, bs []*document.Block, availWidt
 
 		case "callout":
 			group := []*document.Block{b}
-			for i+1 < len(bs) && bs[i+1] != nil && bs[i+1].Kind == "callout" &&
+			for !b.IsQuoteContainer() && i+1 < len(bs) && bs[i+1] != nil && bs[i+1].Kind == "callout" && !bs[i+1].IsQuoteContainer() &&
 				bs[i+1].Color == b.Color && bs[i+1].Emoji == b.Emoji && bs[i+1].Indent == b.Indent {
 				group = append(group, bs[i+1])
 				i++
 			}
-			bw.writeTable(e.renderCallout(group, availWidthDxa, baseIndentDxa, rels, inFootnote))
+			table, err := e.renderCallout(group, availWidthDxa, baseIndentDxa, rels, inFootnote)
+			if err != nil {
+				return err
+			}
+			bw.writeTable(table)
 
 		case "toggle":
 			var inner []*document.Block
@@ -151,8 +155,8 @@ func (e *exporter) renderBlocks(bw *blockWriter, bs []*document.Block, availWidt
 		case "table":
 			bw.writeTable(e.renderTableBlock(b, availWidthDxa, baseIndentDxa, rels, inFootnote))
 
-		case "columns":
-			tblXML, err := e.renderColumnsBlock(b, availWidthDxa, baseIndentDxa, rels, inFootnote)
+		case "columns", "blockquote":
+			tblXML, err := e.renderLayoutTable(b, availWidthDxa, baseIndentDxa, rels, inFootnote)
 			if err != nil {
 				return err
 			}
@@ -367,7 +371,7 @@ func (e *exporter) renderQuote(b *document.Block, availWidthDxa, baseIndentDxa i
 	return p.String()
 }
 
-func (e *exporter) renderCallout(group []*document.Block, availWidthDxa, baseIndentDxa int, rels *relsTable, inFootnote bool) string {
+func (e *exporter) renderCallout(group []*document.Block, availWidthDxa, baseIndentDxa int, rels *relsTable, inFootnote bool) (string, error) {
 	first := group[0]
 	indDxa := baseIndentDxa + first.Indent*360
 	tblW := max(1440, availWidthDxa-indDxa)
@@ -442,6 +446,12 @@ func (e *exporter) renderCallout(group []*document.Block, availWidthDxa, baseInd
 	cellBW := &blockWriter{}
 	innerMaxDIP := float32(max(480, bodyW-260)) / dxaPerDIP
 	for idx, cb := range group {
+		if cb.IsQuoteContainer() {
+			if err := e.renderBlocks(cellBW, cb.Children, bodyW-260, 0, rels, inFootnote); err != nil {
+				return "", err
+			}
+			continue
+		}
 		after := 80
 		if idx == len(group)-1 {
 			after = 0
@@ -467,7 +477,7 @@ func (e *exporter) renderCallout(group []*document.Block, availWidthDxa, baseInd
 	cellBW.ensureEndsWithParagraph()
 	buf.Write(cellBW.buf.Bytes())
 	buf.WriteString(`</w:tc></w:tr></w:tbl>`)
-	return buf.String()
+	return buf.String(), nil
 }
 
 func (e *exporter) renderToggleSummary(b *document.Block, availWidthDxa, baseIndentDxa int, rels *relsTable, inFootnote bool) string {
@@ -781,12 +791,13 @@ func (e *exporter) renderCodeBlock(bw *blockWriter, b *document.Block, availWidt
 				colHex = hexRGB(tok.Color)
 			}
 			rp := runProps{
-				monospace: true,
-				bold:      tok.Bold,
-				italic:    tok.Italic,
-				noProof:   true,
-				colorHex:  colHex,
-				szHalfPt:  19,
+				monospace:  true,
+				fontFamily: e.opts.CodeFontFamily,
+				bold:       tok.Bold,
+				italic:     tok.Italic,
+				noProof:    true,
+				colorHex:   colHex,
+				szHalfPt:   19,
 			}
 			p.WriteString(`<w:r>`)
 			writeRPr(&p, rp)
@@ -798,7 +809,7 @@ func (e *exporter) renderCodeBlock(bw *blockWriter, b *document.Block, availWidt
 		if !emittedAny {
 			// Preserve exact empty line vertical metrics inside code block
 			p.WriteString(`<w:r>`)
-			writeRPr(&p, runProps{monospace: true, noProof: true, szHalfPt: 19})
+			writeRPr(&p, runProps{monospace: true, fontFamily: e.opts.CodeFontFamily, noProof: true, szHalfPt: 19})
 			p.WriteString(`<w:t xml:space="preserve"> </w:t></w:r>`)
 		}
 		p.WriteString(`</w:p>`)
@@ -1048,6 +1059,15 @@ func (e *exporter) renderTableBlock(b *document.Block, availWidthDxa, baseIndent
 
 	bdrHex := hexRGB(e.pal.Border)
 	hdrHex := hexRGB(e.pal.TableHeader)
+	textHex := hexRGB(e.pal.Text)
+	midHex := hexRGB(e.pal.TextMuted)
+	stripeHex := "F8F8F9"
+	if e.pal.Dark {
+		stripeHex = "252629"
+	}
+	hasHeader := document.TableHasHeader(b)
+	hasHeaderCol := document.TableHasHeaderCol(b)
+	tableStyle := document.NormalizeTableStyle(b.TableStyle)
 
 	var buf bytes.Buffer
 	buf.WriteString(`<w:tbl><w:tblPr>`)
@@ -1056,13 +1076,48 @@ func (e *exporter) renderTableBlock(b *document.Block, availWidthDxa, baseIndent
 		fmt.Fprintf(&buf, `<w:tblInd w:w="%d" w:type="dxa"/>`, indDxa)
 	}
 	buf.WriteString(`<w:tblBorders>`)
-	for _, edge := range []string{"top", "left", "bottom", "right", "insideH", "insideV"} {
-		writeBorderEdge(&buf, edge, borderSpec{val: "single", sz: 4, space: 0, color: bdrHex})
+	noneBdr := borderSpec{val: "none", sz: 0, space: 0, color: "auto"}
+	thinBdr := borderSpec{val: "single", sz: 4, space: 0, color: bdrHex}
+	switch tableStyle {
+	case document.TableStyleHorizontal:
+		writeBorderEdge(&buf, "top", noneBdr)
+		writeBorderEdge(&buf, "left", noneBdr)
+		writeBorderEdge(&buf, "bottom", thinBdr)
+		writeBorderEdge(&buf, "right", noneBdr)
+		writeBorderEdge(&buf, "insideH", thinBdr)
+		writeBorderEdge(&buf, "insideV", noneBdr)
+	case document.TableStyleThreeLine:
+		strongBdr := borderSpec{val: "single", sz: 12, space: 0, color: textHex}
+		writeBorderEdge(&buf, "top", strongBdr)
+		writeBorderEdge(&buf, "left", noneBdr)
+		writeBorderEdge(&buf, "bottom", strongBdr)
+		writeBorderEdge(&buf, "right", noneBdr)
+		writeBorderEdge(&buf, "insideH", noneBdr)
+		writeBorderEdge(&buf, "insideV", noneBdr)
+	case document.TableStyleStriped:
+		writeBorderEdge(&buf, "top", thinBdr)
+		writeBorderEdge(&buf, "left", thinBdr)
+		writeBorderEdge(&buf, "bottom", thinBdr)
+		writeBorderEdge(&buf, "right", thinBdr)
+		writeBorderEdge(&buf, "insideH", thinBdr)
+		writeBorderEdge(&buf, "insideV", noneBdr)
+	default:
+		for _, edge := range []string{"top", "left", "bottom", "right", "insideH", "insideV"} {
+			writeBorderEdge(&buf, edge, thinBdr)
+		}
 	}
 	buf.WriteString(`</w:tblBorders>`)
 	buf.WriteString(`<w:tblLayout w:type="fixed"/>`)
 	buf.WriteString(`<w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar>`)
-	buf.WriteString(`<w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/>`)
+	firstRowFlag := "1"
+	if !hasHeader {
+		firstRowFlag = "0"
+	}
+	firstColFlag := "0"
+	if hasHeaderCol {
+		firstColFlag = "1"
+	}
+	fmt.Fprintf(&buf, `<w:tblLook w:val="04A0" w:firstRow="%s" w:lastRow="0" w:firstColumn="%s" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/>`, firstRowFlag, firstColFlag)
 	buf.WriteString(`</w:tblPr>`)
 
 	buf.WriteString(`<w:tblGrid>`)
@@ -1072,12 +1127,14 @@ func (e *exporter) renderTableBlock(b *document.Block, availWidthDxa, baseIndent
 	buf.WriteString(`</w:tblGrid>`)
 
 	for r := 0; r < numRows; r++ {
-		buf.WriteString(`<w:tr>`)
-		if r == 0 {
-			buf.WriteString(`<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>`)
-		} else {
-			buf.WriteString(`<w:trPr><w:cantSplit/></w:trPr>`)
+		buf.WriteString(`<w:tr><w:trPr><w:cantSplit/>`)
+		if hasHeader && r == 0 {
+			buf.WriteString(`<w:tblHeader/>`)
 		}
+		if rh := b.Children[r].RowHeight; rh > 0 {
+			fmt.Fprintf(&buf, `<w:trHeight w:val="%d" w:hRule="atLeast"/>`, int(math.Round(float64(rh*dxaPerDIP))))
+		}
+		buf.WriteString(`</w:trPr>`)
 
 		for c := 0; c < numCols; c++ {
 			pl := grid[r][c]
@@ -1089,11 +1146,18 @@ func (e *exporter) renderTableBlock(b *document.Block, availWidthDxa, baseIndent
 				spanW += colWidths[c+dc]
 			}
 
+			isHdrCell := (hasHeader && pl.anchorRow == 0) || (hasHeaderCol && c == 0)
+			headerFillAllowed := tableStyle != document.TableStyleHorizontal && tableStyle != document.TableStyleThreeLine
 			shdHex := ""
 			if pl.cell != nil && pl.cell.Background != "" {
 				shdHex = e.blockFillHex(pl.cell.Background)
-			} else if pl.anchorRow == 0 {
+			} else if isHdrCell && headerFillAllowed {
 				shdHex = hdrHex
+			} else if tableStyle == document.TableStyleStriped && !isHdrCell {
+				isEvenData := (hasHeader && r >= 1 && r%2 == 0) || (!hasHeader && r%2 == 1)
+				if isEvenData {
+					shdHex = stripeHex
+				}
 			}
 
 			buf.WriteString(`<w:tc><w:tcPr>`)
@@ -1105,6 +1169,37 @@ func (e *exporter) renderTableBlock(b *document.Block, availWidthDxa, baseIndent
 				buf.WriteString(`<w:vMerge/>`)
 			} else if pl.rowSpan > 1 {
 				buf.WriteString(`<w:vMerge w:val="restart"/>`)
+			}
+			var cellBorders []struct {
+				edge string
+				spec borderSpec
+			}
+			if hasHeader && r == 0 && pl.rowSpan == 1 && numRows > 1 {
+				switch tableStyle {
+				case document.TableStyleHorizontal:
+					cellBorders = append(cellBorders, struct {
+						edge string
+						spec borderSpec
+					}{"bottom", borderSpec{val: "single", sz: 8, space: 0, color: midHex}})
+				case document.TableStyleThreeLine:
+					cellBorders = append(cellBorders, struct {
+						edge string
+						spec borderSpec
+					}{"bottom", borderSpec{val: "single", sz: 6, space: 0, color: midHex}})
+				}
+			}
+			if tableStyle == document.TableStyleStriped && hasHeaderCol && c == 0 && c+pl.colSpan < numCols {
+				cellBorders = append(cellBorders, struct {
+					edge string
+					spec borderSpec
+				}{"right", thinBdr})
+			}
+			if len(cellBorders) > 0 {
+				buf.WriteString(`<w:tcBorders>`)
+				for _, cb := range cellBorders {
+					writeBorderEdge(&buf, cb.edge, cb.spec)
+				}
+				buf.WriteString(`</w:tcBorders>`)
 			}
 			if shdHex != "" {
 				fmt.Fprintf(&buf, `<w:shd w:val="clear" w:color="auto" w:fill="%s"/>`, shdHex)
@@ -1135,7 +1230,7 @@ func (e *exporter) renderTableBlock(b *document.Block, availWidthDxa, baseIndent
 						rels:        rels,
 						inFootnote:  inFootnote,
 						maxWidthDIP: float32(max(240, spanW-280)) / dxaPerDIP,
-						defaultBold: r == 0,
+						defaultBold: isHdrCell,
 					})
 				}
 				p.WriteString(`</w:p>`)
@@ -1151,8 +1246,13 @@ func (e *exporter) renderTableBlock(b *document.Block, availWidthDxa, baseIndent
 	return buf.String()
 }
 
-func (e *exporter) renderColumnsBlock(b *document.Block, availWidthDxa, baseIndentDxa int, rels *relsTable, inFootnote bool) (string, error) {
+func (e *exporter) renderLayoutTable(b *document.Block, availWidthDxa, baseIndentDxa int, rels *relsTable, inFootnote bool) (string, error) {
 	cols := b.Children
+	quoted := b.Kind == "blockquote"
+	if quoted {
+		// One cell gives all child paragraphs and lists a continuous left border.
+		cols = []*document.Block{b}
+	}
 	n := len(cols)
 	if n == 0 {
 		return `<w:tbl><w:tblPr><w:tblW w:w="9072" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="9072"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="9072" w:type="dxa"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>`, nil
@@ -1173,7 +1273,11 @@ func (e *exporter) renderColumnsBlock(b *document.Block, availWidthDxa, baseInde
 	}
 	buf.WriteString(`<w:tblBorders>`)
 	for _, edge := range []string{"top", "left", "bottom", "right", "insideH", "insideV"} {
-		writeBorderEdge(&buf, edge, borderSpec{val: "none", sz: 0, space: 0, color: "auto"})
+		border := borderSpec{val: "none", color: "auto"}
+		if quoted && edge == "left" {
+			border = borderSpec{val: "single", sz: 18, color: hexRGB(e.pal.QuoteBar)}
+		}
+		writeBorderEdge(&buf, edge, border)
 	}
 	buf.WriteString(`</w:tblBorders>`)
 	buf.WriteString(`<w:tblLayout w:type="fixed"/>`)
@@ -1190,7 +1294,9 @@ func (e *exporter) renderColumnsBlock(b *document.Block, availWidthDxa, baseInde
 	for ci, col := range cols {
 		cw := colWidths[ci]
 		leftMar, rightMar := 0, 0
-		if n > 1 {
+		if quoted {
+			leftMar = 240
+		} else if n > 1 {
 			if ci > 0 {
 				leftMar = halfGutterDxa
 			}
@@ -1264,7 +1370,7 @@ func (e *exporter) renderImageBlock(bw *blockWriter, b *document.Block, availWid
 	indDxa := baseIndentDxa + b.Indent*360
 	align := b.Align
 	if align == "" {
-		align = "center"
+		align = "left"
 	}
 	maxWidthDIP := float32(max(720, availWidthDxa-indDxa)) / dxaPerDIP
 
@@ -1371,11 +1477,28 @@ func (e *exporter) emitBlockPicture(bw *blockWriter, rm *RenderedMedia, reqW, re
 	return true
 }
 
+func isDefaultImageAlt(alt, src string) bool {
+	alt = strings.TrimSpace(alt)
+	if alt == "" {
+		return true
+	}
+	name := cleanResourceName(src)
+	if name != "" {
+		if strings.EqualFold(alt, name) {
+			return true
+		}
+		if ext := path.Ext(name); ext != "" && strings.EqualFold(alt, strings.TrimSuffix(name, ext)) {
+			return true
+		}
+	}
+	return alt == i18n.T("粘贴的图片") || alt == "粘贴的图片" || alt == "Pasted image"
+}
+
 func (e *exporter) emitBlockPictureAndCaption(bw *blockWriter, rm *RenderedMedia, b *document.Block, align string, indDxa int, maxWidthDIP float32, rels *relsTable, inFootnote bool, alt string) bool {
 	if !e.emitBlockPicture(bw, rm, b.ImageWidth, b.ImageHeight, align, indDxa, maxWidthDIP, rels, alt) {
 		return false
 	}
-	if strings.TrimSpace(b.VisibleText()) != "" {
+	if !isDefaultImageAlt(b.VisibleText(), b.URL) {
 		bw.writeParagraph(e.renderCaptionRuns(b.Runs, align, indDxa, maxWidthDIP, rels, inFootnote))
 	}
 	return true

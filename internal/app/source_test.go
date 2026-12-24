@@ -316,7 +316,10 @@ func TestSourceModeFindReplaceAndTabIndent(t *testing.T) {
 		t.Fatalf("expected 3 matches with '1 / 3', got %d texts=%q", len(a.doc.sourceFind.matches), tt.Texts())
 	}
 
-	a.doc.sourceFind.with = "bar"
+	if err := tt.Click("替换为"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("bar")
 	tt.Frame()
 	if err := tt.Click("替换"); err != nil {
 		t.Fatal(err)
@@ -338,6 +341,85 @@ func TestSourceModeFindReplaceAndTabIndent(t *testing.T) {
 	tt.Frame()
 	if a.doc.sourceFind.open {
 		t.Fatal("Escape did not close source find bar")
+	}
+	tt.Key(ui.Cmd, ui.KeyZ)
+	if a.doc.preview != "bar one\nfoo two\nfoo three\n" {
+		t.Fatalf("one undo should restore the batch: %q", a.doc.preview)
+	}
+}
+
+func TestSourceFindReplaceWithEmptyText(t *testing.T) {
+	a, tt := newTestApp(t)
+	if err := vault.Write(root(a), "Single.md", "待删"); err != nil {
+		t.Fatal(err)
+	}
+	a.open("Single.md")
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Type("待删")
+	if err := tt.Click("展开替换"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.Focused("替换为") {
+		t.Fatal("expanding after a source search should focus the replacement")
+	}
+	if err := tt.Click("查找"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	if len(a.doc.sourceFind.matches) != 0 {
+		t.Fatal("clearing the query left stale matches")
+	}
+	tt.Type("待删")
+	if err := tt.Click("全部替换"); err != nil {
+		t.Fatal(err)
+	}
+	if a.doc.preview != "" || len(a.doc.sourceFind.matches) != 0 || !tt.HasExactText("无匹配") {
+		t.Fatalf("deleting the last match left source %q, matches %v", a.doc.preview, a.doc.sourceFind.matches)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Key(ui.Cmd, ui.KeyZ)
+	if a.doc.preview != "待删" {
+		t.Fatalf("undo did not restore source text: %q", a.doc.preview)
+	}
+}
+
+func TestDocumentReplaceMenuAndPalette(t *testing.T) {
+	for _, mode := range []string{"rich text", "source"} {
+		t.Run(mode, func(t *testing.T) {
+			_, tt := newTestApp(t)
+			if mode == "source" {
+				tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+			}
+			if err := tt.Click("更多"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.Click("查找和替换"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			if !tt.Focused("查找") || !tt.HasExactText("全部替换") {
+				t.Fatal("document menu did not open replace in the visible editor")
+			}
+			if err := tt.Click("替换为"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Key(ui.Cmd|ui.Shift, ui.KeyH)
+			if !tt.Focused("查找") {
+				t.Fatal("reopening replace should return focus to the query")
+			}
+			tt.Key(0, ui.KeyEscape)
+
+			tt.Key(ui.Cmd, ui.KeyK)
+			tt.Type("查找和替换")
+			if err := tt.Click("查找和替换"); err != nil {
+				t.Fatal(err)
+			}
+			if !tt.Focused("查找") || !tt.HasExactText("全部替换") {
+				t.Fatal("command palette did not open replace in the visible editor")
+			}
+		})
 	}
 }
 
@@ -978,6 +1060,57 @@ func TestSourceModeToggleLocatesCurrentLineAcrossTriggers(t *testing.T) {
 	}
 }
 
+func TestSourceListBackspaceAfterAutosave(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%v", split), func(t *testing.T) {
+			a, tt := newExternalTestApp(t)
+			a.prefs.SourceSplit = split
+			path := externalFile(t, "List.md", "- 条目\n")
+			if !a.openSystemFile(path) {
+				t.Fatal("open list")
+			}
+			d := a.doc
+			ed := d.ed
+			if split {
+				tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+				tt.Frame()
+				ed = d.sourcePreviewEd
+			}
+			if err := tt.Click("文档"); err != nil {
+				t.Fatal(err)
+			}
+			end := ed.Doc.Leaves()[0].End
+			ed.SetSelection(end, end)
+			tt.Frame()
+			tt.Key(0, ui.KeyEnter)
+			// Save the empty item as the new Markdown baseline before exiting it.
+			tt.Advance(autosaveDelay + 50*time.Millisecond)
+			d.waitAsyncSave()
+			if got := strings.TrimSpace(d.diskText); got != "- 条目\n-" {
+				t.Fatalf("expected saved empty item, got %q", d.diskText)
+			}
+			tt.Key(0, ui.KeyBackspace)
+			tt.Frame()
+			if blocks := ed.Doc.Blocks; len(blocks) != 2 || blocks[1].Kind != "paragraph" {
+				t.Fatal("Backspace did not exit the list")
+			}
+			if !split {
+				tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+				tt.Frame()
+			}
+			if got := d.preview; got != "- 条目\n\n\n" {
+				t.Fatalf("source after leaving the list: %q", got)
+			}
+			if err := d.save(); err != nil {
+				t.Fatal(err)
+			}
+			if saved, err := os.ReadFile(path); err != nil || string(saved) != d.preview {
+				t.Fatalf("saved list: %q, %v", saved, err)
+			}
+		})
+	}
+}
+
 func TestSourceModeSplitBidirectionalEditUndoAndSave(t *testing.T) {
 	a, tt := newTestApp(t)
 	tt.Resize(1280, 820)
@@ -1273,5 +1406,246 @@ func TestCachedSourceCaretLineHitsAndInvalidates(t *testing.T) {
 	d.sourceVersion++
 	if got := d.cachedSourceCaretLine(); got != 1 || d.sourceCaretLineVer != 2 {
 		t.Fatalf("after sourceVersion bump got=%d ver=%d, want line 1 ver 2", got, d.sourceCaretLineVer)
+	}
+}
+
+func TestSourceModeRemembersSplitAndSwapAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{ConfigDir: filepath.Join(dir, "config"), DocumentsDir: filepath.Join(dir, "docs")}
+	startApp := func() (*App, *ui.Tester) {
+		t.Helper()
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.tour = tour{}
+		a.tourSeen()
+		if sp := a.state.ActiveSpace(); sp != nil && sp.Theme != nil {
+			sp.Theme.TimeGradient = false
+			sp.Theme.Noise = 0
+		}
+		if a.prefs != nil {
+			a.prefs.PetHidden = true
+		}
+		t.Cleanup(a.closePlugins)
+		tt := ui.NewTester(a.View, 1240, 820)
+		tt.SetLocale("zh-Hans")
+		tt.SetTitleBar(ui.TitleBar{Height: 46, Left: 78})
+		return a, tt
+	}
+
+	// Session 1: default enters pure source; enable split preview and swap left/right.
+	a1, tt1 := startApp()
+	if err := vault.Write(root(a1), "One.md", "# One\n\nFirst doc.\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Write(root(a1), "Two.md", "# Two\n\nSecond doc.\n"); err != nil {
+		t.Fatal(err)
+	}
+	a1.refreshTree()
+	a1.open("One.md")
+	tt1.Frame()
+
+	tt1.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt1.Frame()
+	if !a1.doc.source || a1.doc.sourceSplit {
+		t.Fatalf("expected pure source by default: source=%v split=%v", a1.doc.source, a1.doc.sourceSplit)
+	}
+	if err := tt1.Click("分栏预览"); err != nil {
+		t.Fatal(err)
+	}
+	tt1.Frame()
+	if err := tt1.Click("对调左右"); err != nil {
+		t.Fatal(err)
+	}
+	tt1.Frame()
+	if !a1.prefs.SourceSplit || !a1.prefs.SourceSplitSwapped {
+		t.Fatalf("expected split and swap persisted in prefs: split=%v swapped=%v", a1.prefs.SourceSplit, a1.prefs.SourceSplitSwapped)
+	}
+
+	// Opening another document and entering source mode inherits split preview.
+	a1.open("Two.md")
+	tt1.Frame()
+	tt1.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt1.Frame()
+	if !a1.doc.source || !a1.doc.sourceSplit || a1.doc.sourcePreviewEd == nil {
+		t.Fatalf("second doc did not inherit split preview: source=%v split=%v ed=%v", a1.doc.source, a1.doc.sourceSplit, a1.doc.sourcePreviewEd)
+	}
+
+	// Session 2 (restart): entering source mode restores split preview + swapped layout.
+	a2, tt2 := startApp()
+	a2.open("One.md")
+	tt2.Frame()
+	tt2.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt2.Frame()
+	if !a2.doc.source || !a2.doc.sourceSplit || a2.doc.sourcePreviewEd == nil {
+		t.Fatalf("restarted app did not restore split preview: source=%v split=%v ed=%v", a2.doc.source, a2.doc.sourceSplit, a2.doc.sourcePreviewEd)
+	}
+	if !a2.prefs.SourceSplitSwapped {
+		t.Fatal("restarted app did not restore SourceSplitSwapped")
+	}
+	prevRect, ok1 := tt2.Find("文档")
+	srcRect, ok2 := tt2.Find("Markdown 源码视口")
+	if !ok1 || !ok2 {
+		t.Fatalf("split panes missing after restart: preview=%v source=%v", ok1, ok2)
+	}
+	if srcRect.X >= prevRect.X {
+		t.Fatalf("expected swapped layout (source left, preview right) after restart: source=%+v preview=%+v", srcRect, prevRect)
+	}
+
+	// Reloading while in source mode also keeps split preview active.
+	a2.reload()
+	tt2.Frame()
+	if !a2.doc.source || !a2.doc.sourceSplit || a2.doc.sourcePreviewEd == nil {
+		t.Fatalf("reload in source mode did not keep split preview: source=%v split=%v ed=%v", a2.doc.source, a2.doc.sourceSplit, a2.doc.sourcePreviewEd)
+	}
+
+	// Turn off split preview and verify restart restores pure source mode.
+	if err := tt2.Click("分栏预览"); err != nil {
+		t.Fatal(err)
+	}
+	tt2.Frame()
+	if a2.doc.sourceSplit || a2.prefs.SourceSplit {
+		t.Fatalf("disabling split preview did not persist false: doc=%v pref=%v", a2.doc.sourceSplit, a2.prefs.SourceSplit)
+	}
+
+	a3, tt3 := startApp()
+	a3.open("One.md")
+	tt3.Frame()
+	tt3.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt3.Frame()
+	if !a3.doc.source || a3.doc.sourceSplit {
+		t.Fatalf("restarted app should open pure source after disabling split: source=%v split=%v", a3.doc.source, a3.doc.sourceSplit)
+	}
+}
+
+func TestIssue386SplitRichContinuousEditsSyncToSourceTextArea(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Resize(1280, 780)
+	if err := vault.Write(root(a), "SplitContinuous.md", "# Title\n\nSeed line.\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("SplitContinuous.md")
+	tt.Frame()
+
+	// Enter source mode and open split view.
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+	if err := tt.Click("分栏预览"); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		tt.Frame()
+	}
+
+	ed := a.doc.sourcePreviewEd
+	if ed == nil || ed.ReadOnly {
+		t.Fatalf("expected editable split rendered editor, got %+v", ed)
+	}
+	var paraID string
+	for _, b := range ed.Doc.Blocks {
+		if b.Kind == "paragraph" && strings.Contains(b.Text(), "Seed line.") {
+			paraID = b.ID
+			break
+		}
+	}
+	if paraID == "" {
+		t.Fatal("missing target paragraph in split rendered editor")
+	}
+	leaf, ok := ed.Engine.LeafByID(paraID)
+	if !ok {
+		t.Fatal("missing paragraph leaf")
+	}
+	prevRect, ok := tt.Find("文档")
+	if !ok {
+		t.Fatal("missing rendered surface")
+	}
+	tt.ClickAt(ui.Point{X: prevRect.X + 80, Y: prevRect.Y + 40})
+	tt.Frame()
+	ed.SetSelection(leaf.End, leaf.End)
+	tt.Frame()
+
+	// Step 1: initial rich edit (triggers sourceRichReplacePending -> sourceInRichStreak=true).
+	tt.Type(" First")
+	for range 3 {
+		tt.Frame()
+	}
+	// Step 2: continuous rich edits across multiple frames while sourceInRichStreak==true.
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	tt.Type("Second line added")
+	for range 3 {
+		tt.Frame()
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	tt.Type("Third paragraph")
+	for range 3 {
+		tt.Frame()
+	}
+
+	for _, want := range []string{"Seed line. First", "Second line added", "Third paragraph"} {
+		if !strings.Contains(a.doc.preview, want) {
+			t.Fatalf("rich edits missing %q in d.preview:\n%q", want, a.doc.preview)
+		}
+	}
+
+	// Click into the source TextArea and type a tail marker: if the TextArea's
+	// internal buffer/draft lagged behind d.preview, typing in source would
+	// overwrite d.preview with stale text and wipe out Second/Third paragraphs.
+	if err := tt.Click("Markdown 源码编辑器"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyDown)
+	tt.Type("\nTAIL")
+	for range 3 {
+		tt.Frame()
+	}
+	for _, want := range []string{"Seed line. First", "Second line added", "Third paragraph", "TAIL"} {
+		if !strings.Contains(a.doc.preview, want) {
+			t.Fatalf("source TextArea lacked synced rich edits (lost %q after typing in source):\n%q", want, a.doc.preview)
+		}
+	}
+
+	// Now return to rich pane, make two edits, Undo + Redo during sourceInRichStreak,
+	// then verify source TextArea holds the exact synced state.
+	tt.ClickAt(ui.Point{X: prevRect.X + 80, Y: prevRect.Y + 40})
+	tt.Frame()
+	lastLeaf := ed.Doc.Leaves()[len(ed.Doc.Leaves())-1]
+	ed.SetSelection(lastLeaf.End, lastLeaf.End)
+	tt.Frame()
+	tt.Type(" A")
+	for range 2 {
+		tt.Frame()
+	}
+	tt.Type(" B")
+	for range 2 {
+		tt.Frame()
+	}
+	ed.Undo()
+	for range 2 {
+		tt.Frame()
+	}
+	ed.Redo()
+	for range 2 {
+		tt.Frame()
+	}
+	ed.Undo()
+	for range 2 {
+		tt.Frame()
+	}
+	if err := tt.Click("Markdown 源码编辑器"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyDown)
+	tt.Type("\nAFTER_UNDO")
+	for range 3 {
+		tt.Frame()
+	}
+	if !strings.Contains(a.doc.preview, "TAIL A") || strings.Contains(a.doc.preview, "TAIL A B") || !strings.Contains(a.doc.preview, "AFTER_UNDO") {
+		t.Fatalf("source TextArea lost Undo state after continuous rich edits:\n%q", a.doc.preview)
 	}
 }

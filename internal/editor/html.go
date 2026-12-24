@@ -82,6 +82,7 @@ type htmlImporter struct {
 	title       string
 	classes     map[string]map[string]string
 	inTableCell bool
+	pastedCell  bool
 	blankRun    int
 
 	blocks []*document.Block
@@ -628,6 +629,9 @@ func (h *htmlImporter) flush() {
 		for i := range b.Runs {
 			if !b.Runs[i].IsImage() {
 				b.Runs[i].Text = collapseSpace(b.Runs[i].Text)
+				if h.pastedCell && !runDisallowsInlineToken(b.Runs[i].Style) {
+					b.Runs[i].Text = pastedCellText(b.Runs[i].Text)
+				}
 			}
 		}
 		if len(b.Runs) > 0 && !b.Runs[0].IsImage() {
@@ -827,7 +831,7 @@ func (h *htmlImporter) walk(n *html.Node, style document.Style) {
 		}
 	} else {
 		props := mergedNodeCSSProps(n, h.classes)
-		style = applyCSSPropsStyle(props, attr(n, "data-mark") != "", true, style)
+		style = applyCSSPropsStyle(props, attr(n, "data-mark") != "", !document.ValidInlineColor(attr(n, "data-text-bg"), document.TextHighlights), style)
 		if n.DataAtom == atom.Font {
 			if col := attr(n, "color"); col != "" {
 				if c := matchTextColorCSS(col, false); c != "" {
@@ -838,6 +842,12 @@ func (h *htmlImporter) walk(n *html.Node, style document.Style) {
 			}
 		}
 		style = applyNodeRichStyle(n, style, false)
+	}
+	if h.pastedCell && !h.pre && !runDisallowsInlineToken(style) {
+		if src := tableMathSource(n); src != "" {
+			h.text("$"+src+"$", style)
+			return
+		}
 	}
 	switch n.DataAtom {
 	case atom.Head:
@@ -892,6 +902,7 @@ func (h *htmlImporter) walk(n *html.Node, style document.Style) {
 	case atom.A:
 		if href := strings.TrimSpace(attr(n, "href")); safeLinkURL(href) {
 			style.Link = href
+			style.Web = readLinkDisplay(n, href).WebLink()
 		}
 	case atom.Br:
 		if h.pre {
@@ -1018,9 +1029,13 @@ func (h *htmlImporter) walk(n *html.Node, style document.Style) {
 		})
 		return
 	case atom.Blockquote:
+		h.flush()
+		outer := h.blocks
+		h.blocks = nil
 		h.withBg(nodeBg, func() {
-			h.block("quote", 0, func() { h.children(n, style) })
+			h.block("paragraph", 0, func() { h.children(n, style) })
 		})
+		h.blocks = append(outer, quotedBlocks(h.blocks, document.NewID(), h.indent)...)
 		return
 	case atom.Pre:
 		h.flush()
@@ -1173,7 +1188,7 @@ func (h *htmlImporter) walk(n *html.Node, style document.Style) {
 		if h.embedImages {
 			h.emitTableCaption(n, style)
 		}
-		if t := tableOfWithOptions(n, false, h.classes); t != nil {
+		if t := h.tableOf(n, false); t != nil {
 			h.appendBlock(t)
 		}
 		return
@@ -1522,19 +1537,31 @@ func codeLanguage(pre *html.Node) string {
 	return ""
 }
 
-// tableOf makes a table block of an HTML table, its cells' text with its
-// styles; rows are padded to the widest.
-func tableOf(n *html.Node) *document.Block {
-	return tableOfWithOptions(n, false, nil)
+// A copied KaTeX formula contains both MathML and a visual HTML fallback.
+// Use its TeX annotation once and leave unannotated content to the normal walk.
+func tableMathSource(n *html.Node) string {
+	if n.DataAtom != atom.Math && !(n.DataAtom == atom.Span && hasHTMLClass(n, "katex")) {
+		return ""
+	}
+	for a := range n.Descendants() {
+		if a.DataAtom == atom.Annotation && strings.EqualFold(attr(a, "encoding"), "application/x-tex") &&
+			a.FirstChild != nil && a.FirstChild == a.LastChild && a.FirstChild.Type == html.TextNode {
+			return strings.TrimSpace(a.FirstChild.Data)
+		}
+	}
+	return ""
 }
 
 func tableOfMode(n *html.Node, exactWhitespace bool) *document.Block {
-	return tableOfWithOptions(n, exactWhitespace, nil)
+	return (&htmlImporter{}).tableOf(n, exactWhitespace)
 }
 
-func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]map[string]string) *document.Block {
+// tableOf makes a table block of an HTML table, its cells' text with its
+// styles; rows are padded to the widest.
+func (h *htmlImporter) tableOf(n *html.Node, exactWhitespace bool) *document.Block {
 	var colWidths []float32
 	var rawRows [][]*html.Node
+	var rawRowHeights []float32
 	var collect func(*html.Node)
 	collect = func(cur *html.Node) {
 		for c := cur.FirstChild; c != nil; c = c.NextSibling {
@@ -1563,6 +1590,11 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 				}
 				if len(tds) > 0 {
 					rawRows = append(rawRows, tds)
+					var rh float32
+					if exactWhitespace {
+						rh = parseHTMLHeight(c)
+					}
+					rawRowHeights = append(rawRowHeights, rh)
 				}
 			case atom.Table:
 				// A table inside a cell is not followed.
@@ -1578,6 +1610,7 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 
 	occupied := map[[2]int]bool{}
 	placed := map[[2]int]*document.Block{}
+	thPositions := map[[2]int]bool{}
 	numRows := len(rawRows)
 	numCols := 0
 
@@ -1607,9 +1640,9 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 					cell.Comments = comments
 				}
 			} else {
-				cellProps = mergedNodeCSSProps(td, classes)
+				cellProps = mergedNodeCSSProps(td, h.classes)
 				cellStyle := applyCSSPropsStyle(cellProps, attr(td, "data-mark") != "", false, document.Style{})
-				inner := &htmlImporter{kind: "paragraph", classes: classes, inTableCell: true}
+				inner := &htmlImporter{kind: "paragraph", classes: h.classes, inTableCell: true, pastedCell: !h.embedImages}
 				inner.children(td, cellStyle)
 				inner.flush()
 				var runs []document.Run
@@ -1626,6 +1659,9 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 			if align := parseCellAlign(td, cellProps); align != "" {
 				cell.Align = align
 			}
+			if valign := parseCellVAlign(td, cellProps); valign != "" {
+				cell.VAlign = valign
+			}
 			if bg := parseCellBackgroundProps(td, cellProps); bg != "" {
 				cell.Background = bg
 			}
@@ -1636,6 +1672,9 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 				cell.RowSpan = rowSpan
 			}
 			placed[[2]int{r, c}] = cell
+			if td.DataAtom == atom.Th {
+				thPositions[[2]int{r, c}] = true
+			}
 			for dr := 0; dr < rowSpan; dr++ {
 				for dc := 0; dc < colSpan; dc++ {
 					occupied[[2]int{r + dr, c + dc}] = true
@@ -1653,6 +1692,47 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 	for pos, cell := range placed {
 		table.Children[pos[0]].Children[pos[1]] = cell
 	}
+	if strings.EqualFold(strings.TrimSpace(attr(n, "data-header")), "false") {
+		table.NoHeader = true
+	}
+	hcAttr := strings.TrimSpace(attr(n, "data-header-col"))
+	if strings.EqualFold(hcAttr, "true") {
+		table.HeaderCol = true
+	} else if !strings.EqualFold(hcAttr, "false") && numCols >= 2 && numRows >= 2 {
+		startRow := 1
+		if table.NoHeader {
+			startRow = 0
+		}
+		seenCol0Th, allCol0Th, anyOtherTh := false, true, false
+		for pos := range placed {
+			r, c := pos[0], pos[1]
+			if r < startRow {
+				continue
+			}
+			if c == 0 {
+				if thPositions[pos] {
+					seenCol0Th = true
+				} else {
+					allCol0Th = false
+				}
+			} else if thPositions[pos] {
+				anyOtherTh = true
+			}
+		}
+		if seenCol0Th && allCol0Th && !anyOtherTh {
+			table.HeaderCol = true
+		}
+	}
+	if st := document.NormalizeTableStyle(attr(n, "data-style")); st != "" {
+		table.TableStyle = st
+	}
+	if exactWhitespace {
+		for r, rh := range rawRowHeights {
+			if r < len(table.Children) && rh > 0 && rh <= 10000 {
+				table.Children[r].RowHeight = rh
+			}
+		}
+	}
 	if exactWhitespace && len(colWidths) == numCols {
 		valid := true
 		for _, w := range colWidths {
@@ -1663,6 +1743,9 @@ func tableOfWithOptions(n *html.Node, exactWhitespace bool, classes map[string]m
 		}
 		if valid {
 			table.Widths = colWidths
+			if tw := parseHTMLWidth(n); tw > 0 && tw <= 10000 {
+				table.TableWidth = tw
+			}
 		}
 	}
 	if !exactWhitespace {
@@ -1681,7 +1764,7 @@ func normalizeSimpleTableAlignment(table *document.Block) {
 	cols := len(table.Children[0].Children)
 	for _, row := range table.Children {
 		for _, cell := range row.Children {
-			if cell.ColSpan > 1 || cell.RowSpan > 1 || cell.Background != "" {
+			if cell.ColSpan > 1 || cell.RowSpan > 1 || cell.Background != "" || cell.VAlign != "" {
 				return
 			}
 		}
@@ -1752,7 +1835,8 @@ func parseHTMLHeight(n *html.Node) float32 {
 }
 
 // parseImageAlign extracts an image's explicit horizontal alignment, keeping
-// "left" distinct from "" because block images default to centered.
+// "left" distinct from "" so explicitly floated/aligned HTML images preserve
+// align="left" on export and inside centered wrappers.
 func parseImageAlign(n *html.Node) string {
 	a := strings.ToLower(strings.TrimSpace(attr(n, "align")))
 	if a == "" {
@@ -1898,6 +1982,26 @@ func parseCellAlign(n *html.Node, props map[string]string) string {
 		}
 	}
 	return parseBlockAlign(n)
+}
+
+func parseCellVAlign(n *html.Node, props map[string]string) string {
+	if len(props) > 0 {
+		switch cleanCSSValue(props["vertical-align"]) {
+		case "middle", "center":
+			return "middle"
+		case "bottom", "text-bottom":
+			return "bottom"
+		case "top", "text-top":
+			return ""
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(attr(n, "valign"))) {
+	case "middle", "center":
+		return "middle"
+	case "bottom":
+		return "bottom"
+	}
+	return ""
 }
 
 func parseCellBackground(n *html.Node) string {

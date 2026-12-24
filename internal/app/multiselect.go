@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Ciao1019/ArcMD/internal/comments"
 	"github.com/Ciao1019/ArcMD/internal/dbview"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
@@ -335,10 +336,10 @@ func (a *App) modalBlocksLibraryEsc() bool {
 }
 
 func (a *App) modalOwnsKeyboard() bool {
-	return a.palette.open || a.newModal.open || a.webClipModal.open || a.settingsOpen || a.toolbarModal.open || a.replace.open || a.tagRename.open ||
+	return a.palette.open || a.cardModal.open || a.cardPicker.open || a.cardDeleteModal.open || a.cardLightbox.IsOpen() || a.newModal.open || a.webClipModal.open || a.settingsOpen || a.toolbarModal.open || a.replace.open || a.tagRename.open ||
 		a.versions.open || a.cleanupModal.open || a.assetsNameModal.open || a.updates.window || a.updates.communityOpen || a.updates.sponsorOpen ||
 		a.pdfExport != nil || a.imgExport != nil || a.docxExport != nil || a.pluginModalOpen() ||
-		a.gitChanges.open || a.mergeUI.open || a.unsaved.open || a.qa.historyDeleteID != "" ||
+		a.gitChanges.open || a.gitPanel.remote.open || a.mergeUI.open || a.unsaved.open || a.qa.historyDeleteID != "" ||
 		a.spaceForm.open || a.renaming != "" || a.tour.open || a.recording != "" ||
 		(a.dbPeek.open && a.dbPeek.mode == dbview.OpenCenterPeek)
 }
@@ -760,16 +761,25 @@ func (a *App) trashGroup(group []string) {
 		if err != nil {
 			continue
 		}
-		kept, ok := a.keepDeleted(sp.ID, sp.Name, sp.Root, rel)
+		kept, ok, commentArchID, kErr := a.keepDeletedChecked(sp.ID, sp.Name, sp.Root, rel)
+		if kErr != nil {
+			a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), kErr)
+			continue
+		}
 		a.releasePDFHandles(sp, rel)
-		if err := a.trashDocOrItem(sp, rel, p); err != nil {
+		itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, p)
+		if err != nil {
 			a.reopenResidentPDFs(sp, rel)
 			if ok {
 				a.bin.Forget(kept)
 			}
+			if !sp.IsExternal() && commentArchID != "" {
+				comments.DiscardTrashBackup(sp.Root, commentArchID)
+			}
 			a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), err)
 			continue
 		}
+		a.recordOSTrashPaths(&kept, ok, itemTrashPath, assetsTrashPath)
 		if ok {
 			keptItems = append(keptItems, kept)
 		}
@@ -821,6 +831,7 @@ func (a *App) openPickedInSplit(sp *space.Space, docRels []string) {
 				return
 			}
 			d = a.openDoc(sp, rel, text, false)
+			a.restoreReadingPosition(d)
 		}
 		keep = append(keep, d)
 		panes = append(panes, &splitPane{
@@ -900,6 +911,21 @@ func (a *App) pickedMenu(m *editor.PopupMenu, sp *space.Space, rawGroup []string
 	if !anyDir && len(docPaths) >= 2 {
 		menuItem(m, iconColumns2, i18n.T("在分屏中打开")).Disabled(len(docPaths) > splitLimit).OnClick(func() {
 			a.openPickedInSplit(sp, docPaths)
+		})
+	}
+	// Open picked documents as tabs in the top strip, keeping the others open.
+	var tabDocs []string
+	for _, p := range docPaths {
+		if vault.IsDocument(p) {
+			tabDocs = append(tabDocs, p)
+		}
+	}
+	if !anyDir && len(tabDocs) > 0 {
+		menuItem(m, iconAppWindow, i18n.T("在新标签页打开")).OnClick(func() {
+			for _, p := range tabDocs {
+				a.openAnywhere(sp.ID, p)
+			}
+			a.clearPicks("")
 		})
 	}
 
@@ -994,7 +1020,7 @@ func (a *App) pickedMenu(m *editor.PopupMenu, sp *space.Space, rawGroup []string
 		a.spacesGroupMenu(m, sp, group)
 		m.Separator()
 		a.copyPathMenuItems(m, sp, rawGroup)
-		menuItem(m, iconFolderOpen, i18n.RevealInFileManager()).OnClick(func() {
+		a.menuKey(menuItem(m, iconFolderOpen, i18n.RevealInFileManager()), "reveal").OnClick(func() {
 			for _, p := range group {
 				a.revealIn(sp, p)
 			}
@@ -1048,7 +1074,7 @@ func (a *App) pickedMenu(m *editor.PopupMenu, sp *space.Space, rawGroup []string
 
 	m.Separator()
 	a.copyPathMenuItems(m, sp, rawGroup)
-	menuItem(m, iconFolderOpen, i18n.RevealInFileManager()).OnClick(func() {
+	a.menuKey(menuItem(m, iconFolderOpen, i18n.RevealInFileManager()), "reveal").OnClick(func() {
 		for _, p := range group {
 			a.revealIn(sp, p)
 		}

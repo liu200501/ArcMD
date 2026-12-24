@@ -127,7 +127,7 @@ func TestNoteSectionControlsLeaveOrdinaryRowsUntouched(t *testing.T) {
 	ed.rows[2].leafRevision = stale
 	changed := ui.NewSignal(ed.Revision())
 	tester := ui.NewTester(func() {
-		ed.noteSectionControls(&options, changed)
+		ed.noteSectionControls(&options, changed, ui.NewSignal(uint64(0)))
 	}, 800, 700)
 	tester.Frame()
 	if ed.rows[0].leafRevision != stale || ed.rows[2].leafRevision != stale {

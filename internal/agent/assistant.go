@@ -96,7 +96,7 @@ You can both answer questions from the space and take direct actions inside it:
 Working guidelines:
 - Explore deliberately in parallel when answering questions: use search for ranked passage recall and grep for exact terms/regexes; read full context around hits before citing or editing.
 - Do not modify or write documents without explicit user intent: unless the user explicitly asks to edit, create, insert into, organize, or write files, keep your output in the chat reply only—never silently modify the open document or embed content into notes.
-- Diagrams default to chat preview: when the user asks to draw or generate a diagram (flowchart, architecture, sequence, or state diagram) without explicitly asking to modify a document or save a whiteboard file, output a `+"```mermaid"+` code block directly in your reply so the user can preview it first and choose whether to insert it or save it as a whiteboard. Do not call edit_doc or write_whiteboard with embedInDoc uninvited.
+- Diagrams default to chat preview: when the user asks to draw or generate a diagram (flowchart, architecture, sequence, state, timeline, or ER diagram) without explicitly asking to modify a document or save a whiteboard file, output a `+"```mermaid"+` code block directly in your reply so the user can preview it first and choose whether to insert it or save it as a whiteboard. Do not call edit_doc or write_whiteboard with embedInDoc uninvited. Use erDiagram for database tables and their relationships.
 - Be direct with tool calls: when calling tools, invoke them cleanly without unnecessary filler prose before each step.
 - Always read before modifying: call read (or outline + read) on an existing note before changing it so you know its current content, headings, and YAML frontmatter. When a note references local images relevant to the user's request, call read_image (passing the document path when known) to inspect them directly instead of guessing from filenames or alt text.
 - Prefer surgical edits: use edit_doc with mode="patch" (unique oldText -> newText), "append", "prepend" (with optional heading), or "frontmatter" instead of full-document "replace". Preserve existing formatting, structure, and frontmatter unless asked to change them.
@@ -1089,11 +1089,11 @@ func writeWhiteboardTool(exec ActionExecutor, approve ApprovalFunc, observe Acti
 	return Tool{
 		Spec: ToolSpec{
 			Name:        ToolWriteWhiteboard,
-			Description: "Create or update a hand-drawn Excalidraw whiteboard (.excalidraw.svg) from a Mermaid flowchart/sequenceDiagram or declarative elements JSON, and optionally embed it in a Markdown document and open it. Only set embedInDoc when the user explicitly asks to insert the whiteboard into a document.",
+			Description: "Create or update a hand-drawn Excalidraw whiteboard (.excalidraw.svg) from a Mermaid flowchart/sequenceDiagram/stateDiagram-v2/erDiagram or declarative elements JSON, and optionally embed it in a Markdown document and open it. Only set embedInDoc when the user explicitly asks to insert the whiteboard into a document.",
 			Parameters: schema(`{
 				"space": {"type": "string", "description": "Optional space name or ID (defaults to active space)"},
 				"path": {"type": "string", "description": "Target whiteboard path (e.g. 'Diagrams/Arch.excalidraw.svg'). Automatically appends .excalidraw.svg if needed"},
-				"mermaid": {"type": "string", "description": "Optional Mermaid flowchart/graph or sequenceDiagram to auto-layout as hand-drawn shapes"},
+				"mermaid": {"type": "string", "description": "Optional Mermaid flowchart/graph, sequenceDiagram, stateDiagram-v2 or erDiagram to auto-layout as hand-drawn shapes"},
 				"elements": {"type": "array", "items": {"type": "object"}, "description": "Optional declarative elements [{id, type, text, name, x, y, width, height, color, fillColor, fillStyle, strokeStyle, from, to, link, frameId}]"},
 				"append": {"type": "boolean", "description": "Append/merge into an existing whiteboard instead of replacing all elements"},
 				"embedInDoc": {"type": "string", "description": "Optional .md document path in the same space where the whiteboard will be embedded (only when explicitly requested)"},

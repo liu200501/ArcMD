@@ -46,7 +46,7 @@ func TestSnapshot(t *testing.T) {
 	for _, name := range []string{"writing", "writing-dark-system", "writing-narrow", "writing-editing", "writing-source", "writing-empty", "rich-blocks", "rich-lists", "writing-wide", "writing-selection", "rich-table-hover", "callouts", "block-menu", "table-select", "text-colors", "annotations", "annotations@dark", "annotations-page", "annotations-mark", "writing-readonly", "find", "fold", "table-merge", "outline-closed", "outline-float", "outline@dark",
 		// The same on dark paper, as the system's dark appearance shows it.
 		"writing-empty@dark", "writing-source@dark", "rich-blocks@dark", "rich-lists@dark", "writing-selection@dark", "callouts@dark",
-		"block-menu@dark", "table-select@dark", "text-colors@dark", "find@dark", "table-merge@dark", "writing-paste", "writing-paste-narrow"} {
+		"block-menu@dark", "table-select@dark", "text-colors@dark", "find@dark", "table-merge@dark", "writing-paste", "writing-paste-narrow", "find-source-narrow"} {
 		name, dark := strings.CutSuffix(name, "@dark")
 		file := name
 		if dark {
@@ -184,7 +184,19 @@ func TestSnapshot(t *testing.T) {
 				ed.SetSelection(start, start+2)
 				ed.OpenFind(true)
 				tt.Frame()
+				tt.Advance(200 * time.Millisecond)
+			}
+			if name == "find-source-narrow" {
+				tt.Resize(640, 650)
+				a.toggleSource()
 				tt.Frame()
+				tt.Key(ui.Cmd, ui.KeyF)
+				tt.Type("想法")
+				if err := tt.Click("展开替换"); err != nil {
+					t.Fatal(err)
+				}
+				tt.Type("念头")
+				tt.Advance(200 * time.Millisecond)
 			}
 			if name == "fold" {
 				// Fold "今天的计划" and hover "记录，也是一种思考".
@@ -224,6 +236,10 @@ func TestSnapshot(t *testing.T) {
 				ed.SetSelection(leaf.Start, leaf.Start+5)
 				ed.Focus()
 				tt.Frame()
+				if err := tt.Click("文字颜色"); err != nil {
+					t.Fatal(err)
+				}
+				settle(tt)
 			}
 			if name == "writing-readonly" {
 				// Typing on the locked page says why nothing happens.
@@ -284,6 +300,47 @@ func TestSnapshot(t *testing.T) {
 			}
 			savePNG(t, filepath.Join(dir, file+".png"), tt)
 		})
+	}
+}
+
+func TestGroupedParagraphsSnapshot(t *testing.T) {
+	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render multi-paragraph conversions")
+	for _, dark := range []bool{false, true} {
+		a, tt := newTestApp(t)
+		doc := editor.ImportMarkdown("# 发布前检查\n\n**确认改动范围**\n\n1. 阅读变更记录\n2. 在测试环境验证\n   - [x] 保留一份备份\n\n一次只发布一项改动。\n\n遇到问题时，先回到上一个稳定版本。")
+		for _, line := range []string{"func ready() {", "    check()", "", "    publish()", "}"} {
+			doc.Blocks = append(doc.Blocks, model.NewBlock("paragraph", line))
+		}
+		engine := model.NewEngineOwned(doc)
+		for _, group := range []struct {
+			start, end int
+			kind       string
+		}{{7, 12, "code"}, {5, 7, "quote"}, {1, 5, "callout"}} {
+			var ids []string
+			for _, b := range doc.Blocks[group.start:group.end] {
+				ids = append(ids, b.ID)
+			}
+			engine.SetBlocksKind(ids, group.kind, 0)
+		}
+		md := editor.ExportMarkdown(doc)
+		if err := vault.Write(root(a), "Checklist.md", md); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshTree()
+		a.open("Checklist.md")
+		if len(a.doc.ed.Doc.Blocks) != 4 {
+			t.Fatalf("expected title and three converted blocks, got %s", md)
+		}
+		name := "grouped-paragraphs"
+		tt.Resize(1130, 810)
+		if dark {
+			name += "-dark-narrow"
+			tt.SetDark(true)
+			tt.Resize(690, 810)
+		}
+		tt.Frame()
+		tt.Advance(time.Second)
+		savePNG(t, filepath.Join(dir, name+".png"), tt)
 	}
 }
 

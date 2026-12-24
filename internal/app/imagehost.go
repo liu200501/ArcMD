@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
@@ -17,7 +18,47 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
+	"github.com/egoist/mygo/ui"
 )
+
+// imageUploadToastID names the toast that shows an image upload's progress, so
+// repeated updates change the same toast in place.
+const imageUploadToastID = "image-upload"
+
+// showUploadProgress updates the upload progress toast with how many of total
+// images have been sent to the image host.
+func (a *App) showUploadProgress(done, total int) {
+	a.liveToasts = append(a.liveToasts, ui.Toast{
+		ID:          imageUploadToastID,
+		Title:       i18n.T("正在上传图片到图床"),
+		Description: fmt.Sprintf(i18n.T("已完成 %d / %d"), done, total),
+		Timeout:     -1,
+	})
+	a.modelChanged()
+}
+
+// finishUploadProgress replaces the progress toast with its outcome and lets it
+// fade after a moment.
+func (a *App) finishUploadProgress(uploaded, total int) {
+	title := fmt.Sprintf(i18n.T("已上传 %d 张图片到图床"), uploaded)
+	toast := ui.Toast{ID: imageUploadToastID, Title: title, Timeout: 3 * time.Second}
+	if uploaded == 0 && total > 0 {
+		toast.Title = i18n.T("图片上传失败")
+		toast.Type = "error"
+	}
+	a.liveToasts = append(a.liveToasts, toast)
+	a.modelChanged()
+}
+
+func countUploaded(results []uploadImageResult) int {
+	n := 0
+	for _, r := range results {
+		if r.err == nil && r.url != "" {
+			n++
+		}
+	}
+	return n
+}
 
 type pendingImage struct {
 	name        string
@@ -97,7 +138,7 @@ func invokeImageHostUpload(ctx context.Context, inst plugin.Instance, item pendi
 // uploadImagesViaHost uploads pasted or dropped images through the active
 // image-host plugin without writing anything inside the Space folder, and
 // inserts remote image URLs into d (falling back locally only if configured).
-func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
+func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int, done func()) {
 	if d == nil || d.loadErr != nil || d.activeRichEditor() == nil || d.ed.ReadOnly || len(items) == 0 {
 		return
 	}
@@ -134,6 +175,9 @@ func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
 	if err != nil {
 		st.err = err.Error()
 		finishLocalFallback(err)
+		if done != nil {
+			done()
+		}
 		return
 	}
 
@@ -183,25 +227,42 @@ func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
 		case lastErr != nil:
 			st.err = lastErr.Error()
 		}
+		if done != nil {
+			done()
+		}
 	}
 
-	uploadAll := func() []uploadImageResult {
+	uploadAll := func(onProgress func(done int)) []uploadImageResult {
 		results := make([]uploadImageResult, len(items))
 		for i, it := range items {
 			u, uerr := invokeImageHostUpload(context.Background(), inst, it, spaceID)
 			results[i] = uploadImageResult{item: it, url: u, err: uerr}
+			if onProgress != nil {
+				onProgress(i + 1)
+			}
 		}
 		return results
 	}
 
 	post := a.asyncPost()
 	if a.pluginsUI.sync || post == nil {
-		apply(uploadAll())
+		apply(uploadAll(nil))
 		return
 	}
+	total := len(items)
+	a.showUploadProgress(0, total)
 	go func() {
-		results := uploadAll()
-		post(func() { apply(results) })
+		results := uploadAll(func(done int) {
+			// The final count is replaced by the outcome toast right after
+			// apply, so only intermediate progress needs its own callback.
+			if done < total {
+				post(func() { a.showUploadProgress(done, total) })
+			}
+		})
+		post(func() {
+			apply(results)
+			a.finishUploadProgress(countUploaded(results), total)
+		})
 	}()
 }
 
@@ -334,7 +395,7 @@ func (a *App) uploadCurrentDocumentImages(p *plugin.Installed) {
 				if trashedSet[targetEval] {
 					continue
 				}
-				if a.countLocalImageReferences(d.space, targetEval) > 0 {
+				if a.hasLocalImageReferences(d.space, targetEval) {
 					continue
 				}
 				relToRoot, relErr := filepath.Rel(rootEval, targetEval)
@@ -342,13 +403,15 @@ func (a *App) uploadCurrentDocumentImages(p *plugin.Installed) {
 					continue
 				}
 				relSlash := filepath.ToSlash(relToRoot)
-				kept, ok := a.keepDeleted(d.space.ID, d.space.Name, d.space.Root, relSlash)
-				if terr := a.trashItem(m.item.fullPath); terr != nil {
+				kept, ok := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
+				itemTrashPath, terr := a.trashItemResult(m.item.fullPath)
+				if terr != nil {
 					if ok {
 						a.bin.Forget(kept)
 					}
 					continue
 				}
+				a.recordOSTrashPaths(&kept, ok, itemTrashPath, "")
 				trashedSet[targetEval] = true
 				trashed++
 			}
@@ -476,12 +539,14 @@ func (a *App) uploadSingleImageToHost(d *document, id string, inlineAt int, src 
 		if deleteLocal && d.space != nil && !d.space.IsExternal() {
 			rootEval := canonicalPath(d.space.Root)
 			targetEval := canonicalPath(full)
-			if a.countLocalImageReferences(d.space, targetEval) == 0 {
+			if !a.hasLocalImageReferences(d.space, targetEval) {
 				if relToRoot, relErr := filepath.Rel(rootEval, targetEval); relErr == nil && filepath.IsLocal(relToRoot) {
 					relSlash := filepath.ToSlash(relToRoot)
-					kept, ok := a.keepDeleted(d.space.ID, d.space.Name, d.space.Root, relSlash)
-					if terr := a.trashItem(full); terr != nil && ok {
+					kept, ok := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
+					if itemTrashPath, terr := a.trashItemResult(full); terr != nil && ok {
 						a.bin.Forget(kept)
+					} else if terr == nil {
+						a.recordOSTrashPaths(&kept, ok, itemTrashPath, "")
 					}
 				}
 			}
@@ -520,6 +585,7 @@ func canonicalPath(p string) string {
 	return p
 }
 
-func (a *App) countLocalImageReferences(sp *space.Space, targetEval string) int {
-	return a.cachedLocalImageRefCount(sp, targetEval)
+func (a *App) hasLocalImageReferences(sp *space.Space, targetEval string) bool {
+	refs := a.freshImageRefs(sp)
+	return refs.err != nil || refs.counts[targetEval] > 0
 }

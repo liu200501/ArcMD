@@ -259,8 +259,9 @@ func TestPageZoomPrintingIsolationAndImageResize(t *testing.T) {
 	if math.Abs(float64(startW-600)) > 1 {
 		t.Fatalf("zoomed image width = %.1f; want 600", startW)
 	}
-	// Drag right resize handle inward by 75px (centered image shrinks both sides:
-	// visual 600 -> 450, divided by 1.5 zoom -> persisted logical width 300).
+	// Drag right resize handle inward by 75px (default left-aligned image
+	// shrinks from its right edge 1:1: visual 600 -> 525, divided by 1.5 zoom
+	// -> persisted logical width 350).
 	handleX := r.picture.bounds.X + r.picture.bounds.W
 	handleY := r.picture.bounds.Y + r.picture.bounds.H/2
 	tt.MoveTo(ui.Point{X: handleX, Y: handleY})
@@ -269,8 +270,31 @@ func TestPageZoomPrintingIsolationAndImageResize(t *testing.T) {
 	tt.MoveTo(ui.Point{X: handleX - 75, Y: handleY})
 	tt.Release(ui.Point{X: handleX - 75, Y: handleY})
 	tt.Frame()
-	if got := e.Doc.Blocks[0].ImageWidth; got < 290 || got > 310 {
-		t.Fatalf("persisted image width at 150%% zoom = %.1f; want ~300", got)
+	if got := e.Doc.Blocks[0].ImageWidth; got < 340 || got > 360 {
+		t.Fatalf("persisted left-aligned image width at 150%% zoom = %.1f; want ~350", got)
+	}
+
+	// Switch to centered alignment: dragging the right handle inward by 75px
+	// shrinks both sides symmetrically (visual 525 -> 375, logical width ~250).
+	e.SetBlockAlign(e.Doc.Blocks[0].ID, "center")
+	tt.Frame()
+	r = e.rows[0]
+	handleX = r.picture.bounds.X + r.picture.bounds.W
+	handleY = r.picture.bounds.Y + r.picture.bounds.H/2
+	tt.MoveTo(ui.Point{X: handleX, Y: handleY})
+	tt.Frame()
+	tt.Press(ui.Point{X: handleX, Y: handleY}, 0)
+	tt.MoveTo(ui.Point{X: handleX - 75, Y: handleY})
+	tt.Release(ui.Point{X: handleX - 75, Y: handleY})
+	tt.Frame()
+	if got := e.Doc.Blocks[0].ImageWidth; got < 240 || got > 260 {
+		t.Fatalf("persisted centered image width at 150%% zoom = %.1f; want ~250", got)
+	}
+	// Releasing a resize drag restores editor focus so Cmd/Ctrl+Z undoes immediately.
+	tt.Key(ui.Cmd, ui.KeyZ)
+	tt.Frame()
+	if got := e.Doc.Blocks[0].ImageWidth; got < 340 || got > 360 {
+		t.Fatalf("Cmd+Z right after resize drag release did not undo centered resize: got %.1f, want ~350", got)
 	}
 }
 

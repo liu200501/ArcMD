@@ -1,6 +1,6 @@
 // Package mermaid parses and lays out a core subset of Mermaid diagrams
-// (flowchart/graph, sequenceDiagram, stateDiagram/stateDiagram-v2, and timeline)
-// into pure vector primitives without any UI toolkit dependency.
+// (flowchart/graph, sequenceDiagram, stateDiagram/stateDiagram-v2, timeline,
+// and erDiagram) into pure vector primitives without any UI toolkit dependency.
 package mermaid
 
 import (
@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"strings"
 )
+
+// ErrUnsupportedDiagram is returned when ParseAndLayout encounters a diagram
+// keyword that the native Mermaid renderer does not support yet.
+var ErrUnsupportedDiagram = errors.New("unsupported diagram")
 
 // MeasureFunc measures the rendered width and height (in DIPs) of text at the
 // given font size and weight.
@@ -46,6 +50,7 @@ const (
 	ShapeStartState
 	ShapeEndState
 	ShapeBar
+	ShapeEntity
 )
 
 // EdgeKind selects solid, dashed, or thick stroke styling.
@@ -66,6 +71,10 @@ const (
 	MarkerOpenArrow
 	MarkerCircle
 	MarkerCross
+	MarkerEROne
+	MarkerERZeroOne
+	MarkerEROneMany
+	MarkerERZeroMany
 )
 
 // ShapeOp describes a vector shape in diagram coordinates.
@@ -77,7 +86,7 @@ type ShapeOp struct {
 	W        float32
 	H        float32
 	Radius   float32
-	DividerY float32 // Optional horizontal divider offset from Y (for titled state boxes).
+	DividerY float32 // Optional horizontal divider offset from Y (for titled state/entity boxes).
 	Dashed   bool
 	Fill     [4]uint8 // Optional RGBA tint (Fill[3] > 0); zero uses theme role colors.
 }
@@ -90,6 +99,9 @@ type PathOp struct {
 	StartMarker MarkerKind
 	EndMarker   MarkerKind
 	Role        Role
+	// From and To are the shapes a flowchart edge connects, as 1-based
+	// indices into Diagram.Shapes; 0 means unknown.
+	From, To int
 }
 
 // LabelOp describes a positioned multi-line or single-line text label.
@@ -104,16 +116,26 @@ type LabelOp struct {
 	Align int // 0 center, -1 left, 1 right
 	Role  Role
 	Pill  bool
+	// Ink is the color of a flowchart label; zero leaves it to the role.
+	Ink Ink
+	// Shape and Path are 1-based indices of the shape or edge a flowchart
+	// label belongs to; 0 means none.
+	Shape, Path int
+	// Badge marks a key of an ER attribute. The box behind it is in Ops.
+	Badge bool
 }
 
 // Diagram holds the measured size and drawing primitives of a parsed diagram.
 type Diagram struct {
-	Kind   string // "flowchart", "sequence", "state", or "timeline"
+	Kind   string // "flowchart", "sequence", "state", "timeline", or "er"
 	W      float32
 	H      float32
 	Shapes []ShapeOp
 	Paths  []PathOp
 	Labels []LabelOp
+	// Ops is the finished drawing of a flowchart or ER diagram, in painting
+	// order and without its labels. It is empty for the other kinds.
+	Ops []DrawOp
 }
 
 // ParseAndLayout parses Mermaid source and computes vector coordinates using measure.
@@ -132,8 +154,11 @@ func ParseAndLayout(src string, measure MeasureFunc) (Diagram, error) {
 		return Diagram{}, errors.New("empty diagram")
 	}
 	kw := strings.ToLower(fields[0])
-	if kw == "timeline" {
+	switch kw {
+	case "timeline":
 		return layoutTimeline(cleanLines, fmTitle, measure)
+	case "erdiagram":
+		return layoutERDiagram(cleanLines, fmTitle, measure)
 	}
 	lines := splitStatementLines(cleanLines)
 	switch kw {
@@ -144,7 +169,7 @@ func ParseAndLayout(src string, measure MeasureFunc) (Diagram, error) {
 	case "statediagram-v2", "statediagram":
 		return layoutStateDiagram(lines, measure)
 	default:
-		return Diagram{}, fmt.Errorf("unsupported diagram %q", fields[0])
+		return Diagram{}, fmt.Errorf("%w %q", ErrUnsupportedDiagram, fields[0])
 	}
 }
 
@@ -219,14 +244,84 @@ func extractFrontmatterTitle(fm string) string {
 func cleanDiagramLines(src string) []string {
 	rawLines := strings.Split(src, "\n")
 	var out []string
-	for _, ln := range rawLines {
+	for i := 0; i < len(rawLines); i++ {
 		// Strip trailing %% comments when not inside quotes.
-		clean := strings.TrimSpace(stripLineComment(ln))
+		clean := strings.TrimSpace(stripLineComment(rawLines[i]))
+		if clean == "" {
+			continue
+		}
+		if needsLineContinuation(clean) {
+			joined := clean
+			foundClose := false
+			for j := i + 1; j < len(rawLines); j++ {
+				part := strings.TrimSpace(rawLines[j])
+				joined += "\n" + part
+				if !needsLineContinuation(joined) {
+					joined = strings.TrimSpace(stripLineComment(joined))
+					i = j
+					foundClose = true
+					break
+				}
+			}
+			if foundClose {
+				clean = joined
+			}
+		}
 		if clean != "" {
 			out = append(out, clean)
 		}
 	}
 	return out
+}
+
+func needsLineContinuation(s string) bool {
+	inQuote := false
+	inMath := false
+	for i := 0; i < len(s); {
+		c := s[i]
+		if inQuote {
+			if c == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if c == '"' {
+				inQuote = false
+			}
+			i++
+			continue
+		}
+		if inMath {
+			if c == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if c == '$' && i+1 < len(s) && s[i+1] == '$' {
+				inMath = false
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			i++
+			continue
+		}
+		if c == '$' && i+1 < len(s) && s[i+1] == '$' {
+			if i+2 < len(s) && s[i+2] == '$' {
+				for i < len(s) && s[i] == '$' {
+					i++
+				}
+				continue
+			}
+			inMath = true
+			i += 2
+			continue
+		}
+		i++
+	}
+	return inQuote || inMath
 }
 
 func splitStatementLines(cleanLines []string) []string {
@@ -289,6 +384,12 @@ func splitSemicolons(s string) []string {
 			inQuote = c
 			continue
 		}
+		if c == '$' {
+			if end := mathSpanEndAt(s, i); end > i {
+				i = end - 1
+				continue
+			}
+		}
 		switch c {
 		case '[', '(', '{':
 			depth++
@@ -312,6 +413,27 @@ func normalizeLabel(s string) string {
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		s = s[1 : len(s)-1]
 	}
+	spans := ScanMathSpans(s)
+	if len(spans) == 0 {
+		return replaceLabelBreaks(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for _, sp := range spans {
+		if sp.Start > pos {
+			b.WriteString(replaceLabelBreaks(s[pos:sp.Start]))
+		}
+		b.WriteString(s[sp.Start:sp.End])
+		pos = sp.End
+	}
+	if pos < len(s) {
+		b.WriteString(replaceLabelBreaks(s[pos:]))
+	}
+	return b.String()
+}
+
+func replaceLabelBreaks(s string) string {
 	for _, br := range []string{"<br/>", "<br />", "<br>", "<BR/>", "<BR>", `\n`} {
 		s = strings.ReplaceAll(s, br, "\n")
 	}

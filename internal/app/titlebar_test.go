@@ -25,6 +25,9 @@ func titleBarTestApp(t *testing.T, mode string, width int, bar ui.TitleBar) (*Ap
 	switch mode {
 	case "folded":
 		a.sidebarHidden = true
+	case "folded-classic":
+		a.setTopTabsOnFold(false)
+		a.sidebarHidden = true
 	case "focus":
 		a.toggleFocus()
 	case "split", "split-folded", "split-vertical":
@@ -51,12 +54,15 @@ func TestTitleBarControlsStayClear(t *testing.T) {
 		{"macos", ui.TitleBar{Height: 46, Left: 78}},
 		{"fullscreen", ui.TitleBar{}},
 	} {
-		for _, mode := range []string{"normal", "folded", "focus", "split", "split-folded", "split-vertical"} {
+		for _, mode := range []string{"normal", "folded", "folded-classic", "focus", "split", "split-folded", "split-vertical"} {
 			for _, width := range []int{640, 1240} {
 				t.Run(fmt.Sprintf("%s/%s/%d", profile.name, mode, width), func(t *testing.T) {
 					a, tt := titleBarTestApp(t, mode, width, profile.bar)
 					labels := []string{"后退", "前进", "文档路径", "更多格式", "更多"}
-					if !a.focus && a.split == nil {
+					if a.topTabsActive() {
+						labels = []string{"展开侧边栏", "切换空间", "命令栏", "问答", "更多"}
+					}
+					if !a.focus && a.split == nil && !a.topTabsActive() {
 						if _, ok := tt.Find("重新载入"); ok {
 							t.Fatal("toolbar should not show reload button")
 						}
@@ -464,7 +470,7 @@ func TestWindowsTitleBarSnapshot(t *testing.T) {
 }
 
 func TestLongDocumentNameKeepsToolbarReachable(t *testing.T) {
-	a, tt := titleBarTestApp(t, "folded", 640, windowsTitleBar)
+	a, tt := titleBarTestApp(t, "folded-classic", 640, windowsTitleBar)
 	a.doc.rel = "这是一篇标题很长很长的文档用于检查窄窗口中的工具栏不会丢失任何操作按钮.arcmd"
 	settle(tt)
 	for _, label := range []string{"文档路径", "更多格式", "更多"} {
@@ -515,12 +521,12 @@ func TestToolbarKeepsWindowDragSpace(t *testing.T) {
 		dirtyDoc    bool
 		minDragRoom float32
 	}{
-		{"folded-normal-title", "folded", false, false, false, 400},
+		{"folded-normal-title", "folded-classic", false, false, false, 400},
 		{"normal-sidebar-normal-title", "normal", false, false, false, 200},
-		{"folded-long-title", "folded", true, false, false, 120},
+		{"folded-long-title", "folded-classic", true, false, false, 120},
 		{"normal-sidebar-long-title", "normal", true, false, false, 80},
-		{"folded-empty-doc", "folded", false, true, false, 400},
-		{"folded-dirty-doc", "folded", false, false, true, 350},
+		{"folded-empty-doc", "folded-classic", false, true, false, 400},
+		{"folded-dirty-doc", "folded-classic", false, false, true, 350},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, tt := titleBarTestApp(t, tc.mode, 1240, macBar)

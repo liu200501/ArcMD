@@ -1,9 +1,13 @@
 package editor
 
 import (
+	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/egoist/mygo/transfer"
@@ -14,6 +18,12 @@ import (
 const fragmentFormat transfer.Format = "application/vnd.arcmd.document+json"
 
 func (e *Editor) copySelection(write func(string)) {
+	// Copying from a read-only page yields plain text so it carries no styling
+	// to other apps; editing keeps the rich fragment, Markdown and HTML.
+	if e.ReadOnly {
+		e.copyPlainSelection(write)
+		return
+	}
 	r := e.Selection().Range
 	if r.Start == r.End {
 		return
@@ -65,7 +75,7 @@ func (e *Editor) clipboardPlainText(r ui.TextInputRange, fragment *document.Docu
 	if a.Block == z.Block && (a.Block.Kind == "cell" || inlineLiteralRuns(a.Block, r.Start-a.Start, r.End-a.Start)) {
 		return e.slicePlainText(r, a)
 	}
-	if tableID, cr, ok := e.cellRange(); ok && !(len(fragment.Blocks) == 1 && fragment.Blocks[0].Kind == "table") {
+	if tableID, cr, ok := e.cellRange(); ok {
 		if table := e.blockByID(tableID); table != nil {
 			return exportCellRangePlainText(table, cr)
 		}
@@ -87,7 +97,7 @@ func (e *Editor) selectionPlainText(r ui.TextInputRange, fragment *document.Docu
 		}
 		return e.slicePlainText(r, a)
 	}
-	if tableID, cr, ok := e.cellRange(); ok && !(len(fragment.Blocks) == 1 && fragment.Blocks[0].Kind == "table") {
+	if tableID, cr, ok := e.cellRange(); ok {
 		if table := e.blockByID(tableID); table != nil {
 			return exportCellRangePlainText(table, cr)
 		}
@@ -153,6 +163,10 @@ func exportFragmentPlainBlocksForPaste(doc *document.Document) string {
 func collectPlainTextBlocks(blocks []*document.Block, out *[]plainTextItem) {
 	for _, b := range blocks {
 		if b == nil || b.Kind == "rule" || isAtomicVisualBlock(b) {
+			continue
+		}
+		if b.IsQuoteContainer() {
+			collectPlainTextBlocks(b.Children, out)
 			continue
 		}
 		switch b.Kind {
@@ -286,6 +300,7 @@ func (e *Editor) pastePlainSelection(read func() string) {
 				} else {
 					plain = exportFragmentPlainBlocksForPaste(doc)
 				}
+				e.editImageCaption()
 				e.Buffer.ReplaceText(nil, plain)
 				return
 			}
@@ -293,6 +308,7 @@ func (e *Editor) pastePlainSelection(read func() string) {
 	}
 	e.UnmarkText()
 	e.clearBlocks()
+	e.editImageCaption()
 	e.Buffer.ReplaceText(nil, read())
 }
 
@@ -424,6 +440,13 @@ func (e *Editor) pasteSelection(read func() string) {
 				return
 			}
 			if rich(doc) {
+				if canPasteMarkdown && style.Link == "" && e.Anchor == e.Caret && len(doc.Blocks) == 1 && doc.Blocks[0].Kind == "paragraph" && len(doc.Blocks[0].Runs) == 1 && webURL(text) {
+					run := doc.Blocks[0].Runs[0]
+					if run.Style.Link == text && run.Text == text && !run.IsImage() && run.Style.Web == (document.WebLink{}) {
+						e.pasteWebURL(text, run.Style)
+						return
+					}
+				}
 				if canPasteMarkdown {
 					doc = markdownFromClipboardCode(doc, text, hasMD)
 				}
@@ -458,6 +481,10 @@ func (e *Editor) pasteSelection(read func() string) {
 				return
 			}
 		}
+		if !inLiteral && style.Link == "" && e.Anchor == e.Caret && webURL(text) {
+			e.pasteWebURL(text, style)
+			return
+		}
 		if doc := ImportMarkdown(text); rich(doc) {
 			e.UnmarkText()
 			e.Engine.Paste(doc)
@@ -468,7 +495,63 @@ func (e *Editor) pasteSelection(read func() string) {
 	if kind == "code" {
 		text = e.autoFormatCodePaste(text)
 	}
+	e.editImageCaption()
 	e.Buffer.ReplaceText(nil, text)
+}
+
+// Match one escaped non-ASCII UTF-8 character at a time. Keep ASCII escapes
+// such as %2F and %26 intact so the label still shows URL boundaries.
+var escapedURLRune = regexp.MustCompile(`(?i)%[c-f][0-9a-f](?:%[89ab][0-9a-f]){1,3}`)
+
+func safeDecodedURLRune(r rune) bool {
+	if !unicode.IsPrint(r) || r == utf8.RuneError {
+		return false
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Me, r) {
+		return false
+	}
+	switch r {
+	case 0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0, // invisible filler / blank glyphs
+		0x2044, 0x2215, 0xFF0F, 0xFF20, 0xFF1F, 0xFF03: // URL separator homoglyphs (⁄ ∕ ／ ＠ ？ ＃)
+		return false
+	}
+	if (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF) {
+		return false
+	}
+	return true
+}
+
+func pastedURLLabel(text string) string {
+	if !strings.Contains(text, "%") || (!strings.HasPrefix(text, "https://") && !strings.HasPrefix(text, "http://")) {
+		return text
+	}
+	if end, ok := scanMarkdownBareURL(text, 0); !ok || end != len(text) {
+		return text
+	}
+	u, err := url.Parse(text)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return text
+	}
+	// Never percent-decode the scheme/authority (hostname) to prevent visual host spoofing.
+	schemeEnd := strings.Index(text, "://") + 3
+	suffixRel := strings.IndexAny(text[schemeEnd:], "/?#")
+	if suffixRel < 0 {
+		return text
+	}
+	authority := text[:schemeEnd+suffixRel]
+	if strings.Contains(authority, "%") {
+		return text
+	}
+	suffix := text[schemeEnd+suffixRel:]
+	decodedSuffix := escapedURLRune.ReplaceAllStringFunc(suffix, func(s string) string {
+		decoded, err := url.PathUnescape(s)
+		r, size := utf8.DecodeRuneInString(decoded)
+		if err != nil || size != len(decoded) || !safeDecodedURLRune(r) {
+			return s
+		}
+		return decoded
+	})
+	return authority + decodedSuffix
 }
 
 // Some editors offer both Markdown and an HTML code block displaying its
@@ -533,6 +616,55 @@ func unwrapSingleCellTable(doc *document.Document) (*document.Document, bool) {
 	out := document.New()
 	out.Blocks = []*document.Block{p}
 	return out, true
+}
+
+// HTML and delimited tables bypass Markdown import. Convert complete TeX
+// spans to the editor's inline syntax without interpreting the rest of the
+// cell as Markdown or changing an existing formula or code sample.
+func pastedCellText(s string) string {
+	if !strings.Contains(s, `\(`) && !strings.Contains(s, `\[`) {
+		return s
+	}
+	var out strings.Builder
+	last := 0
+	for i := 0; i+1 < len(s); {
+		switch s[i] {
+		case '`':
+			i, _ = scanMarkdownBackticks(s, i)
+		case '$':
+			if z, ok := scanMarkdownInlineDollar(s, i); ok {
+				i = z + 1
+			} else {
+				i++
+			}
+		case '\\':
+			open := s[i+1]
+			i += 2
+			if open != '(' && open != '[' {
+				continue
+			}
+			k := findInlineBracketMathClose(s[i:], open)
+			if k < 0 {
+				continue
+			}
+			body := strings.TrimSpace(s[i : i+k])
+			if body != "" && !strings.ContainsAny(s[i:i+k], "\r\n\u2028") {
+				out.WriteString(s[last : i-2])
+				out.WriteByte('$')
+				out.WriteString(body)
+				out.WriteByte('$')
+				last = i + k + 2
+			}
+			i += k + 2
+		default:
+			i++
+		}
+	}
+	if last == 0 {
+		return s
+	}
+	out.WriteString(s[last:])
+	return out.String()
 }
 
 // pastedMath only opts plain clipboard text into Markdown import when a

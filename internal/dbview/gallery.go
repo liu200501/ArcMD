@@ -7,6 +7,7 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -32,14 +33,18 @@ func galleryView(
 	}
 	minCardW, coverH := galleryCardDimensions(gcfg.CardSize)
 
-	scroller := ui.ScrollView().Key("gallery-scroll").TrackScroll(st.GalleryScroll).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0))
+	var scroller ui.Element
+	ui.Column().Key("gallery-scroll-wrap").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+		scroller = ui.ScrollView().Key("gallery-scroll").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter))
+		uiscroll.Attach(scroller, uiscroll.Options{Vertical: true, Track: st.GalleryScroll})
+	})
 	padX := float32(22)
 	gap := float32(14)
 	props := visibleNonTitleProps(db, &view)
 	size := scroller.Size()
 
 	scroller.Children(func() {
-		ui.DynamicOn(func() float32 { return size.Get().Width }, func(measuredW float32) {
+		ui.DynamicOn(func() float32 { return st.rememberWidth("gallery:"+view.ID, size.Get().Width) }, func(measuredW float32) {
 			availW := measuredW - 2*padX
 			if availW <= 120 {
 				availW = 860
@@ -205,7 +210,12 @@ func renderGalleryCard(
 	} else if cardSettling {
 		card.Style(ui.LiveOpacity(0.16))
 	} else {
-		card.Style(s.Of(ui.Animate(&ui.Transition{Animation: dbSpringCard, Position: animatePos, Colors: true, Shadow: true, ExitDuration: 150 * time.Millisecond, Opacity: true, Pose: true}), s.Enter(s.Y(-8), s.Scale(0.96), s.Opacity(0.78)), s.Exit(s.Scale(0.94), s.Opacity(0))))
+		cardTrans := ui.Animate(&ui.Transition{Animation: dbSpringCard, Position: animatePos, Colors: true, Shadow: true, ExitDuration: 150 * time.Millisecond, Opacity: true, Pose: true})
+		if st.Motion.IsRecentlyCreated(rec.ID, ui.Current().Now()) {
+			card.Style(s.Of(cardTrans, s.Enter(s.Y(-8), s.Scale(0.96), s.Opacity(0.78)), s.Exit(s.Scale(0.94), s.Opacity(0))))
+		} else {
+			card.Style(s.Of(cardTrans, s.Exit(s.Scale(0.94), s.Opacity(0))))
+		}
 	}
 	if tinted {
 		card.DrawOver(func(p *ui.Painter, r ui.Rect) {

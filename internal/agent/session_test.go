@@ -21,13 +21,15 @@ func TestOpenCodeSessionOnlyForOpenCode(t *testing.T) {
 		{"https://opencode.ai.example.com/v1", false},
 		{"http://localhost:11434/v1", false},
 	} {
-		for _, protocol := range []string{ProtocolChat, ProtocolResponses} {
+		for _, protocol := range []string{ProtocolChat, ProtocolResponses, ProtocolAnthropic} {
 			s := Settings{BaseURL: tc.base, Model: "m", APIKey: "k", Protocol: protocol, Session: "ses_given"}
 			var got string
 			switch p := s.Provider().(type) {
 			case *ChatCompletions:
 				got = p.Session
 			case *Responses:
+				got = p.Session
+			case *Anthropic:
 				got = p.Session
 			}
 			if (got == "ses_given") != tc.want || (!tc.want && got != "") {

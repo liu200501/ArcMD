@@ -33,10 +33,15 @@ func TestCropDialogHandsTheFrameToTheHost(t *testing.T) {
 
 		w := c.Size().Get().Width
 		View(e, Options{
-			Width:             w,
-			Theme:             c.Theme(),
-			CanOverwriteImage: func(string) bool { return canOverwrite },
-			CropImage:         func(id, url string, r image.Rectangle, overwrite bool) { got, gotOverwrite = r, overwrite },
+			Width: w,
+			Theme: c.Theme(),
+			ImageRefStatus: func(string) ImageRefInfo {
+				return ImageRefInfo{CanOverwriteAll: canOverwrite, CanOverwriteCurrent: true}
+			},
+			EditImage: func(req ImageEdit) (ImageEditResult, error) {
+				got, gotOverwrite = req.Crop, req.Mode == ImageOverwriteAll
+				return ImageEditResult{Src: req.Src}, nil
+			},
 		})
 	}, 1000, 760)
 	tt.Frame()
@@ -55,8 +60,30 @@ func TestCropDialogHandsTheFrameToTheHost(t *testing.T) {
 	if err := tt.Click("裁剪"); err != nil {
 		t.Fatal(err)
 	}
-	if got.Min != image.Pt(20, 10) || got.Max != image.Pt(200, 100) || !gotOverwrite || e.cropper.open {
+	if got.Min != image.Pt(20, 10) || got.Max != image.Pt(200, 100) || !gotOverwrite || e.imageViewer.open {
 		t.Fatal("the frame", got, gotOverwrite)
+	}
+
+	// Aspect ratio preset (1:1) fits centered square and locks aspect ratio during corner resize.
+	e.openCropper("id", "a.png", ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 200, 100))))
+	tt.Frame()
+	if err := tt.Click("1:1"); err != nil {
+		t.Fatalf("click 1:1 ratio preset failed: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("100 × 100") {
+		t.Fatalf("expected 100 × 100 after 1:1 preset, got %v", tt.Texts())
+	}
+	r, _ = tt.Find("调整裁剪框")
+	tt.Press(ui.Point{X: r.X + 7, Y: r.Y + 7}, 0)
+	tt.MoveTo(ui.Point{X: r.X + 27, Y: r.Y + 7})
+	tt.Release(ui.Point{X: r.X + 27, Y: r.Y + 7})
+	tt.Frame()
+	if err := tt.Click("裁剪"); err != nil {
+		t.Fatal(err)
+	}
+	if got.Dx() != got.Dy() || got.Dx() != 80 {
+		t.Fatalf("expected 80x80 locked square crop, got %v", got)
 	}
 
 	// Unchecking overwrite passes overwrite=false.
@@ -76,7 +103,7 @@ func TestCropDialogHandsTheFrameToTheHost(t *testing.T) {
 		t.Fatal("expected overwrite=false after unchecking")
 	}
 
-	// When CanOverwriteImage returns false, checkbox is replaced by notice and overwrite=false.
+	// When overwrite is unavailable, checkbox is replaced by notice and overwrite=false.
 	canOverwrite = false
 	e.openCropper("id", "a.png", ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 200, 100))))
 	tt.Frame()

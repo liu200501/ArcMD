@@ -67,6 +67,7 @@ root:
 | `main` | Path inside the plugin: the `.wasm` module, or the executable |
 | `permissions` | Only those listed in `plugin.Permissions`; shown to the user in the install confirmation dialog |
 | `contributes.commands` | Appear in the command bar; `when` is `""`, `document` or `selection`; `primary` surfaces the card's primary action button; `inSettings` renders a button in the settings modal |
+| `contributes.menus` | Each entry references a declared `command` in the rich-text editor's Plugins submenu. Set `where` to `"editor"` for the whole editor or `"editor/selection"` for selected text. A command with `when: "selection"` always requires selected text. Optional `group` (`name@order`) controls sorting. ArcMD ignores unknown locations and warns on install or update. |
 | `contributes.panels` | Sidebar panels / sheets whose content the plugin returns as Markdown; need `ui:panel` |
 | `contributes.settings` | Declarative native settings rendered by ArcMD (`segmented`, `select`, `string`, `secret`, `bool`, `spaces`), with optional `group`, `presets` menu, and conditional `when: { "field": …, "equals": … }` |
 
@@ -76,10 +77,18 @@ Note: any setting with `"type": "secret"` requires `"secrets"` in `permissions`.
 
 ArcMD's UI is native, drawn by MyGo. Plugins never get a canvas or a
 webview: they **contribute** commands, panels and declarative settings,
-which ArcMD draws in its own style, and **answer** invocations with a `Response`:
+which ArcMD draws in its own style, receive a `Request` (including
+`document`: `path`, exported Markdown `text`, rich-text `selection` in UTF-16
+code units of the editor's plain text, and the pre-sliced `selectionText` when
+`document:read` is granted), and **answer** invocations with a `Response`:
 
-- `edits` — replacements in the open document, applied as one undo step
-  (`document:write`);
+- `edits` — literal replacements over half-open UTF-16 plain-text ranges in
+  the originating rich-text editor, applied as one undo step (`document:write`).
+  ArcMD skips the entire batch if the editor closes, switches documents, changes
+  content, becomes read-only, or starts IME composition. The plugin must still
+  be enabled and retain write permission. Ranges must be in bounds, mutually
+  non-overlapping, and start and end on Unicode code point boundaries.
+  Returning unchanged text preserves its formatting and document structure.
 - `markdown` — shown in a sheet for a command or panel (`pluginMarkdownView`);
 - `toast` — a short notification message;
 - `status` — an optional short status line surfaced on the plugin card.
@@ -125,6 +134,8 @@ Release & distribution model:
 ## The marketplace & Plugins UI
 
 Library › Plugins (`插件`) fetches the marketplace catalog on open, lists available official plugins alongside installed plugins, or lets users install any local `.zip` package (`Manager.InstallArchive`), inspect requested permissions before downloading/enabling, verify the archive SHA-256 digest automatically, toggle enable/disable, configure declarative settings, trigger commands (also available via `⌘K`), or uninstall cleanly.
+
+`arcmd plugin:update check` lists available catalog updates. Run `arcmd plugin:update` to install them. Updates that need new permissions stay pending until reviewed in Library › Plugins or granted individually, for example with `arcmd plugin:update id=dev.arcmd.cloud-sync allow=network`. Both text and JSON output return a nonzero exit status if any requested update fails or still needs confirmation.
 
 The marketplace registry format is a static `index.json`:
 

@@ -259,6 +259,7 @@ func TestSpaceSlideSnapshot(t *testing.T) {
 	tt.Resize(1240, 700)
 	for _, f := range []float32{0.33, 0.66} {
 		a.pager.swipe = f
+		a.modelChanged()
 		tt.Frame()
 		tt.Frame()
 		writePNG(t, filepath.Join(dir, fmt.Sprintf("space-page-%02.0f.png", f*100)), tt.Image())
@@ -340,6 +341,7 @@ func TestGrainKeepsStrengthWhilePaging(t *testing.T) {
 	}
 	strength := func(f float32) float64 {
 		a.pager.swipe = f
+		a.modelChanged()
 		tt.Frame()
 		tt.Frame()
 		img := tt.Image()

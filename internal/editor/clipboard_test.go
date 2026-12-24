@@ -10,6 +10,39 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestDecodePastedURLs(t *testing.T) {
+	const raw = "https://example.org/%E4%B8%AD%E6%96%87%2F?q=%E6%97%A5+%26#%ED%95%9C"
+	const want = "https://example.org/中文%2F?q=日+%26#한"
+	for _, enabled := range []bool{false, true} {
+		e, tt := newTester("")
+		changeOptions(e, func(o *Options) { o.DecodePastedURLs = enabled })
+		focus(e, tt)
+		tt.SetClipboard(raw)
+		tt.Key(ui.Cmd, ui.KeyV)
+		if !enabled {
+			if got := e.Doc.Blocks[0].Text(); got != raw {
+				t.Fatalf("disabled paste = %q", got)
+			}
+			continue
+		}
+		for _, doc := range []*document.Document{e.Doc, ImportMarkdown(ExportMarkdown(e.Doc))} {
+			runs := doc.Blocks[0].Runs
+			if len(runs) != 1 || runs[0].Text != want || runs[0].Style.Link != raw {
+				t.Fatalf("unexpected pasted link: %+v", runs)
+			}
+		}
+		tt.Key(ui.Cmd, ui.KeyZ)
+		if e.Doc.Blocks[0].Text() != "" {
+			t.Fatal("undo did not remove the whole link")
+		}
+	}
+	for _, text := range []string{"text " + raw, "[title](" + raw + ")", "https://example.org/%E2%80%AE%FF", "https://example.org/%25E4%25B8%25AD"} {
+		if got := pastedURLLabel(text); got != text {
+			t.Errorf("unexpected decoding of %q: %q", text, got)
+		}
+	}
+}
+
 func TestMultilinePasteCaretAndContinuedTyping(t *testing.T) {
 	first := strings.Repeat("第一段文字会在页面中自动换行。", 4)
 	last := strings.Repeat("最后一段也会换行，光标应该停在整段末尾。", 6) + "😀"
@@ -342,6 +375,88 @@ func TestPasteCodeStyledMarkdown(t *testing.T) {
 	}
 }
 
+func TestPasteTableInlineMath(t *testing.T) {
+	// Issue #449. Browsers may offer both an HTML table and a text fallback.
+	const html = `<table><tr><th>符号</th><th>含义</th></tr>
+		<tr><td>\(L\)</td><td>Transformer 层数</td></tr>
+		<tr><td><span>\(H_{KV}\)</span></td><td>K、V 的头数</td></tr></table>`
+	const katex = `<span class="katex"><span class="katex-mathml"><math><semantics>
+		<msub><mi>H</mi><mi>KV</mi></msub><annotation encoding="application/x-tex">H_{KV}</annotation>
+		</semantics></math></span><span class="katex-html" aria-hidden="true">HKV</span></span>`
+	const tsv = "符号\t含义\n\\(L\\)\tTransformer 层数\n\\(H_{KV}\\)\tK、V 的头数"
+	const md = `| 符号 | 含义 |
+| --- | --- |
+| \(L\) | Transformer 层数 |
+| \(H_{KV}\) | K、V 的头数 |`
+	for _, tc := range []struct{ name, text, html string }{
+		{"HTML", "plain fallback", html},
+		{"KaTeX", tsv, strings.Replace(html, `\(H_{KV}\)`, katex, 1)},
+		{"TSV", tsv, ""},
+		{"Markdown", md, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, tt := newTester("")
+			focus(e, tt)
+			if tc.html != "" {
+				tt.SetClipboardData(transfer.New(transfer.NewItem(
+					transfer.Bytes(transfer.Text, []byte(tc.text)),
+					transfer.Bytes(transfer.HTML, []byte(tc.html)),
+				)))
+			} else {
+				tt.SetClipboard(tc.text)
+			}
+			tt.Key(ui.Cmd, ui.KeyV)
+			check := func(ed *Editor) {
+				t.Helper()
+				table := ed.Doc.Blocks[0]
+				if table.Kind != "table" || len(table.Children) != 3 {
+					t.Fatalf("expected a three-row table, got %q", ed.Text())
+				}
+				for i, want := range []string{"$L$", "$H_{KV}$"} {
+					cell := table.Children[i+1].Children[0]
+					if got := cell.Text(); got != want {
+						t.Fatalf("cell = %q, want %q", got, want)
+					}
+					r, ok := findRowByBlockID(ed, cell.ID)
+					if !ok || r.layout == nil || len(r.layout.objects) != 1 || r.layout.objects[0].box == nil || r.layout.objects[0].hasErr {
+						t.Fatalf("cell %q did not render as inline math", want)
+					}
+				}
+			}
+			check(e)
+			reopened, _ := newTester(ExportMarkdown(e.Doc))
+			check(reopened)
+			tt.Key(ui.Cmd, ui.KeyZ)
+			if e.Text() != "" || e.Doc.HasKind("table") {
+				t.Fatal("undo did not remove the whole table")
+			}
+		})
+	}
+}
+
+func TestPasteTableInlineMathPreservesLiterals(t *testing.T) {
+	const html = `<p>\(plain\)</p><table><tr>
+		<td><b>结果 \( \frac{a}{b} \) 与 \[x_i\]</b></td>
+		<td><code>\(code\)</code><kbd>\(key\)</kbd><a href="https://example.com">\(link\)</a></td>
+		<td><pre>\(pre\)</pre></td></tr></table>`
+	doc := ImportHTML(html)
+	cells := doc.Blocks[1].Children[0].Children
+	if got := cells[0]; got.Text() != `结果 $\frac{a}{b}$ 与 $x_i$` || !got.Runs[0].Style.Bold {
+		t.Fatalf("styled formulas = %+v", got.Runs)
+	}
+	if doc.Blocks[0].Text() != `\(plain\)` || cells[1].Text() != `\(code\)\(key\)\(link\)` || cells[2].Text() != `\(pre\)` {
+		t.Fatalf("changed literal text: %q", doc.PlainText())
+	}
+	for _, s := range []string{
+		`\\(escaped\\)`, `\(escaped close\\)`, `\(unfinished`, `\( \)`, "\\(a\nb\\)",
+		"`\\(code\\)`", `$\text{\(x\)}$`, `C:\Notes\file.md`, `price $5 and $6`,
+	} {
+		if got := pastedCellText(s); got != s {
+			t.Errorf("literal %q changed to %q", s, got)
+		}
+	}
+}
+
 func TestSpreadsheetPasteOverPNGAndImagePastePreserved(t *testing.T) {
 	fakePNG := []byte("\x89PNG\r\n\x1a\nfake")
 	newPasteTester := func(markdown string, onImage func([]byte)) (*Editor, *ui.Tester) {
@@ -660,6 +775,130 @@ td {color:black;font-weight:400;font-style:normal;text-decoration:none;text-alig
 		}
 		if md := ExportMarkdown(e.Doc); !strings.Contains(md, "![image.png]("+imgURL+")") {
 			t.Fatalf("ExportMarkdown did not emit image syntax:\n%s", md)
+		}
+	})
+}
+
+func TestPastedURLLabelRejectsSpoofingAndFillers(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		// Hostname containing percent-encoded homoglyphs or non-ASCII must never be decoded.
+		{
+			in:   "https://trusted.com%E2%81%84login.evil.com/path/%E4%B8%AD%E6%96%87",
+			want: "https://trusted.com%E2%81%84login.evil.com/path/%E4%B8%AD%E6%96%87",
+		},
+		{
+			in:   "https://trusted.com%D0%B0.evil.com/%E4%B8%AD%E6%96%87",
+			want: "https://trusted.com%D0%B0.evil.com/%E4%B8%AD%E6%96%87",
+		},
+		// URL separator homoglyphs and invisible fillers in path stay percent-encoded.
+		{
+			in:   "https://example.org/%E2%81%84%EF%BC%8F%E3%85%A4%E4%B8%AD%E6%96%87",
+			want: "https://example.org/%E2%81%84%EF%BC%8F%E3%85%A4中文",
+		},
+		// Normal UTF-8 path still decodes cleanly while ASCII escapes stay intact.
+		{
+			in:   "https://example.org/%E4%B8%AD%E6%96%87%2F?q=%E6%B5%8B%E8%AF%95",
+			want: "https://example.org/中文%2F?q=测试",
+		},
+	}
+	for _, tc := range cases {
+		if got := pastedURLLabel(tc.in); got != tc.want {
+			t.Fatalf("pastedURLLabel(%q) = %q; want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTableRectCopyPasteAllDragDirections(t *testing.T) {
+	md := strings.Join([]string{
+		"| 编号 | B 列 | C 列 | D 列 |",
+		"| --- | --- | --- | --- |",
+		"| 061 | B061 | C061 | D061 |",
+		"| 062 | B062 | C062 | D062 |",
+	}, "\n")
+	for _, tc := range []struct {
+		name           string
+		r0, c0, r1, c1 int
+	}{
+		{"TL_to_BR", 1, 1, 2, 2},
+		{"BR_to_TL", 2, 2, 1, 1},
+		{"TR_to_BL", 1, 2, 2, 1},
+		{"BL_to_TR", 2, 1, 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, tt := newTester(md)
+			focus(e, tt)
+			tbl := e.Doc.Blocks[0]
+			before := e.Doc.PlainText()
+			from, _ := e.Engine.LeafByID(tbl.Children[tc.r0].Children[tc.c0].ID)
+			to, _ := e.Engine.LeafByID(tbl.Children[tc.r1].Children[tc.c1].ID)
+			if from.Start < to.Start {
+				e.SetSelection(from.Start, to.End)
+			} else {
+				e.SetSelection(from.End, to.Start)
+			}
+			tt.Frame()
+			tt.Key(ui.Cmd, ui.KeyC)
+			if data, err := tt.ClipboardData().Read(fragmentFormat); err != nil || len(data) == 0 {
+				t.Fatalf("missing native fragment clipboard: err=%v len=%d", err, len(data))
+			}
+			tt.Key(ui.Cmd, ui.KeyV)
+			tt.Frame()
+			if err := e.Doc.Validate(); err != nil {
+				t.Fatalf("Validate after paste: %v", err)
+			}
+			if got := e.Doc.PlainText(); got != before {
+				t.Fatalf("paste changed table:\ngot:  %q\nwant: %q", got, before)
+			}
+		})
+	}
+
+	t.Run("paste_distinct_slice_over_antidiagonal_and_undo", func(t *testing.T) {
+		e, tt := newTester(md)
+		focus(e, tt)
+		tbl := e.Doc.Blocks[0]
+		before := e.Doc.PlainText()
+
+		// Copy cols 0..1 of rows 1..2 (061, B061 / 062, B062).
+		srcFrom, _ := e.Engine.LeafByID(tbl.Children[1].Children[0].ID)
+		srcTo, _ := e.Engine.LeafByID(tbl.Children[2].Children[1].ID)
+		e.SetSelection(srcFrom.Start, srcTo.End)
+		tt.Frame()
+		tt.Key(ui.Cmd, ui.KeyC)
+
+		// Select cols 1..2 of rows 1..2 along the top-right to bottom-left diagonal and paste.
+		dstFrom, _ := e.Engine.LeafByID(tbl.Children[1].Children[2].ID)
+		dstTo, _ := e.Engine.LeafByID(tbl.Children[2].Children[1].ID)
+		e.SetSelection(dstFrom.Start, dstTo.End)
+		tt.Frame()
+		tt.Key(ui.Cmd, ui.KeyV)
+		tt.Frame()
+
+		if err := e.Doc.Validate(); err != nil {
+			t.Fatalf("Validate after paste: %v", err)
+		}
+		gotRow1 := []string{
+			tbl.Children[1].Children[0].Text(),
+			tbl.Children[1].Children[1].Text(),
+			tbl.Children[1].Children[2].Text(),
+			tbl.Children[1].Children[3].Text(),
+		}
+		wantRow1 := []string{"061", "061", "B061", "D061"}
+		for i := range wantRow1 {
+			if gotRow1[i] != wantRow1[i] {
+				t.Fatalf("row 1 = %v, want %v", gotRow1, wantRow1)
+			}
+		}
+		if got := tbl.Children[2].Children[3].Text(); got != "D062" {
+			t.Fatalf("untouched cell (2,3) = %q, want D062", got)
+		}
+
+		tt.Key(ui.Cmd, ui.KeyZ)
+		tt.Frame()
+		if got := e.Doc.PlainText(); got != before {
+			t.Fatalf("undo did not restore original table:\ngot:  %q\nwant: %q", got, before)
 		}
 	})
 }

@@ -555,7 +555,7 @@ func extractFrontmatterSearchText(fm *database.FrontmatterDoc) string {
 				switch key {
 				case "icon", "cover", "coverY", "goal":
 					skipKey = true
-				case model.HeadingNumberingKey:
+				case model.HeadingNumberingKey, model.ListNumberingKey:
 					_, skipKey = fm.Bool(key)
 				default:
 					skipKey = false
@@ -690,12 +690,10 @@ func (d *document) plainTextAndCodeSpans() (string, [][2]int) {
 		return d.plain, d.plainCodeSpans
 	}
 	if d.isMDZ() {
-		if !d.plainKnown {
-			if d.mdz != nil && d.mdz.archive != nil {
-				d.plain = d.mdz.archive.PlainText(2 << 20)
-			}
+		if rev := d.mdzRevision(); !d.plainKnown || rev != d.plainRev {
+			d.plain = d.mdzPlainText()
 			d.plainCodeSpans = nil
-			d.plainKnown = true
+			d.plainRev, d.plainKnown = rev, true
 		}
 		return d.plain, d.plainCodeSpans
 	}
@@ -936,6 +934,9 @@ func docSearchRevision(d *document) uint64 {
 	}
 	if d.isWhiteboard() {
 		return d.board.Revision()
+	}
+	if d.isMDZ() {
+		return d.mdzRevision()
 	}
 	return d.ed.Revision() + d.sourceVersion
 }

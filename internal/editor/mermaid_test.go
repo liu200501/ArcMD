@@ -1,11 +1,15 @@
 package editor
 
 import (
+	"bytes"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/pdf"
+	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -26,16 +30,17 @@ func TestMermaidReadingAndEditing(t *testing.T) {
 	bounds, _ := tt.Find("文档")
 	nextY, rev := e.rows[2].rect.Y, e.Revision()
 	x, y := bounds.X+r.rect.X+r.rect.W/2, bounds.Y+r.rect.Y+r.mermaidTop+12
-	outsideX, edgeY := int(bounds.X+r.rect.X+8), int(y-13)
+	frameY := int(bounds.Y + r.rect.Y + 1)
+	paperX, paperY := int(x-r.mermaid.W*r.mermaidScale/2-1), int(y-13)
 	before := tt.Image()
 	tt.ClickAt(ui.Point{X: x, Y: y})
 	if r = e.rows[1]; !r.mermaidHidden || r.mermaidPanel != 0 || e.rows[2].rect.Y != nextY || e.Revision() != rev {
 		t.Fatal("first click should select the diagram without opening source or reflowing the page")
 	}
 	selected := tt.Image()
-	if selected.RGBAAt(int(x), edgeY) == before.RGBAAt(int(x), edgeY) ||
-		selected.RGBAAt(outsideX, edgeY) != before.RGBAAt(outsideX, edgeY) || len(e.BlockSelection()) != 0 {
-		t.Fatal("first click should highlight just the diagram")
+	if selected.RGBAAt(int(x), frameY) == before.RGBAAt(int(x), frameY) ||
+		selected.RGBAAt(paperX, paperY) != before.RGBAAt(paperX, paperY) || len(e.BlockSelection()) != 0 {
+		t.Fatal("first click should frame the diagram without tinting it")
 	}
 	tt.Advance(time.Second)
 	tt.ClickAt(ui.Point{X: x, Y: y})
@@ -200,6 +205,9 @@ func TestMermaidErrorStaysVisibleAndInsertHelpers(t *testing.T) {
 	if r.mermaidErr == "" || r.mermaidHidden {
 		t.Fatalf("malformed mermaid should remain visible with error: err=%q hidden=%v", r.mermaidErr, r.mermaidHidden)
 	}
+	if !strings.HasPrefix(r.mermaidErr, "暂不支持该图表类型：") {
+		t.Fatalf("unsupported diagram error should use clear unsupported prefix, got %q", r.mermaidErr)
+	}
 
 	e2, tt2 := newTester("")
 	focus(e2, tt2)
@@ -221,7 +229,7 @@ func TestMermaidErrorStaysVisibleAndInsertHelpers(t *testing.T) {
 		t.Fatalf("InsertMermaidSequence did not insert and focus block: blocks=%+v editing=%q", e3.Doc.Blocks, e3.mermaidEditing)
 	}
 	for _, it := range turnItems(document.NewBlock("paragraph", "hi")) {
-		if it.kind == "mermaid-flow" || it.kind == "mermaid-seq" || it.kind == "mermaid-state" || it.kind == "mermaid-timeline" {
+		if it.kind == "mermaid-flow" || it.kind == "mermaid-seq" || it.kind == "mermaid-state" || it.kind == "mermaid-timeline" || it.kind == "mermaid-er" {
 			t.Fatalf("mermaid insert item %q leaked into turnItems", it.kind)
 		}
 	}
@@ -246,6 +254,17 @@ func TestMermaidErrorStaysVisibleAndInsertHelpers(t *testing.T) {
 	}
 	if e5.rows[0].mermaid.Kind != "timeline" {
 		t.Fatalf("InsertMermaidTimeline kind = %q, want timeline", e5.rows[0].mermaid.Kind)
+	}
+
+	e6, tt6 := newTester("")
+	focus(e6, tt6)
+	e6.InsertMermaidER()
+	tt6.Frame()
+	if !isMermaidBlock(e6.Doc.Blocks[0]) || e6.rows[0].mermaid == nil || e6.rows[0].mermaidErr != "" {
+		t.Fatalf("InsertMermaidER did not parse: err=%q", e6.rows[0].mermaidErr)
+	}
+	if e6.rows[0].mermaid.Kind != "er" {
+		t.Fatalf("InsertMermaidER kind = %q, want er", e6.rows[0].mermaid.Kind)
 	}
 }
 
@@ -329,6 +348,95 @@ func TestMermaidTimelinePreviewExportAndWhiteboard(t *testing.T) {
 	elems, err := ConvertMermaidToWhiteboard(timelineSrc, 0, 0)
 	if err != nil || len(elems) < 10 {
 		t.Fatalf("ConvertMermaidToWhiteboard failed for timeline: elems=%d err=%v", len(elems), err)
+	}
+}
+
+func TestMermaidERDiagramPreviewExportAndWhiteboard(t *testing.T) {
+	erSrc := "erDiagram\n" +
+		"    shop_tree_daily ||--o{ report_shop_daily : \"同一account+stat_date的shop_id归属/名称/地区\"\n" +
+		"    shop_tree_daily ||--o{ report_user_daily : \"同一account+stat_date的shop_id归属/名称\"\n" +
+		"    report_user_daily {\n" +
+		"        UInt64 account_id PK\n" +
+		"        Date stat_date PK\n" +
+		"        String user_id PK\n" +
+		"        String shop_id FK\n" +
+		"    }\n" +
+		"    report_shop_daily {\n" +
+		"        UInt64 account_id PK\n" +
+		"        String shop_id PK,FK\n" +
+		"        Float64 value\n" +
+		"    }\n" +
+		"    shop_tree_daily {\n" +
+		"        UInt64 account_id PK,FK\n" +
+		"        String shop_id PK,FK\n" +
+		"        String shop_name\n" +
+		"    }"
+	erMD := "```mermaid\n" + erSrc + "\n```"
+
+	e, tt := newTester(erMD)
+	r := e.rows[0]
+	if r.mermaid == nil || r.mermaidErr != "" || !r.mermaidHidden {
+		t.Fatalf("erDiagram failed to lay out cleanly: err=%q hidden=%v", r.mermaidErr, r.mermaidHidden)
+	}
+	if r.mermaid.Kind != "er" {
+		t.Fatalf("mermaid Kind = %q, want er", r.mermaid.Kind)
+	}
+
+	if !e.openMermaidPreview(r.leaf.Block.ID) {
+		t.Fatal("openMermaidPreview returned false for erDiagram")
+	}
+	tt.Frame()
+	if !e.mermaidViewer.open || !tt.HasText("实体关系图") {
+		t.Fatalf("expected zoom preview modal titled 实体关系图, open=%v title=%q", e.mermaidViewer.open, e.mermaidViewer.title)
+	}
+
+	svg, ok := mermaidSVG(erSrc, testHTMLTheme())
+	if !ok || !strings.Contains(svg, `aria-label="实体关系图"`) || !strings.Contains(svg, `>shop_tree_daily</text>`) || !strings.Contains(svg, `>PK</text>`) {
+		t.Fatalf("mermaidSVG failed for erDiagram: ok=%v", ok)
+	}
+
+	elems, err := ConvertMermaidToWhiteboard(erSrc, 0, 0)
+	if err != nil || len(elems) < 5 {
+		t.Fatalf("ConvertMermaidToWhiteboard failed for erDiagram: elems=%d err=%v", len(elems), err)
+	}
+	// A table becomes one element, with a line for each of its columns.
+	if !slices.ContainsFunc(elems, func(el *whiteboard.Element) bool {
+		return strings.HasPrefix(el.Text, "shop_tree_daily\n") && strings.Contains(el.Text, "\nshop_id  String  ") && strings.HasSuffix(el.Text, "\nshop_name  String")
+	}) {
+		t.Fatal("no whiteboard element holds the rows of shop_tree_daily")
+	}
+
+	// Vector PDF export should render ER entity cards and Crow's Foot markers cleanly.
+	pdfEd := New(erMD)
+	opts := Options{Width: 700, Theme: ui.LightTheme()}
+	tops := pdfEd.Paginate(opts, 1027)
+	if len(tops) == 0 {
+		t.Fatal("Paginate produced no pages for erDiagram")
+	}
+	var pdfBuf bytes.Buffer
+	pw := pdf.NewWriter(&pdfBuf, "ER PDF")
+	for i, top := range tops {
+		bottom := top + 1027
+		if i+1 < len(tops) {
+			bottom = tops[i+1]
+		}
+		vp := pw.NewVectorPage(pdf.A4Width, pdf.A4Height)
+		pdfEd.ExportVectorPage(vp, opts, top, bottom, i, len(tops), tops, 794, 1123, 48)
+		if err := pw.FinishVectorPage(vp); err != nil {
+			t.Fatalf("FinishVectorPage %d: %v", i, err)
+		}
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("pdf.Writer.Close: %v", err)
+	}
+	if !bytes.HasPrefix(pdfBuf.Bytes(), []byte("%PDF-")) || pdfBuf.Len() < 1000 {
+		t.Fatalf("unexpected vector PDF output for erDiagram: len=%d", pdfBuf.Len())
+	}
+
+	// Offscreen PNG export (used by DOCX bridge) should succeed with non-empty image.
+	pngBytes, pwDIP, phDIP, err := RenderMermaidPNG(erSrc, 700, ui.LightTheme(), Page{}, 2)
+	if err != nil || len(pngBytes) < 200 || pwDIP <= 0 || phDIP <= 0 {
+		t.Fatalf("RenderMermaidPNG failed for erDiagram: len=%d size=%.1fx%.1f err=%v", len(pngBytes), pwDIP, phDIP, err)
 	}
 }
 

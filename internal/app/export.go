@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strings"
 
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
@@ -71,7 +72,8 @@ func sanitizeName(title string) string {
 // htmlPage is a document exported as a web page: semantic HTML in a page
 // of its own, readable without ArcMD, its images beside it as the
 // document's are.
-func htmlPage(title, body string) string {
+func htmlPage(title, body string, fontCSS ...string) string {
+	customFonts := strings.Join(fontCSS, "\n")
 	return `<!doctype html>
 <html lang="` + htmlLang() + `">
 <head>
@@ -93,12 +95,23 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: 
 kbd { font: 500 0.85em/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #fff; color: #1f2329; border: 1px solid #d0d7de; border-bottom-width: 2px; border-radius: 5px; padding: .12em .4em; box-shadow: inset 0 -1px 0 #d0d7de; }
 pre code { background: none; padding: 0; }
 ` + editor.CodeTokenCSS(pageStyle(false).Tokens) + `figure { margin: 1em 0; }
+figure.arcmd-figure figcaption { margin-top: 6px; font-size: 13px; color: #646a73; }
 figure.arcmd-mermaid { margin: 1.2em 0; text-align: center; }
 figure.arcmd-mermaid svg { max-width: 100%; height: auto; }
 figure.arcmd-mermaid .arcmd-diagram-dark { display: none; }
 table { border-collapse: collapse; margin: .8em 0; }
 th, td { border: 1px solid #dee0e3; padding: 6px 12px; text-align: left; }
 th { background: #f5f6f7; }
+table[data-style="horizontal"] th, table[data-style="horizontal"] td { border: none; border-bottom: 1px solid #dee0e3; background: transparent; }
+table[data-style="horizontal"]:not([data-header="false"]) tr:first-child th { border-bottom: 1.5px solid #c9cdd4; }
+table[data-style="three-line"] { border-top: 2px solid #1f2329; border-bottom: 2px solid #1f2329; }
+table[data-style="three-line"] th, table[data-style="three-line"] td { border: none; background: transparent; }
+table[data-style="three-line"]:not([data-header="false"]) tr:first-child th { border-bottom: 1px solid #646a73; }
+table[data-style="striped"] { border: 1px solid #dee0e3; }
+table[data-style="striped"] th, table[data-style="striped"] td { border-left: none; border-right: none; }
+table[data-style="striped"][data-header-col="true"] th[scope="row"], table[data-style="striped"][data-header-col="true"] tr:first-child th:first-child { border-right: 1px solid #dee0e3; }
+table[data-style="striped"]:not([data-header="false"]) tbody tr:nth-child(odd):not(:first-child) td { background: #f8f8f9; }
+table[data-style="striped"][data-header="false"] tbody tr:nth-child(even) td { background: #f8f8f9; }
 img { max-width: 100%; border-radius: 8px; }
 hr { border: 0; border-top: 1px solid #dee0e3; margin: 1.5em 0; }
 details { margin: .5em 0; }
@@ -112,9 +125,20 @@ li > .arcmd-bg { margin: 0; }
   figure.arcmd-mermaid .arcmd-diagram-dark { display: inline; }
 ` + editor.CodeTokenCSS(pageStyle(true).Tokens) + editor.BlockBackgroundCSS(pageStyle(true).CellFills) + `  kbd { background: #2b2c30; color: #e3e4e7; border-color: #46484f; box-shadow: inset 0 -1px 0 #46484f; }
   blockquote { border-color: #3a3b40; color: #a6a8ad; }
+  figure.arcmd-figure figcaption { color: #a6a8ad; }
   th, td, hr { border-color: #3a3b40; }
+  table[data-style="horizontal"] th, table[data-style="horizontal"] td { background: transparent; border-bottom-color: #3a3b40; }
+  table[data-style="horizontal"]:not([data-header="false"]) tr:first-child th { border-bottom-color: #555a64; }
+  table[data-style="three-line"] { border-top-color: #d5d8df; border-bottom-color: #d5d8df; }
+  table[data-style="three-line"] th, table[data-style="three-line"] td { background: transparent; }
+  table[data-style="three-line"]:not([data-header="false"]) tr:first-child th { border-bottom-color: #6e7480; }
+  table[data-style="striped"] { border-color: #3a3b40; }
+  table[data-style="striped"][data-header-col="true"] th[scope="row"], table[data-style="striped"][data-header-col="true"] tr:first-child th:first-child { border-right-color: #3a3b40; }
+  table[data-style="striped"]:not([data-header="false"]) tbody tr:nth-child(odd):not(:first-child) td { background: #252629; }
+  table[data-style="striped"][data-header="false"] tbody tr:nth-child(even) td { background: #252629; }
   a { color: #6b9bff; }
 }
+` + customFonts + `
 </style>
 </head>
 <body>
@@ -128,8 +152,22 @@ li > .arcmd-bg { margin: 0; }
 
 // htmlLang is the page's language as HTML names it.
 func htmlLang() string {
-	if i18n.English() {
+	switch {
+	case i18n.English():
 		return "en"
+	case i18n.Traditional():
+		return "zh-TW"
+	}
+	return "zh-CN"
+}
+
+// docxEastAsiaLang is the language Word reads a document's Chinese text
+// as: Traditional for an interface in Traditional Chinese, Simplified
+// otherwise. Unlike htmlLang it stays Chinese for an English interface,
+// since it names only the East Asian text.
+func docxEastAsiaLang() string {
+	if i18n.Traditional() {
+		return "zh-TW"
 	}
 	return "zh-CN"
 }
@@ -144,9 +182,10 @@ func (a *App) exportHTML() {
 	d.ed.UnmarkText()
 	doc := a.documentForExport(d)
 	page := htmlPage(docName(d.title()), editor.ExportHTMLPage(doc, editor.HTMLTheme{
-		Light: editor.HTMLStyle{Theme: documentTheme(false), Page: pageStyle(false)},
-		Dark:  editor.HTMLStyle{Theme: documentTheme(true), Page: pageStyle(true)},
-	}))
+		Light:     editor.HTMLStyle{Theme: documentTheme(false), Page: pageStyle(false)},
+		Dark:      editor.HTMLStyle{Theme: documentTheme(true), Page: pageStyle(true)},
+		LatinFont: a.prefs.BodyLatinFamily() != "",
+	}), a.htmlFontCSS())
 	root, nameOnDisk, err := fileLocation(d.space, d.rel)
 	if err != nil {
 		a.notify("导出失败。%v", err)

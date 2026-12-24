@@ -325,3 +325,35 @@ func TestObsidianImageReferencesInSpaceAndExternalIsolation(t *testing.T) {
 		t.Fatal("external space scanned sibling folders for bare image filename")
 	}
 }
+
+func TestPaletteFromMissingImageDoesNotLeakInputToAlt(t *testing.T) {
+	a, tt := newTestApp(t)
+	if err := vault.Write(root(a), "Missing.md", "![缺失图](assets/not-found.png)\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("Missing.md")
+	tt.Frame()
+
+	// Simulate clicking the missing-image card (sets deferred ed.RequestFocus = true)
+	// and immediately opening the command palette before the next frame consumes it.
+	a.doc.ed.FocusBlock(a.doc.ed.Doc.Blocks[0].ID)
+	a.doc.ed.Focus()
+	a.openPalette()
+	tt.Frame()
+
+	if !a.palette.open {
+		t.Fatal("expected command palette to be open")
+	}
+	if a.doc.ed.RequestFocus {
+		t.Fatal("openPalette did not clear pending document RequestFocus")
+	}
+	tt.Type("右对齐")
+	tt.Frame()
+	if a.palette.query != "右对齐" {
+		t.Fatalf("palette query = %q, want 右对齐", a.palette.query)
+	}
+	if got := a.doc.ed.Doc.Blocks[0].Text(); got != "缺失图" {
+		t.Fatalf("missing image alt was corrupted by palette input: got %q, want 缺失图", got)
+	}
+}

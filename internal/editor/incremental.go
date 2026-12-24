@@ -250,7 +250,7 @@ func (e *Editor) shiftFollowing(after int, bottom, dy float32, decStart, decEnd 
 	}
 	for j := range e.resizers {
 		rs := e.indexedResizer(j)
-		if rs.y >= bottom {
+		if rs.id != owner && rs.y >= bottom {
 			rs.y += dy
 		}
 	}

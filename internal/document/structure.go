@@ -61,6 +61,17 @@ func (e *Engine) removeLeaf(leaf Leaf, backward bool) {
 		e.removeTop(i, backward)
 		return
 	}
+	if cols, _, colIdx, _ := e.findBlockInColumns(leaf.Block.ID); cols != nil && IsImageRow(cols) {
+		if _, unwrappedAt, _, ok := e.detachBlockForMove(leaf.Block.ID); ok {
+			if unwrappedAt >= 0 {
+				e.FocusBlock(e.Doc.Blocks[unwrappedAt].ID)
+				return
+			}
+			nextCol := min(colIdx, len(cols.Children)-1)
+			e.FocusBlock(cols.Children[nextCol].Children[0].ID)
+			return
+		}
+	}
 	parent, index := e.find(leaf.Block.ID)
 	if parent == nil {
 		return
@@ -140,6 +151,12 @@ func (e *Engine) Join(backward bool) bool {
 		case len(owner.Children) > 0 && Empty(owner):
 			// An emptied table or column layout goes as a whole.
 			e.removeTop(e.topIndex(owner.ID), backward)
+		case here.Block.Kind == "paragraph" && here.Block.Text() == "" && here.Block.Align != "" && len(here.Block.Children) == 0:
+			// Deleting at the edge of an empty aligned paragraph clears the
+			// alignment instead of merging, so the centered layout that a line
+			// inherits from the one above can be undone with Backspace/Delete.
+			here.Block.Align = ""
+			e.Anchor, e.Caret = here.Start, here.Start
 		case isRule(here.Block) || isMedia(here.Block) && here.Block.Text() == "":
 			e.removeLeaf(here, backward)
 		case backward && here.Block.Kind != "paragraph" && here.Block.Kind != "cell" && !isMedia(here.Block) && !(isVerbatim(here.Block) && here.Block.Text() != ""):
@@ -200,6 +217,27 @@ func (e *Engine) step(there *Leaf, backward bool) {
 func (e *Engine) replaceAcross(a, z int, text string, style Style) {
 	leaves := e.Doc.Leaves()
 	first, last := e.LeafAt(a), e.LeafAt(z)
+	// A cross-row selection between two cells of one table highlights and copies
+	// their expanded rectangle (see Fragment and Editor.cellRange), so replacing
+	// or clearing it must stay inside that rectangle instead of sweeping across
+	// unselected cells in document order.
+	if first.Block != nil && last.Block != nil &&
+		first.Block != last.Block &&
+		first.Block.Kind == "cell" && last.Block.Kind == "cell" &&
+		first.Owner != "" && first.Owner == last.Owner {
+		if table, r0, c0, ok0 := e.Doc.CellAt(first.Block.ID); ok0 {
+			if t1, r1, c1, ok1 := e.Doc.CellAt(last.Block.ID); ok1 && t1 == table {
+				cr := Expand(table, CellRange{
+					Row0: min(r0, r1), Col0: min(c0, c1),
+					Row1: max(r0, r1), Col1: max(c0, c1),
+				})
+				if cr.Row0 < cr.Row1 {
+					e.replaceCellRange(table, cr, text, style)
+					return
+				}
+			}
+		}
+	}
 	span := map[string][2]int{}
 	for _, leaf := range leaves {
 		s, ok := span[leaf.Owner]
@@ -273,6 +311,39 @@ func (e *Engine) replaceAcross(a, z int, text string, style Style) {
 	for _, leaf := range e.Doc.Leaves() {
 		if leaf.Block == target {
 			e.Anchor, e.Caret = leaf.Start+offset+Len(text), leaf.Start+offset+Len(text)
+		}
+	}
+	e.applyTypingAfterReplace(text, style, false)
+}
+
+func (e *Engine) replaceCellRange(table *Block, cr CellRange, text string, style Style) {
+	covered := CoveredCells(table)
+	var target *Block
+	for ri := max(0, cr.Row0); ri <= min(cr.Row1, len(table.Children)-1); ri++ {
+		row := table.Children[ri]
+		for ci := max(0, cr.Col0); ci <= min(cr.Col1, len(row.Children)-1); ci++ {
+			cell := row.Children[ci]
+			if covered[cell] {
+				continue
+			}
+			cell.Runs = nil
+			cell.Comments = nil
+			if target == nil {
+				target = cell
+			}
+		}
+	}
+	if target == nil {
+		return
+	}
+	if text != "" {
+		target.Runs = Compact([]Run{{Text: text, Style: style}})
+	}
+	for _, leaf := range e.Doc.Leaves() {
+		if leaf.Block == target {
+			pos := leaf.Start + Len(text)
+			e.Anchor, e.Caret = pos, pos
+			break
 		}
 	}
 	e.applyTypingAfterReplace(text, style, false)

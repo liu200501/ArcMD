@@ -117,41 +117,59 @@ func (e *Engine) MoveBlocks(ids []string, to int) {
 	})
 }
 
-// ShiftBlocks moves the top-level blocks ids one place up (delta -1) or
-// down (1) past the block beside them.
-func (e *Engine) ShiftBlocks(ids []string, delta int) {
+// ShiftBlocks moves the top-level blocks ids one visible band up (delta -1) or
+// down (1) past the block (or folded section) beside them, reporting whether
+// any block moved.
+func (e *Engine) ShiftBlocks(ids []string, delta int) bool {
 	set := e.topSet(ids)
-	if len(set) == 0 {
-		return
+	if len(set) == 0 || delta == 0 {
+		return false
 	}
+	bands := siblingBands(e.Doc.Blocks, e.IsFolded)
 	if delta < 0 {
-		if set[0] == 0 {
-			return
+		firstBand := bandIndexOf(bands, set[0])
+		if firstBand <= 0 {
+			return false
 		}
-		e.MoveBlocks(ids, set[0]-1)
-		return
+		e.MoveBlocks(ids, bands[firstBand-1].start)
+		return true
 	}
-	last := set[len(set)-1]
-	if last+1 >= len(e.Doc.Blocks) {
-		return
+	lastBand := bandIndexOf(bands, set[len(set)-1])
+	if lastBand < 0 || lastBand >= len(bands)-1 {
+		return false
 	}
-	e.MoveBlocks(ids, last+2)
+	e.MoveBlocks(ids, bands[lastBand+1].end+1)
+	return true
 }
 
 // SetBlocksKind turns the text blocks among ids into kind (at level, for a
 // heading). Tables, columns, images, rules and formulas stay what they are.
 func (e *Engine) SetBlocksKind(ids []string, kind string, level int) {
 	// Only the blocks named: what a folded one hides keeps its kind.
-	set := e.exactSet(ids)
 	e.Edit(func() {
-		for _, i := range set {
+		if groupsParagraphs(kind) {
+			want := make(map[string]bool, len(ids))
+			for _, id := range ids {
+				want[id] = true
+			}
+			leaves := e.Doc.Leaves()
+			selected := leaves[:0]
+			for _, leaf := range leaves {
+				if leaf.Parent == &e.Doc.Blocks && want[leaf.Block.ID] {
+					selected = append(selected, leaf)
+				}
+			}
+			e.groupParagraphs(selected, kind)
+			return
+		}
+		for _, i := range e.exactSet(ids) {
 			b := e.Doc.Blocks[i]
+			if len(b.Children) != 0 {
+				continue
+			}
 			switch b.Kind {
 			case "paragraph", "heading", "quote", "bullet", "numbered", "task", "code", "callout", "toggle":
 			default:
-				continue
-			}
-			if kind == "code" && b.Kind == "callout" || kind == "callout" && b.Kind == "code" {
 				continue
 			}
 			e.setBlockKind(b, kind, level)

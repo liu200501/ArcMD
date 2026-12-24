@@ -1237,3 +1237,124 @@ func TestLexCodeNewlineNormalizationAndOrderedRestarts(t *testing.T) {
 	}
 	_ = runMacOSTextutil(t, data)
 }
+
+func TestCalloutKeepsParagraphsAndListInOneCell(t *testing.T) {
+	doc := document.New()
+	doc.Blocks = []*document.Block{{ID: "alert", Kind: "callout", Emoji: "💡", Children: []*document.Block{
+		document.NewBlock("paragraph", "Start here"),
+		document.NewBlock("bullet", "Check results"),
+	}}, document.NewBlock("paragraph", "After")}
+	data, err := Export(doc, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xml := string(validateDOCXArchive(t, data)["word/document.xml"])
+	table, after, ok := strings.Cut(xml, "</w:tbl>")
+	if !ok || strings.Count(table, "💡") != 1 || !strings.Contains(table, "<w:numPr>") ||
+		!strings.Contains(table, "Start here") || !strings.Contains(table, "Check results") || !strings.Contains(after, "After") {
+		t.Fatal("callout content or shared icon missing from DOCX")
+	}
+}
+
+func TestBlockquoteKeepsListInBorderedCell(t *testing.T) {
+	doc := document.New()
+	doc.Blocks = []*document.Block{{ID: "quote", Kind: "blockquote", Children: []*document.Block{
+		document.NewBlock("paragraph", "Intro"),
+		document.NewBlock("numbered", "First option"),
+		document.NewBlock("numbered", "Second option"),
+	}}, document.NewBlock("paragraph", "After")}
+	data, err := Export(doc, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xml := string(validateDOCXArchive(t, data)["word/document.xml"])
+	table, after, ok := strings.Cut(xml, "</w:tbl>")
+	if !ok || !strings.Contains(table, `<w:left w:val="single"`) || strings.Count(table, "<w:numPr>") != 2 ||
+		!strings.Contains(table, "Intro") || !strings.Contains(table, "Second option") || !strings.Contains(after, "After") {
+		t.Fatalf("quoted list was not contained in one bordered cell: %s", xml)
+	}
+}
+
+func TestEastAsiaLanguage(t *testing.T) {
+	doc := document.New()
+	doc.Blocks = []*document.Block{document.NewBlock("paragraph", "繁體中文")}
+	for _, tc := range []struct{ lang, want, font, alt string }{
+		{"", `w:eastAsia="zh-CN"`, "PingFang SC", "Microsoft YaHei"},
+		{"zh-TW", `w:eastAsia="zh-TW"`, "PingFang TC", "Microsoft JhengHei"},
+		{"zh-Hant-HK", `w:eastAsia="zh-Hant-HK"`, "PingFang TC", "Microsoft JhengHei"},
+		{"zh-Hans-HK", `w:eastAsia="zh-Hans-HK"`, "PingFang SC", "Microsoft YaHei"},
+	} {
+		data, err := Export(doc, Options{EastAsiaLang: tc.lang})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := validateDOCXArchive(t, data)
+		styles, fonts := string(files["word/styles.xml"]), string(files["word/fontTable.xml"])
+		if !strings.Contains(styles, `<w:lang w:val="en-US" `+tc.want) {
+			t.Errorf("EastAsiaLang %q: styles.xml lacks %s", tc.lang, tc.want)
+		}
+		if !strings.Contains(styles, `w:eastAsia="`+tc.font+`"`) {
+			t.Errorf("EastAsiaLang %q: default font is not %s", tc.lang, tc.font)
+		}
+		if !strings.Contains(fonts, `<w:font w:name="`+tc.font+`"><w:altName w:val="`+tc.alt+`"/>`) {
+			t.Errorf("EastAsiaLang %q: fontTable lacks %s with %s in its place", tc.lang, tc.font, tc.alt)
+		}
+		for name, part := range files {
+			if strings.Contains(string(part), "PingFang") && name != "word/styles.xml" && name != "word/fontTable.xml" {
+				t.Errorf("%s names a Chinese font; it should inherit the default", name)
+			}
+		}
+	}
+}
+
+func TestImageBlockDefaultLeftAlignment(t *testing.T) {
+	doc := document.New()
+	leftImg := document.NewBlock("image", "Default Left")
+	leftImg.URL = "assets/left.png"
+	centerImg := document.NewBlock("image", "Explicit Center")
+	centerImg.URL = "assets/center.png"
+	centerImg.Align = "center"
+	filenameAltImg := document.NewBlock("image", "a.png")
+	filenameAltImg.URL = "assets/a.png"
+	stemAltImg := document.NewBlock("image", "b")
+	stemAltImg.URL = "assets/b.png"
+	pastedAltImg := document.NewBlock("image", "粘贴的图片")
+	pastedAltImg.URL = "assets/c.png"
+	doc.Blocks = []*document.Block{leftImg, centerImg, filenameAltImg, stemAltImg, pastedAltImg}
+
+	pngBytes := makeSolidPNG(120, 60, color.RGBA{51, 109, 244, 255})
+	data, err := Export(doc, Options{
+		LoadImage: func(u string) (*RenderedMedia, error) {
+			return &RenderedMedia{Data: pngBytes, Ext: "png", WidthDIP: 120, HeightDIP: 60}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xml := string(validateDOCXArchive(t, data)["word/document.xml"])
+	if got := strings.Count(xml, `<w:jc w:val="left"/>`); got < 5 {
+		t.Fatalf("expected default left images and caption (>=5 left jc), got %d in:\n%s", got, xml)
+	}
+	if got := strings.Count(xml, `<w:jc w:val="center"/>`); got < 2 {
+		t.Fatalf("expected explicit centered image and caption (>=2 center jc), got %d in:\n%s", got, xml)
+	}
+	if !strings.Contains(xml, "Default Left") || !strings.Contains(xml, "Explicit Center") {
+		t.Fatalf("real captions missing from DOCX:\n%s", xml)
+	}
+	if got := strings.Count(xml, `<w:pStyle w:val="Caption"/>`); got != 2 {
+		t.Fatalf("expected only 2 caption paragraphs (default filename/pasted alts omitted), got %d in:\n%s", got, xml)
+	}
+}
+
+func TestCustomInlineColorFlattening(t *testing.T) {
+	e := exporter{}
+	st := document.Style{Color: "#7A0D00", Background: "#00000080"}
+	rp := e.styleToRunProps(st, false, false, inlineContext{})
+	if rp.shdFill != "7F7F7F" || rp.colorHex != "7A0D00" {
+		t.Fatal(rp)
+	}
+	st.Color = "#FF000000"
+	if rp = e.styleToRunProps(st, false, false, inlineContext{}); rp.colorHex != rp.shdFill {
+		t.Fatal(rp)
+	}
+}

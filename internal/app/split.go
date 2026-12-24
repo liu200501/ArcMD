@@ -331,9 +331,7 @@ func (a *App) separateSplit() {
 	if !a.confirmLeaveDocs(leaving, a.separateSplit) {
 		return
 	}
-	for _, d := range leaving {
-		a.rememberReadingPosition(d)
-	}
+	a.rememberPanePositions()
 	s.panes = slices.Delete(s.panes, s.active, s.active+1)
 	s.active = min(s.active, len(s.panes)-1)
 	a.equalSplit()
@@ -356,7 +354,11 @@ func (a *App) separateSplit() {
 	a.modelChanged()
 }
 
-func (a *App) suspendSplit() { a.syncSplit(); a.split = nil }
+func (a *App) suspendSplit() {
+	a.syncSplit()
+	a.rememberPanePositions()
+	a.split = nil
+}
 
 func (a *App) restoreSplit(s *splitGroup, index int) bool {
 	if s == nil {
@@ -414,19 +416,29 @@ func (a *App) residentDocument(id, rel string) *document {
 	return nil
 }
 
+// visibleDocuments lists the documents on screen: the active pane or split
+// panes, plus the database record peek, which is drawn beside the board, table
+// or gallery. The peek must count as visible, or the window maintenance evicts
+// its decoded images every frame and pictures in a record never appear.
 func (a *App) visibleDocuments() []*document {
 	a.syncSplit()
-	if a.split == nil {
-		if a.doc != nil {
-			return []*document{a.doc}
-		}
-		return nil
-	}
 	var out []*document
-	for _, p := range a.split.panes {
-		if p.doc != nil {
-			out = append(out, p.doc)
+	seen := map[*document]bool{}
+	add := func(d *document) {
+		if d != nil && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
 		}
+	}
+	if a.split == nil {
+		add(a.doc)
+	} else {
+		for _, p := range a.split.panes {
+			add(p.doc)
+		}
+	}
+	if a.dbPeek.open {
+		add(a.dbPeek.doc)
 	}
 	return out
 }
@@ -573,6 +585,7 @@ func (a *App) runPaletteAction(act action) {
 }
 
 func (a *App) replaceReferences(old, replacement *document) {
+	preserveDocumentViewState(old, replacement)
 	if a.doc == old {
 		a.doc = replacement
 	}
@@ -675,6 +688,12 @@ func (a *App) grouped(sp *space.Space, rel string) bool {
 // A suspended group's conflict must be reachable even when it prevents
 // navigation. Reveal it directly, without re-entering the save guard.
 func (a *App) showSaveFailure(d *document) {
+	// A detached editor already has a window for its conflict. Installing it
+	// as the main document as well would replace an unrelated draft.
+	if w := a.windowOf(d.space.ID, d.rel); w != nil && w.doc == d {
+		w.win.Focus()
+		return
+	}
 	if a.activateDocument(d) {
 		d.ed.Focus()
 		return

@@ -340,7 +340,7 @@ func TestQuickActionsAndCustomizeToolbarMenu(t *testing.T) {
 
 		w := c.Size().Get().Width
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-			ed.Corner()
+			ed.Corner(ed.SetReadOnly)
 			View(ed, Options{
 				Width:              w,
 				Theme:              c.Theme(),

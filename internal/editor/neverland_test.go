@@ -1062,8 +1062,8 @@ func TestTableColumnDragReorderAndEqualWidthSnap(t *testing.T) {
 	id2 := e2.Doc.Blocks[0].ID
 	e2.Engine.SetWidths(id2, []float32{200, 400})
 	tt2.Frame()
-	if len(e2.resizers) != 1 {
-		t.Fatalf("expected 1 column resizer, got %d", len(e2.resizers))
+	if len(e2.resizers) != 4 {
+		t.Fatalf("expected 4 resizers (2 column + 2 row height), got %d", len(e2.resizers))
 	}
 	res := e2.resizers[0]
 	bounds2, _ := tt2.Find("文档")

@@ -52,12 +52,15 @@ func TestBlockImageContextMenuLocalRemoteBrokenAndReadOnly(t *testing.T) {
 				}
 				return ""
 			},
-			CopyImage:          func(u string) { copiedImg = append(copiedImg, u) },
-			SaveImageAs:        func(u string) { savedImg = append(savedImg, u) },
-			OpenImageExternal:  func(u string) { openedExt = append(openedExt, u) },
-			RevealImage:        func(u string) { revealed = append(revealed, u) },
-			ReplaceImage:       func(id, u string) { replaced = append(replaced, u) },
-			TransformImage:     func(id string, at int, u string, op ImageTransform) { transforms = append(transforms, op) },
+			CopyImage:         func(u string) { copiedImg = append(copiedImg, u) },
+			SaveImageAs:       func(u string) { savedImg = append(savedImg, u) },
+			OpenImageExternal: func(u string) { openedExt = append(openedExt, u) },
+			RevealImage:       func(u string) { revealed = append(revealed, u) },
+			ReplaceImage:      func(id, u string) { replaced = append(replaced, u) },
+			EditImage: func(req ImageEdit) (ImageEditResult, error) {
+				transforms = append(transforms, req.Transform)
+				return ImageEditResult{Src: req.Src}, nil
+			},
 			ReloadImage:        func(u string) { reloaded = append(reloaded, u) },
 			UploadImageToHost:  func(id string, at int, u string) { uploaded = append(uploaded, u) },
 			DownloadImageLocal: func(id string, at int, u string) { downloaded = append(downloaded, u) },
@@ -79,12 +82,12 @@ func TestBlockImageContextMenuLocalRemoteBrokenAndReadOnly(t *testing.T) {
 			t.Fatalf("local image menu missing %q; got %v", want, menu)
 		}
 	}
-	if err := choosePopoverItem(tt, "大小与对齐", "左对齐"); err != nil {
-		t.Fatalf("choose 左对齐: %v", err)
+	if err := choosePopoverItem(tt, "大小与对齐", "居中"); err != nil {
+		t.Fatalf("choose 居中: %v", err)
 	}
 	tt.Frame()
-	if e.Doc.Blocks[0].Align != "left" {
-		t.Fatalf("expected align=left, got %q", e.Doc.Blocks[0].Align)
+	if e.Doc.Blocks[0].Align != "center" {
+		t.Fatalf("expected align=center, got %q", e.Doc.Blocks[0].Align)
 	}
 
 	localPic, _ = tt.Find("查看图片：pic.png")
@@ -113,8 +116,27 @@ func TestBlockImageContextMenuLocalRemoteBrokenAndReadOnly(t *testing.T) {
 		t.Fatalf("choose 复制 Markdown: %v", err)
 	}
 	tt.Frame()
-	if got := tt.Clipboard(); !strings.Contains(got, `src="assets/pic.png"`) || !strings.Contains(got, `align="left"`) {
+	if got := tt.Clipboard(); !strings.Contains(got, `src="assets/pic.png"`) || !strings.Contains(got, `align="center"`) {
 		t.Fatalf("clipboard markdown = %q", got)
+	}
+
+	localPic, _ = tt.Find("查看图片：pic.png")
+	tt.RightClickAt(ui.Point{X: localPic.X + localPic.W/2, Y: localPic.Y + localPic.H/2})
+	if err := choosePopoverItem(tt, "大小与对齐", "左对齐"); err != nil {
+		t.Fatalf("choose 左对齐: %v", err)
+	}
+	tt.Frame()
+	if e.Doc.Blocks[0].Align != "" {
+		t.Fatalf("expected default left align empty, got %q", e.Doc.Blocks[0].Align)
+	}
+	localPic, _ = tt.Find("查看图片：pic.png")
+	tt.RightClickAt(ui.Point{X: localPic.X + localPic.W/2, Y: localPic.Y + localPic.H/2})
+	if err := choosePopoverItem(tt, "复制更多", "复制 Markdown"); err != nil {
+		t.Fatalf("choose 复制 Markdown after left: %v", err)
+	}
+	tt.Frame()
+	if got := tt.Clipboard(); !strings.Contains(got, `src="assets/pic.png"`) || strings.Contains(got, `align=`) {
+		t.Fatalf("left-aligned clipboard markdown should omit align, got %q", got)
 	}
 
 	localPic, _ = tt.Find("查看图片：pic.png")
@@ -247,11 +269,14 @@ func TestInlineImageContextMenuAndTextSelectionIsolation(t *testing.T) {
 			CopyImage:          func(u string) { copiedImg = append(copiedImg, u) },
 			SaveImageAs:        func(u string) { savedImg = append(savedImg, u) },
 			ReplaceInlineImage: func(at int, u string) { replacedAt = at },
-			TransformImage:     func(id string, at int, u string, op ImageTransform) { inTrans = append(inTrans, op) },
-			UploadImageToHost:  func(id string, at int, u string) { uploadedAt = at },
-			CanTrashImage:      func(u string) bool { return true },
-			TrashImageFile:     func(u string) bool { trashedPath = u; return true },
-			OpenLink:           func(u string) { openedLink = u },
+			EditImage: func(req ImageEdit) (ImageEditResult, error) {
+				inTrans = append(inTrans, req.Transform)
+				return ImageEditResult{Src: req.Src}, nil
+			},
+			UploadImageToHost: func(id string, at int, u string) { uploadedAt = at },
+			CanTrashImage:     func(u string) bool { return true },
+			TrashImageFile:    func(u string) bool { trashedPath = u; return true },
+			OpenLink:          func(u string) { openedLink = u },
 		})
 	}, 900, 500)
 	focus(e, tt)

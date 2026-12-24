@@ -635,16 +635,27 @@ func (a *App) moreMenu() {
 			})
 		}, ui.Placement{Side: ui.SideRight, Offset: moreSubMenuOffset, EdgeMargin: 12})
 
+		if !noDoc && !wb && !isPDF && !isBook && !isMDZ && !isDB && d.mindMap == nil && !d.ed.ReadOnly {
+			actionRow(m.Item(), iconSearch, i18n.T("查找和替换"), a.keyLabel("replace"), false, false).OnClick(func() {
+				a.openDocumentFind(d, true)
+			})
+		}
 		{
 			printRow := actionRow(m.Item(), iconPrinter, i18n.T("打印…"), "", noDoc || isBook || isMDZ || isDB, false)
 			printRow.OnClick(func() {
 				a.printDoc()
 			})
 		}
+		if !noDoc && a.doc.supportsComments() {
+			cmtRow := actionRow(m.Item(), iconMessageSquareText, i18n.T("批注…"), a.firstKey("comments"), false, false)
+			cmtRow.OnClick(func() {
+				a.toggleCommentsPanel()
+			})
+		}
 		{
-			revealRow := actionRow(m.Item(), iconFolderOpen, i18n.RevealDocumentInFileManager(), "", noDoc, false)
+			revealRow := actionRow(m.Item(), iconFolderOpen, i18n.RevealDocumentInFileManager(), a.firstKey("reveal"), noDoc, false)
 			revealRow.OnClick(func() {
-				a.revealIn(d.space, d.rel)
+				a.revealDocument(d)
 			})
 		}
 

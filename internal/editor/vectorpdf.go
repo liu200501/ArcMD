@@ -276,13 +276,16 @@ func (e *Editor) exportVectorDecorations(
 			vp.Line(x, py(d.rect.Y+12.5), x+w, py(d.rect.Y+12.5), 1*sc, pdfRGBA(pg.Rule), false)
 
 		case "cell":
-			stripe := !d.header && d.rowIdx >= 1 && d.rowIdx%2 == 1 && d.tone == "" && pg.TableStripe.A > 0
-			if d.header || stripe || pg.CellFills[d.tone].A > 0 {
-				vp.PushClip(px(d.table.X), py(d.table.Y), pw(d.table.W), ph(d.table.H), 8*sc)
-				if d.header {
+			pal := tableStylePalette(pg, t)
+			hdrFill := tableCellShowsHeaderFill(d)
+			stripe := tableCellShowsStripeFill(d, pg)
+			if hdrFill || stripe || pg.CellFills[d.tone].A > 0 {
+				rad := float64(tableCornerRadius(d.tableStyle)) * sc
+				vp.PushClip(px(d.table.X), py(d.table.Y), pw(d.table.W), ph(d.table.H), rad)
+				if hdrFill {
 					vp.FillRect(x, y, w, h, 0, pdfRGBA(pg.TableHeader))
 				} else if stripe {
-					vp.FillRect(x, y, w, h, 0, pdfRGBA(pg.TableStripe))
+					vp.FillRect(x, y, w, h, 0, pdfRGBA(pal.stripe))
 				}
 				if fill, ok := pg.CellFills[d.tone]; ok && fill.A > 0 {
 					vp.FillRect(x, y, w, h, 0, pdfRGBA(fill))
@@ -291,7 +294,20 @@ func (e *Editor) exportVectorDecorations(
 			}
 
 		case "table":
-			vp.StrokeRect(x, y, w, h, 8*sc, 1*sc, pdfRGBA(pg.TableLine), false)
+			pal := tableStylePalette(pg, t)
+			switch d.tableStyle {
+			case document.TableStyleHorizontal:
+				sw, col := float64(1), pal.line
+				if d.hasHeaderRow && len(d.rows) <= 2 {
+					sw, col = 1.5, pal.horizHeaderRule
+				}
+				vp.Line(x, y+h, x+w, y+h, sw*sc, pdfRGBA(col), false)
+			case document.TableStyleThreeLine:
+				vp.Line(x, y+1*sy, x+w, y+1*sy, 2*sc, pdfRGBA(pal.threeStrong), false)
+				vp.Line(x, y+h-1*sy, x+w, y+h-1*sy, 2*sc, pdfRGBA(pal.threeStrong), false)
+			default:
+				vp.StrokeRect(x, y, w, h, 8*sc, 1*sc, pdfRGBA(pal.line), false)
+			}
 		}
 	}
 
@@ -301,11 +317,12 @@ func (e *Editor) exportVectorDecorations(
 			continue
 		}
 		x, y, w, h := px(d.rect.X), py(d.rect.Y), pw(d.rect.W), ph(d.rect.H)
-		if d.right {
-			vp.Line(x+w, y, x+w, y+h, 1*sc, pdfRGBA(pg.TableLine), false)
+		pal := tableStylePalette(pg, t)
+		if sw, col, ok := tableCellRightRule(d, pal); ok {
+			vp.Line(x+w, y, x+w, y+h, float64(sw)*sc, pdfRGBA(col), false)
 		}
-		if d.below {
-			vp.Line(x, y+h, x+w, y+h, 1*sc, pdfRGBA(pg.TableLine), false)
+		if sw, col, ok := tableCellBelowRule(d, pal); ok {
+			vp.Line(x, y+h, x+w, y+h, float64(sw)*sc, pdfRGBA(col), false)
 		}
 	}
 }
@@ -665,7 +682,7 @@ func (e *Editor) exportVectorMarker(
 			vp.FillRect(px(r.x-19.75), py(cy-2.5), 5*sx, 5*sy, 0, col)
 		}
 	case "numbered":
-		label := listNumber(max(1, r.number), r.leaf.Block.Indent) + "."
+		label := e.numberedMarkerLabel(r)
 		span := ui.Span{Text: label, Style: mygostyle.Of(mygostyle.FontSize(16), mygostyle.FontFeatures("tnum"))}
 		w, _ := textlayout.ShapeRichText([]ui.Span{span}, mygostyle.FontSize(16), 0).Size()
 		vp.DrawText(label, px(r.x-6-w), py(cy+5.5), float64(w)*sx, 16*sy, pdf.TextStyle{Family: pdf.FontSans}, col)
@@ -714,7 +731,7 @@ func (e *Editor) exportVectorFormula(
 				glyph, _ := utf8.DecodeRuneInString(op.Text)
 				vp.DrawMappedGlyph(glyph, op.Unicode, px(op.X), py(op.Y), float64(op.Size*scale)*sy, st, pdfRGBA(col))
 			} else {
-				vp.DrawText(op.Text, px(op.X), py(op.Y), 0, float64(op.Size*scale)*sy, st, pdfRGBA(col))
+				vp.DrawText(op.Text, px(op.X), py(op.Y), float64(op.W*scale)*sx, float64(op.Size*scale)*sy, st, pdfRGBA(col))
 			}
 		case "rule":
 			drawRule(op.X, op.Y, op.W, op.H)
@@ -772,6 +789,10 @@ func (e *Editor) exportVectorMermaid(
 	py := func(y float32) float64 { return float64(docY+y*scale-top+paperMargin) * sy }
 	lineScale := sc * float64(scale)
 
+	if len(diag.Ops) > 0 {
+		exportFlowchart(vp, &diag, px, py, lineScale, t, &pg)
+		diag.Shapes, diag.Paths = nil, nil
+	}
 	for _, s := range diag.Shapes {
 		if s.Role == mermaid.RoleSubgraph || s.Role == mermaid.RoleFragment {
 			exportMermaidShape(vp, s, px, py, sx*float64(scale), sy*float64(scale), lineScale, t, pg, blue, yellow)
@@ -791,20 +812,57 @@ func (e *Editor) exportVectorMermaid(
 		if lb.Role == mermaid.RoleSubgraph || lb.Role == mermaid.RoleFragment {
 			fg = pg.Caption
 		}
+		if lb.Ink.Kind != mermaid.InkNone {
+			fg = flowInk(lb.Ink, t, &pg)
+		}
 		if lb.Pill {
 			vp.FillRect(px(lb.X-4), py(lb.Y-1), float64((lb.W+8)*scale)*sx, float64((lb.H+2)*scale)*sy, 4*lineScale, pdfRGBA(t.Background.Alpha(0.92)))
 		}
-		tl := e.mermaidTextLayout(lb.Text, lb.Size, lb.Bold, lb.Align, max(8, lb.W))
-		_, th := tl.Size()
+		ml := e.mermaidLabelLayout(lb.Text, lb.Size, lb.Bold, lb.Align, max(8, lb.W))
+		_, th := ml.layout.Size()
 		startY := lb.Y + (lb.H-th)/2
-		lines := tl.Lines()
-		for _, ln := range lines {
-			sub := lb.Text[ui.UTF16ByteOffset(lb.Text, ln.Start):ui.UTF16ByteOffset(lb.Text, ln.End)]
-			if strings.TrimSpace(sub) == "" {
-				continue
+		if len(ml.objects) == 0 {
+			lines := ml.layout.Lines()
+			for _, ln := range lines {
+				sub := ml.visibleText[ui.UTF16ByteOffset(ml.visibleText, ln.Start):ui.UTF16ByteOffset(ml.visibleText, ln.End)]
+				if strings.TrimSpace(sub) == "" {
+					continue
+				}
+				lineX := lb.X + ln.Rect.X
+				vp.DrawText(sub, px(lineX), py(startY+ln.Baseline), float64(ln.Rect.W*scale)*sx, float64(lb.Size*scale)*sy, pdf.TextStyle{Family: pdf.FontSans, Bold: lb.Bold}, pdfRGBA(fg))
 			}
-			lineX := lb.X + ln.Rect.X
-			vp.DrawText(sub, px(lineX), py(startY+ln.Baseline), float64(ln.Rect.W*scale)*sx, float64(lb.Size*scale)*sy, pdf.TextStyle{Family: pdf.FontSans, Bold: lb.Bold}, pdfRGBA(fg))
+			continue
+		}
+		objRanges := make([][2]int, 0, len(ml.objects))
+		for _, o := range ml.objects {
+			objRanges = append(objRanges, [2]int{o.index, o.index + 1})
+		}
+		for _, ln := range ml.layout.Lines() {
+			for _, sub := range subtractRanges(ln.Start, ln.End, objRanges) {
+				txt := ml.visibleText[ui.UTF16ByteOffset(ml.visibleText, sub[0]):ui.UTF16ByteOffset(ml.visibleText, sub[1])]
+				if strings.TrimSpace(txt) == "" {
+					continue
+				}
+				rects := ml.layout.SelectionRects(ui.TextInputRange{Start: sub[0], End: sub[1]})
+				if len(rects) == 0 {
+					continue
+				}
+				rc := rects[0]
+				if len(rects) > 1 {
+					minX, maxX := rc.X, rc.X+rc.W
+					for _, alt := range rects[1:] {
+						minX = min(minX, alt.X)
+						maxX = max(maxX, alt.X+alt.W)
+					}
+					rc.X, rc.W = minX, maxX-minX
+				}
+				vp.DrawText(txt, px(lb.X+rc.X), py(startY+ln.Baseline), float64(rc.W*scale)*sx, float64(lb.Size*scale)*sy, pdf.TextStyle{Family: pdf.FontSans, Bold: lb.Bold}, pdfRGBA(fg))
+			}
+		}
+		ft := *t
+		ft.Text = fg
+		for _, o := range ml.objects {
+			e.exportVectorFormula(vp, o.box, docX+(lb.X+o.rect.X+o.padL)*scale, docY+(startY+o.rect.Y+o.padTop)*scale, scale, sx, sy, top, paperMargin, &ft)
 		}
 	}
 }
@@ -1094,7 +1152,7 @@ func (e *Editor) exportVectorRowText(
 	}
 
 	baseColor := t.Text
-	if r.leaf.Block.Kind == "image" {
+	if r.quoteItem != nil || r.leaf.Block.Kind == "image" {
 		baseColor = pg.Caption
 	}
 
@@ -1117,27 +1175,47 @@ func (e *Editor) exportVectorRowText(
 			continue
 		}
 		// Pass 1: inline span backgrounds (code pills, highlights, tags) and 3D keycaps.
-		for _, sg := range segs {
-			if mygostyle.Resolve(sg.span.Style).Background().A == 0 {
+		for si := 0; si < len(segs); {
+			sg := segs[si]
+			res := mygostyle.Resolve(sg.span.Style)
+			bg := res.Background()
+			if bg.A == 0 {
+				si++
 				continue
 			}
-			for _, sub := range subtractRanges(max(line.Start, sg.start), min(line.End, sg.end), objRanges) {
+			rad := res.Radius()
+			padding := res.Padding()
+			hasPadX := padding.Left > 0 || padding.Right > 0
+			segStart, segEnd := sg.start, sg.end
+			sj := si + 1
+			if !hasPadX {
+				for sj < len(segs) && segs[sj].start == segEnd {
+					r2 := mygostyle.Resolve(segs[sj].span.Style)
+					p2 := r2.Padding()
+					if r2.Background() == bg && r2.Radius() == rad && p2.Left <= 0 && p2.Right <= 0 {
+						segEnd = segs[sj].end
+						sj++
+						continue
+					}
+					break
+				}
+			}
+			for _, sub := range subtractRanges(max(line.Start, segStart), min(line.End, segEnd), objRanges) {
 				for _, rc := range r.layout.SelectionRects(ui.TextInputRange{Start: sub[0], End: sub[1]}) {
 					rx, ry, rw, rh := rc.X, rc.Y, rc.W, rc.H
-					rad := float64(mygostyle.Resolve(sg.span.Style).Radius()) * sc
-					padding := mygostyle.Resolve(sg.span.Style).Padding()
-					if padding.Left > 0 || padding.Right > 0 {
+					if hasPadX {
 						pl := max(padding.Left, 0)
 						pr := max(padding.Right, 0)
 						rx -= pl
 						rw += pl + pr
-					} else if mygostyle.Resolve(sg.span.Style).Radius() > 0 {
+					} else if rad > 0 {
 						rx -= 1.5
 						rw += 3
 					}
-					vp.FillRect(px(r.x-scrollX+rx), py(r.y+ry), pw(rw), ph(rh), rad, pdfRGBA(mygostyle.Resolve(sg.span.Style).Background()))
+					vp.FillRect(px(r.x-scrollX+rx), py(r.y+ry), pw(rw), ph(rh), float64(rad)*sc, pdfRGBA(bg))
 				}
 			}
+			si = sj
 		}
 		for _, kr := range kRuns {
 			a, z := max(line.Start, kr.start), min(line.End, kr.end)
@@ -1165,7 +1243,7 @@ func (e *Editor) exportVectorRowText(
 
 		// Pass 2: styled text runs, emoji sprites, underlines, strikethroughs.
 		for _, sg := range segs {
-			style := pdfTextStyleFor(font, sg.span)
+			style := e.pdfRowTextStyle(font, sg.span, r.tableHeader)
 			sz := mygostyle.Resolve(sg.span.Style).FontSize()
 			if sz <= 0 {
 				sz = font.Size
@@ -1196,7 +1274,41 @@ func (e *Editor) exportVectorRowText(
 						}
 						rc.X, rc.W = minX, maxX-minX
 					}
-					vp.DrawText(substr, px(r.x-scrollX+rc.X), py(baseline), pw(rc.W), float64(sz)*sy, style, pdfRGBA(col))
+					decX0, decX1 := rc.X, rc.X+rc.W
+					glyphRuns := r.layout.GlyphRuns(ui.TextInputRange{Start: chunk.start, End: chunk.end})
+					hasRTL := false
+					for _, gr := range glyphRuns {
+						if gr.RTL {
+							hasRTL = true
+							break
+						}
+					}
+					if !chunk.emoji && !hasRTL && len(glyphRuns) > 0 {
+						pdfRuns := make([]pdf.TextRun, 0, len(glyphRuns))
+						for _, gr := range glyphRuns {
+							gs := ui.UTF16ByteOffset(blockText, gr.Start)
+							ge := ui.UTF16ByteOffset(blockText, gr.End)
+							if ge <= gs {
+								continue
+							}
+							pdfRuns = append(pdfRuns, pdf.TextRun{
+								Text:      blockText[gs:ge],
+								X:         px(r.x - scrollX + gr.X),
+								W:         pw(gr.W),
+								BaselineY: py(r.y + gr.Baseline),
+							})
+						}
+						if len(pdfRuns) > 0 {
+							vp.DrawPositionedText(pdfRuns, py(baseline), float64(sz)*sy, style, pdfRGBA(col))
+							decX0 = glyphRuns[0].X
+							lastGR := glyphRuns[len(glyphRuns)-1]
+							decX1 = max(decX0, lastGR.X+lastGR.W)
+						} else {
+							vp.DrawText(substr, px(r.x-scrollX+rc.X), py(baseline), pw(rc.W), float64(sz)*sy, style, pdfRGBA(col))
+						}
+					} else {
+						vp.DrawText(substr, px(r.x-scrollX+rc.X), py(baseline), pw(rc.W), float64(sz)*sy, style, pdfRGBA(col))
+					}
 					if chunk.emoji {
 						e.drawEmojiSprite(vp, substr, sz, col, px(r.x-scrollX+rc.X), py(r.y+rc.Y), sx, sy)
 					}
@@ -1206,7 +1318,7 @@ func (e *Editor) exportVectorRowText(
 							dc = col
 						}
 						lw := max(0.75, float64(sz)*0.065*sy)
-						x0, x1 := px(r.x-scrollX+rc.X), px(r.x-scrollX+rc.X+rc.W)
+						x0, x1 := px(r.x-scrollX+decX0), px(r.x-scrollX+decX1)
 						if mygostyle.Resolve(sg.span.Style).Underline() {
 							uy := py(baseline + sz*0.14)
 							vp.Line(x0, uy, x1, uy, lw, pdfRGBA(dc), false)
@@ -1259,7 +1371,7 @@ func (e *Editor) exportVectorRowText(
 					alt = imageName(obj.image.URL)
 				}
 				if alt != "" {
-					vp.DrawText(alt, px(ox+4), py(oy+oh*0.72), pw(max(1, obj.rect.W-8)), float64(max(10, font.Size*0.78))*sy, pdfTextStyleFor(font, ui.Span{}), pdfRGBA(pg.Caption))
+					vp.DrawText(alt, px(ox+4), py(oy+oh*0.72), pw(max(1, obj.rect.W-8)), float64(max(10, font.Size*0.78))*sy, e.pdfTextStyleFor(font, ui.Span{}), pdfRGBA(pg.Caption))
 				}
 			}
 			continue
@@ -1294,7 +1406,11 @@ func (e *Editor) exportVectorRowText(
 			if !obj.script {
 				ox += 2
 			}
-			vp.DrawText(labelText, px(ox), py(r.y+obj.rect.Y+base), pw(obj.rect.W), float64(font.Size*0.72)*sy, pdfTextStyleFor(font, ui.Span{}), pdfRGBA(col))
+			noteSpan := ui.Span{}
+			if e.latinFontFamily != "" {
+				noteSpan.Style = mygostyle.Font(e.latinFontFamily)
+			}
+			vp.DrawText(labelText, px(ox), py(r.y+obj.rect.Y+base), pw(obj.rect.W), float64(font.Size*0.72)*sy, e.pdfTextStyleFor(font, noteSpan), pdfRGBA(col))
 		}
 	}
 
@@ -1364,6 +1480,30 @@ func pdfTextStyleFor(base textlayout.Font, sp ui.Span) pdf.TextStyle {
 		Bold:   int(mygostyle.Resolve(sp.Style).FontWeight()) >= 600 || base.Weight >= 600,
 		Italic: mygostyle.Resolve(sp.Style).Italic() || base.Italic,
 	}
+}
+
+func (e *Editor) pdfTextStyleFor(base textlayout.Font, sp ui.Span) pdf.TextStyle {
+	st := pdfTextStyleFor(base, sp)
+	family := base.Family
+	if custom := mygostyle.Resolve(sp.Style).Font(); custom != "" {
+		family = custom
+	}
+	if e.pdfCodeFont && family == e.codeFamily() {
+		st.Family = pdf.FontCode
+	} else if e.pdfBodyLatinFont && e.latinFontFamily != "" && family == e.latinFontFamily {
+		st.Family = pdf.FontBodyLatin
+	} else if e.pdfBodyFont && family == bodyFamily(e.fontFamily) {
+		st.Family = pdf.FontBody
+	}
+	return st
+}
+
+func (e *Editor) pdfRowTextStyle(base textlayout.Font, sp ui.Span, tableHeader bool) pdf.TextStyle {
+	st := e.pdfTextStyleFor(base, sp)
+	if tableHeader && int(mygostyle.Resolve(sp.Style).FontWeight()) >= 500 {
+		st.Bold = true
+	}
+	return st
 }
 
 func subtractRanges(a, b int, holes [][2]int) [][2]int {

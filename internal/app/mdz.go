@@ -20,6 +20,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/mdz"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
@@ -36,20 +37,33 @@ const (
 )
 
 type mdzState struct {
-	archive        *mdz.Archive
-	loadErr        error
-	pages          []string
-	currentPage    string
-	sidebarOpen    bool
-	history        []string
-	historyAt      int
-	editors        map[string]*editor.Editor
-	editorOrder    []string
-	images         map[string]editor.ImageResource
-	whiteboards    map[string]*whiteboard.Scene
-	pdfs           map[string]*pdfdoc.Document
-	books          map[string]*bookdoc.Document
-	pendingOutline bool
+	archive         *mdz.Archive
+	loadErr         error
+	pages           []string
+	currentPage     string
+	sidebarOpen     bool
+	writable        bool
+	hasSnapshot     bool
+	snapshotPath    string
+	history         []string
+	historyAt       int
+	editors         map[string]*editor.Editor
+	editorOrder     []string
+	pageBaselines   map[string][32]byte
+	pageCheckedRev  map[string]uint64
+	pageCheckedVer  map[string]uint64
+	pageDirty       map[string]bool
+	pageUnreadable  map[string]bool
+	injectedCover   map[string]string
+	pendingAssets   map[string][]byte
+	assetRev        uint64
+	pendingNotice   string
+	skippedNotified bool
+	images          map[string]editor.ImageResource
+	whiteboards     map[string]*whiteboard.Scene
+	pdfs            map[string]*pdfdoc.Document
+	books           map[string]*bookdoc.Document
+	pendingOutline  bool
 
 	previewReady   bool
 	previewTitle   string
@@ -76,6 +90,13 @@ func (m *mdzState) close() {
 	}
 	m.editors = nil
 	m.editorOrder = nil
+	m.pageBaselines = nil
+	m.pageCheckedRev = nil
+	m.pageCheckedVer = nil
+	m.pageDirty = nil
+	m.pageUnreadable = nil
+	m.injectedCover = nil
+	m.pendingAssets = nil
 	m.images = nil
 	m.whiteboards = nil
 	for _, pdfDoc := range m.pdfs {
@@ -95,6 +116,8 @@ func (m *mdzState) close() {
 		_ = m.archive.Close()
 		m.archive = nil
 	}
+	m.hasSnapshot = false
+	m.releaseSnapshotFile()
 }
 
 func (m *mdzState) pageCount() int {
@@ -128,15 +151,25 @@ func (m *mdzState) activeEditor() *editor.Editor {
 		doc.Blocks = []*model.Block{model.NewBlock("paragraph", fmt.Sprintf(i18n.T("无法读取包内文档：%v"), err))}
 		ed := editor.FromOwnedDocument(doc)
 		ed.ReadOnly = true
+		if m.pageUnreadable == nil {
+			m.pageUnreadable = make(map[string]bool)
+		}
+		m.pageUnreadable[m.currentPage] = true
 		m.putEditor(m.currentPage, ed)
 		return ed
 	}
 	doc := editor.ImportMarkdown(md)
 	if m.currentPage == m.archive.EntryPoint() && doc.Cover == "" && m.archive.CoverPath() != "" {
-		doc.Cover = relativeArchiveURL(m.currentPage, m.archive.CoverPath())
+		covURL := relativeArchiveURL(m.currentPage, m.archive.CoverPath())
+		doc.Cover = covURL
+		if m.injectedCover == nil {
+			m.injectedCover = make(map[string]string)
+		}
+		m.injectedCover[m.currentPage] = covURL
 	}
 	ed := editor.FromOwnedDocument(doc)
-	ed.ReadOnly = true
+	ed.ReadOnly = !m.writable
+	m.initPageBaseline(m.currentPage, ed)
 	m.putEditor(m.currentPage, ed)
 	return ed
 }
@@ -161,16 +194,27 @@ func (m *mdzState) putEditor(pagePath string, ed *editor.Editor) {
 	m.editors[pagePath] = ed
 	m.touchEditor(pagePath)
 	for len(m.editors) > maxCachedMDZEditors && len(m.editorOrder) > 0 {
-		oldest := m.editorOrder[0]
-		m.editorOrder = m.editorOrder[1:]
-		if oldest == m.currentPage {
-			continue
+		evictIdx := -1
+		for i, cand := range m.editorOrder {
+			if cand == m.currentPage || m.pageIsDirty(cand) {
+				continue
+			}
+			evictIdx = i
+			break
 		}
+		if evictIdx < 0 {
+			break
+		}
+		oldest := m.editorOrder[evictIdx]
+		m.editorOrder = slices.Delete(m.editorOrder, evictIdx, evictIdx+1)
 		if oldEd, ok := m.editors[oldest]; ok {
 			if oldEd != nil {
 				oldEd.ClearImages()
 			}
 			delete(m.editors, oldest)
+			delete(m.pageCheckedRev, oldest)
+			delete(m.pageCheckedVer, oldest)
+			delete(m.pageDirty, oldest)
 		}
 	}
 }
@@ -180,6 +224,12 @@ func (m *mdzState) openPage(pagePath string, recordHistory bool, fragment string
 		return false
 	}
 	changed := m.currentPage != pagePath
+	if changed && m.currentPage != "" {
+		if prevEd := m.editors[m.currentPage]; prevEd != nil {
+			prevEd.UnmarkText()
+			prevEd.FlushNoteSection()
+		}
+	}
 	m.currentPage = pagePath
 	ed := m.activeEditor()
 	if recordHistory {
@@ -421,6 +471,17 @@ func (a *App) mdzLoadImageFrom(d *document, basePage, rawURL string, allowManife
 	if strings.HasPrefix(strings.ToLower(trimmed), "https://") {
 		return a.remoteImageResourceWithScheme(d, trimmed, true)
 	}
+	if pendingPath, pendingData, ok := m.resolvePendingAsset(basePage, trimmed); ok {
+		if m.images == nil {
+			m.images = make(map[string]editor.ImageResource)
+		}
+		if cached, hit := m.images[pendingPath]; hit {
+			return cached
+		}
+		res := decodeImageBytes(pendingData, true)
+		m.images[pendingPath] = res
+		return res
+	}
 	var targetPath string
 	if link := m.archive.ResolveLink(basePage, trimmed); link.Kind == mdz.LinkInternal && link.Found {
 		targetPath = link.Path
@@ -562,6 +623,7 @@ func (a *App) mdzOpenLink(d *document, rawURL string) {
 	case mdz.LinkInternal:
 		if res.Found && mdz.IsMarkdownPath(res.Path) {
 			m.openPage(res.Path, true, res.Fragment)
+			a.modelChanged()
 			return
 		}
 		if res.Found {
@@ -594,6 +656,7 @@ func (a *App) mdzOpenWiki(d *document, name string) {
 		stem := vault.Title(p)
 		if strings.EqualFold(stem, target) || strings.EqualFold(p, target) || strings.EqualFold(p, target+".md") {
 			m.openPage(p, true, frag)
+			a.modelChanged()
 			return
 		}
 	}
@@ -616,8 +679,29 @@ func (a *App) mdzEditorOptions(width float32, focus, showRail bool, d *document)
 	opts.DropFiles = nil
 	opts.PasteImage = nil
 	opts.ReplaceImage = nil
+	opts.ReplaceInlineImage = nil
 	opts.RevealImage = nil
-	opts.CropImage = nil
+	opts.EditImage = nil
+	opts.CheckImageRefs = nil
+	opts.ProbeImage = nil
+	opts.TrimImages = nil
+	opts.LoadRawImage = nil
+	opts.ImageRefStatus = nil
+	opts.CopyImage = nil
+	opts.SaveImageAs = nil
+	opts.OpenImageExternal = nil
+	opts.ResolveImagePath = nil
+	opts.ReloadImage = nil
+	opts.DownloadImageLocal = nil
+	opts.UploadImageToHost = nil
+	opts.CanTrashImage = nil
+	opts.TrashImageFile = nil
+	opts.CanRevealLink = nil
+	opts.RevealLink = nil
+	opts.LoadNoteSection = nil
+	opts.OpenNoteSection = nil
+	opts.RevealNoteSection = nil
+	opts.PluginMenuItems = nil
 	opts.PickCover = nil
 	opts.Footer = nil
 	opts.ShowWordBadge = false
@@ -643,12 +727,33 @@ func (a *App) mdzEditorOptions(width float32, focus, showRail bool, d *document)
 	opts.OpenTag = nil
 	opts.PreviewWiki = nil
 	opts.WikiSuggest = nil
+	opts.WikiHeadingSuggest = nil
 	opts.BoardWikiSuggest = nil
 	opts.OpenWikiSplit = nil
+	opts.CreateCard = nil
+	opts.PickCard = nil
+	opts.EditCardEmbed = nil
+	opts.ConvertCardEmbed = nil
+	opts.OpenCardSource = nil
+	opts.RevealCardEmbed = nil
+	opts.RelatedCards = nil
+	opts.OpenRelatedCard = nil
+	opts.Comments = nil
+	opts.OnCommentSelection = nil
+	opts.OnCommentClick = nil
 
 	// Wire purely in-memory archive resource loaders and safe link navigation.
-	opts.DirectLinks = true
-	opts.ReadOnlyNotice = i18n.T("MDZip 归档为只读 · 点击右上角「解包另存为文档」即可编辑")
+	// When unlocked for in-place editing, allow inserting/pasting/replacing images
+	// directly into the archive's assets/ folder beside the current page.
+	writable := d != nil && d.isMDZ() && d.mdz != nil && d.mdz.writable
+	opts.DirectLinks = !writable
+	opts.ReadOnlyNotice = i18n.T("MDZip 归档为只读 · 点击右上角锁形按钮可原地编辑，或「解包另存为文档」")
+	if writable {
+		opts.Attach = func() { a.mdzPickImages(d) }
+		opts.DropFiles = func(paths []string, at int) { a.handleEditorFileDrop(d, paths, at) }
+		opts.PasteImage = func(data []byte) { a.mdzPasteImage(d, data) }
+		opts.ReplaceImage = func(id, u string) { a.mdzReplaceImage(d, id, u) }
+	}
 	opts.LoadImage = func(u string) editor.ImageResource { return a.mdzLoadImage(d, u) }
 	opts.LoadWhiteboard = func(u string) (*whiteboard.Scene, uint64, error) { return a.mdzLoadWhiteboard(d, u) }
 	opts.LoadPDF = func(u string) (*pdfdoc.Document, uint64, error) { return a.mdzLoadPDF(d, u) }
@@ -699,6 +804,7 @@ func (a *App) mdzCorner(d *document) {
 			}
 			rail.OnClick(func() {
 				m.sidebarOpen = !m.sidebarOpen
+				a.modelChanged()
 			})
 		}
 		if m.hasActivePage() {
@@ -710,6 +816,8 @@ func (a *App) mdzCorner(d *document) {
 				find.OnClick(func() {
 					ed.OpenFind(false)
 				})
+				setReadOnly := func(on bool) { a.setDocumentReadOnly(d, on) }
+				modelView(a, func() bool { return !m.writable }, func() { ed.Corner(setReadOnly) })
 			}
 		}
 		ui.Row().Key("mdz-badge").Style(style.Height(22), style.Padding(0, 7, 0, 7), style.Radius(6), style.Background(style.Palette.Text.Alpha(0.08)), style.Align(style.Center)).Children(func() {
@@ -774,10 +882,15 @@ func (a *App) mdzView(d *document, width float32, focus bool) {
 			ui.Text(i18n.T("该 MDZip 归档未声明入口文件且包含多个文档，请手动选择一篇开始阅读。")).
 				Style(style.FontSize(13), style.TextColor(dt.TextMuted), style.MaxWidth(440), style.TextAlign(style.Center))
 			boxW := min(float32(460), max(float32(260), width-64))
-			ui.ScrollView().Key("mdz-picker-list").Style(style.Width(boxW), style.MaxHeight(300), style.Radius(10), style.BorderWidth(1), style.BorderColor(dt.Border), style.Background(dt.Background.Mix(dt.Text, 0.02)), style.Padding(6)).Children(func() {
+			var pickerScroll ui.Element
+			ui.Column().Key("mdz-picker-list-wrap").Style(style.Width(boxW), style.MaxHeight(300), style.Radius(10), style.BorderWidth(1), style.BorderColor(dt.Border), style.Background(dt.Background.Mix(dt.Text, 0.02))).Children(func() {
+				pickerScroll = ui.ScrollView().Key("mdz-picker-list").Style(style.Grow(1), style.MinHeight(0), style.Padding(6, uiscroll.Gutter+2, 6, 6))
+				uiscroll.Attach(pickerScroll, uiscroll.Options{Vertical: true})
+			})
+			pickerScroll.Children(func() {
 				for _, pagePath := range m.pages {
 					p := pagePath
-					row := ui.Row().Key("pick:"+p).Style(style.Height(36), style.Padding(0, 10, 0, 10), style.Radius(7), style.Gap(8), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).Label(p)
+					row := ui.Row().Key("pick:"+p).Style(style.Height(36), style.Padding(0, 10, 0, 10), style.Radius(7), style.Gap(8), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().FocusRingOffset(-1.5).Role(ui.RoleButton).Label(p)
 					row.Style(style.Hover(style.Background(dt.Text.Alpha(0.06))))
 					row.Children(func() {
 						ui.Icon(iconFile).Style(style.FontSize(14), style.TextColor(dt.TextMuted))
@@ -785,6 +898,7 @@ func (a *App) mdzView(d *document, width float32, focus bool) {
 					})
 					row.OnClick(func() {
 						m.openPage(p, true, "")
+						a.modelChanged()
 					})
 				}
 			})
@@ -809,6 +923,21 @@ func (a *App) mdzView(d *document, width float32, focus bool) {
 		}
 		ui.Column().Key("mdz-editor-wrap").Style(style.Grow(1), style.MinHeight(0), style.MinWidth(0), style.AlignSelf(style.Stretch)).Children(func() {
 			editor.View(ed, a.mdzEditorOptions(editorW, focus, showRail, d))
+			type mdzEditorConfig struct {
+				menuAccent style.Color
+				options    uint64
+				dark       bool
+				resizing   bool
+				writable   bool
+			}
+			ui.Watch(func() mdzEditorConfig {
+				a.watchModel()
+				return mdzEditorConfig{accentFill(a.look), a.optionsRevision, ui.Current().Theme().Dark, a.dockSliding || a.qa.resizing || a.splitResizing || a.sidebarResize.dragging, m.writable}
+			}, func(next, prev mdzEditorConfig) {
+				if next != prev {
+					ed.SetOptions(a.mdzEditorOptions(editorW, focus, showRail, d))
+				}
+			})
 		})
 	})
 	if m.pendingOutline {
@@ -837,6 +966,7 @@ func (a *App) mdzPageRail(d *document, dt *ui.Theme) {
 				})
 				back.OnClick(func() {
 					m.goBack()
+					a.modelChanged()
 				})
 			}
 			ui.Box().Style(style.Padding(2, 6), style.Radius(5), style.Background(dt.Text.Alpha(0.06))).Children(func() {
@@ -844,7 +974,12 @@ func (a *App) mdzPageRail(d *document, dt *ui.Theme) {
 			})
 		})
 		ui.Box().Style(style.Height(1), style.NoShrink(true), style.Background(dt.Border.Alpha(0.6)))
-		ui.ScrollView().Key("mdz-rail-scroll").Style(style.Grow(1), style.MinHeight(0), style.Padding(6)).Children(func() {
+		var railScroll ui.Element
+		ui.Column().Key("mdz-rail-scroll-wrap").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
+			railScroll = ui.ScrollView().Key("mdz-rail-scroll").Style(style.Grow(1), style.MinHeight(0), style.Padding(6, uiscroll.Gutter+2, 6, 6))
+			uiscroll.Attach(railScroll, uiscroll.Options{Vertical: true})
+		})
+		railScroll.Children(func() {
 			lastDir := ""
 			for i, pagePath := range m.pages {
 				p := pagePath
@@ -884,6 +1019,9 @@ func (a *App) mdzPageRail(d *document, dt *ui.Theme) {
 					}
 					ui.Icon(iconFile).Style(style.FontSize(13), style.TextColor(iconColor))
 					ui.Text(path.Base(p)).Style(style.FontSize(12.5), style.FontWeight(style.Weight(weight)), style.TextColor(textColor), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+					ui.Show(func() bool { a.watchModel(); return m.pageIsDirty(p) }, func() {
+						ui.Box().Style(style.Width(5), style.Height(5), style.Radius(3), style.Background(dt.Accent), style.NoShrink(true))
+					})
 				})
 				row.OnClick(func() {
 					m.openPage(p, true, "")
@@ -1256,6 +1394,11 @@ func (a *App) exportMDZ() {
 func (a *App) unpackMDZAsDocument(d *document) {
 	if d == nil || !d.isMDZ() || d.mdz == nil || d.mdz.archive == nil {
 		return
+	}
+	if d.hasUnsavedChanges() {
+		if !a.confirmLeaveDocs([]*document{d}, func() { a.unpackMDZAsDocument(d) }) {
+			return
+		}
 	}
 	m := d.mdz
 	pagePath := m.currentPage

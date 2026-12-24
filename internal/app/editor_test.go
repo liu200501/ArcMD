@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -86,6 +87,59 @@ func TestDetailsBrowsingPreservesMarkdownOnAutosaveAndReopen(t *testing.T) {
 	}
 }
 
+func TestEmptyNestedTaskSurvivesDocumentSwitch(t *testing.T) {
+	a, tt := newTestApp(t)
+	const name = "Tasks.md"
+	writeElsewhere(t, a, name, "4. 个人\n")
+	a.refreshTree()
+	a.open(name)
+	ed := a.doc.ed
+	ed.SetSelection(ed.Len(), ed.Len())
+	ed.Focus()
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Key(0, ui.KeyTab)
+	tt.Type("[]")
+	tt.Type(" ")
+
+	checkTask := func() {
+		t.Helper()
+		blocks := a.doc.ed.Doc.Blocks
+		if len(blocks) != 2 || blocks[0].Kind != "numbered" || blocks[0].Start != 4 {
+			t.Fatalf("unexpected list in %q: %q", a.doc.rel, a.doc.ed.Text())
+		}
+		if b := blocks[1]; b.Kind != "task" || b.Indent != 1 || b.Checked || b.Text() != "" {
+			t.Fatalf("expected an empty nested task, got kind=%q indent=%d checked=%v text=%q", b.Kind, b.Indent, b.Checked, b.Text())
+		}
+	}
+	checkTask()
+	a.open("Welcome.md")
+	tt.Frame()
+	if got, err := vault.Read(root(a), name); err != nil || !strings.Contains(got, "   - [ ]") {
+		t.Fatalf("saved Markdown = %q, %v", got, err)
+	}
+	a.open(name)
+	tt.Frame()
+	if a.doc.ed == ed {
+		t.Fatal("expected a fresh editor loaded from disk")
+	}
+	checkTask()
+	if os.Getenv("ARCMD_SNAPSHOT") != "" {
+		savePNG(t, filepath.Join(snapshotDir(t, ""), "empty-task-reopened.png"), tt)
+	}
+
+	ed = a.doc.ed
+	ed.SetSelection(ed.Len(), ed.Len())
+	ed.Focus()
+	tt.Frame()
+	tt.Type("买牛奶")
+	if b := ed.Doc.Blocks[1]; b.Kind != "task" || b.Text() != "买牛奶" {
+		t.Fatalf("editing the reopened task gave %q %q", b.Kind, b.Text())
+	}
+	tt.Key(ui.Cmd, ui.KeyZ)
+	checkTask()
+}
+
 func TestEditorIMEAutosaveAndModeHistory(t *testing.T) {
 	a, tt := newTestApp(t)
 	const source = "# Note\n\nKeep this exact.\n"
@@ -143,18 +197,28 @@ func TestAttachmentCommandPreservesSourceAndCopiesAsset(t *testing.T) {
 	if err := os.WriteFile(source, data.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	var data2 bytes.Buffer
+	img2 := image.NewRGBA(image.Rect(0, 0, 24, 16))
+	img2.SetRGBA(0, 0, color.RGBA{200, 40, 40, 255})
+	if err := png.Encode(&data2, img2); err != nil {
+		t.Fatal(err)
+	}
+	source2 := filepath.Join(t.TempDir(), "picture one.png")
+	if err := os.WriteFile(source2, data2.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	a.doc.ed.SetSelection(a.doc.ed.Len(), a.doc.ed.Len())
-	a.pickFiles = func(done func([]string)) { done([]string{source, source}) }
+	a.pickFiles = func(done func([]string)) { done([]string{source, source, source2}) }
 	a.pickImages()
 	tt.Frame()
-	if !strings.HasPrefix(a.doc.text(), before) || !strings.Contains(a.doc.text(), "assets/picture-one-2.png") {
+	if !strings.HasPrefix(a.doc.text(), before) || strings.Count(a.doc.text(), "assets/picture-one.png") != 2 || !strings.Contains(a.doc.text(), "assets/picture-one-2.png") {
 		t.Fatal(a.doc.text())
 	}
-	for _, name := range []string{"picture-one.png", "picture-one-2.png"} {
-		stored, err := os.ReadFile(filepath.Join(root(a), "assets", name))
-		if err != nil || !bytes.Equal(stored, data.Bytes()) {
-			t.Fatal("asset copy failed", err)
-		}
+	if stored, err := os.ReadFile(filepath.Join(root(a), "assets", "picture-one.png")); err != nil || !bytes.Equal(stored, data.Bytes()) {
+		t.Fatal("asset copy failed", err)
+	}
+	if stored, err := os.ReadFile(filepath.Join(root(a), "assets", "picture-one-2.png")); err != nil || !bytes.Equal(stored, data2.Bytes()) {
+		t.Fatal("second distinct asset copy failed", err)
 	}
 	if a.doc.loadImage("assets/picture-one.png") == nil {
 		t.Fatal("local image was not decoded")

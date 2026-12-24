@@ -13,6 +13,7 @@ import (
 const (
 	caretGlideTau = 0.036 // Seconds; reaches 95% in ~108ms.
 	blockSlideTau = 0.048 // Seconds; reaches 95% in ~144ms.
+	imageMorphTau = 0.044 // Seconds; reaches 95% in ~132ms.
 	motionEpsilon = 0.25
 )
 
@@ -42,12 +43,19 @@ type codeCardMotion struct {
 	compact bool
 }
 
+type imageRectSlide struct {
+	cur     ui.Rect
+	ownerID string
+}
+
 type motionState struct {
 	caret      caretGlide
 	blocks     map[string]blockSlide
 	indents    map[string]blockSlide
 	tableRows  map[string]blockSlide
 	tableCols  map[string]blockSlide
+	images     map[string]imageRectSlide
+	imageSeeds map[string]ui.Rect
 	dragShifts map[string]float32
 	foldAngles map[string]float32
 	foldFade   map[string]float32
@@ -142,6 +150,8 @@ func (m *motionState) reset(doc *document.Document, width, padding, bodyWidth, z
 	clear(m.indents)
 	clear(m.tableRows)
 	clear(m.tableCols)
+	clear(m.images)
+	clear(m.imageSeeds)
 	clear(m.dragShifts)
 	clear(m.foldAngles)
 	clear(m.foldFade)
@@ -169,6 +179,8 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 		m.indents = make(map[string]blockSlide, 32)
 		m.tableRows = make(map[string]blockSlide, 16)
 		m.tableCols = make(map[string]blockSlide, 16)
+		m.images = make(map[string]imageRectSlide, 16)
+		m.imageSeeds = make(map[string]ui.Rect, 8)
 		m.dragShifts = make(map[string]float32, 16)
 		m.foldAngles = make(map[string]float32, 16)
 		m.foldFade = make(map[string]float32, 16)
@@ -180,7 +192,7 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 	winTop, winBottom := e.motionWindow()
 	hs, he := e.visibleHandleRange(winTop, winBottom)
 	fs, fe := e.visibleFoldRange(winTop, winBottom)
-	resizing := o.Resizing || e.resizePending
+	resizing := o.Resizing || e.resizePending || (e.resizing != nil && e.resizing.isImageRow)
 	bodyW := e.bodyWidth()
 	z := e.zoomFactor()
 	if e.printing || e.reduceMotion || !m.ready || m.doc != e.Doc || m.width != e.width || m.padding != e.padding || m.bodyWidth != bodyW || m.zoom != z || resizing || m.resizing {
@@ -214,6 +226,7 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 		e.recordCodeCards(true, 0, 1, 1)
 		e.recordTableRowAnchors(true, false, 1)
 		e.recordTableColAnchors(true, false, 1)
+		e.recordImageRects(true, 1)
 		m.revision = e.Revision()
 		return
 	}
@@ -414,15 +427,18 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 	calloutAlpha := float32(0)
 	codeOpenAlpha := float32(0)
 	codeHoverAlpha := float32(0)
+	imageAlpha := float32(0)
 	if dt > 0 {
 		calloutAlpha = 1 - float32(math.Exp(-dt/0.042))
 		codeOpenAlpha = 1 - float32(math.Exp(-dt/0.035))
 		codeHoverAlpha = 1 - float32(math.Exp(-dt/0.032))
+		imageAlpha = 1 - float32(math.Exp(-dt/imageMorphTau))
 	}
 	e.recordCalloutColors(false, calloutAlpha)
 	e.recordCodeCards(false, decay, codeOpenAlpha, codeHoverAlpha)
 	e.recordTableRowAnchors(false, revChanged, decay)
 	e.recordTableColAnchors(false, revChanged, decay)
+	e.recordImageRects(false, imageAlpha)
 	e.updateDragShifts(dt)
 	m.revision = e.Revision()
 }
@@ -436,7 +452,7 @@ func (e *Editor) stepMotion(now time.Time) {
 	}
 	e.syncCodeCardHoverTargets()
 	plan := e.currentDragPlan()
-	if !m.moving && !plan.active {
+	if !m.moving && !plan.active && !e.imgDrag.active {
 		m.at = now
 		return
 	}
@@ -535,6 +551,7 @@ func (e *Editor) stepMotion(now time.Time) {
 	}
 	e.recordCalloutColors(false, 1-float32(math.Exp(-dt/0.042)))
 	e.recordCodeCards(false, decay, 1-float32(math.Exp(-dt/0.035)), 1-float32(math.Exp(-dt/0.032)))
+	e.stepImageRects(1 - float32(math.Exp(-dt/imageMorphTau)))
 	e.updateDragShifts(dt)
 }
 
@@ -699,7 +716,9 @@ func (e *Editor) recordTableRowAnchors(snap, revChanged bool, decay float32) {
 		}
 		for ri, tr := range b.Children {
 			m.seen[tr.ID] = true
-			y := d.rows[ri]
+			// Store row Y relative to the table top so whole-table block
+			// translation only animates once via m.blocks[tableID].
+			y := d.rows[ri] - d.rect.Y
 			if snap {
 				m.tableRows[tr.ID] = blockSlide{laidY: y}
 				continue
@@ -752,7 +771,9 @@ func (e *Editor) recordTableColAnchors(snap, revChanged bool, decay float32) {
 		}
 		for ci, cell := range b.Children[0].Children {
 			m.seen[cell.ID] = true
-			x := d.cols[ci]
+			// Store column X relative to the table left edge so horizontal
+			// table shifts do not double-animate cell content.
+			x := d.cols[ci] - d.rect.X
 			if snap {
 				m.tableCols[cell.ID] = blockSlide{laidX: x}
 				continue
@@ -783,22 +804,115 @@ func (e *Editor) recordTableColAnchors(snap, revChanged bool, decay float32) {
 
 // blockBottom returns the bottom Y of handle index j in page coordinates.
 func (e *Editor) blockBottom(j int) float32 {
+	if e.handles[j].pairSide < 0 {
+		j++
+	}
 	if j+1 < len(e.handles) {
 		return e.indexedHandle(j + 1).top
 	}
 	return e.contentEnd
 }
 
+func (e *Editor) clearBlockDrag() {
+	if e.dragCardHeight > 0 {
+		e.dragCardHeight = 0
+		e.ready = false
+		e.invalidate()
+	}
+	e.dragID, e.dropID, e.dragActive = "", "", false
+	e.dragCard = nil
+	e.handleCardDrop = cardDropTarget{}
+	e.handleImageDrop = imageDropTarget{}
+}
+
+func (e *Editor) blockDragEdge(y float32) float32 {
+	if e.viewport <= 0 {
+		return 0
+	}
+	band := min(float32(64), e.viewport/4)
+	return min(1, max(0, (band-y)/band)) - min(1, max(0, (y-e.viewport+band)/band))
+}
+
+// stepBlockDragScroll runs even when the pointer is stationary. Let a wheel
+// gesture finish before starting edge scrolling so neither cancels the other.
+func (e *Editor) stepBlockDragScroll(scroll ui.Element, delta time.Duration) bool {
+	if !e.dragActive || e.dragID == "" || e.viewport <= 0 {
+		return false
+	}
+	y := e.pointerWindow.Y - scroll.Bounds().Y
+	strength := e.blockDragEdge(y)
+	offset, limit := e.Scroll.Y(), e.Scroll.MaxY()
+	if strength == 0 || strength > 0 && offset <= 0 || strength < 0 && offset >= limit {
+		return false
+	}
+	e.dragScrolling = true
+	if !e.Scroll.Scrolling() {
+		dt := float32(min(delta, 40*time.Millisecond).Seconds())
+		speed := strength * (110 + 820*abs32(strength))
+		e.Scroll.SetY(min(limit, max(0, offset-speed*dt)))
+	}
+	return true
+}
+
+func (e *Editor) updateBlockDrag(x, y float32) {
+	e.dragX, e.dragY = x, y
+	e.dragViewportY = y - e.Scroll.Y()
+	if e.viewport > 0 {
+		e.dragViewportY = min(e.viewport, max(0, e.dragViewportY))
+	}
+	// Crossing cards while edge-scrolling should not repeatedly switch
+	// between a floating preview and a horizontal pairing preview.
+	edge := e.blockDragEdge(e.dragViewportY)
+	if edge > 0 && e.Scroll.Y() > 0 || edge < 0 && e.Scroll.Y() < e.Scroll.MaxY() {
+		e.dragScrolling = true
+	}
+	e.handleImageDrop = imageDropTarget{}
+	var pair cardDropTarget
+	if e.dragActive && !e.dragScrolling && !(len(e.blocks.ids) > 1 && e.blockSelected(e.dragID)) {
+		if blk := e.blockByID(e.dragID); e.compactCardEmbedAt(blk) {
+			pair = e.resolveCardDropTarget(e.dragID, x, y)
+		} else if isPictureBlock(blk) {
+			cand := e.resolveImageDropTarget(e.dragID, x, y)
+			if cand.mode == imageDropSide || cand.mode == imageDropInRow {
+				e.handleImageDrop = cand
+			}
+		}
+	}
+	e.handleCardDrop = pair
+	if len(e.handles) == 0 {
+		return
+	}
+	idx := max(0, sort.Search(len(e.handles), func(i int) bool { return e.indexedHandle(i).top-6 > y })-1)
+	// Keep a settled target through small reversals at the row boundary.
+	if prev := e.handleIndex(e.dropID); prev >= 0 && idx < prev && y >= e.indexedHandle(prev).top-10 {
+		return
+	}
+	e.dropID = e.handles[idx].id
+}
+
 // dragPlan describes the active top-level block drag displacement and slot.
 type dragPlan struct {
 	active       bool
 	first, last  int
+	target       int // Visible handle under the pointer.
+	insertAt     int // Original document index before which to insert, or -1 to stay put.
 	slotY, slotH float32
 	floatDY      float32
+	leavesPair   bool
+}
+
+// The spatial index holds the original geometry. Invert the floating
+// translation when querying it, including after scrolling past the source.
+func (e *Editor) dragPaintWindow(plan dragPlan, lifted bool, margin float32) (float32, float32) {
+	top := e.Scroll.Y()
+	if lifted {
+		top -= plan.floatDY
+	}
+	return top - margin, top + e.viewport + margin
 }
 
 func (e *Editor) currentDragPlan() dragPlan {
-	if e.dragID == "" || !e.dragActive || len(e.handles) == 0 {
+	if e.dragID == "" || !e.dragActive || len(e.handles) == 0 || e.handleImageDrop.mode == imageDropSide || e.handleImageDrop.mode == imageDropInRow || e.handleCardDrop.active {
 		return dragPlan{}
 	}
 	old := e.handleIndex(e.dragID)
@@ -806,8 +920,7 @@ func (e *Editor) currentDragPlan() dragPlan {
 		return dragPlan{}
 	}
 	first, last := old, old
-	multi := len(e.blocks.ids) > 1 && e.blockSelected(e.dragID)
-	if multi {
+	if len(e.blocks.ids) > 1 && e.blockSelected(e.dragID) {
 		first, last = e.selectionEnds()
 		if first < 0 || last < 0 {
 			return dragPlan{}
@@ -815,29 +928,59 @@ func (e *Editor) currentDragPlan() dragPlan {
 	}
 	slotH := max(26, e.blockBottom(last)-e.indexedHandle(first).top)
 	slotY := e.indexedHandle(first).top
-	target := max(0, min(e.dropIndex, len(e.handles)-1))
-	if multi {
-		switch {
-		case target < first:
-			slotY = e.indexedHandle(target).top
-		case target > last:
-			slotY = e.blockBottom(target) - slotH
+	// A handle spans all its folded children. Derive both the slot and the
+	// document insertion point from the same pair of visible neighbors.
+	target := e.handleIndex(e.dropID)
+	if target < 0 {
+		target = old
+	}
+	// A two-card row has one vertical insertion boundary on each side.
+	// Pulling one member out leaves the original row occupied.
+	leavesPair := first == last && e.handles[first].pairSide != 0
+	if leavesPair && target == first-e.handles[first].pairSide {
+		target = first
+	} else if target < first && e.handles[target].pairSide > 0 {
+		target--
+	} else if target > last && e.handles[target].pairSide < 0 {
+		target++
+	}
+	insertAt := -1
+	switch {
+	case target < first:
+		slotY = e.indexedHandle(target).top
+		insertAt = e.handles[target].index
+	case target > last:
+		slotY = e.blockBottom(target) - slotH
+		if leavesPair {
+			slotY += slotH
 		}
-	} else {
-		switch {
-		case target < old:
-			slotY = e.indexedHandle(target).top
-		case target > old:
-			slotY = e.blockBottom(target) - slotH
+		insertAt = len(e.Doc.Blocks)
+		if target+1 < len(e.handles) {
+			insertAt = e.handles[target+1].index
 		}
 	}
+	// Scroll signals can trail the painted surface by a frame. Anchor the
+	// grip in viewport coordinates using this pass's actual scroll offset.
+	// Keep row displacement animated, but don't pull the grip toward each
+	// passing slot while the page moves beneath a stationary pointer.
+	dy := e.Scroll.Y() + e.dragViewportY - e.dragGrabY - e.indexedHandle(old).top
+	if insertAt >= 0 && !e.reduceMotion && !e.dragScrolling && !e.Scroll.Scrolling() {
+		// Lock the last few pixels, easing out to 1:1 tracking at the rim.
+		dist := slotY - (e.indexedHandle(first).top + dy)
+		radius := min(float32(28), slotH/2)
+		pull := min(1, max(0, (radius-abs32(dist))/(radius-5)))
+		dy += dist * pull * pull
+	}
 	return dragPlan{
-		active:  true,
-		first:   first,
-		last:    last,
-		slotY:   slotY,
-		slotH:   slotH,
-		floatDY: e.dragY - e.dragStartY,
+		active:     true,
+		first:      first,
+		last:       last,
+		target:     target,
+		insertAt:   insertAt,
+		slotY:      slotY,
+		slotH:      slotH,
+		floatDY:    dy,
+		leavesPair: leavesPair,
 	}
 }
 
@@ -866,12 +1009,16 @@ func (e *Editor) updateDragShifts(dt float64) {
 	if dt > 0 {
 		alpha = 1 - float32(math.Exp(-dt/0.038))
 	}
-	target := max(0, min(e.dropIndex, len(e.handles)-1))
+	target := plan.target
 	for idx, h := range e.handles {
 		var want float32
 		switch {
 		case idx >= plan.first && idx <= plan.last:
 			want = 0
+		case plan.leavesPair:
+			if target < plan.first && idx >= target || target > plan.last && idx > target {
+				want = plan.slotH
+			}
 		case target < plan.first && idx >= target && idx < plan.first:
 			want = plan.slotH
 		case target > plan.last && idx > plan.last && idx <= target:
@@ -911,12 +1058,15 @@ func abs32(v float32) float32 {
 
 // visualOffset returns the paint-time (dx, dy) offset for row r.
 func (e *Editor) visualOffset(r row) (dx, dy float32) {
-	if e.printing || e.reduceMotion || r.leaf.Block == nil {
+	if e.printing || r.leaf.Block == nil {
 		return 0, 0
 	}
 	blockID, ownerID := r.leaf.Block.ID, r.leaf.Owner
 	dy = e.ownerVisualDY(ownerID)
 	m := &e.motion
+	if e.reduceMotion {
+		return 0, dy
+	}
 	if ind, ok := m.indents[blockID]; ok {
 		dx += ind.dx
 	}
@@ -937,7 +1087,13 @@ func (e *Editor) visualOffset(r row) (dx, dy float32) {
 }
 
 func (e *Editor) ownerVisualDY(ownerID string) float32 {
-	if e.printing || e.reduceMotion || ownerID == "" {
+	if e.printing || ownerID == "" {
+		return 0
+	}
+	if plan := e.currentDragPlan(); plan.active && e.isDraggedOwner(ownerID, plan) {
+		return plan.floatDY
+	}
+	if e.reduceMotion {
 		return 0
 	}
 	var dy float32
@@ -946,9 +1102,6 @@ func (e *Editor) ownerVisualDY(ownerID string) float32 {
 	}
 	if s, ok := e.motion.dragShifts[ownerID]; ok {
 		dy += s
-	}
-	if plan := e.currentDragPlan(); plan.active && e.isDraggedOwner(ownerID, plan) {
-		dy += plan.floatDY
 	}
 	return dy
 }
@@ -979,17 +1132,16 @@ func (e *Editor) tableColVisualDX(tableID string, colIdx int) float32 {
 	return dx
 }
 
-// commitBlockDragMotion seeds block slide offsets right before MoveBlock/MoveBlocks
+// commitBlockDragMotion seeds block slide offsets right before MoveBlocks
 // so dropped blocks settle smoothly from their dragged coordinates without jumping.
-func (e *Editor) commitBlockDragMotion() {
+func (e *Editor) commitBlockDragMotion(plan dragPlan) {
 	if e.reduceMotion || e.printing {
 		return
 	}
-	plan := e.currentDragPlan()
-	if !plan.active {
-		return
-	}
 	m := &e.motion
+	if m.blocks == nil {
+		m.blocks = make(map[string]blockSlide, len(e.handles))
+	}
 	for idx, h := range e.handles {
 		cur := h.top + m.blocks[h.id].dy
 		if idx >= plan.first && idx <= plan.last {
@@ -1043,4 +1195,172 @@ func (e *Editor) stepCaretGlide(now time.Time, target ui.Rect) (ui.Rect, bool) {
 	}
 	g.gliding = true
 	return g.current, true
+}
+
+func (e *Editor) imageOwnerTop(ownerID string) float32 {
+	if hi := e.handleIndex(ownerID); hi >= 0 {
+		return e.indexedHandle(hi).top
+	}
+	return 0
+}
+
+// imageVisualRect returns the painted document-space bounds for an image row,
+// incorporating smooth geometry morphs and owner block slide offsets.
+func (e *Editor) imageVisualRect(r row) ui.Rect {
+	if r.picture == nil {
+		return ui.Rect{}
+	}
+	if !e.printing && !e.reduceMotion && r.leaf.Block != nil {
+		if slide, ok := e.motion.images[r.leaf.Block.ID]; ok {
+			ownerTop := e.imageOwnerTop(r.leaf.Owner)
+			ownerDY := e.ownerVisualDY(r.leaf.Owner)
+			return ui.Rect{
+				X: slide.cur.X,
+				Y: ownerTop + slide.cur.Y + ownerDY,
+				W: slide.cur.W,
+				H: slide.cur.H,
+			}
+		}
+	}
+	dx, dy := e.visualOffset(r)
+	b := r.picture.bounds
+	return ui.Rect{X: b.X + dx, Y: b.Y + dy, W: b.W, H: b.H}
+}
+
+// seedImageMotion snapshots current visual image rects (plus optional overrides
+// such as a floating dragged card) right before a layout-changing edit so
+// pictures glide smoothly into their new positions and dimensions.
+func (e *Editor) seedImageMotion(extra map[string]ui.Rect) {
+	if e.printing || e.reduceMotion {
+		return
+	}
+	m := &e.motion
+	if m.imageSeeds == nil {
+		m.imageSeeds = make(map[string]ui.Rect, 8)
+	}
+	for i := range e.visibleRows(400) {
+		r := *e.indexedRow(i)
+		if r.picture != nil && r.leaf.Block != nil {
+			m.imageSeeds[r.leaf.Block.ID] = e.imageVisualRect(r)
+		}
+	}
+	for id, rect := range extra {
+		m.imageSeeds[id] = rect
+	}
+}
+
+func stepImageRect(cur, target ui.Rect, alpha float32) (ui.Rect, bool) {
+	if alpha > 0 {
+		cur.X += (target.X - cur.X) * alpha
+		cur.Y += (target.Y - cur.Y) * alpha
+		cur.W += (target.W - cur.W) * alpha
+		cur.H += (target.H - cur.H) * alpha
+	}
+	if math.Abs(float64(target.X-cur.X)) < motionEpsilon &&
+		math.Abs(float64(target.Y-cur.Y)) < motionEpsilon &&
+		math.Abs(float64(target.W-cur.W)) < motionEpsilon &&
+		math.Abs(float64(target.H-cur.H)) < motionEpsilon {
+		return target, false
+	}
+	return cur, true
+}
+
+func (e *Editor) recordImageRects(snap bool, alpha float32) {
+	m := &e.motion
+	if m.images == nil {
+		return
+	}
+	clear(m.seen)
+	var previewRects map[string]ui.Rect
+	if !snap {
+		previewRects = e.imageDragPreviewRects()
+	}
+	e.visibleRowRange(func(i int) {
+		r := e.indexedRow(i)
+		if r.picture == nil || r.leaf.Block == nil {
+			return
+		}
+		id := r.leaf.Block.ID
+		m.seen[id] = true
+		targetDoc := r.picture.bounds
+		if pr, ok := previewRects[id]; ok {
+			targetDoc = pr
+		}
+		ownerTop := e.imageOwnerTop(r.leaf.Owner)
+		targetRel := ui.Rect{
+			X: targetDoc.X,
+			Y: targetDoc.Y - ownerTop,
+			W: targetDoc.W,
+			H: targetDoc.H,
+		}
+		directResize := e.imageResize.id == id || (e.resizing != nil && e.resizing.id == r.leaf.Owner && e.resizing.isImageRow)
+		if snap || directResize {
+			delete(m.imageSeeds, id)
+			m.images[id] = imageRectSlide{cur: targetRel, ownerID: r.leaf.Owner}
+			return
+		}
+		var cur ui.Rect
+		if seed, ok := m.imageSeeds[id]; ok {
+			cur = ui.Rect{
+				X: seed.X,
+				Y: seed.Y - (ownerTop + e.ownerVisualDY(r.leaf.Owner)),
+				W: seed.W,
+				H: seed.H,
+			}
+			delete(m.imageSeeds, id)
+		} else if prev, ok := m.images[id]; ok {
+			cur = prev.cur
+		} else {
+			m.images[id] = imageRectSlide{cur: targetRel, ownerID: r.leaf.Owner}
+			return
+		}
+		next, moving := stepImageRect(cur, targetRel, alpha)
+		if moving {
+			m.moving = true
+		}
+		m.images[id] = imageRectSlide{cur: next, ownerID: r.leaf.Owner}
+	})
+	for id := range m.images {
+		if !m.seen[id] {
+			delete(m.images, id)
+		}
+	}
+	if snap {
+		clear(m.imageSeeds)
+	}
+}
+
+func (e *Editor) stepImageRects(alpha float32) {
+	m := &e.motion
+	if len(m.images) == 0 {
+		return
+	}
+	previewRects := e.imageDragPreviewRects()
+	for id, slide := range m.images {
+		idx, ok := e.rowIDs[id]
+		if !ok {
+			continue
+		}
+		r := e.indexedRow(idx)
+		if r.picture == nil {
+			continue
+		}
+		targetDoc := r.picture.bounds
+		if pr, ok := previewRects[id]; ok {
+			targetDoc = pr
+		}
+		ownerTop := e.imageOwnerTop(slide.ownerID)
+		targetRel := ui.Rect{
+			X: targetDoc.X,
+			Y: targetDoc.Y - ownerTop,
+			W: targetDoc.W,
+			H: targetDoc.H,
+		}
+		next, moving := stepImageRect(slide.cur, targetRel, alpha)
+		if moving {
+			m.moving = true
+		}
+		slide.cur = next
+		m.images[id] = slide
+	}
 }

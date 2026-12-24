@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/uitest"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestFolderSortByNameAndTime(t *testing.T) {
@@ -50,6 +51,46 @@ func TestFolderSortByNameAndTime(t *testing.T) {
 	if sp.SortOf("Journal") != "name" {
 		t.Fatal("kept")
 	}
+}
+
+func TestFolderSortByNameNatural(t *testing.T) {
+	a, tt := newTestApp(t)
+	for _, name := range []string{"第10章", "第2章"} {
+		if err := os.Mkdir(filepath.Join(root(a), "Journal", name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, title := range []string{"2026-12", "2026-1", "2026-9"} {
+		writeElsewhere(t, a, "Journal/"+title+".md", "# "+title)
+	}
+	a.refreshTree()
+	settle(tt)
+	if err := tt.RightClick("Journal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := uitest.ChooseMenuItem(tt, "排序方式", "按名称"); err != nil {
+		t.Fatal(err, uitest.Menu(tt))
+	}
+	check := func(want ...string) {
+		t.Helper()
+		settle(tt)
+		var lastY float32
+		for _, title := range want {
+			row, ok := tt.AccessByRole(ui.RoleTreeItem, title)
+			if !ok || row.Bounds.Y <= lastY {
+				t.Fatalf("missing or misplaced row %q, want %v", title, want)
+			}
+			lastY = row.Bounds.Y
+		}
+	}
+	check("第2章", "第10章", "2026-1", "2026-9", "2026-12", "Ideas")
+
+	// Autosave renames a new note in place without re-reading the tree.
+	a.newDoc("Journal")
+	tt.Frame()
+	tt.Type("2026-10")
+	saveSettle(tt)
+	check("第2章", "第10章", "2026-1", "2026-9", "2026-10", "2026-12", "Ideas")
 }
 
 func TestPaletteRecentCommandsAndConfirm(t *testing.T) {
@@ -96,35 +137,29 @@ func TestFolderSortModifiedFoldersFirst(t *testing.T) {
 	tt.Frame()
 	sp := a.state.ActiveSpace()
 	dir := filepath.Join(root(a), "Journal")
-	base := time.Now().Add(-time.Hour)
-	// Newer file, older folder, newest folder — folders must still lead.
-	olderFolder := filepath.Join(dir, "OldFolder")
-	newerFolder := filepath.Join(dir, "NewFolder")
-	if err := os.Mkdir(olderFolder, 0o755); err != nil {
+	for _, name := range []string{"Archive", "Projects"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Draft.md"), []byte("# Draft\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(newerFolder, 0o755); err != nil {
-		t.Fatal(err)
+	// Oldest to newest. Within each group, newest-first reverses name order.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i, name := range []string{"Draft.md", "Archive", "Projects", "Ideas.md"} {
+		at := base.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(filepath.Join(dir, name), at, at); err != nil {
+			t.Fatal(err)
+		}
 	}
-	os.Chtimes(olderFolder, base.Add(-30*time.Minute), base.Add(-30*time.Minute))
-	os.Chtimes(newerFolder, base.Add(40*time.Minute), base.Add(40*time.Minute))
-	for i, name := range []string{"fresh.md", "stale.md"} {
-		path := filepath.Join(dir, name)
-		os.WriteFile(path, []byte("# x\n"), 0o644)
-		at := base.Add(time.Duration(10+i*5) * time.Minute)
-		os.Chtimes(path, at, at)
-	}
-	idea := filepath.Join(dir, "Ideas.md")
-	os.Chtimes(idea, base.Add(-time.Hour), base.Add(-time.Hour))
 	a.setSort(sp, "Journal", "modified")
-	a.refreshTree()
 	settle(tt)
 	var names []string
 	for _, n := range a.childrenOf("Journal") {
 		names = append(names, n.Name)
 	}
-	// Folders first (NewFolder newer than OldFolder), then files newest-first.
-	want := []string{"NewFolder", "OldFolder", "stale.md", "fresh.md", "Ideas.md"}
+	want := []string{"Projects", "Archive", "Ideas.md", "Draft.md"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("modified folders-first: got %v want %v", names, want)
 	}
@@ -134,7 +169,7 @@ func TestFolderSortModifiedFoldersFirst(t *testing.T) {
 	for _, n := range a.childrenOf("Journal") {
 		byName = append(byName, n.Name)
 	}
-	wantName := []string{"NewFolder", "OldFolder", "fresh.md", "Ideas.md", "stale.md"}
+	wantName := []string{"Archive", "Projects", "Draft.md", "Ideas.md"}
 	if !slices.Equal(byName, wantName) {
 		t.Fatalf("name folders-first: got %v want %v", byName, wantName)
 	}

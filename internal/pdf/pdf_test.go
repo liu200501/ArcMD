@@ -79,6 +79,20 @@ func itoa(n int) string { return fmt.Sprint(n) }
 
 type failingWriter struct{}
 
+func TestSelectedFontFacePreservesItalicAndFallback(t *testing.T) {
+	regular := &faceEntry{family: FontBody}
+	italic := &faceEntry{family: FontBody, italic: true}
+	fm := &fontManager{regFaces: []*faceEntry{regular, italic}}
+	if got := fm.candidatesFor(TextStyle{Family: FontBody, Italic: true}); len(got) != 2 || got[0] != italic {
+		t.Fatalf("italic face lost to regular: %+v", got)
+	}
+	fm.baseUsed = map[string]int{}
+	_, name, _ := fm.base14For(TextStyle{Family: FontCode}, func() int { return 1 })
+	if name != "Courier" {
+		t.Fatalf("missing code font did not fall back to monospace: %s", name)
+	}
+}
+
 func (failingWriter) Write([]byte) (int, error) { return 0, fmt.Errorf("disk full") }
 
 func TestVectorPDFOutlinesLinksAndType3(t *testing.T) {
@@ -208,5 +222,368 @@ func TestRegisteredBoldFontSelection(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Fatalf("vector PDF missing Type 3 glyph %q", want)
 		}
+	}
+}
+
+func TestVectorPDFMathTzGuardrails(t *testing.T) {
+	render := func(targetW float64) string {
+		var out bytes.Buffer
+		w := NewWriter(&out, "Math Tz")
+		w.fm.sysFaces = nil
+		w.RegisterFontData(FontMath, false, false, goregular.TTF)
+		p := w.NewVectorPage(A4Width, A4Height)
+		p.DrawText("x", 50, 100, targetW, 16, TextStyle{Family: FontMath}, [4]uint8{0, 0, 0, 255})
+		if err := w.FinishVectorPage(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	// Extreme target widths should fall back to unscaled 100.00 Tz.
+	if s := render(500); !strings.Contains(s, "100.00 Tz") {
+		t.Fatalf("expected extreme large math targetW to stay at 100.00 Tz, got stream without it")
+	}
+	if s := render(0.5); !strings.Contains(s, "100.00 Tz") {
+		t.Fatalf("expected extreme small math targetW to stay at 100.00 Tz, got stream without it")
+	}
+}
+
+func TestBodyLatinFontPrecedesBodyFont(t *testing.T) {
+	fm := &fontManager{}
+	latin := &faceEntry{family: FontBodyLatin}
+	body := &faceEntry{family: FontBody}
+	sysCJK := &faceEntry{family: FontSans, cjk: true, score: 100}
+	fm.regFaces = append(fm.regFaces, body, latin)
+	fm.sysFaces = append(fm.sysFaces, sysCJK)
+	gotLatin := fm.candidatesForRune(TextStyle{Family: FontBody}, 'Z')
+	if len(gotLatin) != 3 || gotLatin[0] != latin || gotLatin[1] != body || gotLatin[2] != sysCJK {
+		t.Fatalf("candidatesForRune FontBody Latin order = %+v, want [latin body sys]", gotLatin)
+	}
+	gotCJK := fm.candidatesForRune(TextStyle{Family: FontBody}, '中')
+	if len(gotCJK) != 3 || gotCJK[0] != body || gotCJK[1] != sysCJK || gotCJK[2] != latin {
+		t.Fatalf("candidatesForRune FontBody CJK order = %+v, want [body sys latin]", gotCJK)
+	}
+
+	renderGlyphs := func(withLatin bool, sample string) map[string][]byte {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, "Latin Isolation")
+		w.fm.sysFaces = nil
+		w.RegisterFontData(FontBody, false, false, goregular.TTF)
+		if withLatin {
+			w.RegisterFontData(FontBodyLatin, false, false, gobold.TTF)
+		}
+		p := w.NewVectorPage(A4Width, A4Height)
+		p.DrawText(sample, 50, 100, 0, 16, TextStyle{Family: FontBody}, [4]uint8{0, 0, 0, 255})
+		if err := w.FinishVectorPage(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string][]byte{}
+		for _, sub := range w.fm.subsets {
+			for _, g := range sub.glyphs {
+				out[g.unicode] = g.stream
+			}
+		}
+		return out
+	}
+
+	// Both goregular and gobold cover Latin 'Z' and non-Latin Cyrillic 'Ж'.
+	// FontBodyLatin must override 'Z' while leaving 'Ж' on FontBody.
+	withLatin := renderGlyphs(true, "ZЖ")
+	bodyOnly := renderGlyphs(false, "ZЖ")
+	if len(withLatin["Z"]) == 0 || len(bodyOnly["Z"]) == 0 || len(withLatin["Ж"]) == 0 || len(bodyOnly["Ж"]) == 0 {
+		t.Fatalf("expected Type 3 outlines for both Z and Ж: withLatin=%d/%d bodyOnly=%d/%d",
+			len(withLatin["Z"]), len(withLatin["Ж"]), len(bodyOnly["Z"]), len(bodyOnly["Ж"]))
+	}
+	if bytes.Equal(withLatin["Z"], bodyOnly["Z"]) {
+		t.Fatal("FontBodyLatin did not override FontBody outline for Latin 'Z'")
+	}
+	if !bytes.Equal(withLatin["Ж"], bodyOnly["Ж"]) {
+		t.Fatal("FontBodyLatin hijacked non-Latin glyph 'Ж' away from FontBody")
+	}
+}
+
+func TestWindowsFontFilesKeepTheirStyle(t *testing.T) {
+	files := []struct {
+		name         string
+		bold, italic bool
+	}{
+		{"segoeui.ttf", false, false}, {"segoeuib.ttf", true, false}, {"segoeuii.ttf", false, true}, {"segoeuiz.ttf", true, true},
+		{"segoeuil.ttf", false, false}, {"segoeuisl.ttf", false, false},
+		{"msyh.ttc", false, false}, {"msyhbd.ttc", true, false}, {"msyhl.ttc", false, false},
+		{"Deng.ttf", false, false}, {"Dengb.ttf", true, false}, {"Dengl.ttf", false, false},
+		{"arial.ttf", false, false}, {"arialbd.ttf", true, false}, {"ariali.ttf", false, true}, {"arialbi.ttf", true, true},
+		{"times.ttf", false, false}, {"timesbd.ttf", true, false}, {"timesi.ttf", false, true}, {"timesbi.ttf", true, true},
+		{"georgiab.ttf", true, false}, {"consolab.ttf", true, false}, {"consolai.ttf", false, true}, {"consolaz.ttf", true, true},
+		// SimSun-ExtB is a regular face with more characters.
+		{"simsun.ttc", false, false}, {"simsunb.ttf", false, false},
+		{"Arial Bold.ttf", true, false}, {"Arial Bold Italic.ttf", true, true}, {"NotoSansCJK-Regular.ttc", false, false},
+	}
+	fm := &fontManager{}
+	for _, f := range files {
+		c, ok := classifyFontFile(f.name)
+		if !ok {
+			t.Fatalf("%s was not recognized", f.name)
+		}
+		if c.bold != f.bold || c.italic != f.italic {
+			t.Errorf("%s: bold %v italic %v, want %v %v", f.name, c.bold, c.italic, f.bold, f.italic)
+		}
+		fm.sysFaces = append(fm.sysFaces, &faceEntry{path: c.path, family: c.family, bold: c.bold, italic: c.italic, cjk: c.cjk, score: c.score})
+	}
+	for _, style := range []TextStyle{{}, {Bold: true}, {Family: FontSerif, Bold: true}, {Family: FontMono, Bold: true}, {Italic: true}, {Bold: true, Italic: true}} {
+		for _, r := range "A字" {
+			if fe := fm.candidatesForRune(style, r)[0]; fe.bold != style.Bold || fe.italic != style.Italic {
+				t.Errorf("%+v %c starts with %s", style, r, fe.path)
+			}
+		}
+	}
+}
+
+func TestDrawTextProseRatioScalesDownWithoutStretchingWideBoxes(t *testing.T) {
+	render := func(targetW float64) string {
+		var out bytes.Buffer
+		w := NewWriter(&out, "Prose Tz")
+		w.fm.sysFaces = nil
+		w.RegisterFontData(FontSans, false, false, goregular.TTF)
+		p := w.NewVectorPage(A4Width, A4Height)
+		p.DrawText("MM", 50, 100, targetW, 16, TextStyle{Family: FontSans}, [4]uint8{0, 0, 0, 255})
+		if err := w.FinishVectorPage(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	// Measure natural width of "MM" in goregular at 16pt.
+	var probe bytes.Buffer
+	pw := NewWriter(&probe, "probe")
+	pw.fm.sysFaces = nil
+	pw.RegisterFontData(FontSans, false, false, goregular.TTF)
+	ref, ok := pw.fm.resolveRune('M', 'M', TextStyle{Family: FontSans}, pw.allocID)
+	if !ok {
+		t.Fatal("failed to resolve M")
+	}
+	natW := 2 * ref.width * 16
+
+	// Ratio ~0.59 (like squeezed CJK brackets) must scale down rather than drop to 100% and overlap.
+	if s := render(natW * 0.59); strings.Contains(s, "100.00 Tz") {
+		t.Fatalf("expected 0.59 ratio prose text to scale down, got unscaled 100.00 Tz")
+	}
+	// Container widths wider than 1.08x must stay unstretched at 100.00 Tz.
+	if s := render(natW * 2.5); !strings.Contains(s, "100.00 Tz") {
+		t.Fatalf("expected wide container prose text to stay at 100.00 Tz")
+	}
+}
+
+func TestDrawPositionedTextFitsTightSlotsAndBridgesPadding(t *testing.T) {
+	var out bytes.Buffer
+	w := NewWriter(&out, "Positioned")
+	w.fm.sysFaces = nil
+	w.RegisterFontData(FontSans, false, false, goregular.TTF)
+	refW, ok := w.fm.resolveRune('W', 'W', TextStyle{Family: FontSans}, w.allocID)
+	if !ok {
+		t.Fatal("resolve W failed")
+	}
+	// Reset writer cleanly for actual emission test.
+	out.Reset()
+	w = NewWriter(&out, "Positioned")
+	w.fm.sysFaces = nil
+	w.RegisterFontData(FontSans, false, false, goregular.TTF)
+	p := w.NewVectorPage(A4Width, A4Height)
+	const size = 16.0
+	tightW := refW.width * size * 0.60
+	paddedW := refW.width*size + 5.0
+	p.DrawPositionedText([]TextRun{
+		{Text: "W", X: 50, W: tightW, BaselineY: 100},
+		{Text: "A", X: 50 + tightW, W: paddedW, BaselineY: 100},
+		{Text: "B", X: 50 + tightW + paddedW, W: size, BaselineY: 100},
+	}, 100, size, TextStyle{Family: FontSans}, [4]uint8{0, 0, 0, 255})
+
+	stream := p.stream.String()
+	if strings.Contains(stream, "100.00 Tz\n/VF1 16.000 Tf <01>") {
+		t.Fatalf("tightly squeezed W should not render at unscaled 100.00 Tz:\n%s", stream)
+	}
+	if !strings.Contains(stream, " Tc\n") {
+		t.Fatalf("expected Tc character spacing to bridge extra slot padding:\n%s", stream)
+	}
+	if err := w.FinishVectorPage(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Editor text is laid out with a Latin face, so Latin letters taken from a CJK
+// face have other advances and sit unevenly in their slots.
+func TestLatinRunesPreferLatinSystemFaces(t *testing.T) {
+	var fm fontManager
+	for _, p := range []string{"simhei.ttf", "Hiragino Sans GB.ttc", "msyh.ttc", "msyhbd.ttc", "NotoSerifCJK-Regular.ttc", "Helvetica.ttc", "Arial Bold.ttf", "Times New Roman.ttf"} {
+		c, ok := classifyFontFile(p)
+		if !ok {
+			t.Fatalf("%s was not classified", p)
+		}
+		fm.sysFaces = append(fm.sysFaces, &faceEntry{path: c.path, family: c.family, bold: c.bold, italic: c.italic, cjk: c.cjk, score: c.score})
+	}
+	for _, style := range []TextStyle{{Family: FontSans}, {Family: FontSans, Bold: true}, {Family: FontBody}, {Family: FontSerif}} {
+		for _, r := range "Wm1.é" {
+			if fe := fm.candidatesForRune(style, r)[0]; fe.cjk || fe.bold != style.Bold {
+				t.Errorf("%q in %+v uses %s", r, style, fe.path)
+			}
+		}
+		if fe := fm.candidatesForRune(style, '中')[0]; !fe.cjk || fe.bold != style.Bold {
+			t.Errorf("CJK in %+v uses %s", style, fe.path)
+		}
+	}
+}
+
+func TestSplitConsecutiveNarrowType3GlyphsForCopyExtraction(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf, "Narrow Repeat")
+	w.fm.sysFaces = nil
+	w.RegisterFontData(FontSans, false, false, goregular.TTF)
+	p := w.NewVectorPage(A4Width, A4Height)
+	const size = 12.0
+	p.DrawText("will", 50, 100, 0, size, TextStyle{Family: FontSans}, [4]uint8{0, 0, 0, 255})
+	streamDraw := p.stream.String()
+	// In goregular, 'l' is narrow (< 0.35 em), so "ll" must split across two Tj
+	// operators rather than emitting <0303> inside one Tj.
+	if strings.Count(streamDraw, "> Tj\n") < 2 {
+		t.Fatalf("expected DrawText to split consecutive narrow 'll' across separate Tj calls:\n%s", streamDraw)
+	}
+
+	p.stream.Reset()
+	refW, _ := w.fm.resolveRune('w', 'w', TextStyle{Family: FontSans}, w.allocID)
+	refI, _ := w.fm.resolveRune('i', 'i', TextStyle{Family: FontSans}, w.allocID)
+	refL, _ := w.fm.resolveRune('l', 'l', TextStyle{Family: FontSans}, w.allocID)
+	x := 50.0
+	runs := []TextRun{
+		{Text: "w", X: x, W: refW.width * size, BaselineY: 100},
+	}
+	x += refW.width * size
+	runs = append(runs, TextRun{Text: "i", X: x, W: refI.width * size, BaselineY: 100})
+	x += refI.width * size
+	runs = append(runs, TextRun{Text: "l", X: x, W: refL.width * size, BaselineY: 100})
+	x += refL.width * size
+	runs = append(runs, TextRun{Text: "l", X: x, W: refL.width * size, BaselineY: 100})
+	p.DrawPositionedText(runs, 100, size, TextStyle{Family: FontSans}, [4]uint8{0, 0, 0, 255})
+	streamPos := p.stream.String()
+	if strings.Count(streamPos, "> Tj\n") < 2 {
+		t.Fatalf("expected DrawPositionedText to split consecutive narrow 'll' across separate Tj calls:\n%s", streamPos)
+	}
+	if err := w.FinishVectorPage(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyntheticObliqueWhenItalicFaceMissing(t *testing.T) {
+	render := func(withItalicFace bool, family FontFamily, positioned bool) string {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, "Oblique")
+		w.fm.sysFaces = nil
+		w.RegisterFontData(family, false, false, goregular.TTF)
+		if withItalicFace {
+			w.RegisterFontData(family, false, true, gobold.TTF)
+		}
+		p := w.NewVectorPage(A4Width, A4Height)
+		st := TextStyle{Family: family, Italic: true}
+		if positioned {
+			p.DrawPositionedText([]TextRun{{Text: "A", X: 50, W: 10, BaselineY: 100}}, 100, 12, st, [4]uint8{0, 0, 0, 255})
+		} else {
+			p.DrawText("A", 50, 100, 0, 12, st, [4]uint8{0, 0, 0, 255})
+		}
+		return p.stream.String()
+	}
+
+	for _, positioned := range []bool{false, true} {
+		// Missing italic face for prose synthesizes a 12-degree oblique matrix.
+		if s := render(false, FontBody, positioned); !strings.Contains(s, "1 0 0.2126 1 ") {
+			t.Fatalf("positioned=%v: expected synthetic oblique Tm when italic face missing:\n%s", positioned, s)
+		}
+		// Genuine italic face uses normal upright Tm without extra shear.
+		if s := render(true, FontBody, positioned); strings.Contains(s, "0.2126") {
+			t.Fatalf("positioned=%v: genuine italic face must not receive extra oblique shear:\n%s", positioned, s)
+		}
+		// Math italic fallback to upright math (e.g. uppercase Greek) stays upright.
+		if s := render(false, FontMathItalic, positioned); strings.Contains(s, "0.2126") {
+			t.Fatalf("positioned=%v: FontMathItalic fallback must not apply prose oblique shear:\n%s", positioned, s)
+		}
+	}
+}
+
+func TestClassifyCollectionSubface(t *testing.T) {
+	cases := []struct {
+		full, sub    string
+		bold, italic bool
+		wantOK       bool
+	}{
+		{"Hiragino Sans GB W3", "W3", false, false, true},
+		{"Hiragino Sans GB W6", "W6", true, false, true},
+		{".Hiragino Sans GB Interface W6", "Bold", false, false, false},
+		{"Helvetica", "Regular", false, false, true},
+		{"Helvetica Bold", "Bold", true, false, true},
+		{"Helvetica Oblique", "Oblique", false, true, true},
+		{"Helvetica Bold Oblique", "Bold Oblique", true, true, true},
+		{"Helvetica Light", "Light", false, false, false},
+		{"Songti SC Black", "Black", false, false, false},
+		{"Songti SC Regular", "Regular", false, false, true},
+		{"Songti SC Bold", "Bold", true, false, true},
+		{"Arial Hebrew", "Regular", false, false, false},
+	}
+	for _, tc := range cases {
+		bold, italic, _, ok := classifyCollectionSubface(tc.full, tc.sub, false, false)
+		if ok != tc.wantOK || (ok && (bold != tc.bold || italic != tc.italic)) {
+			t.Errorf("classifyCollectionSubface(%q, %q) = (bold=%v, italic=%v, ok=%v), want (bold=%v, italic=%v, ok=%v)",
+				tc.full, tc.sub, bold, italic, ok, tc.bold, tc.italic, tc.wantOK)
+		}
+	}
+}
+
+func TestPositionedTextReusesPaddedGlyphs(t *testing.T) {
+	var out bytes.Buffer
+	w := NewWriter(&out, "Positioned advances")
+	w.fm.sysFaces = nil
+	w.RegisterFontData(FontSans, false, false, goregular.TTF)
+	style := TextStyle{Family: FontSans}
+	hyphen, ok := w.fm.resolveRune('-', '-', style, w.allocID)
+	if !ok {
+		t.Fatal("missing hyphen")
+	}
+	p := w.NewVectorPage(A4Width, A4Height)
+	const size = 16.0
+	for _, gap := range []float64{2.25, 2.5} {
+		width := hyphen.width*size + gap
+		p.DrawPositionedText([]TextRun{
+			{Text: "-", X: 40, W: width},
+			{Text: "S", X: 40 + width, W: size},
+		}, 100, size, style, [4]uint8{0, 0, 0, 255})
+	}
+	glyphs := hyphen.subset.glyphs
+	if len(glyphs) != 3 {
+		t.Fatalf("want two outlines and a shared padded hyphen, got %d glyphs", len(glyphs))
+	}
+	original, padded := glyphs[0], glyphs[2]
+	if padded.unicode != "-" || !bytes.Equal(original.stream, padded.stream) || padded.width-original.width != 125 {
+		t.Fatal("padding should change only the advance by 1/8 em")
+	}
+	stream := p.stream.String()
+	for _, tc := range []string{"0.250 Tc", "0.500 Tc"} {
+		if !strings.Contains(stream, tc) {
+			t.Errorf("missing residual spacing %q:\n%s", tc, stream)
+		}
+	}
+	if err := w.FinishVectorPage(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

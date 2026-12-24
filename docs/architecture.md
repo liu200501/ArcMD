@@ -4,7 +4,7 @@ ArcMD is one Go binary with no web stack: [MyGo](https://github.com/egoist/mygo)
 opens the window and draws the interface on the GPU from Go (`package ui`).
 
 ```
-cmd/arcmd ──▶ internal/app ──▶ internal/space       spaces and spaces.json (v10)
+cmd/arcmd ──▶ internal/app ──▶ internal/space       spaces and spaces.json (v14/v15)
     │              │      ├──▶ internal/vault       documents and file ops inside a Space
     │              │      ├──▶ internal/document    rich document model, codec and transactions
     │              │      ├──▶ internal/editor      native layout, input and Markdown interchange
@@ -110,14 +110,21 @@ spans and cell backgrounds) and multi-column layouts (`<div class="arcmd-columns
 round-trip losslessly through `internal/editor/markdown.go` while degrading
 cleanly in other Markdown readers. Unmodified top-level blocks retain their
 original author Markdown bytes via `ImportSource` chunk matching. Legacy
-`.arcmd` JSON files (format `"arcmd"`, version `12` with v1–v11 migration and
+`.arcmd` JSON files (format `"arcmd"`, version `21` with v1–v20 migration and
 stable block IDs) remain supported in place for backwards compatibility.
+Saving a file with structured callouts requires at least v20. Link cards and
+custom labels retained while displaying a URL require v21, even inside a
+callout. Ordinary links do not raise the file version.
 `internal/document` contains
 the model, validation, cloning, structural editing and one shared undo history.
 It uses the standard library and can be tested without the UI toolkit.
 
 Text blocks contain runs with bold, italic, underline, strike, code, keycap (`kbd`) and link
-attributes. Tables contain rows and cells. Column groups contain column
+attributes. Multi-paragraph blockquotes and callouts share a single parent
+with editable paragraphs and list items. Single-paragraph quotes and callouts
+remain text leaves. Converting paragraphs to code joins them with newlines
+in a single plain-text leaf.
+Tables contain rows and cells. Column groups contain column
 containers and their child blocks. UTF-16 ranges form the native text-service
 view of the tree. A transaction changes the model and selection atomically.
 Nested operations form one undo step. IDs survive ordinary edits and history,
@@ -203,7 +210,10 @@ source panel and a separate live preview with reserved space below. Complete
 `$$` or `\[...\]` clipboard formulas import as math, and a copied math block
 retains its type. Typing `$$` then Enter opens a math block; Enter on a closing
 `$$` line returns to a paragraph. Inline `$...$` formulas use the same fonts in
-text style. A retained layout wrapper maps model UTF-16 ranges to native object
+text style. Both forms support the group-scoped `\rm` declaration for upright
+Latin letters, the ordering relations `\preceq` and `\succeq`, and all 26
+Latin capitals in `\mathcal` (for example, `\mathcal I` and `\mathcal{XYZ}`).
+A retained layout wrapper maps model UTF-16 ranges to native object
 positions for selection, caret placement, search and print output. Clicking a
 formula reveals source until the caret leaves. Escaped dollars retain a literal
 mark. This is native
@@ -212,6 +222,27 @@ Go rendering of the supported TeX subset, not the KaTeX JavaScript engine.
 Autosave waits 700 ms using the frame clock. Writes use atomic replacement.
 New files use atomic exclusive publication to avoid import/export collisions.
 Switching documents, switching Spaces and closing the window flush first.
+
+### Font preferences
+
+Settings offers separate body and Markdown source/code families. Native
+`ui.FontFamilies` enumeration runs lazily off the window thread; the searchable,
+virtualized glass picker keeps the existing body presets and supports common
+Chinese aliases for Windows family names. `prefs.FontFamily` and
+`prefs.CodeFontFamily` preserve the chosen names without changing Markdown.
+
+`internal/fontlib` validates TTF/OTF/TTC/OTC files with the existing pure Go sfnt
+parser, keeps content-addressed copies under `<config>/fonts`, and restores them
+with `ui.RegisterFont` before opening documents. Imports never modify the source
+file. Removing a copy resets its active preferences when no other imported face
+of the family remains. Font changes invalidate retained editor geometry,
+including embedded note sections, without entering the document undo history.
+
+Long images use the same native font registration. PDF exports register imported
+faces or lazily opened installed font files for Type 3 vector subsets; installed
+file lookup uses the existing go-text fontscan dependency in a background task.
+HTML and DOCX exports retain the selected font names; their reader supplies fonts
+that are not embedded in those formats.
 
 ### Note section transclusion
 
@@ -242,7 +273,40 @@ and cross-Space fallback; this is not a new globally unique reference scheme.
 Heading renames have no stable-ID redirect, and expanded content is not
 recursively added to the host's search/backlink index.
 
+### Knowledge cards
+
+`internal/cards` owns the Markdown files in each Space’s `卡片/` directory,
+front matter and index. The card owns its cover, fit mode (`cover-fit: contain`)
+and crop offsets (`cover-x`, `cover-y`). Each embed owns its size and alignment.
+`internal/editor/card_cover.go` supplies the placement and drawing code used by
+the editor and Library. Card colors come from the host page theme.
+
+The Library keeps a quick-edit draft keyed by Space and card ID across filter
+and cover changes. Cross-Space insertion copies the card and maps image URLs
+once per insertion, including the chosen cover when a filename collides.
+`internal/app/cards_delete.go` handles card and attachment removal separately.
+Only explicitly selected images are eligible. It rechecks references and file
+identity before moving each image to the trash, with a backup for undo.
+
+Two adjacent compact embeds form a row when the second carries `pair=1`.
+The margin combines bookmark visibility while bookmark records keep their
+original block IDs. Converting the left card to text clears the pairing in
+the same undo transaction. Drag previews use captured metadata so the source
+can leave the viewport. The temporary height limit applies to both preview
+and layout space and never changes the stored card size.
+
 ### Spaces
+
+ArcMD writes `spaces.json` in the format used by 0.9.4 (v14) unless a
+saved document has a read-only lock. Temporary external files do not count.
+The first upgrade to v15 saves the previous file as `spaces.json.pre-v15.bak`
+in the same directory. If the backup fails, the original stays in place.
+
+Before returning to 0.9.4, unlock all saved documents in the newer app.
+This writes v14 again with the latest space settings. If the newer app no
+longer runs, quit ArcMD, keep a copy of `spaces.json`, then copy the backup
+over it. The backup restores the space settings at the time of the first
+upgrade. It does not contain the documents themselves.
 
 A space is a folder plus a name, glyph, color and attachments folder, kept in
 `<config>/ArcMD/spaces.json` with the order, the active space, pins and the
@@ -360,10 +424,55 @@ editors, and disappear on scrolling or Escape. They never create documents.
 `autopair.go` tracks only generated closers, wraps existing styled selections,
 and pairs IME text only on commit. Paste bypasses pairing.
 
+`liveinline.go` applies an inline Markdown edit to one leaf. When a writer
+fills an empty pair such as `****` or the label in `[](url)`, the first
+committed text replaces the markers in one undo step. Typing continues in
+that style until Tab or Right Arrow restores the surrounding style.
+Immediate Backspace restores the literal syntax and the caret inside it.
+Link destinations use the Markdown importer's parser and URL checks.
+
 Image resizing previews a width outside the document and commits once on
-release; arrow keys resize and Home restores natural size. The preview supports
-5%–800% continuous zoom at the pointer, pan, fit and original-size controls.
+release. The editor and knowledge cards share the native `ImageViewer`.
+`imageviewer.go` owns gallery and editing state, `imageviewer_view.go` renders
+the controls, and `imagehud.go` styles the controls shared with cover positioning.
+Entering an edit cancels pending gallery navigation. Annotation history shares
+immutable stroke prefixes across up to 64 undo steps.
+
+The host implements three operations on `editor.Options`. `ImageRefStatus`
+probes the target without walking the space. `CheckImageRefs` reads the space
+before overwriting, including when the user confirms a shared overwrite.
+`EditImage` commits an `ImageEdit` and returns the resulting URL or an error.
+Crop, rotation, flip and annotation use this contract for both cards and
+documents. A failed commit leaves the edit open. Bitmap annotations require
+native pixels of the expected size for replacement. Only an explicit copy
+can fall back to a rendered preview.
+
+`internal/app/image_refs.go` captures live document state on the window
+thread. A background scan reads disk content and reuses parsed locations
+for unchanged documents by content digest. It resolves paths afresh and
+rebuilds counts. The viewer discards results from a previous session or
+target. A changed document revision, conflicting disk edit or failed scan
+blocks the overwrite. Changed reference lists require confirmation again.
+This check cannot lock out external writers between inspection and commit.
+
+`imageedit.go` handles rendering, backups and document edits. A current-only
+rotation records the new URL and size in one undo step. `cards_imageviewer.go`
+accounts for the separate cover when mapping a visible occurrence back to
+Markdown. It checks the original card snapshot before saving. Both quick
+editors stage images in memory and publish only URLs left in the final body.
+Rollback removes only files created by that operation. An explicit copy is
+independent of the card draft.
+
+Card grids request covers when visible. Card holders trim on decode and
+after seeding edits, using the document cache limits (16 images, 32 MiB of
+bitmap data) with room for visible or in-flight images. An asynchronous
+decode can publish only while its request still owns the cache entry.
+
 Reading font size and line height are global preferences, separate from fixed
-PDF paper metrics. Each retained editor has a session reading lock. The engine
-rejects text and structural transactions, composition, undo and redo while
-locked; selection, copy, search and navigation remain available.
+PDF paper metrics. Locking a document or whiteboard records its relative path
+in the owning space's `readOnlyDocs` in the local `spaces.json`. Unlocking
+removes that entry. Locks follow renames and moves across spaces, survive
+restarts, and are cleared when the document is removed. Temporary external
+files keep their locks in memory until promoted. The engine rejects text and
+structural transactions, composition, undo and redo while locked. Selection,
+copy, search and navigation remain available.

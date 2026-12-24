@@ -21,6 +21,8 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/merge"
 	"github.com/Ciao1019/ArcMD/internal/plugin"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/spacegit"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/uistate"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	uiglass "github.com/egoist/mygo/plugins/glass"
@@ -83,12 +85,14 @@ type gitChangeEntry struct {
 }
 
 type gitChangesState struct {
-	revision    uint64
-	open        bool
-	items       []gitChangeEntry
-	copiedKey   string
-	copiedUntil time.Time
-	scroll      uistate.ScrollPosition
+	revision      uint64
+	open          bool
+	singleGitDiff bool
+	modalTitle    string
+	items         []gitChangeEntry
+	copiedKey     string
+	copiedUntil   time.Time
+	scroll        uistate.ScrollPosition
 }
 
 type threeWayMergeState struct {
@@ -102,6 +106,7 @@ type threeWayMergeState struct {
 	remoteETag       string
 	remoteModUnix    int64
 	hasRemoteMeta    bool
+	gitMerge         bool
 	diskConflictDoc  *document
 
 	leftTitle  string
@@ -416,6 +421,8 @@ func (a *App) findConflictForDoc(d *document) (persistedConflict, bool) {
 
 // openGitChanges scans synced / active Spaces and opens the Git-style Changes & Diff modal.
 func (a *App) openGitChanges() {
+	a.gitChanges.singleGitDiff = false
+	a.gitChanges.modalTitle = ""
 	a.refreshGitChanges()
 	a.gitChanges.open = true
 }
@@ -448,7 +455,7 @@ func (a *App) refreshGitChanges() {
 
 	// 1. Open editor external-disk conflicts (watch.go d.conflict).
 	for _, d := range a.residentDocuments() {
-		if d.space == nil || !d.conflict || d.isWhiteboard() || d.isDatabase() {
+		if d.space == nil || !d.conflict || !d.supportsThreeWayMerge() {
 			continue
 		}
 		key := "disk-conflict:" + d.space.ID + ":" + d.rel
@@ -724,6 +731,69 @@ func (a *App) openThreeWayMerge(spaceID, spaceName, rel, conflictCopyRel, baseTe
 	}
 }
 
+func (a *App) openGitFileDiff(sp *space.Space, title, rel, oldText, newText string, status merge.FileStatus) {
+	if sp == nil {
+		return
+	}
+	diff := merge.UnifiedDiff(oldText, newText, 3)
+	a.gitChanges.open = true
+	a.gitChanges.singleGitDiff = true
+	a.gitChanges.modalTitle = title
+	a.gitChanges.items = []gitChangeEntry{{
+		Key:           sp.ID + ":" + title,
+		SpaceID:       sp.ID,
+		SpaceName:     sp.Name,
+		Path:          rel,
+		Status:        status,
+		OldText:       oldText,
+		NewText:       newText,
+		Diff:          diff,
+		ExpandedSkips: map[int]bool{},
+	}}
+	a.gitChanges.revision++
+	a.modelChanged()
+}
+
+func (a *App) openGitWorkingChangesModal(sp *space.Space, entries []gitChangeEntry) {
+	if sp == nil {
+		return
+	}
+	a.gitChanges.open = true
+	a.gitChanges.singleGitDiff = true
+	a.gitChanges.modalTitle = i18n.T("待提交文件")
+	a.gitChanges.items = entries
+	a.gitChanges.revision++
+	a.modelChanged()
+}
+
+func (a *App) openMergeForGitConflict(sp *space.Space, cf spacegit.MergeConflict) {
+	if sp == nil {
+		return
+	}
+	if cf.Binary {
+		a.openGitPanel()
+		a.notify(i18n.T("二进制文件冲突请在版本控制面板中选择保留本地或采用远端"))
+		return
+	}
+	localText := cf.LocalText
+	if cur, ok := a.currentDocumentText(sp, cf.Path); ok {
+		localText = cur
+	}
+	a.openThreeWayMerge(
+		sp.ID,
+		sp.Name,
+		cf.Path,
+		"",
+		cf.BaseText,
+		localText,
+		cf.RemoteText,
+		i18n.T("本地 (Yours)"),
+		i18n.T("远端 (Theirs)"),
+		nil,
+	)
+	a.mergeUI.gitMerge = true
+}
+
 func (a *App) openMergeForConflict(cf persistedConflict) {
 	sp := a.state.Get(cf.SpaceID)
 	spName := cf.SpaceName
@@ -761,7 +831,7 @@ func (a *App) openMergeForConflict(cf persistedConflict) {
 }
 
 func (a *App) openMergeForDiskConflict(d *document) {
-	if d == nil || d.space == nil || !d.conflict {
+	if d == nil || d.space == nil || !d.conflict || !d.supportsThreeWayMerge() {
 		return
 	}
 	a.openThreeWayMerge(
@@ -794,6 +864,10 @@ func (a *App) commitThreeWayMerge() {
 	// Case 1: External disk conflict on a live document.
 	if ms.diskConflictDoc != nil {
 		d := ms.diskConflictDoc
+		if !d.supportsThreeWayMerge() {
+			ms.open = false
+			return
+		}
 		a.activateDocument(d)
 		if !d.isWhiteboard() && !d.isDatabase() && d.ed != nil {
 			doc := editor.ImportMarkdown(mergedText)
@@ -886,8 +960,39 @@ func (a *App) commitThreeWayMerge() {
 	}
 
 	hasRemoteMeta := ms.hasRemoteMeta
+	isGitMerge := ms.gitMerge
 	rSize, rETag, rModUnix := ms.remoteSize, ms.remoteETag, ms.remoteModUnix
 	mergedRel := ms.rel
+
+	if isGitMerge {
+		remaining, err := spacegit.MarkConflictResolved(sp.Root, mergedRel)
+		if err != nil {
+			a.notify(i18n.T("保存合并结果失败：%v"), err)
+			return
+		}
+		if a.gitPanel.snap.PendingMerge != nil {
+			a.gitPanel.snap.PendingMerge.Conflicts = remaining
+		}
+		delete(a.pageTrees, sp.ID)
+		a.reloadOpenDocsForSpace(sp)
+		a.refreshTree()
+		a.refreshSearch()
+		if len(remaining) > 0 {
+			a.refreshGitPanel()
+			next := remaining[0]
+			if next.Binary {
+				ms.open = false
+				a.openGitPanel()
+			} else {
+				a.openMergeForGitConflict(sp, next)
+			}
+			a.notify(i18n.T("已保存「%s」，继续合并下一处冲突（剩余 %d 篇）。"), vault.Title(mergedRel), len(remaining))
+			return
+		}
+		ms.open = false
+		a.finalizeGitMergeCommit(sp, mergedRel)
+		return
+	}
 
 	a.removePersistedConflict(sp.ID, mergedRel)
 	stateDir := a.cloudSyncStateDir()
@@ -942,11 +1047,12 @@ func (a *App) spaceModalWithDismiss(key string, open *bool, dismiss func(), fn f
 	mt := spaceModalTheme(base, look)
 	shadow := settingsColors(base, look).shadow
 
-	w, h := c.Size().Get().Width, c.Size().Get().Height
+	size := c.Size()
 	const radius float32 = 16
 	a.dialog(key, open, dismiss, func(backdrop, panel ui.Element) {
 		styleModalBackdrop(backdrop, base, look)
-		panel.Style(s.Padding(20)).Style(s.Gap(12)).Style(s.Radius(radius)).Style(s.MaxWidth(w - 40)).Style(s.MaxHeight(h - 40)).
+		panel.Style(s.Padding(20)).Style(s.Gap(12)).Style(s.Radius(radius)).
+			Style(s.MaxWidth(func() float32 { return size.Get().Width - 40 }), s.MaxHeight(func() float32 { return size.Get().Height - 40 })).
 			Style(s.Background(s.Transparent)).
 			Material(uiglass.Blur{Radius: 22}).
 			Style(s.BorderWidth(1)).
@@ -1065,7 +1171,7 @@ func (a *App) gitToolbarButton() {
 		return
 	}
 	t := c.Theme()
-	tip := i18n.T("变更与冲突 (Git 视图)")
+	tip := i18n.T("同步变更与冲突")
 	switch {
 	case len(conflicts) > 0:
 		tip = fmt.Sprintf(i18n.T("变更与冲突 · %d 处待合并冲突"), len(conflicts))
@@ -1114,7 +1220,7 @@ func (a *App) gitChangesView() {
 
 	a.spaceModal("git-changes-modal", &gc.open, func(t *ui.Theme) {
 		ui.DynamicOn(func() uint64 { a.watchModel(); return gc.revision }, func(uint64) {
-			winW, winH := c.Size().Get().Width, c.Size().Get().Height
+			winW, winH := c.Size().Peek().Width, c.Size().Peek().Height
 
 			conflictCount, changeCount, totalAdd, totalDel := 0, 0, 0, 0
 			for _, it := range gc.items {
@@ -1135,38 +1241,44 @@ func (a *App) gitChangesView() {
 					ui.Box().Style(s.Width(32), s.Height(32)).Style(s.NoShrink(true), s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.Background(t.Accent.Alpha(0.14))).Children(func() {
 						ui.Icon(iconGitCompare).Style(s.FontSize(16), s.TextColor(t.Accent))
 					})
-					ui.Text(i18n.T("变更与冲突")).Style(s.FontSize(17), s.FontWeight(600))
+					headerTitle := i18n.T("变更与冲突")
+					if gc.singleGitDiff && gc.modalTitle != "" {
+						headerTitle = gc.modalTitle
+					}
+					ui.Text(headerTitle).Style(s.FontSize(17), s.FontWeight(600), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 					if conflictCount > 0 {
-						ui.Row().Style(s.Padding(2, 8), s.Radius(6), s.Gap(4), s.Align(s.Center), s.Background(dl.conflictBadgeBg)).Children(func() {
+						ui.Row().Style(s.Padding(2, 8), s.Radius(6), s.Gap(4), s.Align(s.Center), s.Background(dl.conflictBadgeBg), s.NoShrink(true)).Children(func() {
 							ui.Textf(i18n.T("%d 处冲突"), conflictCount).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(dl.conflictInk))
 						})
 					}
-					if changeCount > 0 {
-						ui.Row().Style(s.Padding(2, 8), s.Radius(6), s.Gap(4), s.Align(s.Center), s.Background(dl.modBadgeBg)).Children(func() {
+					if changeCount > 0 && !gc.singleGitDiff {
+						ui.Row().Style(s.Padding(2, 8), s.Radius(6), s.Gap(4), s.Align(s.Center), s.Background(dl.modBadgeBg), s.NoShrink(true)).Children(func() {
 							ui.Textf(i18n.T("%d 个文件变更"), changeCount).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(dl.modBadgeInk))
 						})
 					}
 					if totalAdd > 0 || totalDel > 0 {
-						ui.Textf("+%d", totalAdd).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(600), s.TextColor(dl.addInk))
-						ui.Textf("−%d", totalDel).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(600), s.TextColor(dl.delInk))
+						ui.Textf("+%d", totalAdd).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(600), s.TextColor(dl.addInk), s.NoShrink(true))
+						ui.Textf("−%d", totalDel).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(600), s.TextColor(dl.delInk), s.NoShrink(true))
 					}
 					ui.Spacer()
-					iconButton("refresh-git", iconRefresh, i18n.T("刷新变更"), i18n.T("刷新变更列表"), false).Style(s.Width(28), s.Height(28)).OnClick(func() {
-						a.refreshGitChanges()
-					})
-					modelView(a, a.cloudStatus, func() {
-						st := a.cloudStatus()
-						if !st.enabled {
-							return
-						}
-						label := i18n.T("立即同步")
-						if st.busy {
-							label = i18n.T("同步中…")
-						}
-						a.button("git-sync-now", label, sbtnPrimary, st.busy).OnClick(func() {
-							a.runPluginCommand(a.findInstalledPlugin(cloudSyncPluginID), "sync-now", nil, false)
+					if !gc.singleGitDiff {
+						iconButton("refresh-git", iconRefresh, i18n.T("刷新变更"), i18n.T("刷新变更列表"), false).Style(s.Width(28), s.Height(28)).OnClick(func() {
+							a.refreshGitChanges()
 						})
-					})
+						modelView(a, a.cloudStatus, func() {
+							st := a.cloudStatus()
+							if !st.enabled {
+								return
+							}
+							label := i18n.T("立即同步")
+							if st.busy {
+								label = i18n.T("同步中…")
+							}
+							a.button("git-sync-now", label, sbtnPrimary, st.busy).OnClick(func() {
+								a.runPluginCommand(a.findInstalledPlugin(cloudSyncPluginID), "sync-now", nil, false)
+							})
+						})
+					}
 					iconButton("close-git", iconX, i18n.T("关闭"), i18n.T("关闭"), false).Style(s.Width(28), s.Height(28)).OnClick(func() {
 						gc.open = false
 					})
@@ -1200,7 +1312,9 @@ func (a *App) gitChangesView() {
 
 				scrollWrap := ui.Box().Key("git-cards-wrap").Style(s.Grow(1), s.MinHeight(0))
 				scrollWrap.Children(func() {
-					ui.ScrollView().Key("git-cards-scroll").Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(2, 4, 14, 0), s.Gap(12)).TrackScroll(gc.scroll.Track()).Children(func() {
+					sv := ui.ScrollView().Key("git-cards-scroll").Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(2, uiscroll.Gutter+2, 14, 2), s.Gap(12))
+					uiscroll.Attach(sv, uiscroll.Options{Vertical: true, Track: gc.scroll.Track()})
+					sv.Children(func() {
 						for idx := range gc.items {
 							a.gitCollapsibleDiffCard(idx, dl)
 						}
@@ -1513,7 +1627,7 @@ func (a *App) mergeView() {
 			mode, line int
 		}
 		ui.DynamicOn(func() display { a.watchModel(); return display{ms.revision, ms.editMode, ms.editingLine} }, func(display) {
-			winW, winH := c.Size().Get().Width, c.Size().Get().Height
+			winW, winH := c.Size().Peek().Width, c.Size().Peek().Height
 			sess := ms.session
 			unresolved := sess.UnresolvedConflicts()
 			pending := sess.PendingChanges()
@@ -1573,7 +1687,11 @@ func (a *App) mergeView() {
 							a.modelChanged()
 							ms.rawResult = sess.ResultText()
 						})
-						a.button("accept-all-right", i18n.T("全部采用云端"), sbtnSecondary, false).OnClick(func() {
+						rightBtnLabel := i18n.T("全部采用云端")
+						if ms.gitMerge {
+							rightBtnLabel = i18n.T("全部采用远端")
+						}
+						a.button("accept-all-right", rightBtnLabel, sbtnSecondary, false).OnClick(func() {
 							sess.AcceptAllRight()
 							ms.revision++
 							a.modelChanged()
@@ -1699,7 +1817,7 @@ func (a *App) mergeThreePanesView(ml mergeLook) {
 	sess := ms.session
 	t := c.Theme()
 
-	winH := c.Size().Get().Height
+	winH := c.Size().Peek().Height
 
 	maxLines := max(len(sess.LeftLines), max(len(sess.ResultLines), len(sess.RightLines)))
 	modalH := min(700, winH-t.Space(12))
@@ -1724,7 +1842,12 @@ func (a *App) mergeThreePanesView(ml mergeLook) {
 		ui.Box().Style(s.Height(1), s.Background(ml.border))
 
 		// Synchronized 3-pane + 2 Bezier-gutter scroll body
-		ui.ScrollView().Key("merge-panes-scroll").Style(s.Grow(1), s.MinHeight(0)).TrackScroll(ms.scroll.Track()).Children(func() {
+		var mergeScroll ui.Element
+		ui.Column().Key("merge-panes-scroll-wrap").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			mergeScroll = ui.ScrollView().Key("merge-panes-scroll").Style(s.Grow(1), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter))
+			uiscroll.Attach(mergeScroll, uiscroll.Options{Vertical: true, Track: ms.scroll.Track()})
+		})
+		mergeScroll.Children(func() {
 			ui.Row().Key("merge-panes-row").Style(s.Height(contentH), s.Align(s.Stretch)).Children(func() {
 				// 1. LEFT PANE (Yours)
 				leftCol := ui.Column().Key("pane-left").Style(s.Grow(1), s.MinWidth(0), s.Background(ml.paneBg), s.Overflow(s.Clip))

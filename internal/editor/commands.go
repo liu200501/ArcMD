@@ -110,6 +110,47 @@ func (e *Editor) MoveSectionAtCaret(delta int) {
 	e.Engine.MoveSection(id, before)
 }
 
+// MoveLines moves the line(s) or block(s) at the caret or selection up
+// (delta < 0) or down (delta > 0) as one undo step.
+func (e *Editor) MoveLines(delta int) bool {
+	if e.ReadOnly {
+		e.refused = true
+		return false
+	}
+	if delta == 0 {
+		return false
+	}
+	if len(e.blocks.ids) > 0 {
+		if !e.Engine.ShiftBlocks(e.BlockSelection(), delta) {
+			return false
+		}
+		e.sync()
+		e.reveal = true
+		return true
+	}
+	e.UnmarkText()
+	var moved bool
+	if sel := e.tableSel; sel.ok {
+		if !sel.rows || sel.multi != nil {
+			return false
+		}
+		e.tableSel.index = e.Engine.ShiftTableRow(sel.id, sel.index, delta)
+		moved = e.tableSel.index != sel.index
+	} else {
+		leaf := e.Engine.LeafAt(min(e.Anchor, e.Caret))
+		if isAtomicVisualBlock(leaf.Block) || e.sourcePreview.id == leaf.Block.ID {
+			moved = e.Engine.MoveBlocksAtSelection(delta)
+		} else {
+			moved = e.Engine.MoveLines(delta)
+		}
+	}
+	if moved {
+		e.sync()
+		e.reveal, e.vertical = true, false
+	}
+	return moved
+}
+
 // InsertToggle turns the caret's empty paragraph, or a new one below, into
 // a toggle with a line of content under it.
 func (e *Editor) InsertToggle() {

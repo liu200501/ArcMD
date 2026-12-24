@@ -32,6 +32,7 @@ var contextBgSwatches = []string{"", "purple", "red", "orange", "yellow", "green
 type glassMenuPalette struct {
 	dark             bool
 	glassTint        s.Color
+	opaqueBg         s.Color
 	clarity          float32
 	sheenTop         s.Color
 	sheenBot         s.Color
@@ -88,6 +89,7 @@ func glassMenuColors(t *ui.Theme, pg Page) glassMenuPalette {
 		return glassMenuPalette{
 			dark:      true,
 			glassTint: s.RGBA(44, 47, 56, 0.44),
+			opaqueBg:  s.RGB(44, 47, 56),
 			clarity:   0.25,
 			sheenTop:  white.Alpha(0.11),
 			sheenBot:  white.Alpha(0.01),
@@ -133,9 +135,15 @@ func glassMenuColors(t *ui.Theme, pg Page) glassMenuPalette {
 	if muted.A == 0 {
 		muted = t.TextMuted
 	}
+	opaqueBg := popover
+	if opaqueBg.A < 255 {
+		opaqueBg = opaqueBg.Over(white)
+	}
+	opaqueBg.A = 255
 	return glassMenuPalette{
 		dark:      false,
 		glassTint: popover.Alpha(0.58),
+		opaqueBg:  opaqueBg,
 		clarity:   0.20,
 		sheenTop:  white.Alpha(0.42),
 		sheenBot:  white.Alpha(0.06),
@@ -176,7 +184,7 @@ func styleGlassSurface(panel ui.Element, pal glassMenuPalette, drawExtra ...func
 		extra = drawExtra[0]
 	}
 	return panel.Style(s.Background(s.Transparent)).Style(s.Radius(contextMenuRadius)).
-		Material(uiglass.Glass{Style: uiglass.Regular, Tint: pal.glassTint, Clarity: pal.clarity}).
+		Material(uimenu.GlassMaterial{Glass: uiglass.Glass{Style: uiglass.Regular, Tint: pal.glassTint, Clarity: pal.clarity}, Opaque: pal.opaqueBg}).
 		Style(s.BorderWidth(1)).Style(ui.BorderGradient(pal.rimGrad)).
 		Style(s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 34, Spread: -6, Color: pal.shadow})).
 		Draw(func(pt *ui.Painter, r ui.Rect) {
@@ -254,7 +262,7 @@ func StyleGlassMenuPanel(panel ui.Element, t *ui.Theme, pg Page, drawExtra ...fu
 // across DynamicOn rebuilds (where MyGo removes the transient scaffolding group
 // after build, dropping layer.from's theme lookup).
 func themedOverlay(fn func()) {
-	t := ui.Current().Theme()
+	t := ui.Untrack(func() *ui.Theme { return ui.Current().Theme() })
 	ui.Overlay(func() {
 		ui.Themed(t).Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Transparent)).PassThrough(true).Children(fn)
 	})
@@ -265,7 +273,7 @@ func themedOverlay(fn func()) {
 // editor's context menus.
 func (e *Editor) glassPopover(el ui.Element, drawExtra ...func(*ui.Painter, ui.Rect)) (ui.Element, glassMenuPalette) {
 	c := ui.Current()
-	pal := glassMenuColors(c.Theme(), e.page)
+	pal := glassMenuColors(ui.Untrack(func() *ui.Theme { return c.Theme() }), e.page)
 	return styleGlassSurface(el, pal, drawExtra...).Style(s.Overflow(s.Clip)).KeepFocus(), pal
 }
 
@@ -277,13 +285,13 @@ func GlassPopoverMenuOptions(t *ui.Theme, pg Page) s.Attr {
 		s.Radius(contextMenuRadius),
 		s.Padding(6),
 		s.Gap(2),
-		s.Background(pal.glassTint),
+		s.Background(pal.opaqueBg),
 		ui.GradientFill(ui.LinearGradient{
 			Angle: 135,
 			Stops: []ui.GradientStop{
-				{Color: pal.sheenTop.Over(pal.glassTint), At: 0},
-				{Color: pal.glassTint, At: 0.5},
-				{Color: pal.sheenBot.Over(pal.glassTint), At: 1},
+				{Color: pal.sheenTop.Over(pal.opaqueBg), At: 0},
+				{Color: pal.opaqueBg, At: 0.5},
+				{Color: pal.sheenBot.Over(pal.opaqueBg), At: 1},
 			},
 		}),
 		s.BorderWidth(1),
@@ -497,6 +505,7 @@ func (e *Editor) closeTransientPopupsForContextMenu() {
 	e.resetSlashSub()
 	e.linkOpen = false
 	e.annotatePanel = false
+	e.colors = nil
 	e.selTurnOpen, e.selAlignOpen = false, false
 	e.colorOpen, e.listNumOpen = false, false
 	e.closeLangPicker()
@@ -518,6 +527,13 @@ type inlineImageContext struct {
 	link   string
 	res    ImageResource
 	origin ui.Rect
+}
+
+// PluginMenuItem is one plugin command contributed to the editor context menu.
+type PluginMenuItem struct {
+	Label string
+	Group string // adjacent items with different group names are separated
+	Run   func()
 }
 
 type bodyMenuRowOpts struct {
@@ -543,6 +559,10 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 		e.ctxMenuOpen = v
 		if !v {
 			e.ctxInlineImg = inlineImageContext{}
+			if e.tableSel.ok {
+				// A dismissed menu must leave Escape and Delete with the handles.
+				e.Focus()
+			}
 		}
 		e.invalidate()
 	})
@@ -582,7 +602,7 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 		}
 		t := c.Theme()
 		pal := glassMenuColors(t, e.page)
-		hasSelection := e.Anchor != e.Caret || len(e.blocks.ids) > 0
+		hasSelection := e.Anchor != e.Caret || len(e.blocks.ids) > 0 || (e.tableCellSel.ok && !e.tableCellSel.focusOnly)
 		noContent := e.Len() == 0 && len(e.blocks.ids) == 0
 
 		// Resolve block background target: multi-block selection or caret block.
@@ -612,6 +632,9 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 			}
 		}
 
+		// Anchor horizontally so the menu can use the full window height
+		// even when the selection is near the vertical midpoint.
+		panel.Style(s.Overflow(s.Scroll))
 		mainPill := NewGlassMenuPanel(panel, contextMenuRadius)
 		styleGlassMenuPanel(panel, contextMenuWidth, pal, func(p *ui.Painter, r ui.Rect) { mainPill.Paint(p, r, pal.highlight) })
 		curPill := mainPill
@@ -695,7 +718,7 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 					if name == "" {
 						name = imageName(src)
 					}
-					e.openImageLightbox(name, imgCtx.res, imgCtx.origin, src, o)
+					e.openInlineImageLightbox(imgCtx.at, name, imgCtx.res, imgCtx.origin, src, o)
 				})
 			} else if isRemote && o.ReloadImage != nil {
 				hasViewGroup = true
@@ -778,10 +801,16 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 						o.SaveImageAs(src)
 					})
 				}
+				if o.CreateCard != nil && src != "" {
+					cardIt, _ := menuRow(m.Item(), iconLayers, s.Color{}, i18n.T("创建知识卡片"), "", false, false)
+					cardIt.OnClick(func() {
+						o.CreateCard("", src, "")
+					})
+				}
 			}
 
 			// 3. Edit & replace.
-			canTransform := !e.ReadOnly && o.TransformImage != nil && imgCtx.res.Local && imgCtx.res.Bitmap != nil && len(imgCtx.res.Frames) == 0
+			canTransform := !e.ReadOnly && o.EditImage != nil && imgCtx.res.Local && imgCtx.res.Bitmap != nil && len(imgCtx.res.Frames) == 0
 			if !e.ReadOnly && (imgCtx.link != "" || canTransform || o.ReplaceInlineImage != nil) {
 				glassMenuSeparator(pal)
 				if imgCtx.link != "" {
@@ -795,32 +824,32 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 						{
 							it, _ := menuRow(m.Item(), iconRotateCw, s.Color{}, i18n.T("顺时针旋转 90°"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageRotateCW)
+								o.transformImage("", imgCtx.at, src, ImageRotateCW)
 							})
 						}
 						{
 							it, _ := menuRow(m.Item(), iconRotateCcw, s.Color{}, i18n.T("逆时针旋转 90°"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageRotateCCW)
+								o.transformImage("", imgCtx.at, src, ImageRotateCCW)
 							})
 						}
 						{
 							it, _ := menuRow(m.Item(), iconRefreshCW, s.Color{}, i18n.T("旋转 180°"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageRotate180)
+								o.transformImage("", imgCtx.at, src, ImageRotate180)
 							})
 						}
 						glassMenuSeparator(pal)
 						{
 							it, _ := menuRow(m.Item(), iconFlipHorizontal, s.Color{}, i18n.T("水平翻转"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageFlipH)
+								o.transformImage("", imgCtx.at, src, ImageFlipH)
 							})
 						}
 						{
 							it, _ := menuRow(m.Item(), iconFlipVertical, s.Color{}, i18n.T("垂直翻转"), "", false, false)
 							it.OnClick(func() {
-								o.TransformImage("", imgCtx.at, src, ImageFlipV)
+								o.transformImage("", imgCtx.at, src, ImageFlipV)
 							})
 						}
 					})
@@ -843,13 +872,13 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 				glassMenuSeparator(pal)
 				if imgCtx.res.Local {
 					if o.RevealImage != nil {
-						revIt, _ := menuRow(m.Item(), iconExternalLink, s.Color{}, i18n.T("在文件夹中显示"), "", false, false)
+						revIt, _ := menuRow(m.Item(), iconFolderOpen, s.Color{}, i18n.T("在文件夹中显示"), "", false, false)
 						revIt.OnClick(func() {
 							o.RevealImage(src)
 						})
 					}
 					if o.OpenImageExternal != nil {
-						openExtIt, _ := menuRow(m.Item(), iconFolderOpen, s.Color{}, i18n.T("用默认应用打开"), "", false, false)
+						openExtIt, _ := menuRow(m.Item(), iconExternalLink, s.Color{}, i18n.T("用默认应用打开"), "", false, false)
 						openExtIt.OnClick(func() {
 							o.OpenImageExternal(src)
 						})
@@ -929,7 +958,7 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 						btn = m.Item()
 					}
 					mainPill.Bind(btn, pal.highlight, contextRowRadius)
-					btn.Style(s.Width(30), s.Height(28)).Style(s.Radius(contextRowRadius)).Style(s.Align(s.Center), s.Justify(s.Center)).
+					btn.Style(s.Width(27), s.Height(28)).Style(s.Radius(contextRowRadius)).Style(s.Align(s.Center), s.Justify(s.Center)).
 						Label(label).Tooltip(tip).Style(s.Cursor(s.CursorPointer))
 					icColor := pal.icon
 					if active {
@@ -963,12 +992,30 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 					e.Wrap("`")
 					e.Focus()
 				})
+				quickBtn("highlight", i18n.T("高亮"), formatTip(i18n.T("高亮"), "highlight"), iconHighlighter, style.Highlight != "", true, func() {
+					e.Wrap("==")
+					e.Focus()
+				})
 				quickBtn("link", i18n.T("添加链接"), i18n.T("添加链接"), iconLink, style.Link != "", true, func() {
 					e.EditLink()
 				})
 				quickBtn("clear", i18n.T("清除样式"), formatTip(i18n.T("清除样式"), "clear-format"), iconRemoveFormatting, false, false, func() {
 					e.ClearFormatting()
 				})
+			})
+			hint := ""
+			if c := e.binding("inline-color"); c.Valid() {
+				hint = c.Label()
+			}
+			colors, _ := menuRow(m.Item(), iconPalette, s.Color{}, i18n.T("文字颜色"), hint, false, false)
+			colors.OnClick(e.OpenInlineColors)
+			glassMenuSeparator(pal)
+		}
+
+		if e.onCommentSelection != nil && e.CanCommentSelection() {
+			commentRow, _ := menuRow(m.Item(), iconMessageSquareText, s.Color{}, i18n.T("添加批注"), (Combo{Mods: ui.Cmd | ui.Alt, Key: ui.KeyC}).Label(), false, false)
+			commentRow.OnClick(func() {
+				e.TriggerCommentSelection()
 			})
 			glassMenuSeparator(pal)
 		}
@@ -996,12 +1043,12 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 			e.Focus()
 		})
 		if !e.ReadOnly {
-			paste, _ := menuRow(m.Item(), iconClipboard, s.Color{}, i18n.T("粘贴"), (Combo{Mods: ui.Cmd, Key: ui.KeyV}).Label(), false, false)
+			paste, _ := menuRow(m.Item(), iconClipboard, s.Color{}, i18n.T("粘贴"), (Combo{Mods: ui.Cmd, Key: ui.KeyV}).Label(), e.tableSel.ok, false)
 			paste.OnClick(func() {
 				e.command("paste", read, write)
 				e.Focus()
 			})
-			pastePlain, _ := menuRow(m.Item(), iconClipboardType, s.Color{}, i18n.T("粘贴为纯文本"), (Combo{Mods: ui.Cmd | ui.Shift, Key: ui.KeyV}).Label(), false, false)
+			pastePlain, _ := menuRow(m.Item(), iconClipboardType, s.Color{}, i18n.T("粘贴为纯文本"), (Combo{Mods: ui.Cmd | ui.Shift, Key: ui.KeyV}).Label(), e.tableSel.ok, false)
 			pastePlain.OnClick(func() {
 				e.command("pasteAndMatchStyle", read, write)
 				e.Focus()
@@ -1009,6 +1056,50 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 		}
 
 		if !e.ReadOnly && len(e.blocks.ids) == 0 {
+			if leaf := e.Engine.LeafAt(e.Caret); leaf.Block != nil && leaf.Block.Kind == "cell" {
+				if table, _, _, ok := e.Engine.CellAt(leaf.Block.ID); ok && table != nil {
+					glassMenuSeparator(pal)
+					tableID, cellID := table.ID, leaf.Block.ID
+					selCell, _ := menuRow(m.Item(), iconTable, s.Color{}, i18n.T("选中单元格"), "", false, false)
+					selCell.OnClick(func() {
+						e.SelectTableCell(tableID, cellID)
+						e.Focus()
+					})
+					hdrItem, _ := menuRowOpts(m.Item(), iconTableHeader, i18n.T("标题行"), bodyMenuRowOpts{checked: document.TableHasHeader(table)})
+					hdrItem.OnClick(func() {
+						e.Engine.SetTableHeader(tableID, table.NoHeader)
+						e.sync()
+						e.Focus()
+					})
+					hdrColItem, _ := menuRowOpts(m.Item(), iconTableHeaderCol, i18n.T("标题列"), bodyMenuRowOpts{checked: document.TableHasHeaderCol(table)})
+					hdrColItem.OnClick(func() {
+						e.Engine.SetTableHeaderCol(tableID, !table.HeaderCol)
+						e.sync()
+						e.Focus()
+					})
+					curStyle := document.NormalizeTableStyle(table.TableStyle)
+					submenu(tableStyleIcon(curStyle), i18n.T("表格样式"), func(sm *ui.MenuParts) {
+						for _, item := range tableStyleItems() {
+							stRow, _ := menuRowOpts(sm.Item(), item.icon, item.label, bodyMenuRowOpts{checked: curStyle == item.value})
+							stVal := item.value
+							stRow.OnClick(func() {
+								e.Engine.SetTableStyle(tableID, stVal)
+								e.sync()
+								e.Focus()
+							})
+						}
+					})
+					if document.TableHasCustomSize(table) {
+						resetLabel := tableResetSizeLabel(table)
+						resetItem, _ := menuRow(m.Item(), iconRotateCcw, s.Color{}, resetLabel, "", false, false)
+						resetItem.OnClick(func() {
+							e.Engine.ResetTableSize(tableID)
+							e.sync()
+							e.Focus()
+						})
+					}
+				}
+			}
 			var codeBlock *document.Block
 			if e.contextCodeID != "" {
 				codeBlock = e.blockByID(e.contextCodeID)
@@ -1026,6 +1117,15 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 					e.Focus()
 				})
 			}
+		}
+
+		if o.CreateCard != nil {
+			glassMenuSeparator(pal)
+			cardItem, _ := menuRow(m.Item(), iconLayers, s.Color{}, i18n.T("创建知识卡片"), "", false, false)
+			cardItem.OnClick(func() {
+				body, blockID := e.CardSelectionMarkdown()
+				o.CreateCard(body, "", blockID)
+			})
 		}
 
 		if o.OnAskAssistant != nil {
@@ -1052,6 +1152,30 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 				askItem, _ := menuRow(m.Item(), iconLaser, s.Color{}, i18n.T("向助手提问…"), "", false, false)
 				askItem.OnClick(func() {
 					o.OnAskAssistant("ask", "")
+				})
+			}
+		}
+
+		pluginMenuFn := o.PluginMenuItems
+		if e.mount != nil && e.mount.options.PluginMenuItems != nil {
+			pluginMenuFn = e.mount.options.PluginMenuItems
+		}
+		if pluginMenuFn != nil {
+			if pluginItems := pluginMenuFn(e.Anchor != e.Caret); len(pluginItems) > 0 {
+				glassMenuSeparator(pal)
+				submenu(iconPlugins, i18n.T("插件"), func(m *ui.MenuParts) {
+					for i, item := range pluginItems {
+						if i > 0 && item.Group != pluginItems[i-1].Group {
+							glassMenuSeparator(pal)
+						}
+						it, _ := menuRow(m.Item(), nil, s.Color{}, item.Label, "", false, false)
+						run := item.Run
+						it.OnClick(func() {
+							if run != nil {
+								run()
+							}
+						})
+					}
 				})
 			}
 		}
@@ -1165,10 +1289,9 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 			if len(e.blocks.ids) > 0 {
 				e.SelectAllBlocks()
 			} else {
-				e.SetSelection(0, e.Len())
-				e.vertical = false
+				e.selectDocumentText()
 			}
 			e.Focus()
 		})
-	})
+	}, ui.Placement{Side: ui.SideRight})
 }

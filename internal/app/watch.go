@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/Ciao1019/ArcMD/internal/cards"
+	"github.com/Ciao1019/ArcMD/internal/comments"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
@@ -57,7 +59,21 @@ func (a *App) watchFolder(root string, changed func([]mygo.FileEvent)) func() {
 			// The same folders vault.List leaves out, so that a busy .git
 			// does not wake the window.
 			Ignore: func(p string, isDir bool) bool {
-				name := path.Base(p)
+				slash := filepath.ToSlash(p)
+				name := path.Base(slash)
+				if name == ".arcmd" || strings.HasSuffix(slash, "/.arcmd") {
+					return false
+				}
+				if strings.Contains(slash, "/.arcmd/history") || strings.HasPrefix(slash, ".arcmd/history") ||
+					strings.Contains(slash, "/.arcmd/templates") || strings.HasPrefix(slash, ".arcmd/templates") {
+					return true
+				}
+				if strings.Contains(slash, "/.arcmd/comments") || strings.HasPrefix(slash, ".arcmd/comments") {
+					if isDir {
+						return name == "trash"
+					}
+					return filepath.Ext(name) != ".json"
+				}
 				return strings.HasPrefix(name, ".") || isDir && name == "node_modules"
 			},
 		})
@@ -204,9 +220,43 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 	docs := a.residentDocuments()
 	touched := map[*document]bool{}
 	structural := false
+	removedLocks := false
 	var treeNodes []*vault.Node
 	treeLoaded := false
+	cardsTouched, cardMarkdownTouched, cardFullReset := false, false, false
+	var touchedCardAssets []string
+	var touchedCommentSidecars map[string]bool
 	for _, e := range events {
+		if e.Path == "." || within(e.Path, cards.DirName) || within(e.OldPath, cards.DirName) {
+			cardsTouched = true
+			if e.Path == "." {
+				cardFullReset = true
+				cardMarkdownTouched = true
+			} else if vault.IsMarkdown(e.Path) || vault.IsMarkdown(e.OldPath) {
+				cardMarkdownTouched = true
+			} else {
+				if within(e.Path, cards.DirName) {
+					touchedCardAssets = append(touchedCardAssets, e.Path)
+				}
+				if e.OldPath != "" && within(e.OldPath, cards.DirName) {
+					touchedCardAssets = append(touchedCardAssets, e.OldPath)
+				}
+			}
+		}
+		ep := filepath.ToSlash(e.Path)
+		op := filepath.ToSlash(e.OldPath)
+		if (strings.HasPrefix(ep, ".arcmd/comments/") && filepath.Ext(ep) == ".json" && !strings.HasPrefix(ep, ".arcmd/comments/trash/")) ||
+			(strings.HasPrefix(op, ".arcmd/comments/") && filepath.Ext(op) == ".json" && !strings.HasPrefix(op, ".arcmd/comments/trash/")) {
+			if touchedCommentSidecars == nil {
+				touchedCommentSidecars = make(map[string]bool)
+			}
+			if ep != "" {
+				touchedCommentSidecars[filepath.Base(ep)] = true
+			}
+			if op != "" {
+				touchedCommentSidecars[filepath.Base(op)] = true
+			}
+		}
 		if e.Path == "." || vault.IsDocument(e.Path) || vault.IsDocument(e.OldPath) || e.Op != mygo.FileWrite {
 			a.home.indexDirty = true
 		}
@@ -230,6 +280,21 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 		if e.Op == mygo.FileRename && e.OldPath != "" && !strings.HasPrefix(path.Base(e.OldPath), ".") {
 			a.moved(sp, e.OldPath, e.Path)
 		}
+		if e.Op == mygo.FileRemove && !sp.IsExternal() && vault.IsDocument(e.Path) && a.residentDocument(sp.ID, e.Path) == nil {
+			if full, err := vault.Resolve(sp.Root, e.Path); err == nil {
+				if _, err := os.Lstat(full); errors.Is(err, os.ErrNotExist) {
+					// A later file at this path should start unlocked. Atomic
+					// replacements keep their lock because the file still exists.
+					if sp.IsReadOnly(e.Path) {
+						sp.SetReadOnly(e.Path, false)
+						removedLocks = true
+					}
+					if err := comments.ArchiveMissing(sp.Root, e.Path); err != nil {
+						a.notify("清理「%s」的评论存储失败：%v", path.Base(e.Path), err)
+					}
+				}
+			}
+		}
 		if e.Op == mygo.FileRemove && attachmentFolder(sp) != "" && within(sp.AttachmentsDir, e.Path) {
 			if folder, ok := folderPath(sp.Root, sp.AttachmentsDir); ok {
 				if _, err := os.Stat(folder); errors.Is(err, os.ErrNotExist) {
@@ -237,6 +302,63 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 					delete(a.attachmentRelinks, sp.ID)
 					a.saveState()
 				}
+			}
+		}
+	}
+	if removedLocks {
+		a.saveState()
+	}
+	if cardsTouched && a.cardIndex != nil {
+		cachedAssetChanged := false
+		noteAssetChanged := false
+		if cardFullReset {
+			a.releaseNoteResource(a.cardImgDocs[id])
+			delete(a.cardImgDocs, id)
+			cachedAssetChanged = true
+			noteAssetChanged = true
+		} else if len(touchedCardAssets) > 0 {
+			// Surgically clear ONLY the specific modified card asset(s) instead
+			// of destroying the entire space's decoded card image cache. Writing
+			// an unrelated sibling copy (e.g. annotated copy) leaves all card
+			// covers untouched and avoids re-decode storms or blank frames.
+			holder := a.cardImgDocs[id]
+			for _, rel := range touchedCardAssets {
+				full, err := vault.Resolve(sp.Root, rel)
+				if err != nil {
+					continue
+				}
+				// Embedded notes own separate resources. A fresh grid bitmap
+				// cannot establish that an embedded cover has been refreshed.
+				noteAssetChanged = true
+				if holder != nil && a.wroteRecently(full) && holder.isCachedImageFresh(full, full) {
+					continue
+				}
+				if holder != nil && holder.hasCachedImage(full) {
+					holder.clearImageCache(full)
+					cachedAssetChanged = true
+				}
+			}
+		}
+		if noteAssetChanged {
+			for key, entry := range a.noteCache {
+				if res := entry.resource; res != nil && res.space == sp && cards.IsCardPath(res.rel) {
+					a.noteRevision++
+					entry.revision = a.noteRevision
+					a.noteCache[key] = entry
+				}
+			}
+		}
+		// An in-place cover save already updated the index. Verify the
+		// actual bytes before treating a watch event as our own echo.
+		if cardMarkdownTouched {
+			if len(events) != 1 || !a.indexedCardWrite(sp, events[0]) {
+				a.refreshCards()
+			}
+		} else if cachedAssetChanged {
+			if a.isImageViewerActive() {
+				a.cardImgDirty = true
+			} else {
+				a.cardGen++
 			}
 		}
 	}
@@ -257,8 +379,32 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 	if len(events) > 0 {
 		a.invalidatePageDBCache(id)
 		a.refreshOpenDatabases(id)
+		a.onGitSpaceChanged(id)
+	}
+	if len(touchedCommentSidecars) > 0 {
+		for _, d := range docs {
+			if d.space == sp && d.supportsComments() {
+				base := filepath.Base(comments.SidecarPath(sp.Root, d.rel))
+				if touchedCommentSidecars[base] {
+					a.reloadDocCommentsFromDisk(d)
+				}
+			}
+		}
 	}
 
+}
+
+func (a *App) indexedCardWrite(sp *space.Space, event mygo.FileEvent) bool {
+	if !vault.IsMarkdown(event.Path) || event.Op != mygo.FileWrite && event.Op != mygo.FileCreate &&
+		!(event.Op == mygo.FileRename && strings.HasPrefix(path.Base(event.OldPath), ".")) {
+		return false
+	}
+	card, ok := a.cardIndex.FindByRel(sp.ID, event.Path)
+	if !ok || card.RelPath != filepath.ToSlash(event.Path) {
+		return false
+	}
+	raw, err := vault.Read(sp.Root, card.RelPath)
+	return err == nil && card.MatchesContent(raw)
 }
 
 // knownWatcherOverwrite reports whether an atomic save overwrite emitted as
@@ -302,7 +448,7 @@ func (a *App) checkDisk() {
 		if !errors.Is(err, os.ErrNotExist) && !(d.space.IsExternal() && vault.Files(d.space.ExternalFiles).Missing(d.rel)) {
 			return
 		}
-		if d.loadErr != nil || !d.dirty() {
+		if d.loadErr != nil || !d.hasUnsavedChanges() {
 			a.closeMissing()
 			return
 		}
@@ -314,7 +460,7 @@ func (a *App) checkDisk() {
 		d.conflict = false
 		return
 	}
-	if d.loadErr != nil || !d.dirty() {
+	if d.loadErr != nil || !d.hasUnsavedChanges() {
 		a.replaceDoc(text)
 		return
 	}
@@ -328,9 +474,10 @@ func (a *App) replaceDoc(text string) {
 	d := a.openDoc(old.space, old.rel, text, old.source)
 	if old.isWhiteboard() && d.isWhiteboard() {
 		d.board.PreserveViewport(old.board)
-		d.boardReadOnly = old.boardReadOnly
 	} else if old.isPDF() && d.isPDF() {
+		zoom, fit := old.pdf.ViewState()
 		page, frac := old.pdf.Position()
+		d.pdf.RestoreViewState(zoom, fit)
 		d.pdf.RestorePosition(page, frac)
 		d.pdf.SidebarOpen = old.pdf.SidebarOpen
 	} else if old.isBook() && d.isBook() {
@@ -347,7 +494,7 @@ func (a *App) replaceDoc(text string) {
 	} else {
 		d.ed.Scroll = old.ed.Scroll
 		if old.source {
-			d.previewScroll = old.previewScroll
+			d.previewScroll.SetY(old.previewScroll.Y())
 		}
 	}
 	a.search.writeSeq++
@@ -359,6 +506,13 @@ func (a *App) replaceDoc(text string) {
 // closeMissing closes the open document whose file is gone.
 func (a *App) closeMissing() {
 	d := a.doc
+	if d.supportsComments() {
+		if err := comments.ArchiveMissing(d.space.Root, d.rel); err != nil {
+			d.missing = true
+			a.notify("清理「%s」的评论存储失败：%v", d.title(), err)
+			return
+		}
+	}
 	a.replaceReferences(d, nil)
 	a.forgetCopied(d.space.ID, d.rel)
 	a.state.Forget(d.space.ID, d.rel)
@@ -392,6 +546,12 @@ func (a *App) keepMine() {
 	if err := d.write(true); err != nil {
 		a.notify("保存 %s 失败。%v", d.title(), err)
 		return
+	}
+	if d.isMDZ() {
+		if full, err := resolveFile(d.space, d.rel); err == nil {
+			a.markSelfWrite(full)
+		}
+		a.flushMDZNotice(d)
 	}
 	a.syncSavedSearch(d)
 	if d.space.IsExternal() {
@@ -433,7 +593,7 @@ func (a *App) conflictBarFor(d *document) {
 	ui.Row().Key("conflict").Style(s.Padding(10, 16), s.Gap(10), s.Align(s.Center), s.Background(s.Palette.Warning.Alpha(0.14))).Role(ui.RoleStatus).Children(func() {
 		ui.Icon(iconAlert).Style(s.FontSize(15), s.TextColor(s.Palette.Warning))
 		ui.Text(msg).Style(s.Grow(1), s.MinWidth(0))
-		if d.conflict && !d.missing && !d.isWhiteboard() && !d.isDatabase() {
+		if d.conflict && !d.missing && d.supportsThreeWayMerge() {
 			a.button("merge3", i18n.T("三栏合并…"), sbtnSecondary, false).OnClick(func() {
 				a.activateDocument(d)
 				a.openMergeForDiskConflict(d)

@@ -13,6 +13,7 @@ import (
 
 func openTestSidebarPeek(t *testing.T, a *App, tt *ui.Tester) {
 	t.Helper()
+	a.setTopTabsOnFold(false)
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	settle(tt)
 	tt.MoveTo(ui.Point{X: 3, Y: 400})

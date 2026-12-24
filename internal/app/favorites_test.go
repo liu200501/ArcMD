@@ -253,20 +253,20 @@ func hasRow(a *App, rel string) bool {
 	return false
 }
 
-// A pinned document is the favorites' alone; unpinned, its row is back.
-func TestFavoritesLeaveTheList(t *testing.T) {
+// A favorite is a link: it keeps its row in the folder as well as its tile.
+func TestFavoritesKeepTheirRow(t *testing.T) {
 	a, tt := newTestApp(t)
 	sp := a.state.ActiveSpace()
 	tt.Frame()
-	if hasRow(a, "Welcome.md") {
-		t.Fatal("the pinned Welcome has a row")
+	if !hasRow(a, "Welcome.md") {
+		t.Fatal("the favorite Welcome lost its row")
 	}
 	a.state.ToggleFavorite(sp.ID, "Welcome.md")
 	a.sidebarChanged()
 	tt.Frame()
 	tt.Frame()
 	if !hasRow(a, "Welcome.md") {
-		t.Fatal("unpinned, Welcome has no row")
+		t.Fatal("Welcome has no row after its tile was removed")
 	}
 }
 
@@ -353,8 +353,13 @@ func TestFavoritesSlotSlidesList(t *testing.T) {
 	for i := 1; i < len(ys); i++ {
 		most = max(most, ys[i]-ys[i-1])
 	}
-	if most > 30 {
+	// The grid adds a row of tiles; the list below slides to make room instead
+	// of jumping in one frame (favorites also keep their own row now).
+	if most > 40 {
 		t.Errorf("the list jumped %v DIPs in a frame: %v", most, ys)
+	}
+	if d := ys[len(ys)-1] - ys[len(ys)-2]; d > 1 || d < -1 {
+		t.Errorf("the list did not settle after the new row: %v", ys)
 	}
 	if moved := ys[len(ys)-1] - before; moved < 50 {
 		t.Errorf("the list moved only %v for a new row: %v", moved, ys)

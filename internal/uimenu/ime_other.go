@@ -2,4 +2,4 @@
 
 package uimenu
 
-func dismissNativeIME() {}
+func DismissNativeIME() {}

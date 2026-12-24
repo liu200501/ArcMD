@@ -43,51 +43,80 @@ func cellView(
 	opts Options,
 	pal Palette,
 ) {
-	cellViewStyled(st, rec, prop, focused, wrap, leftAlign, 34, nil, opts, pal, nil, nil)
+	cellViewStyled(st, rec, prop, func() bool { return focused }, wrap, leftAlign, 34, nil, opts, pal, nil, nil, nil)
 }
 
 func tableCellView(
 	st *State,
 	rec *database.Record,
 	prop database.Property,
-	focused bool,
+	focusedFn func() bool,
 	wrap bool,
 	leftAlign bool,
 	minH float32,
 	be beTableColors,
 	opts Options,
 	pal Palette,
-	onSelect func(), onTab func(int),
+	onSelect func(), onReturnFocus func(), onTab func(int),
 ) {
-	cellViewStyled(st, rec, prop, focused, wrap, leftAlign, minH, &be, opts, pal, onSelect, onTab)
+	if rec == nil {
+		return
+	}
+	// Keep a stable outer wrapper outside cellViewStyled's DynamicOn so
+	// BoundsForRange always reads valid laid-out cell geometry even when
+	// SetMarkedText synchronously rebuilds the inner preview before layout.
+	cellSlot := ui.Row().Key("cslot:"+rec.ID+":"+prop.ID).
+		Style(s.Grow(1), s.MinWidth(0), s.MinHeight(minH), s.Align(s.Stretch))
+	if st != nil && st.tableCellHandles != nil {
+		st.tableCellHandles[tableCellKey{recordID: rec.ID, propID: prop.ID}] = cellSlot
+	}
+	cellSlot.Children(func() {
+		cellViewStyled(st, rec, prop, focusedFn, wrap, leftAlign, minH, &be, opts, pal, onSelect, onReturnFocus, onTab)
+	})
 }
 
 func cellViewStyled(
 	st *State,
 	rec *database.Record,
 	prop database.Property,
-	focused bool,
+	focusedFn func() bool,
 	wrap bool,
 	leftAlign bool,
 	minH float32,
 	be *beTableColors,
 	opts Options,
 	pal Palette,
-	onSelect func(), onTab func(int),
+	onSelect func(), onReturnFocus func(), onTab func(int),
 ) {
 	if rec == nil {
 		return
 	}
 
-	type mode struct{ editing, popover bool }
+	type mode struct {
+		editing, popover, focused bool
+		ime                       tableIMEPreview
+	}
 	ui.DynamicOn(func() mode {
+		focused := false
+		if focusedFn != nil {
+			focused = focusedFn()
+		}
+		var ime tableIMEPreview
+		if be != nil && st.imeCompose != nil {
+			if cur := st.imeCompose.Get(); cur.active() && cur.recordID == rec.ID && cur.propID == prop.ID {
+				ime = cur
+			}
+		}
 		return mode{
-			st.Editing.Get() && st.EditRecordID.Get() == rec.ID && st.EditPropID.Get() == prop.ID,
-			st.EditPopoverOpen.Get() && st.ActivePopoverRecordID.Get() == rec.ID && st.ActivePopoverPropID.Get() == prop.ID,
+			editing: st.Editing.Get() && st.EditRecordID.Get() == rec.ID && st.EditPropID.Get() == prop.ID,
+			popover: st.EditPopoverOpen.Get() && st.ActivePopoverRecordID.Get() == rec.ID && st.ActivePopoverPropID.Get() == prop.ID,
+			focused: focused,
+			ime:     ime,
 		}
 	}, func(current mode) {
 		inTable := be != nil
-		editingInline, popoverHere := current.editing, current.popover
+		editingInline, popoverHere, focused := current.editing, current.popover, current.focused
+		imeHere := inTable && current.ime.active() && !editingInline && !opts.ReadOnly
 
 		padY, padX := float32(5), float32(8)
 		fontSize := float32(13)
@@ -102,7 +131,7 @@ func cellViewStyled(
 		box := ui.Row().Key("c:"+rec.ID+":"+prop.ID).
 			Style(s.Grow(1), s.MinWidth(0), s.MinHeight(minH), s.Padding(padY, padX), s.Gap(6), s.Align(s.Center))
 
-		if focused && !editingInline {
+		if focused && !editingInline && !imeHere {
 			ringCol := pal.Accent
 			rad := float32(4)
 			insets := float32(0.5)
@@ -118,6 +147,41 @@ func cellViewStyled(
 
 		val := rec.ValueFor(prop)
 
+		if imeHere {
+			box.Children(func() {
+				preview := current.ime
+				frame := ui.Row().Key("ime-preview").
+					Style(s.Grow(1), s.MinWidth(0), s.Height(32), s.Padding(2, 8), s.Align(s.Center), s.Overflow(s.Clip)).
+					Style(s.Background(be.headerBg), s.Radius(6), s.BorderWidth(1), s.BorderColor(be.primary))
+				frame.Children(func() {
+					if preview.prefix != "" {
+						ui.Text(preview.prefix).Style(s.FontSize(fontSize), s.TextColor(pal.Text), s.SingleLine(true))
+					}
+					if preview.marked != "" {
+						caretByte := ui.UTF16ByteOffset(preview.marked, preview.caret)
+						before := preview.marked[:caretByte]
+						after := preview.marked[caretByte:]
+						markedWrap := ui.Row().Style(s.Align(s.Center), s.Padding(0, 0, 1, 0), s.BorderWidth(0, 0, 1.5, 0), s.BorderColor(pal.Text))
+						markedWrap.Children(func() {
+							if before != "" {
+								ui.Text(before).Style(s.FontSize(fontSize), s.TextColor(pal.Text), s.SingleLine(true))
+							}
+							ui.Box().Style(s.Width(1.5), s.Height(16), s.Background(be.primary), s.NoShrink(true))
+							if after != "" {
+								ui.Text(after).Style(s.FontSize(fontSize), s.TextColor(pal.Text), s.SingleLine(true))
+							}
+						})
+					} else {
+						ui.Box().Style(s.Width(1.5), s.Height(16), s.Background(be.primary), s.NoShrink(true))
+					}
+					if preview.suffix != "" {
+						ui.Text(preview.suffix).Style(s.FontSize(fontSize), s.TextColor(pal.Text), s.SingleLine(true))
+					}
+				})
+			})
+			return
+		}
+
 		if editingInline && !opts.ReadOnly {
 			box.Children(func() {
 				inH, inPadX, inRad := float32(26), float32(6), float32(4)
@@ -127,11 +191,48 @@ func cellViewStyled(
 					inBg, inBorder = be.headerBg, be.primary
 				}
 
-				in := uimenu.InlineInput(&st.EditText, func() { st.CommitTextEdit(opts) }, st.CancelEdit, onTab)
+				in := uimenu.CellInput(
+					&st.EditText,
+					func() {
+						st.CommitTextEdit(opts)
+						if onReturnFocus != nil {
+							onReturnFocus()
+						}
+					},
+					func() {
+						st.CommitTextEdit(opts)
+					},
+					func() {
+						st.CancelEdit()
+						if onReturnFocus != nil {
+							onReturnFocus()
+						}
+					},
+					onTab,
+				)
 				in.Style(s.Grow(1)).Style(s.MinWidth(0)).Style(s.Height(inH)).Style(s.Padding(2, inPadX)).
 					Style(s.TextColor(pal.Text)).Style(s.Background(inBg)).Style(s.Radius(inRad)).Style(s.BorderWidth(1), s.BorderColor(inBorder)).
 					AutoFocus().Label(prop.Name)
+				if st.EditSelectAll {
+					if st.Store == nil || st.Store.Revision() == st.renderedRevision {
+						st.EditSelectAll = false
+					}
+					in.SetTextSelection(0, len([]rune(st.EditText)))
+				} else if st.EditCaretEnd {
+					if st.Store == nil || st.Store.Revision() == st.renderedRevision {
+						st.EditCaretEnd = false
+					}
+					before := st.EditText
+					if st.tableIME.handoffPending {
+						before = st.tableIME.committed[:st.tableIME.start]
+					}
+					caret := len([]rune(before))
+					in.SetTextSelection(caret, caret)
+				}
 				st.EditFocusPending = false
+				if st.tableIME.handoffPending {
+					st.tableIME.reset()
+				}
 			})
 			return
 		}
@@ -171,8 +272,14 @@ func cellViewStyled(
 					})
 				}
 				cb.OnChange(func() {
+					if onSelect != nil {
+						onSelect()
+					}
 					if !readOnlyProp {
 						st.setCellAndNotify(rec.ID, prop.ID, database.BoolValue(checked), opts)
+					}
+					if onReturnFocus != nil {
+						onReturnFocus()
 					}
 				})
 
@@ -229,18 +336,22 @@ func cellViewStyled(
 						el.Style(s.SingleLine(true))
 					}
 					boxHover := hoverState(box)
-					ui.Show(func() bool { return boxHover.Get() || focused }, func() {
-						btn := ui.Box().Key("open-url").Style(s.Width(22), s.Height(22)).Style(s.Radius(5), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
-							Role(ui.RoleButton).Label(i18n.T("打开链接")).Tooltip(u)
-						btn.Style(s.Hover(s.Background(pal.Surface)))
-						btn.Children(func() {
-							ui.Icon(iconExternal).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
-						})
-						btn.OnClick(func() {
-							if opts.OnOpenURL != nil {
-								opts.OnOpenURL(u)
-							}
-							return
+					// Reserve the 22x22 slot unconditionally so showing the external-link
+					// button on hover never narrows wrapped URL text or jitters row height.
+					ui.Box().Key("open-url-slot").Style(s.Width(22), s.Height(22), s.NoShrink(true)).Children(func() {
+						ui.Show(func() bool { return boxHover.Get() || focused }, func() {
+							btn := ui.Box().Key("open-url").Style(s.Width(22), s.Height(22)).Style(s.Radius(5), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
+								Role(ui.RoleButton).Label(i18n.T("打开链接")).Tooltip(u)
+							btn.Style(s.Hover(s.Background(pal.Surface)))
+							btn.Children(func() {
+								ui.Icon(iconExternal).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
+							})
+							btn.OnClick(func() {
+								if opts.OnOpenURL != nil {
+									opts.OnOpenURL(u)
+								}
+								return
+							})
 						})
 					})
 				}
@@ -299,9 +410,14 @@ func cellViewStyled(
 						initial = val.PlainString()
 					}
 					st.StartEditCell(rec.ID, prop.ID, initial)
+					return
 				} else if isPopoverProp(prop.Type) {
 					st.OpenCellPopover(rec, prop, opts.Now)
+					return
 				}
+			}
+			if onReturnFocus != nil {
+				onReturnFocus()
 			}
 		})
 

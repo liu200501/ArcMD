@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,7 +16,9 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
+	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/egoist/mygo"
 	uiglass "github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/style"
@@ -113,7 +116,7 @@ func (a *App) settingsView() {
 	}
 	t := c.Theme()
 
-	w, h := c.Size().Get().Width, c.Size().Get().Height
+	w, h := c.Size().Peek().Width, c.Size().Peek().Height
 	modalW := min(float32(800), max(float32(540), w-36))
 	modalH := min(float32(588), max(float32(400), h-40))
 	narrow := modalW < 640
@@ -239,7 +242,7 @@ func (a *App) settingsView() {
 						sheetBg = pal.aboutPaperBg
 					}
 					ui.Box().Key("settings-inset").Style(style.Grow(1), style.MinWidth(0), style.Padding(8, 8, 8, 0)).Children(func() {
-						ui.Themed(contentTheme).Key("settings-canvas").Style(style.Width(style.Fill), style.Height(style.Fill), style.Radius(12), style.Background(sheetBg), style.BorderWidth(1), style.BorderColor(pal.sheetBorder), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: pal.sheetShadow}), style.Overflow(style.Clip)).Children(func() {
+						ui.Themed(func() *ui.Theme { a.watchModel(); return a.withUIFont(contentTheme, "") }).Key("settings-canvas").Style(style.Width(style.Fill), style.Height(style.Fill), style.Radius(12), style.Background(sheetBg), style.BorderWidth(1), style.BorderColor(pal.sheetBorder), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: pal.sheetShadow}), style.Overflow(style.Clip)).Children(func() {
 							padH := float32(28)
 							if narrow {
 								padH = 18
@@ -328,7 +331,9 @@ func (a *App) settingsView() {
 									if a.settingsTab == tabAbout {
 										scrollPadTop, scrollPadBot = 4, 20
 									}
-									ui.ScrollView().Key("settings-page-"+a.settingsTab).Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(scrollPadTop, padH, scrollPadBot, padH), style.Gap(0)).Children(func() {
+									sv := ui.ScrollView().Key("settings-page-"+a.settingsTab).Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(scrollPadTop, max(padH, uiscroll.Gutter+4), scrollPadBot, padH), style.Gap(0))
+									uiscroll.Attach(sv, uiscroll.Options{Vertical: true})
+									sv.Children(func() {
 										switch a.settingsTab {
 										case tabAppearance:
 											type appearance struct {
@@ -441,7 +446,7 @@ func settingsBtn(pal settingsLook, key, label string, variant int, disabled bool
 			pt.Border(rect, pal.primaryRim, 1, r)
 		})
 	case sbtnGhost:
-		fg = pal.muted
+		fg = pal.btnText.Alpha(0.84)
 		if !disabled {
 			b.Style(style.Hover(style.Background(pal.segHoverBg)))
 		}
@@ -763,6 +768,8 @@ func (a *App) settingsGeneral(pal settingsLook) {
 		a.savePrefs()
 	})
 	settingsDivider(pal)
+	settingsToggleRow(pal, "default-center", i18n.T("默认居中对齐"), i18n.T("新建文档时正文默认居中排版，之后换行新建的段落也保持居中。"), &a.prefs.DefaultCenterAlign, a.savePrefs)
+	settingsDivider(pal)
 	autosave := !a.prefs.NoAutosave
 	settingsToggleRow(pal, "autosave", i18n.T("自动保存"), fmt.Sprintf(i18n.T("编辑后自动写入文件；关闭后需按 %s 手动保存。"), a.keyLabel("save")), &autosave, a.toggleAutosave)
 	settingsDivider(pal)
@@ -788,6 +795,14 @@ func (a *App) settingsGeneral(pal settingsLook) {
 	settingsDivider(pal)
 	settingsToggleRow(pal, "copy-plain-text", i18n.T("默认复制去除 Markdown 格式"), i18n.T("常规复制到其他应用时去除列表符号、标题与样式标记；在 ArcMD 内粘贴仍保留格式。"), &a.prefs.CopyPlainText, a.savePrefs)
 	settingsDivider(pal)
+	taskRowClick := !a.prefs.DisableTaskRowClick
+	settingsToggleRow(pal, "task-row-click", i18n.T("单击此行切换状态"), i18n.T("开启时单击待办文字即可切换勾选；关闭后只能点击待办方框切换。点击行内空白区域始终不切换。"), &taskRowClick, func() {
+		a.prefs.DisableTaskRowClick = !taskRowClick
+		a.savePrefs()
+	})
+	settingsDivider(pal)
+	settingsToggleRow(pal, "decode-pasted-urls", i18n.T("粘贴时解码链接文字"), i18n.T("粘贴单个网址时显示可读的中文等字符，保留原始链接地址。"), &a.prefs.DecodePastedURLs, a.savePrefs)
+	settingsDivider(pal)
 	codeWrap := !a.prefs.CodeNoWrap
 	settingsToggleRow(pal, "code-wrap", i18n.T("代码块自动换行"), i18n.T("关闭后长代码行横向滚动，也可在单个代码块右上角单独切换。"), &codeWrap, func() {
 		a.prefs.CodeNoWrap = !codeWrap
@@ -806,7 +821,64 @@ func (a *App) settingsGeneral(pal settingsLook) {
 	a.compactHeightRow(pal, "image-max-h", i18n.T("图片最大高度"), i18n.T("超出高度时折叠并支持块内滚动，可随时展开完整图片。"),
 		[]float32{0, 320, 480, 640}, &a.prefs.ImageMaxHeight, &a.imageMaxHBuf, &a.imageMaxHSynced)
 
+	a.settingsWindow(pal)
 	a.settingsUpdates(pal)
+}
+
+func (a *App) settingsWindow(pal settingsLook) {
+	title := i18n.T("窗口")
+	if runtime.GOOS != "darwin" {
+		title = i18n.T("窗口与托盘")
+	}
+	settingsSection(pal, title, "")
+	topTabsOnFold := a.topTabsOnFoldEnabled()
+	settingsToggleRow(
+		pal,
+		"sidebar-top-tabs",
+		i18n.T("收起侧边栏时显示顶部标签栏"),
+		i18n.T("收起侧边栏时将当前空间文档与文件夹切换为顶部标签栏，开启后替代左侧边缘自动弹出。"),
+		&topTabsOnFold,
+		func() { a.setTopTabsOnFold(topTabsOnFold) },
+	)
+	settingsDivider(pal)
+	autoPeek := a.sidebarAutoPeekEnabled()
+	hint := i18n.T("指针移至窗口左边缘时浮出侧边栏。关闭后可通过工具栏按钮手动展开。")
+	if key := a.keyLabel("sidebar"); key != "" {
+		hint = fmt.Sprintf(i18n.T("指针移至窗口左边缘时浮出侧边栏；关闭后仅通过 %s 或工具栏按钮手动展开。"), key)
+	}
+	settingsToggleRow(
+		pal,
+		"sidebar-auto-peek",
+		i18n.T("侧边栏收起时自动弹出"),
+		hint,
+		&autoPeek,
+		func() { a.setSidebarAutoPeek(autoPeek) },
+	)
+	if runtime.GOOS == "darwin" {
+		return
+	}
+	settingsDivider(pal)
+	showTray := !a.prefs.HideTrayIcon
+	settingsToggleRow(pal, "show-tray-icon", i18n.T("显示系统托盘图标"), i18n.T("在系统托盘常驻图标，方便快速唤出主窗口并保持本地服务在线。"), &showTray, func() {
+		a.prefs.HideTrayIcon = !showTray
+		a.savePrefs()
+		a.syncTray()
+	})
+	ui.DynamicOn(func() bool { a.watchModel(); return !a.prefs.HideTrayIcon }, func(visible bool) {
+		if !visible {
+			return
+		}
+		settingsDivider(pal)
+		closeToTray := a.prefs.EffectiveCloseBehavior() == prefs.CloseBehaviorTray
+		settingsToggleRow(pal, "close-to-tray", i18n.T("关闭主窗口时最小化到托盘"), i18n.T("点击关闭按钮时隐藏窗口到托盘，需从托盘菜单或快捷键退出应用；关闭后将直接退出。"), &closeToTray, func() {
+			if closeToTray {
+				a.prefs.CloseBehavior = prefs.CloseBehaviorTray
+			} else {
+				a.prefs.CloseBehavior = prefs.CloseBehaviorQuit
+			}
+			a.savePrefs()
+		})
+	})
 }
 
 func (a *App) lineEndingRow(pal settingsLook) {
@@ -993,10 +1065,11 @@ func (a *App) settingsSidebar(pal settingsLook) {
 // miniature paper preset cards, followed by clean hairline typography controls.
 func (a *App) settingsAppearance(pal settingsLook) {
 	// Studio preview well wrapping the live miniature document sheet.
-	family := a.prefs.BodyFamily()
+	family := a.prefs.BodyBaseFamily()
 	if family == "" {
 		family = "system-ui"
 	}
+	latinFamily := a.prefs.BodyLatinFamily()
 	sampleTheme := a.documentTheme(a.paperDark)
 	samplePage := a.pageStyle(a.paperDark)
 	sampleHeading := sampleTheme.Text
@@ -1014,9 +1087,12 @@ func (a *App) settingsAppearance(pal settingsLook) {
 					ui.Textf("%.2g px · %.2g", size, line).Style(style.FontSize(10.5), style.FontWeight(500), style.TextColor(sampleTheme.TextMuted), style.NoWrap(true))
 				})
 			})
-			ui.Text(i18n.T("留一点空白")).Style(style.Font(family), style.FontSize(size*1.25), style.FontWeight(style.Weight(samplePage.HeadingFontWeight())), style.TextColor(sampleHeading))
-			ui.Text(i18n.T("写作可以很简单。打开一页，记下此刻的想法，让文字慢慢成为自己的形状。Quiet words, written slowly.")).
+			ui.Spans(textlayout.SplitLatinText(i18n.T("留一点空白"), latinFamily)).
+				Style(style.Font(family), style.FontSize(size*1.25), style.FontWeight(style.Weight(samplePage.HeadingFontWeight())), style.TextColor(sampleHeading))
+			ui.Spans(textlayout.SplitLatinText(i18n.T("写作可以很简单。打开一页，记下此刻的想法，让文字慢慢成为自己的形状。Quiet words, written slowly."), latinFamily)).
 				Style(style.Font(family), style.FontSize(size), style.LineHeight(line), style.TextColor(sampleTheme.Text))
+			ui.Text(`const idea = "写下你的想法";`).Style(style.Font(a.prefs.CodeFamily()), style.FontSize(12.5), style.TextColor(sampleTheme.Text),
+				style.Padding(7, 9), style.Radius(6), style.Background(samplePage.CodeFill), style.SingleLine(true)).Label(i18n.T("代码字体预览"))
 		})
 	})
 
@@ -1071,14 +1147,14 @@ func (a *App) settingsAppearance(pal settingsLook) {
 
 	// Open hairline rows for typography & interface settings.
 	language := func() {
-		at := map[string]int{"": 0, "zh-Hans": 1, "en": 2}[a.prefs.Language]
+		at := map[string]int{"": 0, "zh-Hans": 1, "zh-Hant": 2, "en": 3}[a.prefs.Language]
 		ui.Row().Key("language").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
 			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2.5)).Children(func() {
 				ui.Text(i18n.T("界面语言")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
 				ui.Text(i18n.T("菜单栏在重新启动后切换。")).Style(style.FontSize(12), style.TextColor(pal.muted))
 			})
-			settingsSegmented(pal, "choice", i18n.T("界面语言"), &at, i18n.T("跟随系统"), "简体中文", "English").OnChange(func() {
-				a.prefs.Language = []string{"", "zh-Hans", "en"}[at]
+			settingsSegmented(pal, "choice", i18n.T("界面语言"), &at, i18n.T("跟随系统"), "简体中文", "繁體中文", "English").OnChange(func() {
+				a.prefs.Language = []string{"", "zh-Hans", "zh-Hant", "en"}[at]
 				a.savePrefs()
 				a.applyLanguage()
 			})
@@ -1106,7 +1182,15 @@ func (a *App) settingsAppearance(pal settingsLook) {
 			})
 		})
 	}
-	choice("font", i18n.T("正文字体"), prefs.Fonts, []string{i18n.T("系统"), i18n.T("衬线"), i18n.T("楷体"), i18n.T("等宽")}, &a.prefs.Font, nil)
+	a.settingsFontPicker(pal, fontSlotUI)
+	settingsDivider(pal)
+	a.settingsFontPicker(pal, fontSlotBody)
+	settingsDivider(pal)
+	a.settingsFontPicker(pal, fontSlotBodyLatin)
+	settingsDivider(pal)
+	a.settingsFontPicker(pal, fontSlotCode)
+	settingsDivider(pal)
+	a.settingsImportedFonts(pal)
 	settingsDivider(pal)
 	choice("page", i18n.T("页面宽度"), prefs.Pages, []string{i18n.T("窄"), i18n.T("标准"), i18n.T("宽"), i18n.T("全宽")}, &a.prefs.Page, a.setPageWidth)
 	settingsDivider(pal)
@@ -1134,58 +1218,51 @@ func (a *App) settingsAppearance(pal settingsLook) {
 	settingsDivider(pal)
 	a.customFontRow(pal)
 	settingsDivider(pal)
+	showBacklinks := !a.prefs.HideBacklinks
+	settingsToggleRow(pal, "backlinks", i18n.T("底部反向链接"),
+		i18n.T("在文档底部显示链接到当前文档的反向链接；隐藏后不影响底部标签显示。"),
+		&showBacklinks, a.toggleBacklinks)
+	settingsDivider(pal)
 
-	for idx, item := range []struct {
-		key   string
-		label string
-		value float32
-		step  float32
-		lo    float32
-		hi    float32
-		size  bool
-	}{
-		{"font-size", i18n.T("正文字号"), a.prefs.ReadingSize(), 1, 12, 28, true},
-		{"line-height", i18n.T("行距"), a.prefs.ReadingLine(), .1, 1.2, 2.2, false},
-	} {
-		if idx > 0 {
-			settingsDivider(pal)
-		}
-		ui.Row().Key(item.key).Style(style.Padding(13, 0), style.Gap(10), style.Align(style.Center)).Children(func() {
-			ui.Text(item.label).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text), style.Grow(1))
+	stepperRow := func(key, label string, value, stepSize, lo, hi float32, set func(float32)) {
+		ui.Row().Key(key).Style(style.Padding(13, 0), style.Gap(10), style.Align(style.Center)).Children(func() {
+			ui.Text(label).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text), style.Grow(1))
 
 			ui.Row().Key("stepper").Style(style.Height(32), style.Padding(3), style.Gap(2), style.Radius(9.5), style.Background(pal.segTrackBg), style.BorderWidth(1), style.BorderColor(pal.segTrackRim), style.Align(style.Center)).Children(func() {
-				step := func(k, label string, icon *ui.SVG, disabled bool, delta float32) {
+				step := func(k, aria string, icon *ui.SVG, disabled bool, delta float32) {
 					btn := ui.ButtonBase().Key(k).Style(style.Width(28), style.Height(26)).Style(style.Radius(6.5), style.Align(style.Center), style.Justify(style.Center)).
-						Focusable().Role(ui.RoleButton).Label(label).Disabled(disabled)
+						Focusable().Role(ui.RoleButton).Label(aria).Disabled(disabled)
 					ic := pal.text.Alpha(0.84)
 					if disabled {
 						ic = pal.muted.Alpha(0.40)
 					} else {
 						btn.Style(style.Cursor(style.CursorPointer)).Style(style.Background(pal.segThumbBg)).Style(style.BorderWidth(1), style.BorderColor(pal.segThumbRim))
-						{
-							btn.Style(style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: pal.segThumbShadow}))
-						}
+						btn.Style(style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: pal.segThumbShadow}))
 						btn.Style(style.Hover(style.Background(pal.btnHover), style.BorderWidth(1), style.BorderColor(pal.btnHoverBorder), style.TextColor(pal.text)), style.Pressed(style.Shadow(style.BoxShadow{})))
 					}
 					btn.Children(func() {
 						ui.Icon(icon).Style(style.FontSize(13), style.TextColor(ic))
 					})
 					btn.OnClick(func() {
-						if item.size {
-							a.prefs.FontSize = max(12, min(28, a.prefs.ReadingSize()+delta))
-						} else {
-							a.prefs.LineHeight = max(1.2, min(2.2, a.prefs.ReadingLine()+delta))
-						}
+						set(max(lo, min(hi, value+delta)))
 						a.savePrefs()
-						a.modelChanged()
 					})
 				}
-				step("dec", i18n.T("减小")+item.label, iconMinus, item.value <= item.lo+0.001, -item.step)
-				ui.Textf("%.2g", item.value).Style(style.Width(48), style.FontSize(13), style.FontWeight(600), style.TextColor(pal.text), style.TextAlign(style.Center), style.NoWrap(true))
-				step("inc", i18n.T("增大")+item.label, iconPlus, item.value >= item.hi-0.001, item.step)
+				step("dec", i18n.T("减小")+label, iconMinus, value <= lo+0.001, -stepSize)
+				ui.Textf("%.2g", value).Style(style.Width(48), style.FontSize(13), style.FontWeight(600), style.TextColor(pal.text), style.TextAlign(style.Center), style.NoWrap(true))
+				step("inc", i18n.T("增大")+label, iconPlus, value >= hi-0.001, stepSize)
 			})
 		})
 	}
+
+	stepperRow("font-size", i18n.T("正文字号"), a.prefs.ReadingSize(), 1, 12, 28, func(v float32) { a.prefs.FontSize = v })
+	settingsDivider(pal)
+	stepperRow("line-height", i18n.T("行距"), a.prefs.ReadingLine(), .1, 1.2, 2.2, func(v float32) { a.prefs.LineHeight = v })
+
+	settingsSection(pal, i18n.T("助手"), "")
+	stepperRow("assistant-font-size", i18n.T("助手字号"), a.prefs.AssistantReadingSize(), 1, prefs.MinAssistantFontSize, prefs.MaxAssistantFontSize, func(v float32) { a.prefs.AssistantFontSize = v })
+	settingsDivider(pal)
+	a.settingsAssistantScrollMode(pal)
 
 	settingsSection(pal, i18n.T("工具栏与样式"), "")
 	ui.Row().Key("toolbar-row").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
@@ -1193,7 +1270,7 @@ func (a *App) settingsAppearance(pal settingsLook) {
 			ui.Text(i18n.T("文档快捷工具栏")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
 			note := i18n.T("在文档右上角放置表格、代码块、链接、公式等常用按钮。")
 			if n := len(a.activeToolbarItems()); n > 0 {
-				note = fmt.Sprintf(i18n.T("已启用 %d 个快捷按钮"), n)
+				note = fmt.Sprintf(i18n.T("已启用 %d 项"), n)
 			}
 			ui.Text(note).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
 		})
@@ -1220,12 +1297,55 @@ func (a *App) settingsAppearance(pal settingsLook) {
 	ui.Row().Style(style.Padding(14, 0, 2, 0), style.Align(style.Center)).Children(func() {
 		settingsBtn(pal, "appearance-reset", i18n.T("恢复默认外观"), sbtnSecondary, false).OnClick(func() {
 			a.prefs.FontSize, a.prefs.LineHeight, a.prefs.Font, a.prefs.Page, a.prefs.SidebarDensity, a.prefs.PaperPreset = 0, 0, "", "", "", ""
+			a.prefs.UIFontFamily, a.prefs.FontFamily, a.prefs.LatinFontFamily, a.prefs.CodeFontFamily = "", "", "", ""
+			a.prefs.AssistantFontSize = 0
 			a.prefs.PreferPresetPaper = a.hasCustomPaper()
 			a.prefs.OutlineDensity, a.prefs.OutlinePosition, a.prefs.OutlineWidth = "", "", 0
+			a.prefs.SidebarWidth = 0
 			a.prefs.Minimap = false
+			a.prefs.HideBacklinks = false
 			a.styleCfg.mergedValid = false
 			a.pageWidthBeforeFull = ""
 			a.savePrefs()
+			a.jumpDockToSidebar()
+		})
+	})
+}
+
+// settingsAssistantScrollMode changes follow behavior without scrolling the open conversation.
+func (a *App) settingsAssistantScrollMode(pal settingsLook) {
+	type choice struct {
+		mode        prefs.AssistantScrollMode
+		label, note string
+	}
+	modes := []choice{
+		{prefs.AssistantScrollSmart, "智能跟随", "发送前已在底部时跟随；正在翻阅时保留位置。"},
+		{prefs.AssistantScrollAlways, "发送后总是跟随", "发送时前往最新内容；生成中往上滚可暂停跟随。"},
+		{prefs.AssistantScrollManual, "只手动滚动", "新回复不自动滚动；仍可滚动或点「回到最新」。"},
+	}
+	ui.DynamicOn(func() prefs.AssistantScrollMode {
+		a.watchModel()
+		return a.prefs.AssistantFollowMode()
+	}, func(current prefs.AssistantScrollMode) {
+		selected := modes[0]
+		for _, c := range modes {
+			if c.mode == current {
+				selected = c
+			}
+		}
+		ui.Row().Key("assistant-scroll-mode").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2.5)).Children(func() {
+				ui.Text(i18n.T("助手回复跟随")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
+				ui.Text(i18n.T(selected.note)).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
+			})
+			a.settingsMenuBtn(pal, "mode", i18n.T(selected.label), func(m *editor.PopupMenu) {
+				for _, c := range modes {
+					menuChoiceItem(m, i18n.T(c.label), c.mode == current).OnClick(func() {
+						a.prefs.AssistantScrollMode = c.mode
+						a.savePrefs()
+					})
+				}
+			})
 		})
 	})
 }
@@ -1261,7 +1381,7 @@ func (a *App) settingsSpacesKey() string {
 		offline := !sp.IsExternal() && ((isActive && a.treeErr != nil) || a.settingsSpaceOffline[sp.ID])
 		fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%v|%v|%v;", sp.ID, sp.Name, sp.Root, sp.Icon, sp.Symbol, isActive, sp.ExternalHistory, offline)
 	}
-	fmt.Fprintf(&b, "|%v|%d", a.look.systemDark, a.regularSpaceCount())
+	fmt.Fprintf(&b, "|%v|%d|%v|%v", a.look.systemDark, a.regularSpaceCount(), a.prefs.ExternalRemember, a.prefs.ExternalSiblingFolder)
 	return b.String()
 }
 
@@ -1344,6 +1464,14 @@ func (a *App) settingsSpaces(pal settingsLook) {
 			})
 		})
 	}
+	settingsSection(pal, i18n.T("外部文件"), "")
+	settingsToggleRow(pal, "external-remember", i18n.T("打开外部文件时自动记入外部空间"),
+		i18n.T("关闭时默认以临时方式打开外部文件，关闭或退出后不会留在外部空间。"),
+		&a.prefs.ExternalRemember, a.savePrefs)
+	settingsDivider(pal)
+	settingsToggleRow(pal, "external-sibling-folder", i18n.T("打开外部文件时显示同目录文档"),
+		i18n.T("在侧栏临时浏览所在文件夹及子目录中受支持的文档；未打开的文件不会加入外部空间或索引。"),
+		&a.prefs.ExternalSiblingFolder, a.applyExternalFolderPreference)
 }
 
 // settingsUpdates is the general tab's updates: whether ArcMD downloads
@@ -1353,6 +1481,11 @@ func (a *App) settingsUpdates(pal settingsLook) {
 	auto := a.prefs.AutoDownloadUpdate
 	settingsToggleRow(pal, "auto-update", i18n.T("自动在后台下载更新"), i18n.T("默认发现新版本时先提示你，点击后再下载；开启后将在后台静默下载，重启生效。"), &auto, func() {
 		a.toggleAutoUpdate()
+	})
+	settingsDivider(pal)
+	autoPlugins := a.prefs.AutoUpdatePlugins
+	settingsToggleRow(pal, "auto-update-plugins", i18n.T("自动更新官方插件"), i18n.T("开启后将在后台检查官方目录并自动更新无新增权限的已安装插件；若版本新增权限仍会提示确认。"), &autoPlugins, func() {
+		a.toggleAutoUpdatePlugins()
 	})
 	settingsDivider(pal)
 	ui.Row().Key("check").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {

@@ -52,6 +52,7 @@ func (e *Editor) isLinkedInlineImagePoint(x, y float32) bool {
 }
 
 func (e *Editor) inlineImageAtPoint(x, y float32) (inlineObject, row, bool) {
+	y = e.headerPoint(x, y)
 	var candidates []int
 	for i := range e.rowSpace.between(y-2, y+2) {
 		candidates = append(candidates, i)
@@ -85,6 +86,7 @@ func (e *Editor) pointInTextRangePad(x, y float32, start, end int, padX float32)
 	if start >= end {
 		return false
 	}
+	y = e.headerPoint(x, y)
 	r := e.rowAt(start)
 	if r == nil || r.leaf.Block == nil || r.layout == nil || start < r.leaf.Start || end > r.leaf.End {
 		return false
@@ -128,7 +130,7 @@ func (e *Editor) linkAtPoint(x, y float32, strictInterior bool) (linkSpan, bool)
 		if !e.pointInTextRange(x, y, s.start, s.end) {
 			continue
 		}
-		if strictInterior && s.end-s.start >= 2 && (at <= s.start || at >= s.end) {
+		if strictInterior && s.end-s.start >= 2 && (at <= s.start || at >= s.end) && !webURL(s.url) {
 			continue
 		}
 		return s, true
@@ -157,26 +159,7 @@ func (e *Editor) openLinkSpan(span linkSpan) {
 	}
 	e.UnmarkText()
 	e.sync()
-	r := ui.TextInputRange{Start: span.start, End: span.end}
-	e.linkRange = r
-	e.SetSelection(r.Start, r.End)
-	if img, at, ok := e.singleInlineImageInRange(r); ok {
-		e.linkImage, e.linkImageAt = true, at
-		e.linkHasInlineImage = false
-		e.linkText = img.Alt
-	} else {
-		e.linkImage, e.linkImageAt = false, 0
-		orig := e.slice(r.Start, r.End)
-		e.linkHasInlineImage = strings.Contains(orig, document.InlineImagePlaceholder)
-		if e.linkHasInlineImage {
-			e.linkText = ""
-		} else {
-			e.linkText = orig
-		}
-	}
-	e.linkURL = span.url
-	e.linkOpen, e.linkOpened = true, false
-	e.linkRevision = e.Revision()
+	e.beginLinkEdit(ui.TextInputRange{Start: span.start, End: span.end}, span.url)
 }
 
 func (e *Editor) EditLink() {
@@ -192,8 +175,11 @@ func (e *Editor) EditLink() {
 			return
 		}
 	}
+	e.beginLinkEdit(r, e.CurrentStyle().Link)
+}
+
+func (e *Editor) beginLinkEdit(r ui.TextInputRange, address string) {
 	e.linkRange = r
-	e.SetSelection(r.Start, r.End)
 	if img, at, ok := e.singleInlineImageInRange(r); ok {
 		e.linkImage, e.linkImageAt = true, at
 		e.linkHasInlineImage = false
@@ -208,9 +194,14 @@ func (e *Editor) EditLink() {
 			e.linkText = orig
 		}
 	}
-	e.linkURL = e.CurrentStyle().Link
+	e.linkURL = address
 	e.linkOpen, e.linkOpened = true, false
 	e.linkRevision = e.Revision()
+	// A web dialog edits a draft. Leave the original selection intact for
+	// cancellation and for the undo snapshot taken when the user submits.
+	if !e.webLinkDialogOpen() {
+		e.SetSelection(r.Start, r.End)
+	}
 }
 
 func (e *Editor) applyLink(remove bool) {
@@ -221,13 +212,36 @@ func (e *Editor) applyLink(remove bool) {
 	r := e.linkRange
 	label := e.linkText
 	address := strings.TrimSpace(e.linkURL)
-	if !e.linkImage && !e.linkHasInlineImage && label == "" {
-		label = address
-	}
 	if !remove && !safeHTMLURL(address) {
 		return
 	}
+	if !remove && !e.linkImage && !e.linkHasInlineImage && (label == "" || label == address) {
+		label = e.defaultLinkLabel(address)
+	}
 	e.Engine.Edit(func() {
+		// Keep the presentation when editing a card. A new address invalidates
+		// the old site's description and its cached thumbnail association.
+		if leaf := e.Engine.LeafAt(r.Start); !remove && isWebCard(leaf.Block) && webURL(address) && r.Start == leaf.Start && r.End == leaf.End {
+			st := leaf.Block.Runs[0].Style
+			if st.Link != address {
+				st.Link = address
+				st.Web = document.LinkDisplay{Card: true}.WebLink()
+			}
+			fragment := document.New()
+			if label == leaf.Block.Text() {
+				runs := document.SliceRuns(leaf.Block.Runs, 0, leaf.End-leaf.Start)
+				for i := range runs {
+					runs[i].Style.Link = address
+					runs[i].Style.Web = st.Web
+				}
+				fragment.Blocks[0].Runs = runs
+			} else {
+				fragment.Blocks[0].Runs = []document.Run{{Text: label, Style: st}}
+			}
+			e.SetSelection(r.Start, r.End)
+			e.Engine.Paste(fragment)
+			return
+		}
 		if e.linkImage {
 			if !remove {
 				e.Engine.SetInlineImageAlt(e.linkImageAt, label)
@@ -251,17 +265,89 @@ func (e *Editor) applyLink(remove bool) {
 	e.Focus()
 }
 
+// WebLinkDialog gives the host a draft. The editor retains ownership of
+// the range and checks the document revision before committing any change.
+type WebLinkDialog struct {
+	Open             *bool
+	Text, URL        string
+	LabelPlaceholder func(address string) string
+	ValidURL         func(string) bool
+	Submit           func(text, address string)
+	Dismiss          func()
+}
+
+func (e *Editor) webLinkDialogOpen() bool {
+	return e.linkOpen && !e.linkImage && !e.linkHasInlineImage && e.mount != nil &&
+		e.mount.options.ShowWebLinkDialog != nil && webURL(e.linkURL)
+}
+
+func (e *Editor) defaultLinkLabel(address string) string {
+	if e.decodePastedURLs {
+		return pastedURLLabel(address)
+	}
+	return address
+}
+
+func (e *Editor) linkLabelPlaceholder(address string) string {
+	address = strings.TrimSpace(address)
+	if decoded := e.defaultLinkLabel(address); decoded != address {
+		return decoded
+	}
+	return i18n.T("链接文字")
+}
+
 func (e *Editor) linkPopover(surface ui.Element) {
 	c := ui.Current()
 	if !e.linkOpen {
 		return
 	}
-	ui.Shortcut(0, ui.KeyEscape, func() { e.linkOpen = false; e.Focus(); e.invalidate() })
-	if e.Revision() != e.linkRevision {
+	dismiss := func() {
 		e.linkOpen = false
 		e.Focus()
+		e.invalidate()
+	}
+	if e.Revision() != e.linkRevision {
+		dismiss()
 		return
 	}
+	if e.webLinkDialogOpen() {
+		originalCaret := e.Caret
+		e.mount.options.ShowWebLinkDialog(WebLinkDialog{
+			Open: &e.linkOpen, Text: e.linkText, URL: e.linkURL,
+			LabelPlaceholder: e.linkLabelPlaceholder,
+			ValidURL:         safeHTMLURL, Dismiss: dismiss,
+			Submit: func(text, address string) {
+				address = strings.TrimSpace(address)
+				if !e.linkOpen || !safeHTMLURL(address) {
+					return
+				}
+				if e.ReadOnly || e.Revision() != e.linkRevision {
+					dismiss()
+					return
+				}
+				textChanged := text != e.linkText
+				if !textChanged && address == e.linkURL {
+					if e.Anchor != e.Caret {
+						e.SetSelection(originalCaret, originalCaret)
+					}
+					dismiss()
+					return
+				}
+				e.linkText, e.linkURL = text, address
+				e.applyLink(false)
+				// SetLink selects the formatted range. Only a label edit
+				// should move the insertion point to the end of that range.
+				pos := originalCaret
+				if textChanged {
+					pos = e.Caret
+				}
+				e.SetSelection(pos, pos)
+				e.invalidate()
+			},
+		})
+		return
+	}
+	ui.Shortcut(0, ui.KeyEscape, dismiss)
 	r, _, ok := e.BoundsForRange(e.linkRange)
 	if !ok {
 		e.linkOpen = false
@@ -269,8 +355,12 @@ func (e *Editor) linkPopover(surface ui.Element) {
 	}
 	b := surface.Bounds()
 
-	w, h := c.Size().Get().Width, c.Size().Get().Height
+	w, h := c.Size().Peek().Width, c.Size().Peek().Height
+	reveal := e.canRevealLink != nil && e.revealLink != nil && e.canRevealLink(strings.TrimSpace(e.linkURL))
 	pw := min(float32(340), w-24)
+	if reveal {
+		pw = min(float32(430), w-24)
+	}
 	x := max(float32(12), min(w-pw-12, b.X+r.X))
 	y := b.Y + r.Y + r.H + 8
 	if y+205 > h-12 {
@@ -290,16 +380,21 @@ func (e *Editor) linkPopover(surface ui.Element) {
 					e.invalidate()
 				}
 			}
+			url := ui.NewSignal(e.linkURL)
 			if !e.linkHasInlineImage {
 				labelTitle := i18n.T("链接文字")
 				if e.linkImage {
 					labelTitle = i18n.T("图片说明")
 				}
-				label := e.textInput(&e.linkText).Placeholder(labelTitle)
+				label := e.textInput(&e.linkText).Placeholder(func() string {
+					if e.linkImage {
+						return labelTitle
+					}
+					return e.linkLabelPlaceholder(url.Get())
+				})
 				label.Label(labelTitle)
 				label.OnSubmit(apply)
 			}
-			url := ui.NewSignal(e.linkURL)
 			address := uimenu.BoundTextInput(url).Placeholder("https://")
 			address.Label(i18n.T("链接地址"))
 			address.OnChange(func() { e.linkURL = url.Peek() })
@@ -318,6 +413,11 @@ func (e *Editor) linkPopover(surface ui.Element) {
 						e.openLink(strings.TrimSpace(e.linkURL))
 					}
 				})
+				if reveal {
+					ui.Button(i18n.T("在文件夹中显示")).OnClick(func() {
+						e.revealLink(strings.TrimSpace(e.linkURL))
+					})
+				}
 				ui.Button(i18n.T("移除链接")).OnClick(func() {
 					e.applyLink(true)
 				})
@@ -343,7 +443,7 @@ type wikiHoverState struct {
 	preview    WikiPreview
 }
 
-func (e *Editor) wikiPreview(surface ui.Element, load func(string) WikiPreview) {
+func (e *Editor) watchWikiPreview(load func(string) WikiPreview) {
 	c := ui.Current()
 	hover := &e.wikiHover
 	scrollY := ui.Untrack(func() float32 { return e.Scroll.Y() })
@@ -353,9 +453,7 @@ func (e *Editor) wikiPreview(surface ui.Element, load func(string) WikiPreview) 
 	}
 
 	name := ""
-	at := 0
 	if e.pointerInside {
-		at, _ = e.IndexForPoint(e.pointer)
 		name = e.wikiAtPoint(e.pointer.X, e.pointer.Y)
 	}
 	if name == "" && hover.open {
@@ -386,21 +484,53 @@ func (e *Editor) wikiPreview(surface ui.Element, load func(string) WikiPreview) 
 			return
 		}
 		hover.preview = load(name)
+		at, _ := e.IndexForPoint(e.pointer)
 		hover.at, _, _ = e.BoundsForRange(ui.TextInputRange{Start: at, End: at})
 		hover.open = true
 	}
-	ui.Shortcut(0, ui.KeyEscape, func() { *hover = wikiHoverState{scroll: e.Scroll.Y()}; e.invalidate() })
+}
 
-	w, h := c.Size().Get().Width, c.Size().Get().Height
-	pw := min(float32(320), w-24)
+type wikiPreviewPanel struct {
+	name        string
+	preview     WikiPreview
+	x, y, width float32
+	canOpen     bool
+}
+
+func (e *Editor) wikiPreviewPanel(surface ui.Element) wikiPreviewPanel {
+	hover := &e.wikiHover
+	if !hover.open {
+		return wikiPreviewPanel{}
+	}
+	size := ui.Current().Size().Get()
+	pw := min(float32(320), size.Width-24)
 	b := surface.Bounds()
-	x := max(float32(12), min(w-pw-12, b.X+hover.at.X))
-	y := max(float32(12), min(h-240, b.Y+hover.at.Y+hover.at.H+4))
+	return wikiPreviewPanel{
+		name:    hover.name,
+		preview: hover.preview,
+		x:       max(float32(12), min(size.Width-pw-12, b.X+hover.at.X)),
+		y:       max(float32(12), min(size.Height-240, b.Y+hover.at.Y+hover.at.H+4)),
+		width:   pw,
+		canOpen: !hover.preview.Missing && e.openWiki != nil,
+	}
+}
+
+func (e *Editor) wikiPreview(state wikiPreviewPanel) {
+	if state.name == "" {
+		return
+	}
+	hover := &e.wikiHover
+	ui.Shortcut(0, ui.KeyEscape, func() { *hover = wikiHoverState{scroll: e.Scroll.Y()}; e.invalidate() })
 	themedOverlay(func() {
-		panel := ui.Column().Key("wiki-preview").Style(style.Position(style.Absolute), style.Left(x), style.Top(y), style.Width(pw), style.MaxHeight(230), style.Padding(14), style.Gap(8), style.Radius(10), style.Background(e.page.Popover), style.BorderWidth(1), style.BorderColor(e.page.MathBorder), style.Shadow(style.BoxShadow{X: 0, Y: 6, Blur: 20, Spread: 0, Color: e.page.MathShadow})).Style(popoverTransition).KeepFocus()
+		panel := ui.Column().Key("wiki-preview").Style(
+			style.Position(style.Absolute), style.Left(state.x), style.Top(state.y), style.Width(state.width),
+			style.MaxHeight(230), style.Padding(14), style.Gap(8), style.Radius(10),
+			style.Background(e.page.Popover), style.BorderWidth(1), style.BorderColor(e.page.MathBorder),
+			style.Shadow(style.BoxShadow{Y: 6, Blur: 20, Color: e.page.MathShadow}),
+		).Style(popoverTransition).KeepFocus()
 		panel.OnHover(func(in bool) { hover.over = in; e.updateAfter(0) })
 		panel.Children(func() {
-			p := hover.preview
+			p := state.preview
 			ui.Text(p.Title).Style(style.FontSize(15), style.FontWeight(600), style.MaxLines(1))
 			ui.Text(p.Location).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.MaxLines(1))
 			text := p.Text
@@ -411,9 +541,9 @@ func (e *Editor) wikiPreview(surface ui.Element, load func(string) WikiPreview) 
 				text = i18n.T("这篇笔记还是空的")
 			}
 			ui.Text(text).Style(style.FontSize(13), style.MaxLines(6))
-			if !p.Missing && e.openWiki != nil {
+			if state.canOpen {
 				ui.Button(i18n.T("打开笔记")).OnClick(func() {
-					e.openWiki(name)
+					e.openWiki(state.name)
 					*hover = wikiHoverState{scroll: e.Scroll.Y()}
 					e.invalidate()
 				})
@@ -425,6 +555,7 @@ func (e *Editor) wikiPreview(surface ui.Element, load func(string) WikiPreview) 
 func (e *Editor) inlineClick(x, y float32) bool {
 	// A footnote's return target stays 26 DIP high even with small fonts;
 	// include its overhang before applying the original exact hit tests.
+	y = e.headerPoint(x, y)
 	var candidates []int
 	for i := range e.rowSpace.between(y-26, y+26) {
 		candidates = append(candidates, i)

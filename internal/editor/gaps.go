@@ -53,7 +53,7 @@ func (e *Editor) endParagraphRect() (ui.Rect, bool) {
 }
 
 func (e *Editor) hoveredEndParagraph() (ui.Rect, bool) {
-	if !e.pointerInside || e.dragging || e.dragID != "" || e.resizing != nil {
+	if !e.pointerInside || e.dragging || e.dragID != "" || e.resizing != nil || e.resizerAt(e.pointer.X, e.pointer.Y) != nil {
 		return ui.Rect{}, false
 	}
 	r, ok := e.endParagraphRect()
@@ -76,6 +76,9 @@ func (e *Editor) hoveredEndParagraph() (ui.Rect, bool) {
 // below the table border inside the content span (outside an active footer)
 // inserts a paragraph rather than snapping the caret back into the last row.
 func (e *Editor) endParagraphHit(x, y float32) bool {
+	if e.resizerAt(x, y) != nil {
+		return false
+	}
 	r, ok := e.endParagraphRect()
 	if !ok {
 		return false

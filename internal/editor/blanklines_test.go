@@ -370,6 +370,41 @@ func TestBlankLinesSafetyBoundariesAndContainers(t *testing.T) {
 	}
 }
 
+func TestEmptyListItemMarkdownRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		source, edited string
+	}{
+		{"- first\n- \n", "- first\n- next\n"},
+		{"- first\n-\n- last\n", "- first\n- next\n- last\n"},
+		{"- parent\n  - first\n  - \n", "- parent\n  - first\n  - next\n"},
+		{"1. first\n2. \n", "1. first\n2. next\n"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			e, tt := newTester(tc.source)
+			focus(e, tt)
+			pos := -1
+			for _, leaf := range e.Doc.Leaves() {
+				if isList(leaf.Block.Kind) && leaf.Block.Text() == "" {
+					pos = leaf.Start
+					break
+				}
+			}
+			if pos < 0 {
+				t.Fatalf("missing empty list item: %v", blockKindsAndTexts(e.Doc.Blocks))
+			}
+			e.SetSelection(pos, pos)
+			tt.Type("next")
+			if got := ExportMarkdown(e.Doc); got != tc.edited {
+				t.Fatalf("edited list: %q, want %q", got, tc.edited)
+			}
+			tt.Key(ui.Cmd, ui.KeyZ)
+			if got := ExportMarkdown(e.Doc); got != tc.source {
+				t.Fatalf("undo: %q, want %q", got, tc.source)
+			}
+		})
+	}
+}
+
 func TestBlankLinesEditorLayoutEnterBackspaceAndNoUnfocusedPlaceholder(t *testing.T) {
 	normalEd, normalTT := newTester("第一段\n\n第二段\n")
 	normalTT.Frame()
