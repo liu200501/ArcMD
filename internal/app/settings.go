@@ -1208,7 +1208,7 @@ func (a *App) settingsAppearance(pal settingsLook) {
 		&a.prefs.Minimap, a.savePrefs)
 	settingsDivider(pal)
 	settingsToggleRow(pal, "line-numbers", i18n.T("显示正文行号"),
-		i18n.T("在正文列旁的页边显示行号；窗口太窄、页边放不下时自动隐藏。"),
+		i18n.T("在正文列旁的页边显示逻辑行号；点击行号选中整行，⌘/Ctrl+点击复制行号，⌘/Ctrl+G 跳转到行。"),
 		&a.prefs.LineNumbers, func() { a.savePrefs(); a.modelChanged() })
 	settingsDivider(pal)
 	right := a.prefs.LineNumbersRight

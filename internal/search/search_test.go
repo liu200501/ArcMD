@@ -78,7 +78,7 @@ func TestRefreshAndSearch(t *testing.T) {
 	if hits[0].Path != "Plan.arcmd" || hits[0].Space != "b" || hits[0].Count != 3 {
 		t.Errorf("first hit = %+v", hits[0])
 	}
-	if top := ix.Search("calm", nil, 1); len(top) != 1 || top[0] != hits[0] || cap(top) != 1 {
+	if top := ix.Search("calm", nil, 1); len(top) != 1 || top[0].Path != hits[0].Path || top[0].Count != hits[0].Count || cap(top) != 1 {
 		t.Errorf("limited results retain extra hits or lost their ranking: %+v (cap %d)", top, cap(top))
 	}
 	h := hits[1]

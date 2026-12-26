@@ -13,15 +13,16 @@ CGO_ENABLED=0 go run "github.com/egoist/mygo/cmd/mygo@${mygo_version}" build
 ```
 
 On Apple Silicon Macs, this writes `ArcMD.app` and
-`arcmd-0.9.5-arm64.dmg` into `dist/darwin-arm64/`. `mygo.json` configures
+`arcmd-<version>-arm64.dmg` into `dist/darwin-arm64/`. `mygo.json` configures
 Developer ID signing and Apple notarization (`arcmd-notary`); for local
 unsigned testing without the Developer ID certificate, pass
 `-sign - -skip-notarize`. Add `-platform darwin/universal` for a package
 supporting both Apple Silicon and Intel Macs. Package metadata lives in
-`mygo.json`; keep its version in sync with `internal/app.Version`.
+`mygo.json`; the single version source is `package.json` (`version`), which
+`go run ./tools/ci build` exports as `ARCMD_VERSION` and syncs into `mygo.json`.
 
-When bumping the version, also update the version badge URL and its
-alt text in both `README.md` (Chinese) and `README.en.md` (English). The README's build badge links
+The README version badge reads `package.json` dynamically; there is no version
+number to update in the READMEs. The README's build badge links
 to the workflow configuration; it does not claim a passing CI run. Download cards
 link to the releases page until versioned packages are published.
 
@@ -190,7 +191,7 @@ the stable release for review or manual recovery.
 To regenerate the tap files locally from a release `SHA256SUMS.txt`:
 
 ```sh
-go run ./tools/ci homebrew 0.9.5 /path/to/SHA256SUMS.txt /path/to/homebrew-tap
+go run ./tools/ci homebrew "$(go run ./tools/ci version)" /path/to/SHA256SUMS.txt /path/to/homebrew-tap
 ```
 
 To reproduce a CI build locally (Go required):

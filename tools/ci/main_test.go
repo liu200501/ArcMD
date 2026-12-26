@@ -32,19 +32,34 @@ func TestVersionGates(t *testing.T) {
 	}
 }
 
-// testVersionGates checks that mygo.json is read on a Windows checkout too,
-// whatever its line endings: the version a build is named with no longer has
-// to be written into the source.
+// testVersionGates checks that package.json is the version source on a Windows
+// checkout too, whatever its line endings, and that malformed versions fail.
 func testVersionGates(t *testing.T, newline string) {
 	t.Helper()
 	root := t.TempDir()
 	write(t, root, "mygo.json", `{"name":"ArcMD","slug":"arcmd","version":"0.0.1"}`+newline)
-	if _, err := metadata(root); err != nil {
+	write(t, root, "package.json", `{"name":"arcmd","version":"2.1.8"}`+newline)
+	c, err := metadata(root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	write(t, root, "mygo.json", `{"name":"ArcMD","slug":"arcmd","version":"0.1"}`+newline)
+	if c.Version != "2.1.8" {
+		t.Fatalf("version = %q, want package.json's 2.1.8", c.Version)
+	}
+	write(t, root, "package.json", `{"name":"arcmd","version":"0.1"}`+newline)
 	if _, err := metadata(root); err == nil {
-		t.Fatal("malformed mygo.json version accepted")
+		t.Fatal("malformed package.json version accepted")
+	}
+	write(t, root, "package.json", `{"name":"arcmd","version":"3.0.0"}`+newline)
+	if err := syncMygoVersion(root, "3.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "mygo.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"version":"3.0.0"`) {
+		t.Fatalf("mygo.json not synced: %s", raw)
 	}
 }
 

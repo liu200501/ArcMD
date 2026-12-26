@@ -168,6 +168,7 @@ type Editor struct {
 	// right when lineNumbersRight, as the appearance settings ask.
 	lineNumbers               bool
 	lineNumbersRight          bool
+	gutterSizeCache           map[int][2]float32
 	preferredX                float32
 	vertical                  bool
 	lastInput                 time.Time
@@ -5306,47 +5307,229 @@ func (e *Editor) gutterInset() float32 {
 	return want
 }
 
-// paintGutterNumbers draws a line number beside each visual line of the text
-// column, in the page margin on the side the settings chose. A wrapped
-// paragraph numbers each of its lines; blocks without text (images, tables,
-// rules) take no number, so the count follows what a reader calls lines.
+// logicalBlockLines splits a block's text into its logical source lines.
+// A single trailing newline does not count as an extra empty line.
+func logicalBlockLines(text string) []string {
+	text = strings.TrimSuffix(text, "\n")
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+func rowLogicalLineCount(r *row) int {
+	if r.leaf.Block == nil {
+		return 1
+	}
+	if n := len(logicalBlockLines(r.leaf.Block.Text())); n > 0 {
+		return n
+	}
+	return 1
+}
+
+type gutterLine struct {
+	num          int
+	blockID      string
+	lineIdx      int // logical line inside the block, -1 for blocks without text
+	start        int // UTF-16 document offsets of the line
+	end          int
+	docY         float32
+	docH         float32
+	continuation bool
+}
+
+// forEachGutterLine visits every numbered logical line in document order.
+// Wrapped continuation lines are skipped, so numbers follow the document's
+// logical lines instead of its visual line count. Blocks without text
+// (images, rules, tables) still take one line so numbering never jumps.
+func (e *Editor) forEachGutterLine(visit func(gl gutterLine) bool) {
+	num := 0
+	for i := 0; i < len(e.rows); i++ {
+		rp := e.indexedRow(i)
+		if rp == nil {
+			continue
+		}
+		r := *rp
+		blockID := ""
+		leafStart, leafEnd := r.leaf.Start, r.leaf.End
+		var textLines []string
+		if r.leaf.Block != nil {
+			blockID = r.leaf.Block.ID
+			textLines = logicalBlockLines(r.leaf.Block.Text())
+		}
+		nLogical := max(1, len(textLines))
+		emit := func(lineIdx int, docY, docH float32) bool {
+			gl := gutterLine{num: num + lineIdx + 1, blockID: blockID, lineIdx: lineIdx, docY: docY, docH: docH}
+			if lineIdx >= 0 && lineIdx < len(textLines) {
+				prefix := ""
+				for k := 0; k < lineIdx; k++ {
+					prefix += textLines[k] + "\n"
+				}
+				gl.start = leafStart + document.Len(prefix)
+				gl.end = gl.start + document.Len(textLines[lineIdx])
+			} else {
+				gl.lineIdx = -1
+				gl.start, gl.end = leafStart, leafEnd
+			}
+			return visit(gl)
+		}
+		if r.layout == nil {
+			if !emit(0, r.y, max(float32(12), r.size)) {
+				return
+			}
+			num += nLogical
+			continue
+		}
+		lines := r.layout.Lines()
+		_, dy := e.visualOffset(r)
+		numbered := len(lines) == nLogical
+		for li, line := range lines {
+			if li == 0 {
+				if !emit(0, r.y+dy+line.Rect.Y, line.Rect.H) {
+					return
+				}
+				continue
+			}
+			if numbered {
+				if !emit(li, r.y+dy+line.Rect.Y, line.Rect.H) {
+					return
+				}
+			}
+		}
+		num += nLogical
+	}
+}
+
+// gutterNumberSize caches the measured width and height of line numbers so
+// scrolling and repainting do not reshape the same digits every frame.
+func (e *Editor) gutterNumberSize(p *ui.Painter, n int) (float32, float32) {
+	if e.gutterSizeCache == nil {
+		e.gutterSizeCache = make(map[int][2]float32, 64)
+	}
+	if sz, ok := e.gutterSizeCache[n]; ok {
+		return sz[0], sz[1]
+	}
+	if len(e.gutterSizeCache) >= 4096 {
+		clear(e.gutterSizeCache)
+	}
+	span := ui.Span{Text: strconv.Itoa(n), Style: s.Of(s.Font("system-ui"), s.FontSize(11))}
+	w, h := measureSpan(p, span)
+	e.gutterSizeCache[n] = [2]float32{w, h}
+	return w, h
+}
+
+// paintGutterNumbers draws a logical line number beside each line of the text
+// column, in the page margin on the side the settings chose. Wrapped
+// continuation lines share their logical line's number, and the caret's line
+// is highlighted so the current position is easy to find.
 func (e *Editor) paintGutterNumbers(p *ui.Painter, bounds ui.Rect, t *ui.Theme) {
 	if e.gutterRoom() <= 0 {
 		return
 	}
-	num := 0
 	colLeft := bounds.X + e.padding
 	top := e.Scroll.Y()
 	bottom := top + e.viewport
-	for i := range e.visibleRows(40) {
-		r := *e.indexedRow(i)
-		if r.layout == nil || r.rect.Y+r.rect.H < top-40 || r.rect.Y > bottom+40 {
-			continue
-		}
-		if r.picture != nil && !e.captionVisible(r.leaf.Block) {
-			continue
-		}
-		_, dy := e.visualOffset(r)
-		for _, line := range r.layout.Lines() {
-			num++
-			// r.y and line.Rect.Y are document coordinates; compare them with
-			// the scroll window, then shift to screen space only to draw.
-			docY := r.y + dy + line.Rect.Y
-			if docY < top-20 || docY > bottom+20 {
-				continue
-			}
-			ly := bounds.Y + docY
-			span := ui.Span{Text: strconv.Itoa(num), Style: s.Of(s.Font("system-ui"), s.FontSize(11))}
-			w, h := measureSpan(p, span)
-			// Draw the number just left of the text column, pulled toward it as
-			// the margin narrows so it always shows.
-			x := colLeft - e.gutterInset() - w
-			if x < bounds.X {
-				// The margin is gone: keep the number inside the page's left
-				// edge rather than letting it fall off the view.
-				x = bounds.X + 2
-			}
-			p.RichText(x, ly+(line.Rect.H-h)/2, 0, span)
-		}
+	caretLeaf := e.Engine.LeafAt(e.Caret)
+	caretLineIdx := -1
+	if caretLeaf.Block != nil {
+		before := max(0, e.Caret-caretLeaf.Start)
+		txt := caretLeaf.Block.Text()
+		bo := min(len(txt), document.ByteOffset(txt, before))
+		caretLineIdx = strings.Count(txt[:bo], "\n")
 	}
+	colRight := colLeft - e.gutterInset()
+	e.forEachGutterLine(func(gl gutterLine) bool {
+		if gl.docY+gl.docH < top-20 || gl.docY > bottom+20 {
+			return true
+		}
+		ly := bounds.Y + gl.docY - top
+		active := gl.blockID != "" && caretLeaf.Block != nil && gl.blockID == caretLeaf.Block.ID &&
+			(gl.lineIdx < 0 || gl.lineIdx == caretLineIdx || gl.lineIdx == 0 && caretLineIdx >= 0 && len(logicalBlockLines(caretLeaf.Block.Text())) < caretLineIdx)
+		ink := t.TextMuted.Alpha(0.72)
+		if active {
+			ink = t.Accent
+			if band := colRight - bounds.X; band > 0 {
+				p.Fill(ui.Rect{X: bounds.X, Y: ly, W: band, H: gl.docH}, t.Accent.Alpha(0.10), 4)
+			}
+		}
+		w, h := e.gutterNumberSize(p, gl.num)
+		// Draw the number just left of the text column, pulled toward it as
+		// the margin narrows so it always shows.
+		x := colRight - w
+		if x < bounds.X {
+			// The margin is gone: keep the number inside the page's left
+			// edge rather than letting it fall off the view.
+			x = bounds.X + 2
+		}
+		span := ui.Span{Text: strconv.Itoa(gl.num), Style: s.Of(s.Font("system-ui"), s.FontSize(11), s.TextColor(ink))}
+		p.RichText(x, ly+(gl.docH-h)/2, 0, span)
+		return true
+	})
+}
+
+// gutterLineAt returns the logical line at a pointer position in the left
+// page margin.
+func (e *Editor) gutterLineAt(x, y float32) (gutterLine, bool) {
+	if e.gutterRoom() <= 0 || x >= e.padding-e.gutterInset() {
+		return gutterLine{}, false
+	}
+	top := e.Scroll.Y()
+	var found gutterLine
+	ok := false
+	e.forEachGutterLine(func(gl gutterLine) bool {
+		screenY := gl.docY - top
+		if y >= screenY-1 && y <= screenY+gl.docH+1 {
+			found, ok = gl, true
+			return false
+		}
+		if screenY > y {
+			return false
+		}
+		return true
+	})
+	return found, ok
+}
+
+// clickGutterLine selects the logical line whose number was clicked; with the
+// command modifier it copies the line number instead.
+func (e *Editor) clickGutterLine(x, y float32, mods ui.Modifiers) bool {
+	gl, ok := e.gutterLineAt(x, y)
+	if !ok {
+		return false
+	}
+	if mods&ui.Cmd != 0 {
+		e.services.WriteClipboard(strconv.Itoa(gl.num))
+		return true
+	}
+	e.SetSelection(gl.start, gl.end)
+	e.Focus()
+	e.blurStage = blurIdle
+	return true
+}
+
+// GoToLine moves the caret to the start of a logical line and reveals it.
+func (e *Editor) GoToLine(line int) bool {
+	if line < 1 {
+		return false
+	}
+	var target gutterLine
+	found := false
+	e.forEachGutterLine(func(gl gutterLine) bool {
+		if gl.num == line {
+			target, found = gl, true
+			return false
+		}
+		if gl.num > line {
+			return false
+		}
+		return true
+	})
+	if !found {
+		return false
+	}
+	e.SetSelection(target.start, target.start)
+	e.Focus()
+	e.revealCaret()
+	e.invalidate()
+	return true
 }

@@ -505,6 +505,9 @@ type Hit struct {
 	Space, Path string
 	// Count is how many times the query appears.
 	Count int
+	// Matches are the query's occurrences with 1-based line numbers and byte
+	// offsets into the indexed text. A metadata-only hit may have none.
+	Matches []Match
 	// Snippet is the text around the first match on one line, Match the
 	// byte range of the match in it.
 	Snippet string

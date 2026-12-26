@@ -57,6 +57,7 @@ var bindings = []binding{
 	{id: "source", label: "富文本 ⇄ Markdown 源码", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyM)}},
 	{id: "reading-mode", label: "编辑中 ⇄ 只读"},
 	{id: "rightbar", label: "右侧栏（搜索 / 大纲 / 反向链接）"},
+	{id: "goto-line", label: "跳转到行", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyG)}},
 	{id: "toggle-code-folds", label: "折叠 / 展开所有代码块", defaults: []editor.Combo{combo(ui.Cmd|ui.Alt, ui.KeyK)}},
 	{id: "back", label: "后退", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyBracketLeft)}},
 	{id: "forward", label: "前进", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyBracketRight)}},

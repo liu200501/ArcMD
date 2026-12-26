@@ -812,12 +812,16 @@ func (a *App) toggleCommentsPanel() {
 	}
 	if d.commentsOpen {
 		a.qa.open = false
+		a.rightbar.open = true
+		a.rightbar.tab = "comments"
 		d.commentsPopoverOpen = false
 		d.commentsPopoverThreadID = ""
 		d.commentsPopoverBlockID = ""
 		if d.commentsFilter == "" {
 			d.commentsFilter = "open"
 		}
+	} else if a.rightbar.tab == "comments" {
+		a.rightbar.tab = "search"
 	}
 	a.modelChanged()
 }
@@ -1535,174 +1539,146 @@ func (a *App) commentsPanelTargetWidth(winW, docked float32) float32 {
 	return maxW
 }
 
-// commentsPanel renders the Arc/Zen right-side dock panel matching qaPanel's
-// chrome (46px DragWindow header, rounded 10px card, segmented Open/Resolved tabs).
-func (a *App) commentsPanel(d *document, targetW, shown func() float32) {
-	c := ui.Current()
-	t := c.Theme()
+// rightbarComments renders the comments tab inside the shared right sidebar.
+func (a *App) rightbarComments() {
+	d := a.doc
+	t := ui.Current().Theme()
 	pal := commentColors(a.paperDark, a.look)
-	col := ui.Column().Key("comments-dock").Style(s.NoShrink(true), s.Overflow(s.Clip))
-	col.Style(s.Width(shown)).Hidden(func() bool { return shown() < .5 }).Children(func() {
-		if d == nil || !d.supportsComments() {
-			return
-		}
-		bar := c.TitleBar().Get()
-		caption := func() float32 { a.watchModel(); return a.captionWidth() }
-
-		ui.Column().Key("comments-panel").Style(s.Width(func() float32 {
-			a.watchModel()
-			if caption() > 0 {
-				return shown()
+	if d == nil || !d.supportsComments() {
+		ui.Text(i18n.T("当前文档不支持批注")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(12, 10))
+		return
+	}
+	ui.Column().Key("comments-panel").Style(s.Grow(1), s.MinHeight(0), s.Padding(0, 4, 8, 4)).Children(func() {
+		ui.Column().Key("comments-card").Style(
+			s.Grow(1), s.MinHeight(0), s.Radius(10),
+			s.Background(glass(t)),
+			s.BorderWidth(1), s.BorderColor(s.Palette.Border.Alpha(0.35)),
+			s.Overflow(s.Clip),
+		).Children(func() {
+			// Segmented filter pill bar: 未解决 (N) | 已解决 (M)
+			type commentsFilterKey struct {
+				filter      string
+				openCnt     int
+				resolvedCnt int
 			}
-			return targetW()
-		}), s.Grow(1), s.MinHeight(0), s.Padding(0, 8, 8, 6)).Children(func() {
-			header := ui.Row().Key("comments-head").Style(
-				s.Height(max(bar.Height, 46)),
-				s.PaddingStart(6),
-				s.PaddingEnd(func() float32 { return c.TitleBar().Get().Right + min(shown(), caption()) }),
-				s.Gap(6), s.Align(s.Center), s.Overflow(s.Clip),
-			).DragWindow()
-			header.Children(func() {
-				ui.Icon(iconMessageSquareText).Style(s.FontSize(15), s.TextColor(s.Palette.Text.Alpha(0.75))).IgnoreInput(true)
-				ui.Text(i18n.T("批注")).Style(s.FontWeight(600), s.NoWrap(true)).IgnoreInput(true)
-				ui.Spacer()
-				iconButton("comments-close", iconX, i18n.T("关闭批注栏"), i18n.T("关闭批注栏"), false).OnClick(func() {
-					d.commentsOpen = false
-					a.modelChanged()
+			ui.DynamicOn(func() commentsFilterKey {
+				a.watchModel()
+				openCnt, resolvedCnt := a.commentCounts(d)
+				curFilter := d.commentsFilter
+				if curFilter == "" {
+					curFilter = "open"
+				}
+				return commentsFilterKey{
+					filter:      curFilter,
+					openCnt:     openCnt,
+					resolvedCnt: resolvedCnt,
+				}
+			}, func(st commentsFilterKey) {
+				ui.Box().Style(s.Padding(10, 12, 8, 12), s.BorderWidth(0, 0, 1, 0), s.BorderColor(pal.line)).Children(func() {
+					ui.Row().Style(
+						s.Height(30), s.Padding(2.5), s.Gap(2), s.Radius(8.5),
+						s.Background(pal.segTrack), s.BorderWidth(1), s.BorderColor(pal.segTrackBorder),
+						s.Align(s.Stretch),
+					).Children(func() {
+						seg := func(id, label string, count int) {
+							selected := st.filter == id
+							btn := ui.ButtonBase().Key("comments-tab:"+id).Label(label).Style(
+								s.Basis(0), s.Grow(1), s.MinWidth(0), s.Radius(6.5),
+								s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+							)
+							if selected {
+								btn.Style(
+									s.Background(pal.segActiveBg), s.BorderWidth(1), s.BorderColor(pal.segActiveRim),
+									s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: pal.segShadow}),
+								)
+							} else {
+								btn.Style(s.Hover(s.Background(pal.hoverBg)))
+							}
+							btn.OnClick(func() { a.setCommentsFilter(d, id) })
+							btn.Children(func() {
+								ink := pal.muted
+								wt := 500
+								if selected {
+									ink = pal.text
+									wt = 600
+								}
+								ui.Textf("%s (%d)", label, count).Style(s.FontSize(12), s.FontWeight(wt), s.TextColor(ink), s.NoWrap(true))
+							})
+						}
+						seg("open", i18n.T("未解决"), st.openCnt)
+						seg("resolved", i18n.T("已解决"), st.resolvedCnt)
+					})
 				})
 			})
 
-			ui.Column().Key("comments-card").Style(
-				s.Grow(1), s.MinHeight(0), s.Radius(10),
-				s.Background(glass(t)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Border.Alpha(0.35)),
-				s.Overflow(s.Clip),
-			).Children(func() {
-				// Segmented filter pill bar: 未解决 (N) | 已解决 (M)
-				type commentsFilterKey struct {
-					filter      string
-					openCnt     int
-					resolvedCnt int
-				}
-				ui.DynamicOn(func() commentsFilterKey {
-					a.watchModel()
-					openCnt, resolvedCnt := a.commentCounts(d)
-					curFilter := d.commentsFilter
-					if curFilter == "" {
-						curFilter = "open"
-					}
-					return commentsFilterKey{
-						filter:      curFilter,
-						openCnt:     openCnt,
-						resolvedCnt: resolvedCnt,
-					}
-				}, func(st commentsFilterKey) {
-					ui.Box().Style(s.Padding(10, 12, 8, 12), s.BorderWidth(0, 0, 1, 0), s.BorderColor(pal.line)).Children(func() {
-						ui.Row().Style(
-							s.Height(30), s.Padding(2.5), s.Gap(2), s.Radius(8.5),
-							s.Background(pal.segTrack), s.BorderWidth(1), s.BorderColor(pal.segTrackBorder),
-							s.Align(s.Stretch),
-						).Children(func() {
-							seg := func(id, label string, count int) {
-								selected := st.filter == id
-								btn := ui.ButtonBase().Key("comments-tab:"+id).Label(label).Style(
-									s.Basis(0), s.Grow(1), s.MinWidth(0), s.Radius(6.5),
-									s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
-								)
-								if selected {
-									btn.Style(
-										s.Background(pal.segActiveBg), s.BorderWidth(1), s.BorderColor(pal.segActiveRim),
-										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: pal.segShadow}),
-									)
-								} else {
-									btn.Style(s.Hover(s.Background(pal.hoverBg)))
-								}
-								btn.OnClick(func() { a.setCommentsFilter(d, id) })
-								btn.Children(func() {
-									ink := pal.muted
-									wt := 500
-									if selected {
-										ink = pal.text
-										wt = 600
-									}
-									ui.Textf("%s (%d)", label, count).Style(s.FontSize(12), s.FontWeight(wt), s.TextColor(ink), s.NoWrap(true))
-								})
-							}
-							seg("open", i18n.T("未解决"), st.openCnt)
-							seg("resolved", i18n.T("已解决"), st.resolvedCnt)
-						})
+			var commentsScroll ui.Element
+			ui.Column().Key("comments-scroll-wrap").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+				commentsScroll = ui.ScrollView().Key("comments-scroll").Style(s.Grow(1), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter))
+				uiscroll.Attach(commentsScroll, uiscroll.Options{Vertical: true})
+			})
+			commentsScroll.Children(func() {
+				ui.Column().Style(s.Padding(10, 10, 14, 10), s.Gap(10)).Children(func() {
+					ui.DynamicOn(func() *editor.CommentSelection {
+						a.watchModel()
+						if d.commentsComposing && !d.commentsPopoverOpen {
+							return d.commentsDraftSel
+						}
+						return nil
+					}, func(sel *editor.CommentSelection) {
+						if sel != nil {
+							a.commentDraftCard(d, pal, false)
+						}
 					})
-				})
 
-				var commentsScroll ui.Element
-				ui.Column().Key("comments-scroll-wrap").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-					commentsScroll = ui.ScrollView().Key("comments-scroll").Style(s.Grow(1), s.MinHeight(0), s.PaddingEnd(uiscroll.Gutter))
-					uiscroll.Attach(commentsScroll, uiscroll.Options{Vertical: true})
-				})
-				commentsScroll.Children(func() {
-					ui.Column().Style(s.Padding(10, 10, 14, 10), s.Gap(10)).Children(func() {
-						ui.DynamicOn(func() *editor.CommentSelection {
-							a.watchModel()
-							if d.commentsComposing && !d.commentsPopoverOpen {
-								return d.commentsDraftSel
-							}
-							return nil
-						}, func(sel *editor.CommentSelection) {
-							if sel != nil {
-								a.commentDraftCard(d, pal, false)
-							}
-						})
+					ui.Show(func() bool {
+						a.watchModel()
+						return d.commentsErr != nil
+					}, func() {
+						ui.Textf(i18n.T("批注同步异常：%v"), d.commentsErr).Style(s.FontSize(11.5), s.TextColor(pal.warnText))
+					})
 
-						ui.Show(func() bool {
-							a.watchModel()
-							return d.commentsErr != nil
-						}, func() {
-							ui.Textf(i18n.T("批注同步异常：%v"), d.commentsErr).Style(s.FontSize(11.5), s.TextColor(pal.warnText))
-						})
-
-						idsSig := ui.NewMemoFunc(func() []string {
-							a.watchModel()
-							return append([]string(nil), a.visibleThreadIDs(d)...)
-						}, func(a, b []string) bool {
-							if len(a) != len(b) {
+					idsSig := ui.NewMemoFunc(func() []string {
+						a.watchModel()
+						return append([]string(nil), a.visibleThreadIDs(d)...)
+					}, func(a, b []string) bool {
+						if len(a) != len(b) {
+							return false
+						}
+						for i := range a {
+							if a[i] != b[i] {
 								return false
 							}
-							for i := range a {
-								if a[i] != b[i] {
-									return false
-								}
-							}
-							return true
-						})
+						}
+						return true
+					})
 
-						ui.For(idsSig, func(id string) string { return id }, func(threadID string) {
-							a.commentThreadView(d, threadID, false, pal)
-						})
+					ui.For(idsSig, func(id string) string { return id }, func(threadID string) {
+						a.commentThreadView(d, threadID, false, pal)
+					})
 
-						ui.DynamicOn(func() string {
-							a.watchModel()
-							if d.commentsComposing || len(a.visibleThreadIDs(d)) != 0 {
-								return ""
+					ui.DynamicOn(func() string {
+						a.watchModel()
+						if d.commentsComposing || len(a.visibleThreadIDs(d)) != 0 {
+							return ""
+						}
+						if d.commentsFilter == "resolved" {
+							return "resolved"
+						}
+						return "open"
+					}, func(emptyKind string) {
+						if emptyKind == "" {
+							return
+						}
+						ui.Column().Style(s.Padding(44, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+							ui.Icon(iconMessageSquareText).Style(s.FontSize(22), s.TextColor(pal.muted.Alpha(0.55)))
+							emptyTitle := i18n.T("暂无未解决批注")
+							emptyHint := i18n.T("选中正文文字后点击批注按钮即可添加")
+							if emptyKind == "resolved" {
+								emptyTitle = i18n.T("暂无已解决批注")
+								emptyHint = i18n.T("解决批注后会归档在这里")
 							}
-							if d.commentsFilter == "resolved" {
-								return "resolved"
-							}
-							return "open"
-						}, func(emptyKind string) {
-							if emptyKind == "" {
-								return
-							}
-							ui.Column().Style(s.Padding(44, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
-								ui.Icon(iconMessageSquareText).Style(s.FontSize(22), s.TextColor(pal.muted.Alpha(0.55)))
-								emptyTitle := i18n.T("暂无未解决批注")
-								emptyHint := i18n.T("选中正文文字后点击批注按钮即可添加")
-								if emptyKind == "resolved" {
-									emptyTitle = i18n.T("暂无已解决批注")
-									emptyHint = i18n.T("解决批注后会归档在这里")
-								}
-								ui.Text(emptyTitle).Style(s.FontSize(13), s.FontWeight(500), s.TextColor(pal.subtle))
-								ui.Text(emptyHint).Style(s.FontSize(11.5), s.TextColor(pal.muted))
-							})
+							ui.Text(emptyTitle).Style(s.FontSize(13), s.FontWeight(500), s.TextColor(pal.subtle))
+							ui.Text(emptyHint).Style(s.FontSize(11.5), s.TextColor(pal.muted))
 						})
 					})
 				})

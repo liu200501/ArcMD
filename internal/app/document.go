@@ -142,6 +142,8 @@ type document struct {
 	sourceSelStart             int
 	sourceSelEnd               int
 	sourceCaretMoved           bool
+	sourceJumpActive           bool
+	sourceJumpA, sourceJumpB   int
 	sourceCaretLineVer         uint64
 	sourceCaretLinePos         int
 	sourceCaretLine            int

@@ -670,6 +670,8 @@ func (a *App) toggleQA() {
 		a.peekLeave = time.Time{}
 		a.qa.open = true
 		a.qa.focusInput = true
+		a.rightbar.open = true
+		a.rightbar.tab = "qa"
 		if a.doc != nil {
 			a.doc.commentsOpen = false
 			a.doc.commentsPopoverOpen = false
@@ -682,6 +684,12 @@ func (a *App) toggleQA() {
 	if a.qa.open && a.doc != nil {
 		a.doc.commentsOpen = false
 		a.doc.commentsPopoverOpen = false
+	}
+	if a.qa.open {
+		a.rightbar.open = true
+		a.rightbar.tab = "qa"
+	} else if a.rightbar.tab == "qa" {
+		a.rightbar.tab = "search"
 	}
 	a.modelChanged()
 }

@@ -4,8 +4,9 @@ name: Build Windows
 # 产物：单文件 exe、安装包 exe，以及目录产物打包成的标准 zip；
 # 构建结束自动上传到 GitHub Releases（标题默认跟着 tag）。
 #
-# 版本只有这一处来源：下面输入的 tag。程序里的版本、包文件名、安装包内部
-# 版本与 Release 标签都跟着它；源码与 mygo.json 里没有要同步改的版本号。
+# 版本只有这一处来源：package.json 的 version。程序里的版本（ARCMD_VERSION
+# 环境变量与 ldflags 注入）、包文件名、安装包内部版本与 Release 标签都跟着它；
+# 下面输入的 tag 仅用于校验/发布标签，必须与 package.json 一致。
 #
 # 发布说明也可以直接在这个页面的 notes 输入框里写（换行用 \n），不用改
 # CHANGELOG.md；留空时才去 CHANGELOG.md 取对应段落。
@@ -14,8 +15,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布 tag（形如 v2.0.0，开头的 v 可省略）'
-        required: true
+        description: '发布 tag（留空则用 package.json 版本；填写时必须与 package.json 一致）'
+        required: false
         type: string
       notes:
         description: '本版发布说明（换行写 \n；留空则取 CHANGELOG.md 该版本段落）'
@@ -69,11 +70,12 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: |
-          # tag 就是版本：去掉空白与开头的 v 之后，必须是 X.Y.Z 或 X.Y.Z-预发布。
-          version=${TAG#v}
-          version=$(printf '%s' "$version" | tr -d '[:space:]')
-          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "tag 必须是 vX.Y.Z 或 X.Y.Z（可带 -预发布后缀），现在是「$TAG」。" >&2
+          # 版本来自 package.json；tag 可留空，填写时必须与之一致。
+          version=$(go run ./tools/ci version)
+          tag=${TAG#v}
+          tag=$(printf '%s' "$tag" | tr -d '[:space:]')
+          if [ -n "$tag" ] && [ "$tag" != "$version" ]; then
+            echo "tag（$TAG）必须与 package.json 的版本（$version）一致。" >&2
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"

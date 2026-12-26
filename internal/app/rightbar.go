@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	model "github.com/Ciao1019/ArcMD/internal/document"
@@ -21,7 +22,7 @@ import (
 // document's outline, and its backlinks, each a tab.
 type rightbarState struct {
 	open  bool
-	tab   string // "search", "outline", "backlinks"
+	tab   string // "search", "outline", "backlinks", "comments", "qa"
 	shown float32
 	width float32
 
@@ -49,6 +50,39 @@ type rightbarState struct {
 	// results caches the last search so a frame does not rescan.
 	results    []search.Hit
 	resultsKey string
+	resultsErr string
+}
+
+// rightbarEffectiveTab resolves the visible tab. QA and comments keep their
+// existing open flags so every command path lands on the matching tab of the
+// shared right sidebar instead of opening a second dock.
+func (a *App) rightbarEffectiveTab() string {
+	if a.qa.open {
+		return "qa"
+	}
+	if d := a.doc; d != nil && d.commentsOpen && d.supportsComments() {
+		return "comments"
+	}
+	if a.rightbar.tab == "" || a.rightbar.tab == "qa" || a.rightbar.tab == "comments" {
+		return "search"
+	}
+	return a.rightbar.tab
+}
+
+func (a *App) rightbarOpen() bool {
+	if a.spaceForm.open && a.spaceForm.id == "" {
+		return false
+	}
+	if a.state.ActiveSpace() == nil {
+		return false
+	}
+	if a.qa.open {
+		return true
+	}
+	if d := a.doc; d != nil && d.commentsOpen && d.supportsComments() {
+		return true
+	}
+	return a.rightbar.open
 }
 
 const (
@@ -60,9 +94,16 @@ const (
 )
 
 func (a *App) toggleRightbar() {
-	a.rightbar.open = !a.rightbar.open
+	wasOpen := a.rightbarOpen()
+	if a.qa.open {
+		a.qa.open = false
+	}
+	if d := a.doc; d != nil && d.commentsOpen {
+		d.commentsOpen = false
+	}
+	a.rightbar.open = !wasOpen
 	if a.rightbar.open {
-		if a.rightbar.tab == "" {
+		if a.rightbar.tab == "" || a.rightbar.tab == "qa" || a.rightbar.tab == "comments" {
 			a.rightbar.tab = "search"
 		}
 		a.rightbar.focus = a.rightbar.tab == "search"
@@ -70,8 +111,33 @@ func (a *App) toggleRightbar() {
 	a.modelChanged()
 }
 
+func (a *App) closeRightbar() {
+	a.qa.open = false
+	if d := a.doc; d != nil {
+		d.commentsOpen = false
+	}
+	a.rightbar.open = false
+	a.modelChanged()
+}
+
 // openRightbarTab opens the panel on a tab.
 func (a *App) openRightbarTab(tab string) {
+	if tab != "qa" && a.qa.open {
+		a.qa.open = false
+	}
+	if tab != "comments" {
+		if d := a.doc; d != nil && d.commentsOpen {
+			d.commentsOpen = false
+		}
+	}
+	if tab == "qa" {
+		a.qa.open = true
+	}
+	if tab == "comments" {
+		if d := a.doc; d != nil && d.supportsComments() {
+			d.commentsOpen = true
+		}
+	}
 	a.rightbar.open = true
 	a.rightbar.tab = tab
 	a.rightbar.focus = tab == "search"
@@ -114,7 +180,8 @@ func (a *App) rightbarTargetWidth(winW, docked, qa float32) float32 {
 // unless the panel asks for all of them.
 func (a *App) rightbarResults() []search.Hit {
 	q := strings.TrimSpace(a.rightbar.query)
-	if !search.WorthMulti(q) {
+	if q == "" {
+		a.rightbar.resultsErr = ""
 		return nil
 	}
 	key := q
@@ -136,10 +203,15 @@ func (a *App) rightbarResults() []search.Hit {
 	if key == a.rightbar.resultsKey {
 		return a.rightbar.results
 	}
-	hits := a.liveIndex().SearchMultiOpts(q, nil, 200, search.Opts{
+	hits, err := a.liveIndex().Query(q, nil, 1000, search.Opts{
 		CaseSensitive: a.rightbar.caseSensitive,
 		WholeWord:     a.rightbar.wholeWord,
 	})
+	if err != nil {
+		a.rightbar.results, a.rightbar.resultsKey, a.rightbar.resultsErr = nil, key, err.Error()
+		return nil
+	}
+	a.rightbar.resultsErr = ""
 	if !a.rightbar.allSpaces {
 		if sp := a.state.ActiveSpace(); sp != nil {
 			kept := hits[:0]
@@ -216,30 +288,30 @@ func (a *App) rightbarView(targetW, shown func() float32) {
 			header := ui.Row().Key("rightbar-head").Style(style.Height(max(bar.Height, 46)), style.PaddingStart(8), style.PaddingEnd(func() float32 {
 				a.watchModel()
 				// The custom caption buttons are drawn over the window's top-right
-				// corner; reserve their width too, or the close button hides under
-				// them. The question panel owns that corner when it is shown.
-				caption := float32(0)
-				if a.qa.shown <= 0.5 {
-					caption = a.captionWidth()
-				}
-				return c.TitleBar().Get().Right + caption
+				// corner; the shared right sidebar owns that corner now, so always
+				// reserve their width or the close button hides under them.
+				return c.TitleBar().Get().Right + a.captionWidth()
 			}), style.Gap(4), style.Align(style.Center)).DragWindow()
 			header.Style(style.Overflow(style.Clip))
 			header.Children(func() {
-				ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.tab }, func(string) {
+				ui.DynamicOn(func() string { a.watchModel(); return a.rightbarEffectiveTab() }, func(string) {
 					a.rightbarTabs(t)
 				})
 				ui.Spacer()
 				closeBtn := iconButtonWithTheme(t, "rightbar-close", iconX, i18n.T("关闭侧栏"), i18n.T("关闭侧栏"), false)
-				closeBtn.OnClick(func() { a.toggleRightbar() })
+				closeBtn.OnClick(func() { a.closeRightbar() })
 			})
 			ui.Box().Style(style.Height(1), style.Margin(0, 4), style.Background(style.Palette.Border.Alpha(0.5)))
-			ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.tab }, func(tab string) {
+			ui.DynamicOn(func() string { a.watchModel(); return a.rightbarEffectiveTab() }, func(tab string) {
 				switch tab {
 				case "outline":
 					a.rightbarOutline()
 				case "backlinks":
 					a.rightbarBacklinks()
+				case "comments":
+					a.rightbarComments()
+				case "qa":
+					a.rightbarQA()
 				default:
 					a.rightbarSearch()
 				}
@@ -253,11 +325,14 @@ func (a *App) rightbarTabs(t *ui.Theme) {
 		{"search", i18n.T("搜索")},
 		{"outline", i18n.T("大纲")},
 		{"backlinks", i18n.T("反向链接")},
+		{"comments", i18n.T("批注")},
+		{"qa", i18n.T("问答")},
 	}
+	activeTab := a.rightbarEffectiveTab()
 	ui.Row().Style(style.Gap(2), style.Align(style.Center)).Children(func() {
 		for _, tab := range tabs {
 			id := tab.id
-			active := a.rightbar.tab == id
+			active := activeTab == id
 			b := ui.ButtonBase().Key("rightbar-tab:"+id).Style(style.Height(26), style.Padding(0, 9), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(tab.label)
 			if active {
 				b.Style(style.Background(glass(t)))
@@ -277,6 +352,26 @@ func (a *App) rightbarTabs(t *ui.Theme) {
 				}()), style.TextColor(ink), style.NoWrap(true))
 			})
 			b.OnClick(func() {
+				if id != "qa" && a.qa.open {
+					a.qa.open = false
+				}
+				if id != "comments" {
+					if d := a.doc; d != nil && d.commentsOpen {
+						d.commentsOpen = false
+					}
+				}
+				if id == "qa" {
+					a.qa.open = true
+					a.qa.focusInput = true
+				}
+				if id == "comments" {
+					if d := a.doc; d != nil && d.supportsComments() {
+						d.commentsOpen = true
+						if d.commentsFilter == "" {
+							d.commentsFilter = "open"
+						}
+					}
+				}
 				a.rightbar.tab = id
 				a.rightbar.focus = id == "search"
 				a.modelChanged()
@@ -354,6 +449,10 @@ func (a *App) rightbarSearch() {
 			hits := a.rightbarResults()
 			if strings.TrimSpace(a.rightbar.query) == "" {
 				ui.Text(i18n.T("输入关键词，搜索文档内容。")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Padding(4, 8))
+				return
+			}
+			if a.rightbar.resultsErr != "" {
+				ui.Text(a.rightbar.resultsErr).Style(style.FontSize(12), style.TextColor(style.Palette.Danger), style.Padding(4, 8))
 				return
 			}
 			if len(hits) == 0 {
@@ -519,7 +618,7 @@ func (a *App) renderFileRow(n *resultNode, depth int) {
 		})
 	})
 	if expanded {
-		lines := a.resultContext(n.space, n.rel, a.rightbar.query)
+		lines := a.resultContextForHit(n.space, n.rel, h)
 		card.Children(func() {
 			box := ui.Column().Style(style.Gap(0), style.Overflow(style.Clip), style.Radius(5), style.Margin(0, 4), style.Background(style.Palette.Border.Alpha(0.10)))
 			box.Children(func() {
@@ -537,6 +636,60 @@ func (a *App) renderFileRow(n *resultNode, depth int) {
 type contextLine struct {
 	text  string
 	match [2]int
+	line  int
+}
+
+// resultContextForHit lists the matched lines of a hit with their 1-based
+// line numbers and highlighted columns.
+func (a *App) resultContextForHit(space, rel string, h search.Hit) []contextLine {
+	text := a.documentTextForSearch(space, rel)
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	lineStarts := make([]int, len(lines))
+	pos := 0
+	for i, ln := range lines {
+		lineStarts[i] = pos
+		pos += len(ln) + 1
+	}
+	var out []contextLine
+	seen := map[int]bool{}
+	for _, m := range h.Matches {
+		if len(out) >= 6 {
+			break
+		}
+		idx := m.Line - 1
+		if idx < 0 || idx >= len(lines) || seen[idx] {
+			continue
+		}
+		seen[idx] = true
+		ln := lines[idx]
+		match := [2]int{-1, -1}
+		if m.End > m.Start && m.Start >= lineStarts[idx] && m.End <= lineStarts[idx]+len(ln) {
+			match = [2]int{m.Start - lineStarts[idx], m.End - lineStarts[idx]}
+		}
+		if match[0] < 0 && h.Term != "" {
+			if lo := strings.Index(strings.ToLower(ln), strings.ToLower(h.Term)); lo >= 0 {
+				match = [2]int{lo, lo + len(h.Term)}
+			}
+		}
+		out = append(out, contextLine{text: ln, match: match, line: idx + 1})
+	}
+	if len(out) == 0 && h.Term != "" {
+		low := strings.ToLower(text)
+		if idx := strings.Index(low, strings.ToLower(h.Term)); idx >= 0 {
+			lnIdx := strings.Count(text[:idx], "\n")
+			ln := lines[lnIdx]
+			col := idx - lineStarts[lnIdx]
+			match := [2]int{col, col + len(h.Term)}
+			if match[1] > len(ln) {
+				match[1] = len(ln)
+			}
+			out = append(out, contextLine{text: ln, match: match, line: lnIdx + 1})
+		}
+	}
+	return out
 }
 
 // documentTextForSearch is the document's plain text: the open editor's when
@@ -641,6 +794,9 @@ func (a *App) renderContextLine(space, rel string, line contextLine, last bool) 
 		ink := style.Palette.TextMuted
 		if line.match[0] >= 0 {
 			ink = style.Palette.Text
+		}
+		if line.line > 0 {
+			ui.Text(strconv.Itoa(line.line)).Style(style.FontSize(10.5), style.Font("monospace"), style.TextColor(style.Palette.TextMuted.Alpha(0.75)), style.Width(24), style.NoShrink(true), style.TextAlign(style.End))
 		}
 		if line.match[0] >= 0 && line.match[1] <= len(line.text) {
 			ui.RichText(func() {
