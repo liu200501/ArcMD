@@ -33,6 +33,11 @@ type movingDocument struct {
 // are rolled back if a resource cannot be published; originals on another disk
 // remain untouched until the caller trashes them after this function succeeds.
 func (a *App) moveWithResources(src *space.Space, rel string, dst *space.Space, dir string) (to string, copied bool, err error) {
+	defer func() {
+		if err == nil && !copied && to != "" && src != nil && dst != nil && src.ID == dst.ID {
+			a.snapshotRename(src, rel, to)
+		}
+	}()
 	if dst.IsExternal() {
 		return "", false, errors.New(i18n.T("外部空间只记录文件，不能作为移动目标。"))
 	}

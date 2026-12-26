@@ -150,10 +150,16 @@ func (e *Editor) watchComplete(now time.Time, emoji func(string) []EmojiItem, do
 }
 
 // mentionDates are the dates "@" offers, those whose names start with what
-// is typed: in Chinese, pinyin initials or English.
+// is typed: in Chinese, pinyin initials or English. "Now" inserts the exact
+// timestamp to the second as yyyy-mm-dd hh-mm-ss.
 func mentionDates(now time.Time, typed string) []completeItem {
 	typed = strings.ToLower(typed)
 	var out []completeItem
+	nowText := now.Format("2006-01-02 15-04-05")
+	nowMatch := typed == "" || strings.HasPrefix("now", typed) || strings.HasPrefix("xz", typed) || strings.HasPrefix("xianzai", typed) || strings.HasPrefix(i18n.T("现在"), typed)
+	if nowMatch {
+		out = append(out, completeItem{icon: "🕒", label: i18n.T("现在"), hint: nowText, insert: nowText})
+	}
 	for _, d := range []struct {
 		name, keys string
 		days       int

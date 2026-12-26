@@ -188,6 +188,10 @@ type Prefs struct {
 	// text column, on the right when LineNumbersRight.
 	LineNumbers      bool `json:"lineNumbers,omitempty"`
 	LineNumbersRight bool `json:"lineNumbersRight,omitempty"`
+	// SnapshotIntervalMinutes and SnapshotRetentionDays configure the
+	// automatic note snapshot timeline; zero uses 5 minutes and 7 days.
+	SnapshotIntervalMinutes int `json:"snapshotIntervalMinutes,omitempty"`
+	SnapshotRetentionDays   int `json:"snapshotRetentionDays,omitempty"`
 	// TopBarMode selects what the toolbar strip above the document shows:
 	// "address" (the document path pill, default) or "tabs" (an Obsidian-style
 	// tab strip of the open documents).

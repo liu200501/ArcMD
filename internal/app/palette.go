@@ -558,6 +558,7 @@ func (a *App) appendCommands(out []action) []action {
 	cmdKey(i18n.T("右侧栏：全文搜索"), "", "右侧栏 搜索 全文搜索 search rightbar", func() { a.openRightbarTab("search") })
 	cmdKey(i18n.T("右侧栏：大纲"), "", "右侧栏 大纲 outline rightbar", func() { a.openRightbarTab("outline") })
 	cmdKey(i18n.T("右侧栏：反向链接"), "", "右侧栏 反向链接 backlinks rightbar", func() { a.openRightbarTab("backlinks") })
+	cmdKey(i18n.T("跳转到行…"), a.keyLabel("goto-line"), "跳转到行 行号 goto line", a.openGotoLine)
 	cmdKey(i18n.T("助手：新对话"), "", "问答 问答：新对话 新对话 ai ask assistant", func() { a.qa.open = true; a.clearQA() })
 	modeHint := i18n.T("当前：助手")
 	nextMode := agent.ModeAsk

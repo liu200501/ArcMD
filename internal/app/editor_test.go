@@ -518,7 +518,7 @@ func TestBottomBlockHandleMenuAndIndentSubmenu(t *testing.T) {
 	if !ok {
 		t.Fatal("missing 文档 surface")
 	}
-	a.doc.ed.Scroll.SetY(max(0, caret.Y-(720-docBounds.Y-44)))
+	a.doc.ed.Scroll.SetY(max(0, caret.Y-(720-snapshotTimelineHeight-docBounds.Y-44)))
 	tt.Frame()
 	tt.Frame()
 

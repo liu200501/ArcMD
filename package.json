@@ -1,0 +1,7 @@
+{
+  "name": "arcmd",
+  "version": "2.1.8",
+  "private": true,
+  "description": "ArcMD desktop Markdown notes app",
+  "license": "MIT"
+}

@@ -1002,6 +1002,36 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page, metrics *ui.Signal[s
 	body.Children(func() {
 		// Synchronized line-number gutter painted directly from d.sourceLines & d.previewScroll.
 		gutter := ui.Box().Key("source-gutter").Style(s.Width(gutterW), s.NoShrink(true), s.BorderColor(s.Palette.Border.Alpha(0.45)), s.Overflow(s.Clip), s.BorderWidth(0, 1, 0, 0))
+		gutter.ObserveInput(func(ev ui.InputEvent) {
+			if ev.Kind != ui.InputPointerDown || ev.Button != 0 {
+				return
+			}
+			count := d.sourceLines.Count()
+			if count <= 0 {
+				count = totalLines
+			}
+			docY := max(0, ev.Y+d.previewScroll.Y()-padTop)
+			idx := d.sourceLines.At(docY)
+			if idx < 0 {
+				idx = 0
+			}
+			if idx >= count {
+				idx = count - 1
+			}
+			if ev.Mods&ui.Cmd != 0 {
+				ui.Current().WriteClipboard(strconv.Itoa(idx + 1))
+				return
+			}
+			start, end, ok := sourceLineRange(d.preview, idx+1)
+			if !ok {
+				return
+			}
+			d.sourceActiveSide = sourceSideCode
+			d.sourceJumpActive = true
+			d.sourceJumpA, d.sourceJumpB = start, end
+			d.sourceCaretMoved = true
+			a.modelChanged()
+		})
 		gutter.Draw(func(p *ui.Painter, b ui.Rect) {
 			lines := &d.sourceLines
 			count := lines.Count()
@@ -1352,6 +1382,15 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page, metrics *ui.Signal[s
 							ta.SetTextSelection(m[0], m[1])
 						}
 					}
+				}
+				if d.sourceJumpActive {
+					d.sourceJumpActive = false
+					d.sourceActiveSide = sourceSideCode
+					userInput()
+					ta.SetTextSelection(d.sourceJumpA, d.sourceJumpB)
+					d.sourceCaret = d.sourceJumpB
+					d.sourceSelStart, d.sourceSelEnd = d.sourceJumpA, d.sourceJumpB
+					d.sourceCaretMoved = true
 				}
 
 				if d.sourceSplit && d.preview != d.sourcePreviewText {

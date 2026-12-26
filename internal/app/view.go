@@ -287,6 +287,7 @@ func (a *App) windowContents(c *ui.Context, lookRev *ui.Signal[uint64]) {
 	a.modalView(func() bool { return a.replace.open }, a.replaceView)
 	a.modalView(func() bool { return a.tagRename.open }, a.tagRenameView)
 	a.modalView(func() bool { return a.versions.open }, a.versionsView)
+	a.modalView(func() bool { return a.gotoLine.open }, a.gotoLineModalView)
 	a.modalView(func() bool { return a.cleanupModal.open }, a.attachmentCleanupView)
 	a.modalView(func() bool { return a.assetsNameModal.open }, a.assetsDirNameView)
 	a.modalView(func() bool { return a.updates.window }, a.updateWindowView)
@@ -555,6 +556,7 @@ func (a *App) shortcuts() {
 		a.commandShortcut("source", func() { a.toggleSource() })
 		a.commandShortcut("reading-mode", func() { a.toggleReadingMode() })
 		a.commandShortcut("rightbar", func() { a.toggleRightbar() })
+		a.commandShortcut("goto-line", a.openGotoLine)
 		a.commandShortcut("toggle-code-folds", func() {
 			if a.doc != nil && a.doc.ed != nil && a.doc.loadErr == nil {
 				a.doc.ed.ToggleAllCodeFolds()
@@ -722,46 +724,51 @@ func (a *App) rightPanelKind() uint8 {
 func (a *App) mainWithDock(dock func() float32) {
 	c := ui.Current()
 	main := ui.Row().Key("main").Style(style.Grow(1), style.MinWidth(0), style.Align(style.Stretch))
-	kind := func() uint8 {
-		a.watchModel()
-		k := a.rightPanelKind()
-		if k != rightPanelNone {
-			a.lastRightPanel = k
-		}
-		return k
-	}
-	isOpen := func() bool { return kind() != rightPanelNone }
-	progress := ui.AnimateTo(func() float32 { return b2f(isOpen()) }, ui.Animation{Duration: slide, Ease: ui.EaseOut})
-	activeKind := func() uint8 {
-		if k := kind(); k != rightPanelNone {
-			return k
-		}
-		return a.lastRightPanel
-	}
-	target := func() float32 {
-		a.watchModel()
-		if activeKind() == rightPanelComments {
-			return a.commentsPanelTargetWidth(c.Size().Get().Width, dock())
-		}
-		return a.qaTargetWidth(c.Size().Get().Width, dock())
-	}
-	panel := func() float32 { return target() * progress.Get() }
-	ui.Watch(panel, func(w, _ float32) {
-		a.qa.shown = w
-		a.rightPanelShown = w
-	})
-	ui.Watch(func() bool { a.watchModel(); return a.qa.dragging || !progress.Settled() }, func(resizing, _ bool) { a.qa.resizing = resizing })
 	rbOpen := func() bool {
 		a.watchModel()
-		return a.rightbar.open && a.state.ActiveSpace() != nil && (!a.spaceForm.open || a.spaceForm.id != "")
+		return a.rightbarOpen()
 	}
 	rbProgress := ui.AnimateTo(func() float32 { return b2f(rbOpen()) }, ui.Animation{Duration: slide, Ease: ui.EaseOut})
 	rbTarget := func() float32 {
 		a.watchModel()
-		return a.rightbarTargetWidth(c.Size().Get().Width, dock(), panel())
+		winW := c.Size().Get().Width
+		switch a.rightbarEffectiveTab() {
+		case "qa":
+			return a.qaTargetWidth(winW, dock())
+		case "comments":
+			return a.commentsPanelTargetWidth(winW, dock())
+		default:
+			return a.rightbarTargetWidth(winW, dock(), 0)
+		}
 	}
 	rbPanel := func() float32 { return rbTarget() * rbProgress.Get() }
-	ui.Watch(rbPanel, func(w, _ float32) { a.rightbar.shown = w })
+	panel := func() float32 {
+		a.watchModel()
+		if tab := a.rightbarEffectiveTab(); tab == "qa" || tab == "comments" {
+			return rbPanel()
+		}
+		return 0
+	}
+	ui.Watch(rbPanel, func(w, _ float32) {
+		a.rightbar.shown = w
+		tab := a.rightbarEffectiveTab()
+		if tab == "qa" {
+			a.qa.shown = w
+		} else if !a.rightbarOpen() {
+			// The QA panel shares the sidebar; while it animates closed its
+			// width still tracks the dock so resize-layout tests and the
+			// editor's reflow see the motion.
+			a.qa.shown = w
+		} else {
+			a.qa.shown = 0
+		}
+		if tab == "qa" || tab == "comments" {
+			a.rightPanelShown = w
+		} else {
+			a.rightPanelShown = 0
+		}
+	})
+	ui.Watch(func() bool { a.watchModel(); return a.qa.dragging || !rbProgress.Settled() }, func(resizing, _ bool) { a.qa.resizing = resizing })
 	left := func() float32 {
 		a.watchModel()
 		if a.navMorph.active() {
@@ -785,7 +792,7 @@ func (a *App) mainWithDock(dock func() float32) {
 					a.splitView()
 					return
 				}
-				cardWidth := func() float32 { return c.Size().Get().Width - dock() - left() - right() - 2 - panel() - rbPanel() }
+				cardWidth := func() float32 { return c.Size().Get().Width - dock() - left() - right() - 2 - rbPanel() }
 				// Unmount the strip in the same frame that hands back the
 				// final row. Waiting for the next model revision flashes it.
 				showTabs := ui.NewMemo(func() bool {
@@ -871,44 +878,12 @@ func (a *App) mainWithDock(dock func() float32) {
 			})
 			a.gitBottomDock()
 		})
-		ui.DynamicOn(func() bool { a.watchModel(); return a.rightbar.open && a.state.ActiveSpace() != nil }, func(open bool) {
+		ui.DynamicOn(func() bool { a.watchModel(); return a.rightbarOpen() }, func(open bool) {
 			if open {
 				a.rightbarView(rbTarget, rbPanel)
 			}
 		})
-		type rightDockState struct {
-			kind   uint8
-			qaSess *qaSession
-			doc    *document
-		}
-		ui.DynamicOn(func() rightDockState {
-			a.watchModel()
-			if progress.Get() < 0.001 {
-				return rightDockState{}
-			}
-			k := activeKind()
-			switch k {
-			case rightPanelQA:
-				if sp := a.state.ActiveSpace(); sp != nil {
-					return rightDockState{kind: k, qaSess: a.qaSession(sp.ID)}
-				}
-			case rightPanelComments:
-				if a.doc != nil && a.doc.supportsComments() {
-					return rightDockState{kind: k, doc: a.doc}
-				}
-			}
-			return rightDockState{}
-		}, func(st rightDockState) {
-			switch st.kind {
-			case rightPanelQA:
-				if st.qaSess != nil {
-					a.qaPanel(target, panel)
-				}
-			case rightPanelComments:
-				a.commentsPanel(st.doc, target, panel)
-			}
-		})
-		a.modalView(func() bool { return kind() == rightPanelQA }, func() { a.qaResizeHandle(panel) })
+		a.modalView(func() bool { a.watchModel(); return a.rightbarOpen() && a.rightbarEffectiveTab() == "qa" }, func() { a.qaResizeHandle(rbPanel) })
 	})
 }
 
@@ -1002,6 +977,13 @@ func (a *App) documentContent(d *document, cardWidth float32) {
 		})
 		return
 	}
+	if a.snapshotEligible(d) {
+		a.snapshotEnsure(d)
+		if a.snapshots.tl.previewing() {
+			a.snapshotPreviewView(d, cardWidth)
+			return
+		}
+	}
 	applyModeFade := func(el ui.Element) {
 		if !d.modeSwitchPending {
 			return
@@ -1062,6 +1044,7 @@ func (a *App) documentContent(d *document, cardWidth float32) {
 		} else {
 			a.documentMapWorkspace(d, cardWidth)
 		}
+		a.snapshotTimelineBar(d)
 	})
 }
 

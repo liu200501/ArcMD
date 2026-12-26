@@ -5,6 +5,7 @@ import (
 	"image"
 	stdcolor "image/color"
 	"math"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -105,6 +106,7 @@ func (e *Editor) ExportVectorPage(vp *pdf.VectorPage, o Options, top, bottom flo
 	e.exportVectorHeader(vp, o, top, bottom, sx, sy, sc, px, py, pw, ph)
 	e.exportVectorDecorations(vp, t, pg, top, bottom, sx, sy, sc, px, py, pw, ph)
 	e.exportVectorRows(vp, o, t, pg, top, bottom, tops, paperH, paperMargin, 0, sx, sy, sc, px, py, pw, ph)
+	e.exportVectorGutterNumbers(vp, pg, top, bottom, sx, sy, px, py)
 	vp.PopClip()
 
 	footer := fmt.Sprintf("%d / %d", pageIdx+1, totalPages)
@@ -113,6 +115,29 @@ func (e *Editor) ExportVectorPage(vp *pdf.VectorPage, o Options, top, bottom flo
 	footerX := (vp.Width - footerW) / 2
 	footerY := vp.Height - float64(paperMargin)*sy/2 + 3*sy
 	vp.DrawText(footer, footerX, footerY, 0, footerSize, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(t.TextMuted))
+}
+
+// exportVectorGutterNumbers keeps the PDF's page-margin line numbers in step
+// with the editor's logical line-number setting.
+func (e *Editor) exportVectorGutterNumbers(vp *pdf.VectorPage, pg Page, top, bottom float32, sx, sy float64, px, py func(float32) float64) {
+	if !e.lineNumbers || e.noteSectionChild {
+		return
+	}
+	numSize := float32(11)
+	colLeft := e.padding - e.gutterInset()
+	e.forEachGutterLine(func(gl gutterLine) bool {
+		if gl.docY+gl.docH < top-2 || gl.docY > bottom+2 {
+			return true
+		}
+		text := strconv.Itoa(gl.num)
+		w := float32(estimateVectorTextWidth(text, float64(numSize)))
+		x := colLeft - w
+		if x < 2 {
+			x = 2
+		}
+		vp.DrawText(text, px(x), py(gl.docY+gl.docH*0.78), float64(w)*sx, float64(numSize)*sy, pdf.TextStyle{Family: pdf.FontMono}, pdfRGBA(pg.Caption))
+		return true
+	})
 }
 
 func estimateVectorTextWidth(s string, size float64) float64 {

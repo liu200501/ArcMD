@@ -236,65 +236,48 @@ var qaSelectionQuickActions = []qaQuickAction{
 	{kind: "summarize", label: "总结", icon: iconAlignJustify},
 }
 
-// qaPanel is the assistant panel right of the document: its header level
-// with the toolbar, a card with the conversation and the composer.
-// It slides open as the sidebar does.
-func (a *App) qaPanel(targetW, shown func() float32) {
+// rightbarQA renders the assistant tab inside the shared right sidebar: a
+// compact toolbar (history, new chat, close) over the conversation card.
+func (a *App) rightbarQA() {
 	c := ui.Current()
 	t := c.Theme()
 	sp := a.state.ActiveSpace()
-	col := ui.Column().Key("qa-dock").Style(style.NoShrink(true), style.Overflow(style.Clip))
-	col.Style(style.Width(shown)).Hidden(func() bool { return shown() < .5 }).Children(func() {
-		if sp == nil {
-			return
-		}
-		bar := c.TitleBar().Get()
-		caption := func() float32 { a.watchModel(); return a.captionWidth() }
-
-		ui.Column().Key("qa").Style(style.Width(func() float32 {
-			a.watchModel()
-			if caption() > 0 || a.qa.dragging {
-				return shown()
-			}
-			// Lay out at the current target while the dock slides open or closed.
-			return targetW()
-		}), style.Grow(1), style.MinHeight(0), style.Padding(0, 8, 8, 6)).Children(func() {
-			s := a.qaSession(sp.ID)
-			header := ui.Row().Key("qa-head").Style(style.Height(max(bar.Height, 46)), style.PaddingStart(6), style.PaddingEnd(func() float32 { return c.TitleBar().Get().Right + min(shown(), caption()) }), style.Gap(6), style.Align(style.Center)).DragWindow()
-			header.Style(style.Overflow(style.Clip))
-			header.Children(func() {
-				ui.DynamicOn(func() agent.Mode { a.watchModel(); return a.qaMode() }, func(mode agent.Mode) {
-					headIcon := iconSparkles
-					if mode == agent.ModeAsk {
-						headIcon = iconAsk
-					}
-					ui.Icon(headIcon).Style(style.FontSize(15), style.TextColor(style.Palette.Text.Alpha(0.72))).IgnoreInput(true)
-				})
-				ui.Text(i18n.T("助手")).Style(style.FontWeight(600), style.NoWrap(true)).IgnoreInput(true)
-				ui.Text(sp.Name).Style(style.TextColor(style.Palette.TextMuted), style.SingleLine(true), style.Shrink(1), style.MinWidth(0)).IgnoreInput(true)
-				ui.Spacer()
-				ui.DynamicOn(func() bool { a.watchModel(); return a.qa.historyOpen }, func(histOpen bool) {
-					histBtn := iconButton("qa-history", iconHistory, i18n.T("历史对话"), i18n.T("历史对话"), false)
-					if histOpen {
-						histBtn.Style(style.Background(hoverFill(ui.Current().Theme()))).AccessSelected(true)
-					}
-					histBtn.OnClick(func() {
-						a.toggleQAHistory(sp.ID)
-					})
-				})
-				ui.DynamicOn(func() bool { a.watchModel(); return len(s.turns) == 0 }, func(empty bool) {
-					iconButton("qa-new", iconNewChat, i18n.T("新对话"), i18n.T("新对话"), empty).OnClick(a.clearQA)
-				})
-				iconButton("qa-close", iconX, i18n.T("关闭助手"), a.withKey(i18n.T("关闭助手"), "ask"), false).OnClick(func() {
-					a.qa.open = false
+	if sp == nil {
+		return
+	}
+	s := a.qaSession(sp.ID)
+	ui.Column().Key("qa").Style(style.Grow(1), style.MinHeight(0), style.Padding(0, 4, 8, 4), style.Gap(6)).Children(func() {
+		toolbar := ui.Row().Key("qa-toolbar").Style(style.Height(30), style.PaddingStart(4), style.Gap(6), style.Align(style.Center))
+		toolbar.Children(func() {
+			ui.DynamicOn(func() agent.Mode { a.watchModel(); return a.qaMode() }, func(mode agent.Mode) {
+				headIcon := iconSparkles
+				if mode == agent.ModeAsk {
+					headIcon = iconAsk
+				}
+				ui.Icon(headIcon).Style(style.FontSize(14), style.TextColor(style.Palette.Text.Alpha(0.72))).IgnoreInput(true)
+			})
+			ui.Text(sp.Name).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.SingleLine(true), style.Shrink(1), style.MinWidth(0), style.Grow(1)).IgnoreInput(true)
+			ui.DynamicOn(func() bool { a.watchModel(); return a.qa.historyOpen }, func(histOpen bool) {
+				histBtn := iconButton("qa-history", iconHistory, i18n.T("历史对话"), i18n.T("历史对话"), false)
+				if histOpen {
+					histBtn.Style(style.Background(hoverFill(ui.Current().Theme()))).AccessSelected(true)
+				}
+				histBtn.OnClick(func() {
+					a.toggleQAHistory(sp.ID)
 				})
 			})
-			ui.Column().Key("qa-card").Style(style.Grow(1), style.MinHeight(0), style.Radius(10), style.Background(glass(t)), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.35)), style.Overflow(style.Clip)).Children(func() {
-				a.qaBody(sp.ID, sp.Name, s)
-				a.modalView(func() bool { return a.qa.historyOpen }, func() { a.qaHistoryDrawer(sp.ID, s) })
+			ui.DynamicOn(func() bool { a.watchModel(); return len(s.turns) == 0 }, func(empty bool) {
+				iconButton("qa-new", iconNewChat, i18n.T("新对话"), i18n.T("新对话"), empty).OnClick(a.clearQA)
 			})
 		})
+		ui.Column().Key("qa-card").Style(style.Grow(1), style.MinHeight(0), style.Radius(10), style.Background(glass(t)), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.35)), style.Overflow(style.Clip)).Children(func() {
+			a.qaBody(sp.ID, sp.Name, s)
+			a.modalView(func() bool { return a.qa.historyOpen }, func() { a.qaHistoryDrawer(sp.ID, s) })
+		})
 	})
+	if a.qa.focusInput {
+		c.After(0, func() { a.modelChanged() })
+	}
 }
 
 func (a *App) qaBody(spaceID, name string, s *qaSession) {
@@ -592,15 +575,35 @@ func (a *App) qaBody(spaceID, name string, s *qaSession) {
 			a.trackQAInputFocus(in.Element)
 			// The composer stays mounted while Library is open. Consume each
 			// focus request here, including ones superseded by another surface.
-			ui.Watch(a.watchModel, func(_, _ uint64) {
+			focusComposer := func() {
 				if !a.qa.focusInput {
 					return
 				}
-				a.qa.focusInput = false
-				if a.qa.open && !a.qa.historyOpen && !a.focus && !a.modalBlocksSidebarKeys() {
-					in.Focus()
+				if !a.qa.open || a.qa.historyOpen || a.focus || a.modalBlocksSidebarKeys() {
+					a.qa.focusInput = false
+					return
 				}
-			})
+				var attempt func(int)
+				attempt = func(n int) {
+					if !a.qa.focusInput || !a.qa.open || a.qa.historyOpen {
+						return
+					}
+					in.Focus()
+					if in.Element.Focused() {
+						a.qa.focusInput = false
+						a.modelChanged()
+						return
+					}
+					// The right sidebar is still sliding open and hides its
+					// content for the first frames; retry until it is visible.
+					if n < 60 {
+						c.After(16*time.Millisecond, func() { attempt(n + 1) })
+					}
+				}
+				attempt(0)
+			}
+			ui.Watch(a.watchModel, func(_, _ uint64) { focusComposer() })
+			focusComposer()
 			in.OnTextKey(func(k ui.TextKey) bool {
 				if k.Key != ui.KeyEnter || in.Composing() {
 					return false

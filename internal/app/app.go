@@ -47,11 +47,18 @@ import (
 )
 
 // Version is ArcMD's version, which plugins' engines are checked against.
-// It is a variable rather than a constant because tools/ci links the release
-// version into the binary (-ldflags -X): the tag a release is built from is
-// the only place a version is written, and a build from source without it
-// says 0.0.0-dev.
+// It is a variable rather than a constant because tools/ci links the version
+// from package.json into the binary (-ldflags -X); a source build without
+// linker injection still honors ARCMD_VERSION, and otherwise says 0.0.0-dev.
 var Version = "0.0.0-dev"
+
+func init() {
+	if Version == "0.0.0-dev" {
+		if v := strings.TrimSpace(os.Getenv("ARCMD_VERSION")); v != "" {
+			Version = v
+		}
+	}
+}
 
 // Config says where ArcMD keeps its files.
 type Config struct {
@@ -285,6 +292,7 @@ type App struct {
 
 	palette  palette
 	newModal newModalState
+	gotoLine gotoLineState
 	home     spaceHomeState
 	// qa is the panel of questions about the space (qa.go).
 	qa qaState
@@ -405,7 +413,8 @@ type App struct {
 	pendingWatchAlive *atomic.Bool
 	lastFocusSync     time.Time
 	// search is the command bar's full-text search (search.go).
-	search searchState
+	search    searchState
+	snapshots snapshotState
 	// prefs are the preferences beyond the spaces (prefs.json); prefsBroken
 	// keeps a file this ArcMD cannot read from being overwritten.
 	prefStore   prefs.Store
@@ -602,6 +611,7 @@ func New(cfg Config) (*App, error) {
 	if !cfg.Phone {
 		a.startUpdates()
 	}
+	a.startSnapshots()
 	a.initPlugins()
 	a.reloadPlugins()
 	a.syncTree()
@@ -2269,6 +2279,7 @@ func (a *App) movedImpl(sp *space.Space, from, to string, refreshTree, relinkSec
 // active-space tree, avoiding a full directory walk on every title change.
 func (a *App) renameTreeInPlace(sp *space.Space, from, to string) {
 	a.invalidateNoteTargets()
+	a.snapshotRename(sp, from, to)
 	if sp == nil {
 		a.refreshTree()
 		return

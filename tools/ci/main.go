@@ -28,14 +28,49 @@ type config struct {
 	Version string `json:"version"`
 }
 
+type packageManifest struct {
+	Version string `json:"version"`
+}
+
+// packageVersion reads the project's single version source: package.json.
+func packageVersion(root string) (string, error) {
+	var p packageManifest
+	if err := toolutil.ReadJSON(filepath.Join(root, "package.json"), &p); err != nil {
+		return "", err
+	}
+	if !versionPattern.MatchString(p.Version) {
+		return "", fmt.Errorf("package.json version must be X.Y.Z or X.Y.Z-prerelease")
+	}
+	return p.Version, nil
+}
+
+var mygoVersionField = regexp.MustCompile(`("version"\s*:\s*")[^"]*(")`)
+
+// syncMygoVersion writes package.json's version into mygo.json so the two
+// manifests never drift; package.json stays the only place a version is edited.
+func syncMygoVersion(root, version string) error {
+	p := filepath.Join(root, "mygo.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	next := mygoVersionField.ReplaceAll(raw, []byte("${1}"+version+"${2}"))
+	if string(next) == string(raw) {
+		return nil
+	}
+	return os.WriteFile(p, next, 0o644)
+}
+
 func metadata(root string) (config, error) {
 	var c config
 	if err := toolutil.ReadJSON(filepath.Join(root, "mygo.json"), &c); err != nil {
 		return c, err
 	}
-	if !versionPattern.MatchString(c.Version) {
-		return c, fmt.Errorf("mygo.json version must be X.Y.Z or X.Y.Z-prerelease")
+	version, err := packageVersion(root)
+	if err != nil {
+		return c, err
 	}
+	c.Version = version
 	if c.Name == "" || c.Slug == "" || strings.ContainsAny(c.Name+c.Slug, `/\`) {
 		return c, fmt.Errorf("package name and slug must be nonempty filenames")
 	}
@@ -486,12 +521,13 @@ func buildStandaloneCLI(root string, c config, platform string) error {
 	}
 
 	buildEnv := toolutil.Env(os.Environ(), map[string]string{
-		"GOOS":        goos,
-		"GOARCH":      goarch,
-		"CGO_ENABLED": "0",
+		"GOOS":          goos,
+		"GOARCH":        goarch,
+		"CGO_ENABLED":   "0",
+		"ARCMD_VERSION": c.Version,
 	})
 	if err := toolutil.Run(context.Background(), root, buildEnv, os.Stdout,
-		"go", "build", "-trimpath", "-ldflags=-s -w", "-o", outBin, "./cmd/arcmd-cli",
+		"go", "build", "-trimpath", "-ldflags=-s -w -X "+appVersionSymbol+"="+c.Version, "-o", outBin, "./cmd/arcmd-cli",
 	); err != nil {
 		return fmt.Errorf("build standalone CLI for %s: %w", platform, err)
 	}
@@ -501,8 +537,8 @@ func buildStandaloneCLI(root string, c config, platform string) error {
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Println("Usage: go run ./tools/ci version | build <darwin/amd64|darwin/arm64|windows/amd64|windows/386|linux/amd64|linux/arm64|android/arm64> [-version <tag>] [mygo-build-flags...] | homebrew <version> <checksums-file> <out-dir>")
-		fmt.Println("A release's tag gives the version: -version v2.0.0 builds ArcMD 2.0.0,")
-		fmt.Println("named so in place of mygo.json's version, in the packages and in the app.")
+		fmt.Println("The version comes from package.json and is exported as ARCMD_VERSION;")
+		fmt.Println("-version, when given, must match it and is kept for release-tag checks.")
 		return nil
 	}
 	if args[0] == "homebrew" {
@@ -546,7 +582,12 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		c.Version = version
+		if version != c.Version {
+			return fmt.Errorf("-version %s does not match package.json version %s", tag, c.Version)
+		}
+	}
+	if err := syncMygoVersion(root, c.Version); err != nil {
+		return err
 	}
 	if !slices.Contains([]string{"darwin/amd64", "darwin/arm64", "windows/amd64", "windows/386", "linux/amd64", "linux/arm64", "android/arm64"}, target) {
 		return fmt.Errorf("unsupported platform %q", target)
@@ -578,7 +619,7 @@ func run(args []string) error {
 	if extraLd := strings.TrimSpace(os.Getenv("MYGO_LDFLAGS")); extraLd != "" {
 		ldflags = extraLd + " " + ldflags
 	}
-	env = toolutil.Env(os.Environ(), map[string]string{"GOOS": "", "GOARCH": "", "CGO_ENABLED": "0", "MYGO_LDFLAGS": ldflags})
+	env = toolutil.Env(os.Environ(), map[string]string{"GOOS": "", "GOARCH": "", "CGO_ENABLED": "0", "ARCMD_VERSION": c.Version, "MYGO_LDFLAGS": ldflags})
 	mygoArgs := mygoBuildArgs(mygoVersion, target, nil)
 	mygoArgs = append(mygoArgs, "-version", c.Version)
 	if len(extra) > 0 {

@@ -84,6 +84,16 @@ func TestMentions(t *testing.T) {
 	if e.complete.open {
 		t.Fatal("an address is not a mention")
 	}
+	tt.Type(" @现")
+	tt.Frame()
+	if !e.complete.open || e.complete.items[0].label != "现在" {
+		t.Fatal("now item", e.complete.items)
+	}
+	tt.Key(0, ui.KeyEnter)
+	nowText := e.services.Now().Format("2006-01-02 15-04-05")
+	if !strings.HasSuffix(e.Text(), nowText) {
+		t.Fatalf("now inserts seconds timestamp: %q, want suffix %q", e.Text(), nowText)
+	}
 }
 
 func TestAutoSpaceBetweenChineseAndLatin(t *testing.T) {

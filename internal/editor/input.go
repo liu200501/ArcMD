@@ -172,6 +172,10 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 			return false
 		}
 		if left, right := e.contentSpanAt(ev.Y); ev.X < left || ev.X > right {
+			if ev.X < left && e.clickGutterLine(ev.X, ev.Y, ev.Mods) {
+				e.blurStage = blurIdle
+				return true
+			}
 			if e.onCommentBlockClick != nil {
 				if blockID, anchor, ok := e.commentBadgeAt(ev.X, ev.Y); ok {
 					e.blurStage = blurIdle
