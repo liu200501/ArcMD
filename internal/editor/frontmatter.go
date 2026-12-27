@@ -8,6 +8,7 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/textlayout"
+	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -229,7 +230,11 @@ func (e *Editor) frontmatterControls() {
 		ta.AutoFocus()
 		h.fmFocusPending = false
 	}
+	var fmMention *uimenu.Mention
 	ta.OnTextKey(func(ev ui.TextKey) bool {
+		if fmMention != nil && fmMention.HandleKey(ev) {
+			return true
+		}
 		if ev.Key == ui.KeyEnter && (ev.Mods == ui.Cmd || ev.Mods == ui.Ctrl) {
 			e.commitFrontmatterEdit()
 		} else if ev.Key == ui.KeyEscape && ev.Mods == 0 {
@@ -240,6 +245,11 @@ func (e *Editor) frontmatterControls() {
 		e.Focus()
 		e.invalidate()
 		return true
+	})
+	// "@" offers the dates here too: the metadata fields take the same
+	// today-to-the-second and plain tomorrow/yesterday as the document body.
+	fmMention = uimenu.AttachMention(ta, &h.fmDraft, ta.TextSelection, func(start, end int, insert string) {
+		ta.ReplaceText(start, end, insert)
 	})
 }
 

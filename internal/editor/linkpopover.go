@@ -212,7 +212,7 @@ func (e *Editor) applyLink(remove bool) {
 	r := e.linkRange
 	label := e.linkText
 	address := strings.TrimSpace(e.linkURL)
-	if !remove && !safeHTMLURL(address) {
+	if !remove && !safeLinkURL(address) {
 		return
 	}
 	if !remove && !e.linkImage && !e.linkHasInlineImage && (label == "" || label == address) {
@@ -263,6 +263,22 @@ func (e *Editor) applyLink(remove bool) {
 	e.sync()
 	e.linkOpen = false
 	e.Focus()
+}
+
+// removeLinkSpan strips the link mark from span without touching its text.
+func (e *Editor) removeLinkSpan(span linkSpan) {
+	if e.ReadOnly || span.url == "" {
+		return
+	}
+	e.UnmarkText()
+	e.sync()
+	e.Engine.Edit(func() {
+		e.SetSelection(span.start, span.end)
+		e.Engine.SetLink("")
+	})
+	e.sync()
+	e.Focus()
+	e.invalidate()
 }
 
 // WebLinkDialog gives the host a draft. The editor retains ownership of
@@ -375,7 +391,7 @@ func (e *Editor) linkPopover(surface ui.Element) {
 		ui.Column().Key("edit-link").Style(style.Position(style.Absolute), style.Left(x), style.Top(y), style.Width(pw), style.Padding(12), style.Gap(8), style.Radius(10), style.Background(e.page.Popover), style.BorderWidth(1), style.BorderColor(e.page.MathBorder), style.Shadow(style.BoxShadow{X: 0, Y: 6, Blur: 20, Spread: 0, Color: e.page.MathShadow})).Style(popoverTransition).Children(func() {
 			ui.Text(i18n.T("编辑链接")).Style(style.FontSize(13), style.FontWeight(600))
 			apply := func() {
-				if safeHTMLURL(e.linkURL) {
+				if safeLinkURL(e.linkURL) {
 					e.applyLink(false)
 					e.invalidate()
 				}
@@ -403,7 +419,7 @@ func (e *Editor) linkPopover(surface ui.Element) {
 				address.Focus()
 				e.linkOpened = true
 			}
-			ui.Text(i18n.T("请输入有效的链接地址")).Style(style.FontSize(12), style.TextColor(style.Palette.Danger)).Hidden(func() bool { return safeHTMLURL(url.Get()) })
+			ui.Text(i18n.T("请输入有效的链接地址")).Style(style.FontSize(12), style.TextColor(style.Palette.Danger)).Hidden(func() bool { return safeLinkURL(url.Get()) })
 			ui.Row().Style(style.Gap(6)).Children(func() {
 				ui.Button(i18n.T("打开链接")).Disabled(func() bool { return !safeLinkURL(url.Get()) }).OnClick(func() {
 					if e.openLink != nil {
@@ -421,7 +437,7 @@ func (e *Editor) linkPopover(surface ui.Element) {
 				ui.Button(i18n.T("移除链接")).OnClick(func() {
 					e.applyLink(true)
 				})
-				ui.PrimaryButton(i18n.T("应用链接")).Disabled(func() bool { return !safeHTMLURL(url.Get()) }).OnClick(apply)
+				ui.PrimaryButton(i18n.T("应用链接")).Disabled(func() bool { return !safeLinkURL(url.Get()) }).OnClick(apply)
 			})
 		})
 	})

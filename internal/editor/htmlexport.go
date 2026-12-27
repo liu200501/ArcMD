@@ -82,7 +82,15 @@ func safeHTMLURL(s string) bool {
 
 func safeLinkURL(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	return trimmed != "" && safeHTMLURL(trimmed)
+	if trimmed == "" {
+		return false
+	}
+	// Absolute local file links (a Windows drive path or a hostless file:///
+	// URL) are links ArcMD opens with the system's default application.
+	if isLocalFilePathLink(trimmed) {
+		return true
+	}
+	return safeHTMLURL(trimmed)
 }
 
 func safeImageURL(s string) bool {

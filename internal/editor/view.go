@@ -290,23 +290,36 @@ type Editor struct {
 	langID                        string
 	langClosedByOutside           string
 	langAt                        ui.Rect
-	colorAt                       ui.Rect
-	listNumOpen                   bool
-	listNumOpened                 bool
-	listNumID                     string
-	listNumAt                     ui.Rect
-	listNumText                   string
-	listNumFocusInput             bool
-	listNumRevision               uint64
-	words                         int
-	wordsRevision                 uint64
-	wordsReady                    bool
-	wordCache                     map[string]cachedWordCount
-	accessDoc                     *document.Document
-	accessRev                     uint64
-	accessStart                   int
-	accessEnd                     int
-	accessVal                     string
+	// codeNameID is the code block whose name field is open above its card;
+	// codeNameAt is the box the field floats over, in document coordinates.
+	codeNameID    string
+	codeNameDraft string
+	codeNameAt    ui.Rect
+	// Live height drag of a code card's bottom edge, in document pixels; the
+	// logical height is written to the block when the pointer is released.
+	codeResizeID       string
+	codeResizeStartY   float32
+	codeResizeStartH   float32
+	codeResizeH        float32
+	codeResizeContentH float32
+	codeResizeMoved    bool
+	colorAt            ui.Rect
+	listNumOpen        bool
+	listNumOpened      bool
+	listNumID          string
+	listNumAt          ui.Rect
+	listNumText        string
+	listNumFocusInput  bool
+	listNumRevision    uint64
+	words              int
+	wordsRevision      uint64
+	wordsReady         bool
+	wordCache          map[string]cachedWordCount
+	accessDoc          *document.Document
+	accessRev          uint64
+	accessStart        int
+	accessEnd          int
+	accessVal          string
 	// wiki completes the [[link]] being typed (wikilinks.go).
 	wiki wikiState
 	// headerSlotH and footerH are the heights the host's Header and Footer
@@ -987,6 +1000,9 @@ type Options struct {
 	// can show in the file manager; RevealLink shows it.
 	CanRevealLink func(url string) bool
 	RevealLink    func(url string)
+	// RevealLocalPath shows an absolute local file path (from a local path
+	// link) in the system's file manager, when the host can.
+	RevealLocalPath func(path string)
 	// OpenWiki opens the document a [[link]] names, ⌘-clicked; OpenTag
 	// shows the documents of a #tag. WikiSuggest lists the documents to
 	// complete a [[link]] being typed with, by what is typed of its name.
@@ -1619,6 +1635,11 @@ func View(e *Editor, o Options) ui.Element {
 					}
 					hoveredLink := web.id != ""
 					if inside && !hoveredLink {
+						if span, ok := e.linkAtPoint(px, py, false); ok && isLocalFilePathLink(span.url) && safeLinkURL(span.url) {
+							hoveredLink = true
+						}
+					}
+					if inside && !hoveredLink {
 						if e.ReadOnly && e.directLinks {
 							if span, ok := e.linkAtPoint(px, py, false); ok && safeLinkURL(span.url) {
 								hoveredLink = true
@@ -2181,6 +2202,21 @@ func View(e *Editor, o Options) ui.Element {
 	}, func(st langPickerState) {
 		if st.open {
 			e.codeLanguagePopover(surface)
+		}
+	})
+	type codeNameState struct {
+		open bool
+		id   string
+	}
+	ui.DynamicOn(func() codeNameState {
+		layoutUpdate.Get()
+		if e.ReadOnly || e.codeNameID == "" || e.blockByID(e.codeNameID) == nil {
+			return codeNameState{}
+		}
+		return codeNameState{open: true, id: e.codeNameID}
+	}, func(st codeNameState) {
+		if st.open {
+			e.codeNameEditor(surface)
 		}
 	})
 	type headerPopup struct {

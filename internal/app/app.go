@@ -705,18 +705,13 @@ func AcquireSingleInstance(cfg Config) bool {
 }
 
 // multiInstanceAllowed reports whether this launch may run beside other
-// instances instead of handing its command line to the first one. A portable
-// install and ARCMD_MULTI_INSTANCE=1 both ask for it, so a portable copy can
-// run next to an installed one, or several copies side by side.
+// instances instead of handing its command line to the first one. Only an
+// explicit ARCMD_MULTI_INSTANCE=1 asks for it; a portable install still
+// reuses the running window, so opening files with ArcMD as the default app
+// never spawns duplicate windows.
 func multiInstanceAllowed() bool {
-	if v := strings.TrimSpace(os.Getenv("ARCMD_MULTI_INSTANCE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
-		return true
-	}
-	if v := strings.TrimSpace(os.Getenv("ARCMD_PORTABLE")); v != "" && v != "0" && !strings.EqualFold(v, "false") {
-		return true
-	}
-	_, portable := portableRoot()
-	return portable
+	v := strings.TrimSpace(os.Getenv("ARCMD_MULTI_INSTANCE"))
+	return v != "" && v != "0" && !strings.EqualFold(v, "false")
 }
 
 // Run opens the window and runs the app until it quits.

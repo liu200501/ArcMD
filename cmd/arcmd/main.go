@@ -24,13 +24,13 @@ func main() {
 	}
 	sysproxy.Install()
 	agent.UserAgent = "ArcMD/" + app.Version
-	// -portable runs beside other instances and keeps all data in the
-	// executable's own folder, as a portable copy on a removable drive would.
+	// -portable keeps all data in the executable's own folder, as a portable
+	// copy on a removable drive would. Later launches still hand their
+	// command line to the running window instead of opening a new one.
 	args := os.Args[1:]
 	args, portable := stripPortableFlag(args)
 	if portable {
 		os.Setenv("ARCMD_PORTABLE", "1")
-		os.Setenv("ARCMD_MULTI_INSTANCE", "1")
 	}
 	// ARCMD_HOME keeps a development run's settings and spaces in one
 	// folder, away from the user's own.

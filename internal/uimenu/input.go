@@ -55,25 +55,32 @@ func BoundTextArea(draft *ui.Signal[string]) *ui.TextAreaElement {
 // InlineInput finishes an edit exactly once. Tab traverses editable cells
 // when the caller provides a step callback, otherwise it follows normal focus.
 func InlineInput(value *string, commit, cancel func(), step func(int)) *ui.TextInputElement {
-	return inlineInput(value, commit, commit, cancel, step)
+	return inlineInput(value, commit, commit, cancel, step, false)
 }
 
 // CellInput finishes an inline table-cell edit exactly once while distinguishing
 // an explicit Enter submit from an external focus blur so callers can return
 // keyboard focus to the grid on Enter/Esc without stealing focus on outside click.
 func CellInput(value *string, submit, blur, cancel func(), step func(int)) *ui.TextInputElement {
-	return inlineInput(value, submit, blur, cancel, step)
+	return inlineInput(value, submit, blur, cancel, step, false)
 }
 
 // RenameInput allows submitting a name to open it while a blur only saves it.
+// Typing "@" offers the same dates as the document body.
 func RenameInput(value *string, submit, blur, cancel func()) *ui.TextInputElement {
-	return inlineInput(value, submit, blur, cancel, nil)
+	return inlineInput(value, submit, blur, cancel, nil, true)
 }
 
-func inlineInput(value *string, submit, blur, cancel func(), step func(int)) *ui.TextInputElement {
+func inlineInput(value *string, submit, blur, cancel func(), step func(int), mentionDates bool) *ui.TextInputElement {
 	in := draftInput(value)
 	menuFocus, finished := false, false
 	editMenu(in.Element, func() { menuFocus = true })
+	var mentionCtl *Mention
+	if mentionDates {
+		mentionCtl = AttachMention(in, value, in.TextSelection, func(start, end int, insert string) {
+			in.ReplaceText(start, end, insert)
+		})
+	}
 	finish := func(action func()) {
 		if !finished {
 			finished = true
@@ -84,6 +91,9 @@ func inlineInput(value *string, submit, blur, cancel func(), step func(int)) *ui
 		if focused {
 			menuFocus = false
 		} else if !menuFocus {
+			if mentionCtl != nil {
+				mentionCtl.Close()
+			}
 			finish(blur)
 		}
 	})
@@ -95,6 +105,9 @@ func inlineInput(value *string, submit, blur, cancel func(), step func(int)) *ui
 		finish(submit)
 	})
 	in.OnTextKey(func(k ui.TextKey) bool {
+		if mentionCtl != nil && mentionCtl.HandleKey(k) {
+			return true
+		}
 		switch {
 		case k.Key == ui.KeyEscape && k.Mods == 0:
 			finish(cancel)

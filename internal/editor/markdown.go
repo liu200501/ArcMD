@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"math"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -430,9 +431,7 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 					b.MapList = &placement
 				}
 				b.Kind, b.Language = "code", node.Language()
-				if lang, folded := splitFoldedCodeInfo(node.Info()); folded {
-					b.Language, b.Folded = lang, true
-				}
+				b.Language, b.Folded, b.CodeName, b.CodeHeight = splitCodeInfo(node.Info())
 				b.Runs = []document.Run{{Text: strings.TrimSuffix(parsed.Lines(index), "\n")}}
 			case parser.ThematicBreak:
 				b.Kind = "rule"
@@ -3288,21 +3287,62 @@ func buildChunkBuckets(orig parsedMarkdown) map[uint64][]int {
 // fold survives a restart and moving the app to another folder.
 const foldedCodeInfo = "arcmd-folded"
 
-// splitFoldedCodeInfo takes that marker off an info string: the language left
-// and whether the block was folded. The language is the info string's first
-// word, as a fence's own reader takes it.
-func splitFoldedCodeInfo(info string) (lang string, folded bool) {
-	fields := strings.Fields(info)
-	for _, f := range fields {
-		if strings.EqualFold(f, foldedCodeInfo) {
+// A code block's name and custom height travel in its fence's info string
+// too, so they belong to the document: they stay across a restart, show in
+// source mode and move with a copied file. The name is path-escaped so it has
+// no spaces; the height is in DIP (the visible body height).
+const (
+	codeNameInfoPrefix   = "arcmd-name="
+	codeHeightInfoPrefix = "arcmd-h="
+)
+
+// splitCodeInfo takes the ArcMD markers off an info string: the language left,
+// whether the block was folded, its name and its custom height (zero for
+// automatic). The language is the info string's first word, as a fence's own
+// reader takes it.
+func splitCodeInfo(info string) (lang string, folded bool, name string, height float32) {
+	for _, f := range strings.Fields(info) {
+		lower := strings.ToLower(f)
+		switch {
+		case strings.EqualFold(f, foldedCodeInfo):
 			folded = true
-			continue
-		}
-		if lang == "" {
-			lang = f
+		case strings.HasPrefix(lower, codeHeightInfoPrefix):
+			if v, err := strconv.ParseFloat(f[len(codeHeightInfoPrefix):], 32); err == nil && v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+				height = float32(v)
+			}
+		case strings.HasPrefix(lower, codeNameInfoPrefix):
+			if decoded, err := url.PathUnescape(f[len(codeNameInfoPrefix):]); err == nil {
+				name = decoded
+			}
+		default:
+			if lang == "" {
+				lang = f
+			}
 		}
 	}
-	return lang, folded
+	return lang, folded, name, height
+}
+
+// codeInfoString is the fence info string of code block b: its language plus
+// the ArcMD markers for a folded block, its name and its custom height.
+func codeInfoString(b *document.Block) string {
+	info := strings.TrimSpace(b.Language)
+	if b.Folded && !isMermaidBlock(b) && !isWhiteboardBlock(b) {
+		// A folded code block stays folded across a restart and a moved copy
+		// of the app: the state belongs to the document, not to a session.
+		// Other editors read the word as prose in the info string, which
+		// CommonMark allows.
+		info = strings.TrimSpace(info + " " + foldedCodeInfo)
+	}
+	if isNormalCodeBlock(b) {
+		if name := strings.TrimSpace(b.CodeName); name != "" {
+			info = strings.TrimSpace(info + " " + codeNameInfoPrefix + url.PathEscape(name))
+		}
+		if b.CodeHeight > 0 {
+			info = strings.TrimSpace(info + " " + codeHeightInfoPrefix + strconv.FormatFloat(float64(b.CodeHeight), 'f', -1, 32))
+		}
+	}
+	return info
 }
 
 // ExportMarkdown serializes a rich Document to standard Markdown, preserving
@@ -3974,14 +4014,7 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 		for strings.Contains(b.Text(), fence) {
 			fence += "`"
 		}
-		info := b.Language
-		if b.Folded && !isMermaidBlock(b) && !isWhiteboardBlock(b) {
-			// A folded code block stays folded across a restart and a moved
-			// copy of the app: the state belongs to the document, not to a
-			// session. Other editors read the word as prose in the info
-			// string, which CommonMark allows.
-			info = strings.TrimSpace(info + " " + foldedCodeInfo)
-		}
+		info := codeInfoString(b)
 		text = fence + info + "\n" + b.Text() + "\n" + fence
 	case "image":
 		text = exportImageMarkdown(b, b.Align)
@@ -5679,7 +5712,7 @@ func sameBlockSemantics(a, b *document.Block) bool {
 	if a.Kind == "toggle" && a.Folded != b.Folded {
 		return false
 	}
-	if isNormalCodeBlock(a) && a.Folded != b.Folded {
+	if isNormalCodeBlock(a) && (a.Folded != b.Folded || a.CodeName != b.CodeName || a.CodeHeight != b.CodeHeight) {
 		return false
 	}
 	if !slices.Equal(a.Widths, b.Widths) {

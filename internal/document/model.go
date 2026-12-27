@@ -34,10 +34,10 @@ import (
 // text backgrounds from highlights, version 17 table header row toggle,
 // explicit table pixel widths, and row heights, version 18 table header
 // column toggle and table visual styles, version 19 custom inline colors,
-// version 20 callouts with structured children, and version 21 web link
-// presentation.
+// version 20 callouts with structured children, version 21 web link
+// presentation, and version 22 code block names and custom heights.
 // Older documents are migrated in memory and written back only when edited.
-const CurrentVersion = 21
+const CurrentVersion = 22
 
 // TableStyle values for Block.TableStyle on table blocks.
 const (
@@ -261,15 +261,20 @@ type Block struct {
 	Start       int             `json:"start,omitempty"`
 	Checked     bool            `json:"checked,omitempty"`
 	Language    string          `json:"language,omitempty"`
-	URL         string          `json:"url,omitempty"`
-	Align       string          `json:"align,omitempty"`
-	VAlign      string          `json:"valign,omitempty"`
-	Widths      []float32       `json:"widths,omitempty"`
-	TableWidth  float32         `json:"tableWidth,omitempty"` // Explicit table total width in DIP (version 17); 0 fits container.
-	NoHeader    bool            `json:"noHeader,omitempty"`   // Table first row is regular data, not a header (version 17).
-	HeaderCol   bool            `json:"headerCol,omitempty"`  // Table first column is styled as a header column (version 18).
-	TableStyle  string          `json:"tableStyle,omitempty"` // Table visual style: "" (grid), "horizontal", "three-line", "striped" (version 18).
-	RowHeight   float32         `json:"rowHeight,omitempty"`  // Custom minimum height of a table row in DIP (version 17); 0 is auto.
+	// CodeName is a code block's name shown beside its language; CodeHeight
+	// is its custom visible body height in DIP (version 22). Zero leaves the
+	// name empty and the height automatic.
+	CodeName   string    `json:"codeName,omitempty"`
+	CodeHeight float32   `json:"codeHeight,omitempty"`
+	URL        string    `json:"url,omitempty"`
+	Align      string    `json:"align,omitempty"`
+	VAlign     string    `json:"valign,omitempty"`
+	Widths     []float32 `json:"widths,omitempty"`
+	TableWidth float32   `json:"tableWidth,omitempty"` // Explicit table total width in DIP (version 17); 0 fits container.
+	NoHeader   bool      `json:"noHeader,omitempty"`   // Table first row is regular data, not a header (version 17).
+	HeaderCol  bool      `json:"headerCol,omitempty"`  // Table first column is styled as a header column (version 18).
+	TableStyle string    `json:"tableStyle,omitempty"` // Table visual style: "" (grid), "horizontal", "three-line", "striped" (version 18).
+	RowHeight  float32   `json:"rowHeight,omitempty"`  // Custom minimum height of a table row in DIP (version 17); 0 is auto.
 	// Color is a callout's color, one of CalloutColors (version 2).
 	Color string `json:"color,omitempty"`
 	// Folded is the saved fold state. On a toggle it is the authored default.
@@ -953,6 +958,8 @@ func (dh *docHasher) block(b *Block, includeLeafRuns bool, leafOverrides map[str
 	dh.uint64(uint64(b.Start))
 	dh.bool(b.Checked)
 	dh.str(b.Language)
+	dh.str(b.CodeName)
+	dh.float32(b.CodeHeight)
 	dh.str(b.URL)
 	dh.str(b.Align)
 	dh.str(b.VAlign)
@@ -1081,7 +1088,7 @@ func SameBlock(a, b *Block) bool {
 	if a.ImageWidth != b.ImageWidth || a.ImageHeight != b.ImageHeight || a.NoteLabel != b.NoteLabel ||
 		a.ID != b.ID || a.Kind != b.Kind ||
 		a.Level != b.Level || a.Indent != b.Indent || a.Start != b.Start ||
-		a.Checked != b.Checked || a.Language != b.Language ||
+		a.Checked != b.Checked || a.Language != b.Language || a.CodeName != b.CodeName || a.CodeHeight != b.CodeHeight ||
 		a.URL != b.URL || a.Align != b.Align || a.VAlign != b.VAlign ||
 		a.TableWidth != b.TableWidth || a.NoHeader != b.NoHeader || a.HeaderCol != b.HeaderCol || a.TableStyle != b.TableStyle || a.RowHeight != b.RowHeight ||
 		a.Color != b.Color || a.Folded != b.Folded ||

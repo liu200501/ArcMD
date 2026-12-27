@@ -726,6 +726,7 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 		OpenLink:              func(url string) { a.navigateInPane(d, func() { a.followLink(url) }) },
 		CanRevealLink:         func(url string) bool { return a.canRevealAttachment(d, url) },
 		RevealLink:            func(url string) { a.revealImage(d, url) },
+		RevealLocalPath:       func(path string) { a.revealFileInManager(path) },
 		OpenWiki:              func(name string) { a.navigateInPane(d, func() { a.openWiki(name) }) },
 		OpenTag:               func(tag string) { run(func() { a.openTag(tag) }) },
 		PreviewWiki:           func(name string) editor.WikiPreview { return a.previewWikiFor(d, name) },

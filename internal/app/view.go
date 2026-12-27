@@ -1341,9 +1341,13 @@ func regularLinkTarget(full string) bool {
 }
 
 // followLink opens a link of the document: another document of the space,
-// a heading of this document or of another one, or a web address in the
-// browser.
+// a heading of this document or of another one, a web address in the
+// browser, or an absolute local file path in the system's default app.
 func (a *App) followLink(url string) {
+	if path, ok := editor.LocalFilePathLink(url); ok {
+		a.openWithDefaultApp(path)
+		return
+	}
 	if a.doc != nil {
 		if editor.IsPDFURL(url) && !strings.Contains(url, "://") {
 			a.openPDFFrom(a.doc, url, false)

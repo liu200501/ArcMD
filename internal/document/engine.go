@@ -1,6 +1,7 @@
 package document
 
 import (
+	"math"
 	"slices"
 	"strings"
 )
@@ -288,6 +289,40 @@ func (e *Engine) SetLanguage(id, language string) {
 	e.Edit(func() {
 		if parent, index := e.find(id); parent != nil && (*parent)[index].Kind == "code" {
 			(*parent)[index].Language = language
+		}
+	})
+}
+
+// SetCodeName sets the name shown beside code block id's language, as one
+// undo step. An empty name clears it.
+func (e *Engine) SetCodeName(id, name string) {
+	if e.ReadOnly {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if rs := []rune(name); len(rs) > 200 {
+		name = string(rs[:200])
+	}
+	e.Edit(func() {
+		if parent, index := e.find(id); parent != nil && (*parent)[index].Kind == "code" {
+			(*parent)[index].CodeName = name
+		}
+	})
+}
+
+// SetCodeHeight sets the custom visible body height in DIP of code block id,
+// as one undo step; zero returns to the automatic height.
+func (e *Engine) SetCodeHeight(id string, height float32) {
+	if e.ReadOnly {
+		return
+	}
+	if height < 0 || math.IsNaN(float64(height)) || math.IsInf(float64(height), 0) {
+		height = 0
+	}
+	height = float32(math.Round(float64(height)))
+	e.Edit(func() {
+		if parent, index := e.find(id); parent != nil && (*parent)[index].Kind == "code" {
+			(*parent)[index].CodeHeight = height
 		}
 	})
 }

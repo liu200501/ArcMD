@@ -936,6 +936,40 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 			return
 		}
 
+		if span, ok := e.linkAtPoint(e.pointer.X, e.pointer.Y, false); ok && isLocalFilePathLink(span.url) {
+			localLink := span
+			if path, ok := LocalFilePathLink(localLink.url); ok {
+				openIt, _ := menuRow(m.Item(), iconExternalLink, s.Color{}, i18n.T("打开"), "", false, false)
+				openIt.OnClick(func() {
+					if o.OpenLink != nil {
+						o.OpenLink(localLink.url)
+					}
+					e.Focus()
+				})
+				if o.RevealLocalPath != nil {
+					revealIt, _ := menuRow(m.Item(), iconFolderOpen, s.Color{}, i18n.T("在文件夹中显示"), "", false, false)
+					revealIt.OnClick(func() {
+						o.RevealLocalPath(path)
+						e.Focus()
+					})
+				}
+				copyIt, _ := menuRow(m.Item(), iconLink, s.Color{}, i18n.T("复制路径"), "", false, false)
+				copyIt.OnClick(func() {
+					if write != nil {
+						write(path)
+					}
+					e.Focus()
+				})
+				if !e.ReadOnly {
+					removeIt, _ := menuRow(m.Item(), iconRemoveFormatting, s.Color{}, i18n.T("移除链接"), "", false, false)
+					removeIt.OnClick(func() {
+						e.removeLinkSpan(localLink)
+					})
+				}
+			}
+			glassMenuSeparator(pal)
+		}
+
 		if e.canInlineFormat() {
 			style := e.Engine.CurrentStyle()
 			formatTip := func(name, command string) string {

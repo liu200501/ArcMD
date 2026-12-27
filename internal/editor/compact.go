@@ -31,6 +31,38 @@ func (e *Editor) applyCodeCompact(r *row, top, bottom, gap, contentH float32) fl
 		r.rect.H = total
 		return total
 	}
+	z := e.zoomFactor()
+	if !e.printing && isNormalCodeBlock(b) && !e.codeExpanded[b.ID] {
+		customH := float32(0)
+		if e.codeResizeID == b.ID && e.codeResizeH > 0 {
+			customH = e.codeResizeH
+		} else if b.CodeHeight > 0 {
+			customH = b.CodeHeight * z
+		}
+		if customH > 0 {
+			if customH < contentH-1 {
+				r.codeExpandable = true
+				footerExtra := 28 * z
+				r.codeCompact = true
+				r.codeViewH = customH
+				total = top + r.codeViewH + bottom + footerExtra
+				r.rect.H = total
+				return total
+			}
+			if e.codeResizeID == b.ID {
+				// Dragged down to the end of the code: preview the full height
+				// while the pointer is still down, even if a global height cap
+				// would otherwise keep it compact.
+				r.codeExpandable = e.isCodeCompactEligible(b)
+				total = top + contentH + bottom
+				if r.codeExpandable {
+					total += 28 * z
+				}
+				r.rect.H = total
+				return total
+			}
+		}
+	}
 	if e.isCodeCompactEligible(b) && contentH > e.codeMaxHeight {
 		r.codeExpandable = true
 		footerExtra := 28 * e.zoomFactor()

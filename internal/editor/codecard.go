@@ -251,6 +251,10 @@ func (e *Editor) handleCodeCardPointer(d decoration, x, y float32, clicks int) b
 		e.toggleLangPicker(d.id, codeLanguagePillRect(d, false))
 		return true
 	}
+	if !e.ReadOnly && in(codeNameBoxRect(d)) {
+		e.openCodeNameEditor(d)
+		return true
+	}
 	if in(copyButton(d)) {
 		e.copyBlock(d.id)
 		return true
@@ -289,6 +293,10 @@ func (e *Editor) handleCodeCardPointer(d decoration, x, y float32, clicks int) b
 		e.ToggleCodeFold(d.id)
 		return true
 	}
+	if !e.ReadOnly && in(codeResizeEdgeRect(d)) {
+		e.startCodeResize(d, y)
+		return true
+	}
 	if in(codeHeaderRect(d)) {
 		e.colorOpen = false
 		e.closeLangPicker()
@@ -315,6 +323,9 @@ func (e *Editor) codeCardCursor(x, y float32) (s.CursorShape, bool) {
 		if !e.ReadOnly && in(codeLanguagePillRect(d, false)) {
 			return s.CursorPointer, true
 		}
+		if !e.ReadOnly && in(codeNameBoxRect(d)) {
+			return s.CursorText, true
+		}
 		if in(copyButton(d)) {
 			return s.CursorPointer, true
 		}
@@ -340,6 +351,9 @@ func (e *Editor) codeCardCursor(x, y float32) (s.CursorShape, bool) {
 		}
 		if d.codeFolded && in(codeFoldedPreviewRect(d)) {
 			return s.CursorPointer, true
+		}
+		if !e.ReadOnly && in(codeResizeEdgeRect(d)) {
+			return s.CursorResizeNS, true
 		}
 		if in(codeHeaderRect(d)) {
 			return s.CursorDefault, true
@@ -394,6 +408,10 @@ func (e *Editor) codeCardInteraction() (id string, held bool) {
 		return e.langID, true
 	case e.dragID != "":
 		return e.dragID, true
+	case e.codeNameID != "":
+		return e.codeNameID, true
+	case e.codeResizeID != "":
+		return e.codeResizeID, true
 	case e.pressedCodeID != "":
 		return e.pressedCodeID, true
 	default:
@@ -518,6 +536,13 @@ func (e *Editor) paintCodeCardDecoration(p *ui.Painter, bounds ui.Rect, d decora
 	}
 	p.Border(card, pg.CodeBorder.Mix(cc.BorderHover, highlightT), 1, rad)
 
+	if !e.printing && !e.ReadOnly && !d.codeFolded && (e.codeResizeID == d.id || e.hovered(codeResizeEdgeRect(d), 0)) {
+		// A small grip on the bottom edge shows the card's height can be dragged.
+		gw, gh := 36*z, 3*z
+		grip := ui.Rect{X: card.X + (card.W-gw)/2, Y: card.Y + card.H - gh - 4*z, W: gw, H: gh}
+		p.Fill(grip, cc.HeaderMuted.Alpha(0.55), gh/2)
+	}
+
 	e.paintCodeHeaderLeft(p, bounds, d, ddx, ddy, openT, highlightT)
 }
 
@@ -593,6 +618,34 @@ func (e *Editor) paintCodeHeaderLeft(p *ui.Painter, bounds ui.Rect, d decoration
 			chevInk = cc.HeaderInk
 		}
 		p.Icon(iconChevron, ui.Rect{X: startX + tw + gap, Y: lb.Y + (lb.H-chevS)/2, W: chevS, H: chevS}, chevInk)
+	}
+
+	if boxDoc := codeNameBoxRect(d); boxDoc.W > 0 && d.id != "" {
+		box := ui.Rect{X: boxDoc.X + bounds.X + ddx, Y: boxDoc.Y + bounds.Y + ddy, W: boxDoc.W, H: boxDoc.H}
+		if !(e.codeNameID == d.id && !e.printing) {
+			name := ""
+			if b := e.blockByID(d.id); b != nil {
+				name = b.CodeName
+			}
+			hot := !e.printing && !e.ReadOnly && e.hovered(boxDoc, 0)
+			fill := cc.PillFill
+			if hot {
+				fill = cc.PillHover
+			}
+			if fill.A > 0 {
+				p.Fill(box, fill, 6*z)
+			}
+			ink := cc.HeaderInk
+			if name == "" {
+				name = i18n.T("命名")
+				ink = cc.HeaderMuted.Alpha(0.8)
+			}
+			tl := e.cachedTextLayout(name, textlayout.Font{Family: "system-ui", Size: 12 * z, Weight: 500})
+			_, th := tl.Size()
+			p.Clip(ui.Rect{X: box.X + 8*z, Y: box.Y, W: max(1, box.W-16*z), H: box.H}, 0, func() {
+				tl.Draw(p, box.X+8*z, box.Y+(box.H-th)/2, ink)
+			})
+		}
 	}
 }
 

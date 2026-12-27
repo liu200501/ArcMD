@@ -481,6 +481,12 @@ func (e *Editor) pasteSelection(read func() string) {
 				return
 			}
 		}
+		if !inLiteral && style.Link == "" && e.Anchor == e.Caret {
+			if label, link, ok := pastedLocalPathLink(text); ok {
+				e.pasteLocalPathLink(label, link, style)
+				return
+			}
+		}
 		if !inLiteral && style.Link == "" && e.Anchor == e.Caret && webURL(text) {
 			e.pasteWebURL(text, style)
 			return

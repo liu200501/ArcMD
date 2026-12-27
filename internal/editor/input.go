@@ -113,6 +113,12 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		return true
 	}
 	e.sync()
+	if e.handleCodeResizeInput(ev) {
+		return true
+	}
+	if ev.Kind == canvasinput.PointerDown && e.codeNameID != "" {
+		e.commitCodeNameEdit()
+	}
 	if ev.Button == 0 {
 		switch ev.Kind {
 		case canvasinput.PointerDown:
@@ -322,7 +328,7 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 					// Only plain web links use direct navigation in the editor.
 					// Image links and local attachments keep their own actions.
 					web := webTargetAt(e.Engine.LeafAt(span.start), span)
-					direct := web.id != "" || e.ReadOnly && (e.directLinks || e.isLinkedInlineImagePoint(ev.X, ev.Y))
+					direct := web.id != "" || isLocalFilePathLink(span.url) || e.ReadOnly && (e.directLinks || e.isLinkedInlineImagePoint(ev.X, ev.Y))
 					if direct {
 						if open != nil && safeLinkURL(span.url) {
 							open(strings.TrimSpace(span.url))

@@ -467,6 +467,14 @@ func (a *App) spaceColumn(sp *space.Space, isLive func() bool, header, favShown 
 							a.trashGroup(group)
 						}
 					})
+					tree.OnShortcut(0, ui.KeyF2, func() {
+						if a.renaming != "" || c.FocusTakesText() || a.modalBlocksSidebarKeys() {
+							return
+						}
+						if rel := a.sidebarRenameTarget(sp, nodes); rel != "" {
+							a.startRename(rel)
+						}
+					})
 					tree.OnShortcut(ui.Cmd, ui.KeyC, func() {
 						if a.renaming != "" || c.FocusTakesText() || a.modalBlocksSidebarKeys() {
 							return
@@ -2617,6 +2625,31 @@ func (a *App) nodeRowWith(sp *space.Space, n *vault.Node, depth int, parent stri
 			}
 		})
 	}
+}
+
+// sidebarRenameTarget returns the path F2 renames: the single picked document
+// in sp's list, or the document sp currently shows when nothing is picked.
+func (a *App) sidebarRenameTarget(sp *space.Space, nodes []*vault.Node) string {
+	if sp == nil {
+		return ""
+	}
+	if a.picksSpace == sp.ID && len(a.picks) > 0 {
+		if len(a.picks) != 1 {
+			return ""
+		}
+		for rel := range a.picks {
+			if n := vault.Find(nodes, rel); n != nil && !n.Dir {
+				return n.Path
+			}
+		}
+		return ""
+	}
+	if d := a.doc; d != nil && d.space != nil && d.space.ID == sp.ID && d.rel != "" {
+		if n := vault.Find(nodes, d.rel); n != nil && !n.Dir {
+			return n.Path
+		}
+	}
+	return ""
 }
 
 // renameField edits the name of the row being renamed: Enter or leaving

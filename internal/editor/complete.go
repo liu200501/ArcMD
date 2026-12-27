@@ -16,6 +16,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/canvasinput"
 	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/mention"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -150,22 +151,13 @@ func (e *Editor) watchComplete(now time.Time, emoji func(string) []EmojiItem, do
 }
 
 // mentionDates are the dates "@" offers, those whose names start with what
-// is typed: in Chinese, pinyin initials or English.
+// is typed: in Chinese, pinyin initials or English. Today is written to the
+// second; tomorrow and yesterday stay plain dates.
 func mentionDates(now time.Time, typed string) []completeItem {
-	typed = strings.ToLower(typed)
-	var out []completeItem
-	for _, d := range []struct {
-		name, keys string
-		days       int
-	}{{i18n.T("今天"), "today jt jintian", 0}, {i18n.T("明天"), "tomorrow mt mingtian", 1}, {i18n.T("昨天"), "yesterday zt zuotian", -1}} {
-		match := typed == "" || strings.HasPrefix(d.name, typed)
-		for _, k := range strings.Fields(d.keys) {
-			match = match || strings.HasPrefix(k, typed)
-		}
-		if match {
-			day := now.AddDate(0, 0, d.days).Format("2006-01-02")
-			out = append(out, completeItem{icon: "📅", label: d.name, hint: day, insert: day})
-		}
+	options := mention.Filter(mention.DateOptions(now), typed)
+	out := make([]completeItem, 0, len(options))
+	for _, option := range options {
+		out = append(out, completeItem{icon: "📅", label: option.Label, hint: option.Insert, insert: option.Insert})
 	}
 	return out
 }
