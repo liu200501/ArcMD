@@ -77,7 +77,7 @@ func inlineInput(value *string, submit, blur, cancel func(), step func(int), men
 	editMenu(in.Element, func() { menuFocus = true })
 	var mentionCtl *Mention
 	if mentionDates {
-		mentionCtl = AttachMention(in, value, in.TextSelection, func(start, end int, insert string) {
+		mentionCtl = AttachMention(in.Element, value, in.TextSelection, func(start, end int, insert string) {
 			in.ReplaceText(start, end, insert)
 		})
 	}

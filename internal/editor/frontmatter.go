@@ -248,7 +248,7 @@ func (e *Editor) frontmatterControls() {
 	})
 	// "@" offers the dates here too: the metadata fields take the same
 	// today-to-the-second and plain tomorrow/yesterday as the document body.
-	fmMention = uimenu.AttachMention(ta, &h.fmDraft, ta.TextSelection, func(start, end int, insert string) {
+	fmMention = uimenu.AttachMention(ta.Element, &h.fmDraft, ta.TextSelection, func(start, end int, insert string) {
 		ta.ReplaceText(start, end, insert)
 	})
 }
