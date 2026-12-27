@@ -151,7 +151,9 @@ func codeNameBoxRect(d decoration) ui.Rect {
 	if wb := wrapButton(d); wb.W > 0 && wb.X < right {
 		right = wb.X
 	}
-	w := right - 10*z - x
+	// Name box stays a modest fixed width beside the language pill, leaving
+	// the rest of the header empty for double-click to fold the block.
+	w := min(right-10*z-x, 180*z)
 	if w < 56*z {
 		return ui.Rect{}
 	}

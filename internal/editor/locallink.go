@@ -9,10 +9,10 @@ import (
 )
 
 // LocalFilePathLink reports the local file path a link points to, when the
-// link is an absolute local file: a Windows drive path (C:\dir\file or
-// C:/dir/file) or a file:/// URL with no host (drive paths become
-// C:\dir\file; other paths stay as file URL paths). Links to web addresses and
-// relative document links are not local file links.
+// link is an absolute Windows drive path (C:\dir\file or C:/dir/file) or a
+// file:/// URL with a drive path (file:///C:/dir/file becomes C:\dir\file).
+// Links to web addresses, Unix paths and relative document links are not
+// local path links; hostless file URLs without a drive stay unsafe.
 func LocalFilePathLink(link string) (string, bool) {
 	s := strings.TrimSpace(link)
 	if s == "" || hasURLControlChars(s) || strings.ContainsAny(s, "\r\n\x00") {
@@ -35,7 +35,7 @@ func LocalFilePathLink(link string) (string, bool) {
 	if p == "" || strings.ContainsAny(p, "\r\n\x00") {
 		return "", false
 	}
-	// file:///C:/Users/x -> C:\Users\x.
+	// file:///C:/Users/x -> C:\Users\x. Other hostless file URLs stay unsafe.
 	if len(p) >= 3 && p[0] == '/' && isWindowsDrivePath(p[1:]) && p[2] == ':' {
 		rest := strings.TrimLeft(p[3:], "/")
 		if rest == "" {
@@ -43,7 +43,7 @@ func LocalFilePathLink(link string) (string, bool) {
 		}
 		return p[1:3] + `\` + strings.ReplaceAll(rest, "/", `\`), true
 	}
-	return p, true
+	return "", false
 }
 
 func isLocalFilePathLink(link string) bool {
