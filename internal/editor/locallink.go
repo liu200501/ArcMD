@@ -72,6 +72,11 @@ func pastedLocalPathLink(text string) (label, link string, ok bool) {
 	if strings.ContainsAny(trimmed, "\r\n") {
 		return "", "", false
 	}
+	// Explorer's "Copy as path" wraps the path in double quotes; accept it
+	// the same way, dropping one matching outer pair.
+	if len(trimmed) >= 2 && (trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' || trimmed[0] == '\'' && trimmed[len(trimmed)-1] == '\'') {
+		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	}
 	u, ok := localPathFileURL(trimmed)
 	if !ok {
 		return "", "", false

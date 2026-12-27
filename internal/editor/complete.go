@@ -58,7 +58,9 @@ func triggerBefore(before string) (trigger rune, at int, typed string, ok bool) 
 			typed = before[i+n:]
 			if i > 0 {
 				prev, _ := utf8.DecodeLastRuneInString(before[:i])
-				if unicode.IsLetter(prev) || unicode.IsDigit(prev) || prev == ':' {
+				// An ASCII word before the trigger means an email or a URL,
+				// not an emoji or mention; Chinese prose before "@" is fine.
+				if prev >= 'a' && prev <= 'z' || prev >= 'A' && prev <= 'Z' || prev >= '0' && prev <= '9' || prev == ':' {
 					return 0, 0, "", false
 				}
 			}

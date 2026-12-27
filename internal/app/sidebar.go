@@ -1294,6 +1294,15 @@ func (a *App) spaceColumnPersistent(sp *space.Space, live bool, pinHeight *ui.An
 					a.trashGroup(group)
 				}
 			})
+			tree.OnShortcut(0, ui.KeyF2, func() {
+				if a.renaming != "" || c.FocusTakesText() || a.modalBlocksSidebarKeys() {
+					return
+				}
+				nodes, _ := a.treeOf(sp)
+				if rel := a.sidebarRenameTarget(sp, nodes); rel != "" {
+					a.startRename(rel)
+				}
+			})
 			tree.OnShortcut(ui.Cmd, ui.KeyC, func() {
 				if a.renaming != "" || c.FocusTakesText() || a.modalBlocksSidebarKeys() {
 					return
@@ -2561,6 +2570,15 @@ func (a *App) nodeRowWith(sp *space.Space, n *vault.Node, depth int, parent stri
 		a.nodeMenu(m, sp, n)
 	})
 	if !renaming && a.renaming == "" && !c.FocusTakesText() && !a.modalBlocksSidebarKeys() {
+		row.OnShortcut(0, ui.KeyF2, func() {
+			if a.renaming != "" || c.FocusTakesText() || a.modalBlocksSidebarKeys() {
+				return
+			}
+			nodes, _ := a.treeOf(sp)
+			if rel := a.sidebarRenameTarget(sp, nodes); rel != "" {
+				a.startRename(rel)
+			}
+		})
 		row.OnShortcut(ui.Cmd, ui.KeyC, func() {
 			a.copyEntries(sp, a.dragGroup(sp.ID, n.Path))
 		})

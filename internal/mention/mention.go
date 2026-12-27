@@ -69,7 +69,10 @@ func Trigger(runes []rune, caret int) (at int, typed string, ok bool) {
 		if r == '@' {
 			if i > 0 {
 				prev := runes[i-1]
-				if unicode.IsLetter(prev) || unicode.IsDigit(prev) {
+				// Only an ASCII word keeps "@" from starting a mention (an
+				// email address like a@b). Chinese and other letters before
+				// "@" are ordinary prose: "标题@", "中文@".
+				if prev >= 'a' && prev <= 'z' || prev >= 'A' && prev <= 'Z' || prev >= '0' && prev <= '9' {
 					return 0, "", false
 				}
 			}

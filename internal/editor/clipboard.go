@@ -376,6 +376,18 @@ func (e *Editor) pasteSelection(read func() string) {
 		e.ReplaceText(nil, text)
 		return
 	}
+	style := e.Engine.CurrentStyle()
+	literalInline := kind == "cell" || style.Code || style.Kbd
+	canPasteMarkdown := !literalBlock(kind) && !literalInline
+	// A pasted Windows absolute path becomes a link before any rich HTML or
+	// bitmap snapshot the source app put beside it; chat apps often include
+	// styled HTML with a copied path.
+	if canPasteMarkdown && style.Link == "" && len(text) < 8<<20 {
+		if label, link, ok := pastedLocalPathLink(text); ok {
+			e.pasteLocalPathLink(label, link, style)
+			return
+		}
+	}
 	hasPNG := e.pasteImage != nil && hasFormat(transfer.PNG)
 	if hasPNG && !htmlSubstantive && !hasMD && !isSpreadsheetPlainText(text) {
 		// Browsers and chat apps often place a static 1-frame PNG snapshot
@@ -404,9 +416,6 @@ func (e *Editor) pasteSelection(read func() string) {
 			}
 		}
 	}
-	style := e.Engine.CurrentStyle()
-	literalInline := kind == "cell" || style.Code || style.Kbd
-	canPasteMarkdown := !literalBlock(kind) && !literalInline
 	if hasMD && kind != "code" && kind != "raw" && !literalInline {
 		text = string(mdBytes)
 	}
@@ -478,12 +487,6 @@ func (e *Editor) pasteSelection(read func() string) {
 				e.UnmarkText()
 				e.Engine.Paste(doc)
 				e.sync()
-				return
-			}
-		}
-		if !inLiteral && style.Link == "" && e.Anchor == e.Caret {
-			if label, link, ok := pastedLocalPathLink(text); ok {
-				e.pasteLocalPathLink(label, link, style)
 				return
 			}
 		}

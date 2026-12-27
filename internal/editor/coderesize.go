@@ -138,7 +138,7 @@ func (e *Editor) handleCodeResizeInput(ev canvasinput.Event) bool {
 // language pill and the right-side header actions. It is empty when the
 // header is too narrow.
 func codeNameBoxRect(d decoration) ui.Rect {
-	if d.kind != "code" || d.codeFolded || d.id == "" {
+	if d.kind != "code" || d.id == "" {
 		return ui.Rect{}
 	}
 	z := codeDecZoom(d)
@@ -147,6 +147,11 @@ func codeNameBoxRect(d decoration) ui.Rect {
 	right := copyButton(d).X
 	if exp := codeHeaderExpandButton(d); exp.W > 0 && exp.X < right {
 		right = exp.X
+	}
+	if d.codeFolded {
+		if badge := codeFoldedBadgeRect(d); badge.W > 0 && badge.X < right {
+			right = badge.X
+		}
 	}
 	if wb := wrapButton(d); wb.W > 0 && wb.X < right {
 		right = wb.X
@@ -238,7 +243,9 @@ func (e *Editor) codeNameEditor(surface ui.Element) {
 	y := anchor.Y - (h-anchor.H)/2
 	var inp *ui.TextInputElement
 	themedOverlay(func() {
-		ui.Box().Style(
+		// A row gives the field its horizontal direction, so Grow(1) widens
+		// the input to the box instead of collapsing it to zero width.
+		ui.Row().Style(
 			s.Position(s.Absolute),
 			s.Left(x),
 			s.Top(y),
@@ -256,6 +263,8 @@ func (e *Editor) codeNameEditor(surface ui.Element) {
 			inp.Style(
 				s.Grow(1),
 				s.MinWidth(0),
+				s.MinHeight(0),
+				s.Height(max(18*z, h-2*z)),
 				s.FontSize(12*z),
 				s.TextColor(e.page.CodeCard.HeaderInk),
 				s.Background(s.Transparent),
