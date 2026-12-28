@@ -71,6 +71,7 @@ func (e *Editor) populateCodeDecoration(d *decoration, b *document.Block, r row)
 	d.codeExpandable = r.codeExpandable
 	d.codeLineCount = codeLineCount(b.Text())
 	d.codeNoWrap = e.isCodeNoWrap(b)
+	d.codeNameWidth = b.CodeNameWidth
 }
 
 type codeLabelKey struct {
@@ -251,6 +252,10 @@ func (e *Editor) handleCodeCardPointer(d decoration, x, y float32, clicks int) b
 		e.toggleLangPicker(d.id, codeLanguagePillRect(d, false))
 		return true
 	}
+	if !e.ReadOnly && in(codeNameResizeHandleRect(d)) {
+		e.startCodeNameResize(d, x)
+		return true
+	}
 	if !e.ReadOnly && in(codeNameBoxRect(d)) {
 		e.openCodeNameEditor(d)
 		return true
@@ -322,6 +327,9 @@ func (e *Editor) codeCardCursor(x, y float32) (s.CursorShape, bool) {
 		}
 		if !e.ReadOnly && in(codeLanguagePillRect(d, false)) {
 			return s.CursorPointer, true
+		}
+		if !e.ReadOnly && in(codeNameResizeHandleRect(d)) {
+			return s.CursorResizeEW, true
 		}
 		if !e.ReadOnly && in(codeNameBoxRect(d)) {
 			return s.CursorText, true
@@ -628,12 +636,24 @@ func (e *Editor) paintCodeHeaderLeft(p *ui.Painter, bounds ui.Rect, d decoration
 				name = b.CodeName
 			}
 			hot := !e.printing && !e.ReadOnly && e.hovered(boxDoc, 0)
+			dragging := e.codeNameResizeID == d.id
 			fill := cc.PillFill
-			if hot {
+			if hot || dragging {
 				fill = cc.PillHover
 			}
 			if fill.A > 0 {
 				p.Fill(box, fill, 6*z)
+			}
+			if !e.printing && !e.ReadOnly && (hot || dragging) {
+				// A quiet two-bar grip on the right edge tells the user it can
+				// be dragged wider; it only appears on hover or while dragging.
+				gripInk := cc.HeaderMuted.Alpha(0.8)
+				if dragging {
+					gripInk = cc.HeaderInk
+				}
+				gx := box.X + box.W - 7*z
+				p.Fill(ui.Rect{X: gx, Y: box.Y + 6*z, W: max(1, 1.5*z), H: box.H - 12*z}, gripInk, z)
+				p.Fill(ui.Rect{X: gx + 3*z, Y: box.Y + 6*z, W: max(1, 1.5*z), H: box.H - 12*z}, gripInk, z)
 			}
 			ink := cc.HeaderInk
 			if name == "" {

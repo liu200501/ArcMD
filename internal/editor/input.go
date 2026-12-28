@@ -116,6 +116,9 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 	if e.handleCodeResizeInput(ev) {
 		return true
 	}
+	if e.handleCodeNameResizeInput(ev) {
+		return true
+	}
 	if ev.Kind == canvasinput.PointerDown && e.codeNameID != "" {
 		e.commitCodeNameEdit()
 	}

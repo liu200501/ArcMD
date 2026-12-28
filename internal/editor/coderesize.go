@@ -134,12 +134,12 @@ func (e *Editor) handleCodeResizeInput(ev canvasinput.Event) bool {
 	return false
 }
 
-// codeNameBoxRect is where a code block shows and edits its name, between the
-// language pill and the right-side header actions. It is empty when the
-// header is too narrow.
-func codeNameBoxRect(d decoration) ui.Rect {
+// codeNameMaxWidth is the widest the name box can be in document pixels,
+// leaving room for the right-side header actions. It returns zero when the
+// header is too narrow for even the minimum name box.
+func codeNameMaxWidth(d decoration) float32 {
 	if d.kind != "code" || d.id == "" {
-		return ui.Rect{}
+		return 0
 	}
 	z := codeDecZoom(d)
 	lb := languageButton(d)
@@ -156,14 +156,157 @@ func codeNameBoxRect(d decoration) ui.Rect {
 	if wb := wrapButton(d); wb.W > 0 && wb.X < right {
 		right = wb.X
 	}
-	// Name box stays a modest fixed width beside the language pill, leaving
-	// the rest of the header empty for double-click to fold the block.
-	w := min(right-10*z-x, 180*z)
-	if w < 56*z {
+	return right - 10*z - x
+}
+
+// codeNameBoxRect is where a code block shows and edits its name, between the
+// language pill and the right-side header actions. A custom width travels in
+// the document; a narrow window only clamps what is shown. It is empty when
+// the header is too narrow.
+func codeNameBoxRect(d decoration) ui.Rect {
+	if d.kind != "code" || d.id == "" {
 		return ui.Rect{}
+	}
+	z := codeDecZoom(d)
+	lb := languageButton(d)
+	x := lb.X + lb.W + 6*z
+	avail := codeNameMaxWidth(d)
+	if avail < 56*z {
+		return ui.Rect{}
+	}
+	w := 180 * z
+	if d.codeNameWidth > 0 {
+		w = d.codeNameWidth * z
+	}
+	if w > avail {
+		w = avail
+	}
+	if w < 56*z {
+		w = 56 * z
 	}
 	h := 24 * z
 	return ui.Rect{X: x, Y: d.rect.Y + (codeHeaderHeight(z)-h)/2, W: w, H: h}
+}
+
+// codeNameResizeHandleRect is the narrow grab strip on the name box's right
+// edge. It sits inside the box so the rest of the box still opens the name
+// editor.
+func codeNameResizeHandleRect(d decoration) ui.Rect {
+	box := codeNameBoxRect(d)
+	if box.W <= 0 {
+		return ui.Rect{}
+	}
+	z := codeDecZoom(d)
+	w := 10 * z
+	return ui.Rect{X: box.X + box.W - w, Y: box.Y, W: w, H: box.H}
+}
+
+func (e *Editor) startCodeNameResize(d decoration, x float32) {
+	if e.ReadOnly || d.id == "" {
+		return
+	}
+	z := codeDecZoom(d)
+	if z <= 0 {
+		z = 1
+	}
+	startW := float32(180)
+	if d.codeNameWidth > 0 {
+		startW = d.codeNameWidth
+	}
+	maxW := codeNameMaxWidth(d) / z
+	if maxW > 0 && startW > maxW {
+		startW = maxW
+	}
+	e.codeNameID = ""
+	e.codeNameDraft = ""
+	e.codeNameResizeID = d.id
+	e.codeNameResizeStartX = x
+	e.codeNameResizeStartW = startW
+	e.codeNameResizeW = startW
+	e.codeNameResizeMaxW = maxW
+	e.codeNameResizeMoved = false
+	e.closeLangPicker()
+	e.colorOpen = false
+	e.pressedCodeID = d.id
+	e.invalidate()
+}
+
+func (e *Editor) updateCodeNameResize(x float32) {
+	z := e.zoomFactor()
+	if z <= 0 {
+		z = 1
+	}
+	w := e.codeNameResizeStartW + (x-e.codeNameResizeStartX)/z
+	if w < 56 {
+		w = 56
+	}
+	maxW := float32(640)
+	if e.codeNameResizeMaxW > 0 && e.codeNameResizeMaxW < maxW {
+		maxW = e.codeNameResizeMaxW
+	}
+	if w > maxW {
+		w = maxW
+	}
+	if abs32(w-e.codeNameResizeW) > 0.01 {
+		e.codeNameResizeW = w
+		e.codeNameResizeMoved = true
+		// Mutating the current decoration lets the header redraw live without
+		// re-laying the document on every pointer move.
+		for i := range e.decorations {
+			if e.decorations[i].kind == "code" && e.decorations[i].id == e.codeNameResizeID {
+				e.decorations[i].codeNameWidth = w
+				break
+			}
+		}
+		// Only the header is repainted: a full relayout would repopulate the
+		// decoration from the document and snap the box back mid-drag.
+		e.invalidate()
+	}
+}
+
+func (e *Editor) finishCodeNameResize(canceled bool) {
+	id := e.codeNameResizeID
+	moved := e.codeNameResizeMoved
+	w := e.codeNameResizeW
+	e.codeNameResizeID = ""
+	e.codeNameResizeMoved = false
+	e.codeNameResizeStartX = 0
+	e.codeNameResizeStartW = 0
+	e.codeNameResizeW = 0
+	e.codeNameResizeMaxW = 0
+	e.pressedCodeID = ""
+	if moved && !canceled && id != "" {
+		logical := float32(math.Round(float64(w)))
+		if logical < 56 {
+			logical = 56
+		}
+		if logical > 640 {
+			logical = 640
+		}
+		if b := e.blockByID(id); b != nil && b.CodeNameWidth != logical {
+			e.Engine.SetCodeNameWidth(id, logical)
+			e.sync()
+		}
+	}
+	e.ready = false
+	e.invalidate()
+}
+
+func (e *Editor) handleCodeNameResizeInput(ev canvasinput.Event) bool {
+	if e.codeNameResizeID == "" {
+		return false
+	}
+	switch ev.Kind {
+	case canvasinput.PointerMove:
+		if ev.Button == 0 || ev.Button == -1 {
+			e.updateCodeNameResize(ev.X)
+		}
+		return true
+	case canvasinput.PointerUp:
+		e.finishCodeNameResize(ev.Canceled)
+		return true
+	}
+	return false
 }
 
 func (e *Editor) openCodeNameEditor(d decoration) {

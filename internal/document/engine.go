@@ -327,6 +327,33 @@ func (e *Engine) SetCodeHeight(id string, height float32) {
 	})
 }
 
+// SetCodeNameWidth sets the custom name-box width in DIP of code block id,
+// as one undo step; zero returns to the default width. Widths are kept
+// between 56 and 640 DIP and rounded to whole DIP so the stored value is
+// stable across zoom levels and restarts.
+func (e *Engine) SetCodeNameWidth(id string, width float32) {
+	if e.ReadOnly {
+		return
+	}
+	if width < 0 || math.IsNaN(float64(width)) || math.IsInf(float64(width), 0) {
+		width = 0
+	}
+	if width > 0 {
+		width = float32(math.Round(float64(width)))
+		if width < 56 {
+			width = 56
+		}
+		if width > 640 {
+			width = 640
+		}
+	}
+	e.Edit(func() {
+		if parent, index := e.find(id); parent != nil && (*parent)[index].Kind == "code" {
+			(*parent)[index].CodeNameWidth = width
+		}
+	})
+}
+
 func (e *Engine) Undo() {
 	if e.ReadOnly {
 		return

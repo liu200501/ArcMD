@@ -6,6 +6,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"unicode"
 
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
@@ -31,22 +32,28 @@ type rightbarState struct {
 	// folder, when set, limits the search to that folder's subtree of the
 	// active space (a path relative to the space root).
 	folder string
-	// sort orders the results: "name", "mtime" or "matches".
+	// sort orders results: "name", "name-desc", "mtime" or "matches".
 	sort string
 	// caseSensitive and wholeWord tune the search, as Obsidian's options do.
 	caseSensitive bool
 	wholeWord     bool
-	// showMeaning toggles the "what this search means" explainer panel.
-	showMeaning bool
-	// collapsed holds the folder paths whose result group is folded shut.
+	// treeCollapsed hides the parsed-query explanation under the search box.
+	treeCollapsed bool
+	// collapsed holds the space\x00path keys of file groups folded shut.
 	collapsed map[string]bool
-	// expanded holds the "space\x00path" of results whose context lines show.
-	expanded map[string]bool
-	// gen bumps when a folder or file is folded or unfolded, so the tree
-	// rebuilds.
+	// expandedMore holds file groups that show every matching line rather
+	// than the first five.
+	expandedMore map[string]bool
+	// activeKey and activeLine mark the match line clicked last.
+	activeKey  string
+	activeLine int
+	// gen bumps when a group, its matching lines or the query tree is folded
+	// or unfolded, so the result view rebuilds.
 	gen uint64
 
-	// results caches the last search so a frame does not rescan.
+	// groups caches the rich per-file results, results a compatible []Hit
+	// mirror, and resultsKey what the cache was computed for.
+	groups     []rightbarFileResult
 	results    []search.Hit
 	resultsKey string
 }
@@ -110,78 +117,332 @@ func (a *App) rightbarTargetWidth(winW, docked, qa float32) float32 {
 	return min(maxW, max(rightbarMinWidth, a.rightbarPreferredWidth()))
 }
 
-// rightbarResults searches the index for the query, within the active space
-// unless the panel asks for all of them.
-func (a *App) rightbarResults() []search.Hit {
-	q := strings.TrimSpace(a.rightbar.query)
-	if !search.WorthMulti(q) {
-		return nil
-	}
-	key := q
-	if !a.rightbar.allSpaces {
-		if sp := a.state.ActiveSpace(); sp != nil {
-			key += "\x00" + sp.ID
-		}
-	}
-	if a.rightbar.folder != "" {
-		key += "\x00dir:" + a.rightbar.folder
-	}
-	key += "\x00sort:" + a.rightbar.sort
-	if a.rightbar.caseSensitive {
-		key += "\x00case"
-	}
-	if a.rightbar.wholeWord {
-		key += "\x00word"
-	}
-	if key == a.rightbar.resultsKey {
-		return a.rightbar.results
-	}
-	hits := a.liveIndex().SearchMultiOpts(q, nil, 200, search.Opts{
-		CaseSensitive: a.rightbar.caseSensitive,
-		WholeWord:     a.rightbar.wholeWord,
-	})
-	if !a.rightbar.allSpaces {
-		if sp := a.state.ActiveSpace(); sp != nil {
-			kept := hits[:0]
-			for _, h := range hits {
-				if h.Space == sp.ID {
-					kept = append(kept, h)
-				}
-			}
-			hits = kept
-		}
-	}
-	if dir := a.rightbar.folder; dir != "" {
-		kept := hits[:0]
-		for _, h := range hits {
-			if inFolder(h.Path, dir) {
-				kept = append(kept, h)
-			}
-		}
-		hits = kept
-	}
-	a.sortRightbarHits(hits)
-	a.rightbar.results, a.rightbar.resultsKey = hits, key
-	return hits
+// rightbarQueryToken is one parsed part of an Obsidian-style query:
+// space-separated terms are ANDed, "..." is an exact phrase and -term
+// excludes; path:"dir/" limits matches to a directory.
+type rightbarQueryToken struct {
+	kind   string // "text" or "path"
+	field  string
+	value  string
+	neg    bool
+	quoted bool
 }
 
-// sortRightbarHits orders results by the panel's chosen key: file name, most
-// matches first, or newest first.
-func (a *App) sortRightbarHits(hits []search.Hit) {
-	switch a.rightbar.sort {
-	case "matches":
-		slices.SortStableFunc(hits, func(x, y search.Hit) int { return y.Count - x.Count })
-	case "mtime":
-		ix := a.liveIndex()
-		slices.SortStableFunc(hits, func(x, y search.Hit) int {
-			tx, ty := ix.ModTime(x.Space, x.Path), ix.ModTime(y.Space, y.Path)
-			return ty.Compare(tx)
-		})
-	default: // "name"
-		slices.SortStableFunc(hits, func(x, y search.Hit) int {
-			return strings.Compare(strings.ToLower(x.Path), strings.ToLower(y.Path))
-		})
+// parseRightbarQuery mirrors Obsidian's simple search syntax: space-separated
+// terms, quoted phrases, path:"folder/" and a leading - to exclude.
+func parseRightbarQuery(raw string) []rightbarQueryToken {
+	r := []rune(raw)
+	var out []rightbarQueryToken
+	i := 0
+	skipSpace := func() {
+		for i < len(r) && unicode.IsSpace(r[i]) {
+			i++
+		}
 	}
+	for {
+		skipSpace()
+		if i >= len(r) {
+			break
+		}
+		neg := false
+		if r[i] == '-' && i+1 < len(r) && !unicode.IsSpace(r[i+1]) {
+			neg = true
+			i++
+		}
+		field := ""
+		if i < len(r) && (unicode.IsLetter(r[i]) && r[i] < 128 || r[i] == '_') {
+			j := i
+			for j < len(r) && r[j] < 128 && (unicode.IsLetter(r[j]) || unicode.IsDigit(r[j]) || r[j] == '_') {
+				j++
+			}
+			if j < len(r) && r[j] == ':' {
+				field = strings.ToLower(string(r[i:j]))
+				i = j + 1
+			}
+		}
+		quoted := false
+		var value string
+		if i < len(r) && r[i] == '"' {
+			quoted = true
+			i++
+			start := i
+			for i < len(r) && r[i] != '"' {
+				i++
+			}
+			value = string(r[start:i])
+			if i < len(r) && r[i] == '"' {
+				i++
+			}
+		} else {
+			start := i
+			for i < len(r) && !unicode.IsSpace(r[i]) {
+				i++
+			}
+			value = string(r[start:i])
+		}
+		if value == "" {
+			continue
+		}
+		kind := "text"
+		if field == "path" {
+			kind = "path"
+		}
+		out = append(out, rightbarQueryToken{kind: kind, field: field, value: value, neg: neg, quoted: quoted})
+	}
+	return out
+}
+
+// rightbarMatchLine is one matching line inside a file group. Ranges are byte
+// offsets into Text for keyword highlighting.
+type rightbarMatchLine struct {
+	Text   string
+	Number int
+	Ranges [][2]int
+	Term   string
+}
+
+// rightbarFileResult is one file group in the search results: the full path
+// to show, the highlight ranges in it, and its matching lines.
+type rightbarFileResult struct {
+	Space      string
+	Path       string
+	Display    string
+	PathRanges [][2]int
+	Lines      []rightbarMatchLine
+	Count      int
+}
+
+func rightbarResultKey(spaceID, rel string) string {
+	return spaceID + "\x00" + rel
+}
+
+func rightbarMergeRanges(ranges [][2]int) [][2]int {
+	if len(ranges) < 2 {
+		return ranges
+	}
+	slices.SortFunc(ranges, func(a, b [2]int) int {
+		if a[0] != b[0] {
+			return a[0] - b[0]
+		}
+		return b[1] - a[1]
+	})
+	out := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &out[len(out)-1]
+		if r[0] <= last[1] {
+			if r[1] > last[1] {
+				last[1] = r[1]
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func rightbarLineRanges(line string, tokens []rightbarQueryToken, opts search.Opts) (ranges [][2]int, term string) {
+	for _, t := range tokens {
+		if t.kind != "text" || t.neg {
+			continue
+		}
+		rs := search.MatchRanges(line, t.value, opts)
+		if len(rs) == 0 {
+			continue
+		}
+		if term == "" {
+			term = t.value
+		}
+		ranges = append(ranges, rs...)
+	}
+	return rightbarMergeRanges(ranges), term
+}
+
+func rightbarMatchPath(rel, token string) bool {
+	needle := strings.ToLower(strings.ReplaceAll(token, "\\", "/"))
+	return needle != "" && strings.Contains(strings.ToLower(strings.ReplaceAll(rel, "\\", "/")), needle)
+}
+
+// rightbarCompute scans the live index by the parsed query and fills the
+// rich per-file groups. It returns the cached groups until the query, scope,
+// sort, options or index changes.
+func (a *App) rightbarCompute() []rightbarFileResult {
+	ix := a.liveIndex()
+	q := strings.TrimSpace(a.rightbar.query)
+	activeID := ""
+	if sp := a.state.ActiveSpace(); sp != nil {
+		activeID = sp.ID
+	}
+	key := fmt.Sprintf("%s\x00%t\x00%s\x00%s\x00%s\x00%t\x00%t\x00%d\x00%d",
+		q, a.rightbar.allSpaces, activeID, a.rightbar.folder, a.rightbar.sort,
+		a.rightbar.caseSensitive, a.rightbar.wholeWord, a.search.indexedSeq, a.search.liveRevision)
+	if key == a.rightbar.resultsKey {
+		return a.rightbar.groups
+	}
+	tokens := parseRightbarQuery(q)
+	hasPositive := false
+	for _, t := range tokens {
+		if !t.neg {
+			hasPositive = true
+			break
+		}
+	}
+	groups := []rightbarFileResult{}
+	var hits []search.Hit
+	if q != "" && hasPositive {
+		opts := search.Opts{CaseSensitive: a.rightbar.caseSensitive, WholeWord: a.rightbar.wholeWord}
+		var textTokens []rightbarQueryToken
+		var pathTokens []rightbarQueryToken
+		var positiveText []rightbarQueryToken
+		for _, t := range tokens {
+			if t.kind == "path" {
+				pathTokens = append(pathTokens, t)
+			} else {
+				textTokens = append(textTokens, t)
+				if !t.neg {
+					positiveText = append(positiveText, t)
+				}
+			}
+		}
+		ix.Paths(func(spaceID, rel string) bool {
+			if !a.rightbar.allSpaces && activeID != "" && spaceID != activeID {
+				return true
+			}
+			if dir := a.rightbar.folder; dir != "" && !inFolder(rel, dir) {
+				return true
+			}
+			pathOK := true
+			for _, t := range pathTokens {
+				hit := rightbarMatchPath(rel, t.value)
+				if t.neg {
+					if hit {
+						pathOK = false
+						break
+					}
+				} else if !hit {
+					pathOK = false
+					break
+				}
+			}
+			if !pathOK {
+				return true
+			}
+			text, ok := ix.TextOf(spaceID, rel)
+			if !ok {
+				return true
+			}
+			for _, t := range textTokens {
+				if !t.neg {
+					continue
+				}
+				if len(search.MatchRanges(text, t.value, opts)) > 0 {
+					return true
+				}
+			}
+			var lines []rightbarMatchLine
+			if len(positiveText) > 0 {
+				seen := make([]bool, len(positiveText))
+				for idx, raw := range strings.Split(text, "\n") {
+					line := strings.TrimSuffix(raw, "\r")
+					if line == "" {
+						continue
+					}
+					ranges, term := rightbarLineRanges(line, positiveText, opts)
+					if len(ranges) == 0 {
+						continue
+					}
+					for ti, t := range positiveText {
+						if !seen[ti] && len(search.MatchRanges(line, t.value, opts)) > 0 {
+							seen[ti] = true
+						}
+					}
+					lines = append(lines, rightbarMatchLine{Text: line, Number: idx + 1, Ranges: ranges, Term: term})
+				}
+				for _, okTerm := range seen {
+					if !okTerm {
+						return true
+					}
+				}
+				if len(lines) == 0 {
+					return true
+				}
+			} else {
+				// A path-only query previews the first few content lines.
+				for idx, raw := range strings.Split(text, "\n") {
+					line := strings.TrimSuffix(raw, "\r")
+					if strings.TrimSpace(line) == "" {
+						continue
+					}
+					lines = append(lines, rightbarMatchLine{Text: line, Number: idx + 1})
+					if len(lines) >= 3 {
+						break
+					}
+				}
+				if len(lines) == 0 {
+					return true
+				}
+			}
+			display := rel
+			if sp := a.state.Get(spaceID); sp != nil && sp.Name != "" {
+				display = sp.Name + " / " + rel
+			}
+			var pathRanges [][2]int
+			for _, t := range pathTokens {
+				if t.neg {
+					continue
+				}
+				pathRanges = append(pathRanges, search.MatchRanges(display, strings.ReplaceAll(t.value, "\\", "/"), search.Opts{})...)
+			}
+			groups = append(groups, rightbarFileResult{
+				Space:      spaceID,
+				Path:       rel,
+				Display:    display,
+				PathRanges: rightbarMergeRanges(pathRanges),
+				Lines:      lines,
+				Count:      len(lines),
+			})
+			return true
+		})
+		switch a.rightbar.sort {
+		case "matches":
+			slices.SortStableFunc(groups, func(x, y rightbarFileResult) int {
+				if x.Count != y.Count {
+					return y.Count - x.Count
+				}
+				return strings.Compare(strings.ToLower(x.Path), strings.ToLower(y.Path))
+			})
+		case "mtime":
+			slices.SortStableFunc(groups, func(x, y rightbarFileResult) int {
+				tx, ty := ix.ModTime(x.Space, x.Path), ix.ModTime(y.Space, y.Path)
+				return ty.Compare(tx)
+			})
+		case "name-desc":
+			slices.SortStableFunc(groups, func(x, y rightbarFileResult) int {
+				return strings.Compare(strings.ToLower(y.Path), strings.ToLower(x.Path))
+			})
+		default: // "name"
+			slices.SortStableFunc(groups, func(x, y rightbarFileResult) int {
+				return strings.Compare(strings.ToLower(x.Path), strings.ToLower(y.Path))
+			})
+		}
+		hits = make([]search.Hit, 0, len(groups))
+		for _, g := range groups {
+			h := search.Hit{Space: g.Space, Path: g.Path, Count: g.Count}
+			if len(g.Lines) > 0 {
+				h.Snippet = g.Lines[0].Text
+				h.Term = g.Lines[0].Term
+			}
+			hits = append(hits, h)
+		}
+	}
+	a.rightbar.groups, a.rightbar.results, a.rightbar.resultsKey = groups, hits, key
+	return groups
+}
+
+// rightbarResults returns the flat []search.Hit mirror of the current query,
+// kept for callers and tests that only need file-level hits.
+func (a *App) rightbarResults() []search.Hit {
+	a.rightbarCompute()
+	return a.rightbar.results
 }
 
 // inFolder reports whether rel sits inside the folder dir (or is dir itself),
@@ -285,63 +546,123 @@ func (a *App) rightbarTabs(t *ui.Theme) {
 	})
 }
 
+// rightbarHighlighted builds a rich text line with all ranges highlighted by
+// the search mark color; base styles apply to the whole line.
+func rightbarHighlighted(text string, ranges [][2]int, t *ui.Theme, attrs ...style.Attr) ui.Element {
+	return ui.RichText(func() {
+		pos := 0
+		for _, r := range ranges {
+			if r[0] < pos || r[0] >= r[1] || r[1] > len(text) {
+				continue
+			}
+			if r[0] > pos {
+				ui.Text(text[pos:r[0]])
+			}
+			ui.Text(text[r[0]:r[1]]).Style(style.Background(searchMark(t)), style.Radius(2), style.FontWeight(600))
+			pos = r[1]
+		}
+		if pos < len(text) {
+			ui.Text(text[pos:])
+		}
+	}).Style(attrs...)
+}
+
 func (a *App) rightbarSearch() {
-	ui.Column().Style(style.Gap(8), style.Padding(8, 4), style.Grow(1), style.MinHeight(0)).Children(func() {
-		inp := a.textInput(&a.rightbar.query).Placeholder(i18n.T("在当前空间搜索…"))
-		inp.Label(i18n.T("全文搜索")).Style(style.FontSize(13))
-		inp.OnChange(func() {
-			// Search as the reader types, not only after the window regains
-			// focus: the results below rebuild on the query's change.
-			a.rightbar.resultsKey = ""
-			a.modelChanged()
-		})
-		ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.query }, func(string) {
-			if a.rightbar.focus {
-				inp.AutoFocus()
-				a.rightbar.focus = false
-			}
-		})
-		ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.folder }, func(folder string) {
-			if folder == "" {
-				return
-			}
-			ui.Row().Key("rightbar-folder-scope").Style(style.Gap(6), style.Align(style.Center), style.Padding(4, 8), style.Radius(7), style.Background(style.Palette.Border.Alpha(0.18))).Children(func() {
-				ui.Icon(iconFolder).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-				ui.Text(fmt.Sprintf(i18n.T("正在搜索「%s」"), folder)).Style(style.FontSize(12), style.TextColor(style.Palette.Text), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
-				clear := ui.ButtonBase().Key("rightbar-folder-clear").Style(style.Width(18), style.Height(18), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(i18n.T("清除文件夹范围"))
-				clear.Style(style.Hover(style.Background(hoverFill(ui.Current().Theme()))))
-				clear.Children(func() { ui.Icon(iconX).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted)) })
-				clear.OnClick(func() {
-					a.rightbar.folder = ""
-					a.rightbar.resultsKey = ""
-					a.modelChanged()
+	t := ui.Current().Theme()
+	ui.Column().Style(style.Gap(0), style.Grow(1), style.MinHeight(0)).Children(func() {
+		// Search box: the input sits in a filled rounded field with the case,
+		// whole-word, clear and scope buttons embedded on its right, as in
+		// Obsidian's search panel.
+		ui.Column().Style(style.Gap(5), style.Padding(8, 4, 2, 4), style.NoShrink(true)).Children(func() {
+			ui.Row().Key("rightbar-search-row").Style(style.Gap(4), style.Align(style.Center)).Children(func() {
+				box := ui.Row().Key("rightbar-search-box").Style(style.Grow(1), style.MinWidth(0), style.Height(34), style.Padding(0, 5, 0, 8), style.Gap(4), style.Align(style.Center), style.Background(field(t)), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.5)), style.Radius(9))
+				box.Children(func() {
+					ui.Icon(iconSearch).Style(style.FontSize(14), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+					inp := a.textInput(&a.rightbar.query).Placeholder(i18n.T("搜索当前空间… 试试 path:\"文件夹/\" 关键词"))
+					inp.Label(i18n.T("全文搜索")).Style(style.Grow(1), style.MinWidth(0), style.Height(24), style.FontSize(13), style.Background(style.Transparent), style.BorderWidth(0), style.Padding(0, 0))
+					inp.OnChange(func() {
+						// Search as the reader types; the results below rebuild
+						// on the query's change.
+						a.rightbar.resultsKey = ""
+						a.modelChanged()
+					})
+					ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.query }, func(string) {
+						if a.rightbar.focus {
+							inp.AutoFocus()
+							a.rightbar.focus = false
+						}
+					})
+					toggle := func(key string, icon *ui.SVG, label string, active bool, on func()) {
+						b := ui.ButtonBase().Key(key).Style(style.Width(22), style.Height(22), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(label).Tooltip(label)
+						b.Style(style.Hover(style.Background(hoverFill(t))))
+						if active {
+							b.Style(style.Background(t.Accent.Alpha(0.16)))
+						}
+						b.Children(func() {
+							ink := style.Palette.TextMuted
+							if active {
+								ink = t.Accent
+							}
+							ui.Icon(icon).Style(style.FontSize(13.5), style.TextColor(ink))
+						})
+						b.OnClick(on)
+					}
+					toggle("rightbar-case", iconCaseSensitive, i18n.T("区分大小写"), a.rightbar.caseSensitive, func() {
+						a.rightbar.caseSensitive = !a.rightbar.caseSensitive
+						a.rightbar.resultsKey = ""
+						a.modelChanged()
+					})
+					toggle("rightbar-word", iconWholeWord, i18n.T("全词匹配"), a.rightbar.wholeWord, func() {
+						a.rightbar.wholeWord = !a.rightbar.wholeWord
+						a.rightbar.resultsKey = ""
+						a.modelChanged()
+					})
+					ui.Show(func() bool { a.watchModel(); return a.rightbar.query != "" }, func() {
+						toggle("rightbar-clear", iconX, i18n.T("清除搜索"), false, func() {
+							a.rightbar.query = ""
+							a.rightbar.resultsKey = ""
+							a.rightbar.focus = true
+							a.modelChanged()
+						})
+					})
+					filterBtn := a.iconMenuButton("rightbar-filter", iconSliders, i18n.T("搜索范围与筛选"), i18n.T("搜索范围与筛选"), false, func(m *editor.PopupMenu) {
+						a.rightbarScopeMenu(m)
+					})
+					filterBtn.Style(style.Width(22), style.Height(22), style.NoShrink(true))
+					if a.rightbar.allSpaces || a.rightbar.folder != "" {
+						filterBtn.Style(style.Background(t.Accent.Alpha(0.16)))
+					}
+				})
+			})
+			ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.folder }, func(folder string) {
+				if folder == "" {
+					return
+				}
+				ui.Row().Key("rightbar-folder-scope").Style(style.Gap(6), style.Align(style.Center), style.Padding(4, 8), style.Radius(7), style.Background(style.Palette.Border.Alpha(0.18))).Children(func() {
+					ui.Icon(iconFolder).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+					ui.Text(fmt.Sprintf(i18n.T("正在搜索「%s」"), folder)).Style(style.FontSize(12), style.TextColor(style.Palette.Text), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+					clear := ui.ButtonBase().Key("rightbar-folder-clear").Style(style.Width(18), style.Height(18), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(i18n.T("清除文件夹范围"))
+					clear.Style(style.Hover(style.Background(hoverFill(ui.Current().Theme()))))
+					clear.Children(func() { ui.Icon(iconX).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted)) })
+					clear.OnClick(func() {
+						a.rightbar.folder = ""
+						a.rightbar.resultsKey = ""
+						a.modelChanged()
+					})
 				})
 			})
 		})
-		all := a.rightbar.allSpaces
-		ui.Show(func() bool { a.watchModel(); return a.rightbar.folder == "" }, func() {
-			ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
-				ui.Text(i18n.T("搜索所有空间")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Grow(1))
-				settingsSwitch(settingsColors(ui.Current().Theme(), a.look), "rightbar-all", i18n.T("搜索所有空间"), ui.NewSignal(all)).OnChange(func() {
-					a.rightbar.allSpaces = !all
-					a.rightbar.resultsKey = ""
-					a.modelChanged()
-				})
-			})
-		})
-		// The search options row, as Obsidian's panel: case sensitivity, whole
-		// words, and the explainer of what the search means.
-		a.rightbarSearchOptions()
-		// The result list rebuilds whenever the query, the scope, the sort or
-		// the index changes, so typing shows matches at once.
 		type searchView struct {
-			query   string
-			all     bool
-			sort    string
-			seq     uint64
-			liveRev uint64
-			spaceID string
-			gen     uint64
+			query    string
+			all      bool
+			folder   string
+			sort     string
+			caseSens bool
+			whole    bool
+			gen      uint64
+			seq      uint64
+			liveRev  uint64
+			spaceID  string
 		}
 		ui.DynamicOn(func() searchView {
 			a.watchModel()
@@ -349,187 +670,347 @@ func (a *App) rightbarSearch() {
 			if sp := a.state.ActiveSpace(); sp != nil {
 				sid = sp.ID
 			}
-			return searchView{a.rightbar.query, a.rightbar.allSpaces, a.rightbar.sort, a.search.indexedSeq, a.search.liveRevision, sid, a.rightbar.gen}
+			return searchView{a.rightbar.query, a.rightbar.allSpaces, a.rightbar.folder, a.rightbar.sort, a.rightbar.caseSensitive, a.rightbar.wholeWord, a.rightbar.gen, a.search.indexedSeq, a.search.liveRevision, sid}
 		}, func(searchView) {
-			hits := a.rightbarResults()
-			if strings.TrimSpace(a.rightbar.query) == "" {
-				ui.Text(i18n.T("输入关键词，搜索文档内容。")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Padding(4, 8))
+			t := ui.Current().Theme()
+			q := strings.TrimSpace(a.rightbar.query)
+			if q != "" {
+				a.rightbarQueryTree(t, q)
+			}
+			groups := a.rightbarCompute()
+			if q == "" {
+				a.rightbarEmptyState(t, true)
 				return
 			}
-			if len(hits) == 0 {
-				ui.Text(i18n.T("没有匹配的文档")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Padding(4, 8))
-				return
+			total := 0
+			for _, g := range groups {
+				total += len(g.Lines)
 			}
-			// The count and sort row, underlined like Obsidian's results info.
-			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Padding(0, 6, 6, 6)).Children(func() {
-				ui.Text(fmt.Sprintf(i18n.T("%d 个结果"), len(hits))).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.Font("monospace"), style.Grow(1))
-				a.rightbarExpandAllBtn(hits)
-				a.rightbarSortMenu()
+			ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Padding(4, 6, 3, 6)).Children(func() {
+				ui.Text(fmt.Sprintf(i18n.T("%d 项结果"), total)).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.Font("monospace"), style.Grow(1), style.MinWidth(0))
+				if len(groups) > 0 {
+					a.rightbarCollapseAllBtn(groups, t)
+				}
+				a.rightbarSortMenu(t)
 			})
-			ui.Box().Style(style.Height(1), style.Margin(0, 6), style.Background(style.Palette.Border.Alpha(0.5)))
-			ui.ScrollView().Key("rightbar-results").Style(style.Grow(1), style.MinHeight(0), style.Padding(4, 4)).Children(func() {
-				ui.Column().Style(style.Gap(2)).Children(func() {
-					root := a.buildResultTree(hits)
-					a.renderResultTree(root, 0)
+			ui.Box().Style(style.Height(1), style.Margin(0, 6), style.Background(style.Palette.Border.Alpha(0.45)))
+			if len(groups) == 0 {
+				a.rightbarEmptyState(t, false)
+				return
+			}
+			ui.ScrollView().Key("rightbar-results").Style(style.Grow(1), style.MinHeight(0), style.Padding(2, 4, 8, 4)).Children(func() {
+				ui.Column().Style(style.Gap(6)).Children(func() {
+					for _, g := range groups {
+						a.renderRightbarGroup(g, t)
+					}
 				})
 			})
 		})
 	})
 }
 
-// resultNode is one level of the results tree: a folder holding subfolders and
-// files, or a file with its hits.
-type resultNode struct {
-	name     string
-	path     string // full folder path (folders) or space\x00rel (files)
-	folder   bool
-	space    string // files: the space ID
-	rel      string // files: the document path
-	hits     []search.Hit
-	children []*resultNode
-}
-
-// buildResultTree groups hits into a folder tree, folders first then files,
-// each level sorted by name.
-func (a *App) buildResultTree(hits []search.Hit) *resultNode {
-	root := &resultNode{folder: true}
-	dirs := map[string]*resultNode{"": root}
-	var dirNode func(dir, space string) *resultNode
-	dirNode = func(dir, space string) *resultNode {
-		if n, ok := dirs[dir]; ok {
-			return n
-		}
-		parent := ""
-		if i := strings.LastIndex(dir, "/"); i >= 0 {
-			parent = dir[:i]
-		}
-		p := dirNode(parent, space)
-		n := &resultNode{name: path.Base(dir), path: dir, folder: true}
-		p.children = append(p.children, n)
-		dirs[dir] = n
-		return n
+func (a *App) rightbarScopeMenu(m *editor.PopupMenu) {
+	active := i18n.T("当前空间")
+	if sp := a.state.ActiveSpace(); sp != nil && sp.Name != "" {
+		active = fmt.Sprintf("%s · %s", i18n.T("当前空间"), sp.Name)
 	}
-	for _, h := range hits {
-		dir := path.Dir(h.Path)
-		if dir == "." {
-			dir = ""
-		}
-		parent := dirNode(dir, h.Space)
-		parent.children = append(parent.children, &resultNode{
-			name: vault.Title(h.Path), path: h.Space + "\x00" + h.Path,
-			space: h.Space, rel: h.Path, hits: []search.Hit{h},
-		})
-	}
-	var sortTree func(n *resultNode)
-	sortTree = func(n *resultNode) {
-		slices.SortStableFunc(n.children, func(x, y *resultNode) int {
-			if x.folder != y.folder {
-				if x.folder {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(strings.ToLower(x.name), strings.ToLower(y.name))
-		})
-		for _, c := range n.children {
-			sortTree(c)
-		}
-	}
-	sortTree(root)
-	return root
-}
-
-// renderResultTree draws a folder node's children, recursing into open folders.
-func (a *App) renderResultTree(n *resultNode, depth int) {
-	for _, c := range n.children {
-		if c.folder {
-			a.renderFolderRow(c, depth)
-			if !a.rightbar.collapsed[c.path] {
-				a.renderResultTree(c, depth+1)
-			}
-		} else {
-			a.renderFileRow(c, depth)
-		}
-	}
-}
-
-func (a *App) renderFolderRow(n *resultNode, depth int) {
-	t := ui.Current().Theme()
-	folded := a.rightbar.collapsed[n.path]
-	row := ui.Row().Key("rb-folder:"+n.path).Style(style.Height(26), style.Padding(0, 8), style.Radius(6), style.Gap(5), style.Align(style.Center), style.Cursor(style.CursorPointer))
-	row.Style(style.PaddingStart(8 + float32(depth)*12))
-	row.Style(style.Hover(style.Background(hoverFill(t))))
-	row.Children(func() {
-		ui.Icon(func() *ui.SVG {
-			if folded {
-				return iconChevronRight
-			}
-			return iconChevronDown
-		}()).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-		ui.Icon(iconFolder).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-		ui.Text(n.name).Style(style.FontSize(12.5), style.FontWeight(500), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+	menuChoiceItem(m, active, !a.rightbar.allSpaces && a.rightbar.folder == "").OnClick(func() {
+		a.rightbar.allSpaces = false
+		a.rightbar.folder = ""
+		a.rightbar.resultsKey = ""
+		a.modelChanged()
 	})
-	row.OnClick(func() {
+	if a.rightbar.folder != "" {
+		menuChoiceItem(m, fmt.Sprintf(i18n.T("当前文件夹 · %s"), a.rightbar.folder), !a.rightbar.allSpaces).OnClick(func() {
+			a.rightbar.allSpaces = false
+			a.rightbar.resultsKey = ""
+			a.modelChanged()
+		})
+	}
+	menuChoiceItem(m, i18n.T("所有空间"), a.rightbar.allSpaces && a.rightbar.folder == "").OnClick(func() {
+		a.rightbar.allSpaces = true
+		a.rightbar.folder = ""
+		a.rightbar.resultsKey = ""
+		a.modelChanged()
+	})
+}
+
+// rightbarQueryTree explains what the query means, like Obsidian's
+// "匹配所有:" tree under the search box.
+func (a *App) rightbarQueryTree(t *ui.Theme, raw string) {
+	tokens := parseRightbarQuery(raw)
+	if len(tokens) == 0 {
+		return
+	}
+	ui.Column().Key("rightbar-query-tree").Style(style.Gap(3), style.Padding(0, 8, 4, 8), style.NoShrink(true)).Children(func() {
+		root := ui.Row().Key("rightbar-query-root").Style(style.Gap(4), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Padding(2, 2)).Label(i18n.T("查询解释"))
+		root.Style(style.Hover(style.Background(hoverFill(t))))
+		root.Children(func() {
+			ui.Icon(func() *ui.SVG {
+				if a.rightbar.treeCollapsed {
+					return iconChevronRight
+				}
+				return iconChevronDown
+			}()).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+			ui.Text(i18n.T("匹配所有:")).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+		})
+		root.OnClick(func() {
+			a.rightbar.treeCollapsed = !a.rightbar.treeCollapsed
+			a.rightbar.gen++
+			a.modelChanged()
+		})
+		if a.rightbar.treeCollapsed {
+			return
+		}
+		muted := style.Palette.TextMuted
+		body := ui.Column().Key("rightbar-query-body").Style(style.Gap(3), style.Margin(0, 6, 0, 8), style.PaddingStart(10), style.BorderWidth(0, 0, 0, 1), style.BorderColor(style.Palette.Border.Alpha(0.45)))
+		body.Children(func() {
+			for i, tok := range tokens {
+				tok := tok
+				labelColor := style.Palette.Text
+				if tok.neg {
+					labelColor = t.Danger
+				}
+				row := ui.Column().Key(fmt.Sprintf("rightbar-query-token:%d", i)).Style(style.Gap(1))
+				row.Children(func() {
+					if tok.kind == "path" {
+						group := i18n.T("匹配文件路径:")
+						if tok.neg {
+							group = i18n.T("排除文件路径:")
+						}
+						ui.Text(group).Style(style.FontSize(11), style.TextColor(muted))
+						branch := i18n.T("包含文本") + ": "
+						shown := tok.value
+						if tok.quoted {
+							branch = i18n.T("精确匹配文本") + ": "
+							shown = `"` + tok.value + `"`
+						}
+						ui.RichText(func() {
+							ui.Text(branch).Style(style.TextColor(muted))
+							ui.Text(shown).Style(style.TextColor(labelColor), style.FontWeight(500))
+						}).Style(style.FontSize(11), style.LineHeight(1.4), style.Wrap(true))
+						return
+					}
+					label := i18n.T("匹配文本")
+					if tok.quoted {
+						label = i18n.T("精确匹配文本")
+					}
+					if tok.neg {
+						if tok.quoted {
+							label = i18n.T("排除精确文本")
+						} else {
+							label = i18n.T("排除文本")
+						}
+					}
+					ui.RichText(func() {
+						ui.Text(label + ": ").Style(style.TextColor(muted))
+						ui.Text(`"`+tok.value+`"`).Style(style.TextColor(labelColor), style.FontWeight(500))
+					}).Style(style.FontSize(11), style.LineHeight(1.4), style.Wrap(true))
+				})
+			}
+		})
+	})
+}
+
+func (a *App) rightbarEmptyState(t *ui.Theme, emptyQuery bool) {
+	ui.Column().Key("rightbar-empty").Style(style.Grow(1), style.Gap(6), style.Align(style.Center), style.Justify(style.Center), style.Padding(24, 16)).Children(func() {
+		ui.Icon(iconSearch).Style(style.FontSize(26), style.TextColor(style.Palette.TextMuted.Alpha(0.6)))
+		if emptyQuery {
+			ui.Text(i18n.T("输入关键词开始搜索")).Style(style.FontSize(13), style.FontWeight(500), style.TextColor(style.Palette.Text))
+			ui.Text(i18n.T("支持 path:\"文件夹/\" 指定目录、\"精确短语\"、空格多关键词，以及 -排除词。")).Style(style.FontSize(11.5), style.LineHeight(1.45), style.TextColor(style.Palette.TextMuted), style.TextAlign(style.Center), style.Wrap(true), style.MaxWidth(240))
+		} else {
+			ui.Text(i18n.T("没有找到匹配内容")).Style(style.FontSize(13), style.FontWeight(500), style.TextColor(style.Palette.Text))
+			ui.Text(i18n.T("试试减少关键词、切换搜索范围，或关闭“全词匹配”。")).Style(style.FontSize(11.5), style.LineHeight(1.45), style.TextColor(style.Palette.TextMuted), style.TextAlign(style.Center), style.Wrap(true), style.MaxWidth(240))
+			btn := ui.ButtonBase().Key("rightbar-reset-query").Style(style.Height(28), style.Padding(0, 10), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.55))).Label(i18n.T("回到默认查询"))
+			btn.Style(style.Hover(style.Background(hoverFill(t))))
+			btn.Children(func() {
+				ui.Text(i18n.T("回到默认查询")).Style(style.FontSize(11.5), style.TextColor(style.Palette.Text))
+			})
+			btn.OnClick(func() {
+				a.rightbar.query = ""
+				a.rightbar.folder = ""
+				a.rightbar.allSpaces = false
+				a.rightbar.resultsKey = ""
+				a.rightbar.focus = true
+				a.modelChanged()
+			})
+		}
+	})
+}
+
+func (a *App) rightbarCollapseAllBtn(groups []rightbarFileResult, t *ui.Theme) {
+	allCollapsed := len(groups) > 0
+	for _, g := range groups {
+		if !a.rightbar.collapsed[rightbarResultKey(g.Space, g.Path)] {
+			allCollapsed = false
+			break
+		}
+	}
+	label := i18n.T("折叠全部")
+	icon := iconChevronsDownUp
+	if allCollapsed {
+		label = i18n.T("展开全部")
+		icon = iconChevronsUpDown
+	}
+	b := ui.ButtonBase().Key("rightbar-collapse-all").Style(style.Width(22), style.Height(22), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(label).Tooltip(label)
+	b.Style(style.Hover(style.Background(hoverFill(t))))
+	b.Children(func() {
+		ui.Icon(icon).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
+	})
+	b.OnClick(func() {
 		if a.rightbar.collapsed == nil {
 			a.rightbar.collapsed = map[string]bool{}
 		}
-		a.rightbar.collapsed[n.path] = !folded
+		if allCollapsed {
+			a.rightbar.collapsed = map[string]bool{}
+		} else {
+			for _, g := range groups {
+				a.rightbar.collapsed[rightbarResultKey(g.Space, g.Path)] = true
+			}
+		}
 		a.rightbar.gen++
 		a.modelChanged()
 	})
 }
 
-func (a *App) renderFileRow(n *resultNode, depth int) {
-	h := n.hits[0]
-	expanded := a.rightbar.expanded[n.path]
-	t := ui.Current().Theme()
+// rightbarSortMenu is the sort control beside the result count: file name,
+// reverse file name, newest first, or most matching lines first.
+func (a *App) rightbarSortMenu(t *ui.Theme) {
+	label := i18n.T("文件名 (A-Z)")
+	switch a.rightbar.sort {
+	case "name-desc":
+		label = i18n.T("文件名 (Z-A)")
+	case "mtime":
+		label = i18n.T("修改时间 (新到旧)")
+	case "matches":
+		label = i18n.T("匹配数 (多到少)")
+	}
+	btn := a.menuButton(func(m *editor.PopupMenu) {
+		for _, opt := range []struct{ id, label string }{
+			{"name", i18n.T("文件名 (A-Z)")},
+			{"name-desc", i18n.T("文件名 (Z-A)")},
+			{"mtime", i18n.T("修改时间 (新到旧)")},
+			{"matches", i18n.T("匹配数 (多到少)")},
+		} {
+			id := opt.id
+			menuChoiceItem(m, opt.label, a.rightbar.sort == id).OnClick(func() {
+				a.rightbar.sort = id
+				a.rightbar.resultsKey = ""
+				a.modelChanged()
+			})
+		}
+	})
+	btn.Style(style.Height(22), style.Padding(0, 7), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(hoverFill(t)))).Label(i18n.T("排序"))
+	btn.Children(func() {
+		ui.Row().Style(style.Gap(3), style.Align(style.Center)).Children(func() {
+			ui.Icon(iconArrowUpDown).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
+			ui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
+		})
+	})
+}
 
-	// The file title, then (when expanded) its matching lines, wrapped in one
-	// rounded card with a hairline border, as Obsidian's search groups them.
-	card := ui.Column().Key("rb-file:"+n.path).Style(style.Gap(0), style.Margin(2, 0), style.Radius(6), style.Overflow(style.Clip))
-	card.Style(style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.6)))
-	card.Style(style.PaddingStart(float32(depth) * 6))
-
-	card.Children(func() {
-		head := ui.Row().Style(style.Height(28), style.Padding(0, 8), style.Gap(6), style.Align(style.Center), style.Cursor(style.CursorPointer))
+func (a *App) renderRightbarGroup(g rightbarFileResult, t *ui.Theme) {
+	key := rightbarResultKey(g.Space, g.Path)
+	collapsed := a.rightbar.collapsed[key]
+	ui.Column().Key("rb-group:" + key).Style(style.Gap(4)).Children(func() {
+		head := ui.Row().Key("rb-file:"+key).Style(style.Height(28), style.Padding(0, 6), style.Radius(6), style.Gap(5), style.Align(style.Center), style.Cursor(style.CursorPointer))
 		head.Style(style.Hover(style.Background(hoverFill(t))))
 		head.Children(func() {
 			ui.Icon(func() *ui.SVG {
-				if expanded {
-					return iconChevronDown
+				if collapsed {
+					return iconChevronRight
 				}
-				return iconChevronRight
-			}()).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-			nameColor := style.Palette.Text
-			if expanded {
-				nameColor = t.Accent
-			}
-			ui.Text(n.name).Style(style.FontSize(13), style.FontWeight(500), style.SingleLine(true), style.Grow(1), style.MinWidth(0), style.TextColor(nameColor))
-			if h.Count > 1 {
-				ui.Text(fmt.Sprintf(i18n.T("%d 处"), h.Count)).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-			}
+				return iconChevronDown
+			}()).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+			rightbarHighlighted(g.Display, g.PathRanges, t,
+				style.FontSize(12), style.FontWeight(500), style.TextColor(style.Palette.Text),
+				style.SingleLine(true), style.Grow(1), style.MinWidth(0),
+			)
+			ui.Text(fmt.Sprintf("%d", len(g.Lines))).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
 		})
 		head.OnClick(func() {
-			if a.rightbar.expanded == nil {
-				a.rightbar.expanded = map[string]bool{}
+			if a.rightbar.collapsed == nil {
+				a.rightbar.collapsed = map[string]bool{}
 			}
-			a.rightbar.expanded[n.path] = !expanded
+			a.rightbar.collapsed[key] = !collapsed
 			a.rightbar.gen++
 			a.modelChanged()
 		})
-	})
-	if expanded {
-		lines := a.resultContext(n.space, n.rel, a.rightbar.query)
-		card.Children(func() {
-			box := ui.Column().Style(style.Gap(0), style.Overflow(style.Clip), style.Radius(5), style.Margin(0, 4), style.Background(style.Palette.Border.Alpha(0.10)))
-			box.Children(func() {
-				for i, line := range lines {
-					a.renderContextLine(n.space, n.rel, line, i == len(lines)-1)
+		if collapsed {
+			return
+		}
+		lines := g.Lines
+		expandedMore := a.rightbar.expandedMore[key]
+		if !expandedMore && len(lines) > 5 {
+			lines = lines[:5]
+		}
+		remain := len(g.Lines) - len(lines)
+		snippetCol := ui.Column().Key("rb-lines:"+key).Style(style.Gap(4), style.PaddingStart(12))
+		snippetCol.Children(func() {
+			for _, ln := range lines {
+				ln := ln
+				lineKey := fmt.Sprintf("%s:%d", key, ln.Number)
+				active := a.rightbar.activeKey == key && a.rightbar.activeLine == ln.Number
+				border := style.Palette.Border.Alpha(0.45)
+				bg := style.Palette.Border.Alpha(0.06)
+				if active {
+					border = t.Accent.Alpha(0.55)
+					bg = t.Accent.Alpha(0.10)
 				}
-			})
+				card := ui.Column().Key("rb-line:"+lineKey).Style(style.Padding(6, 8, 6, 9), style.Radius(6), style.BorderWidth(1), style.BorderColor(border), style.Background(bg), style.Cursor(style.CursorPointer))
+				card.Style(style.Hover(style.Background(hoverFill(t))))
+				card.Children(func() {
+					ui.Row().Style(style.Gap(7), style.Align(style.Start)).Children(func() {
+						ui.Text(fmt.Sprintf("L%d", ln.Number)).Style(style.FontSize(10), style.Font("monospace"), style.TextColor(style.Palette.TextMuted.Alpha(0.85)), style.NoShrink(true), style.Width(24))
+						rightbarHighlighted(ln.Text, ln.Ranges, t,
+							style.FontSize(12), style.LineHeight(1.4), style.TextColor(style.Palette.Text),
+							style.Wrap(true), style.Grow(1), style.MinWidth(0),
+						)
+					})
+				})
+				card.OnClick(func() {
+					a.rightbar.activeKey = key
+					a.rightbar.activeLine = ln.Number
+					a.openAtTextTerm(g.Space, g.Path, "", ln.Term)
+					a.modelChanged()
+				})
+			}
+			if remain > 0 {
+				label := fmt.Sprintf(i18n.T("还有 %d 处匹配，展开查看"), remain)
+				more := ui.ButtonBase().Key("rb-more:"+key).Style(style.Height(24), style.Padding(0, 8), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(label)
+				more.Style(style.Hover(style.Background(hoverFill(t))))
+				more.Children(func() {
+					ui.Row().Style(style.Gap(4), style.Align(style.Center)).Children(func() {
+						ui.Icon(iconChevronDown).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
+						ui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
+					})
+				})
+				more.OnClick(func() {
+					if a.rightbar.expandedMore == nil {
+						a.rightbar.expandedMore = map[string]bool{}
+					}
+					a.rightbar.expandedMore[key] = true
+					a.rightbar.gen++
+					a.modelChanged()
+				})
+			} else if expandedMore && len(g.Lines) > 5 {
+				label := i18n.T("收起多余匹配")
+				less := ui.ButtonBase().Key("rb-less:"+key).Style(style.Height(24), style.Padding(0, 8), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(label)
+				less.Style(style.Hover(style.Background(hoverFill(t))))
+				less.Children(func() {
+					ui.Row().Style(style.Gap(4), style.Align(style.Center)).Children(func() {
+						ui.Icon(iconChevronUp).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
+						ui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
+					})
+				})
+				less.OnClick(func() {
+					delete(a.rightbar.expandedMore, key)
+					a.rightbar.gen++
+					a.modelChanged()
+				})
+			}
 		})
-	}
-	card.OnClick(func() { a.openAtTextTerm(n.space, n.rel, a.rightbar.query, h.Term) })
+	})
 }
 
 // contextLine is one line of a result's surrounding text, with the matched
@@ -539,49 +1020,9 @@ type contextLine struct {
 	match [2]int
 }
 
-// documentTextForSearch is the document's plain text: the open editor's when
-// it is open (unsaved edits included), else the file on disk.
-func (a *App) documentTextForSearch(space, rel string) string {
-	for _, d := range a.residentDocuments() {
-		if d.space != nil && d.space.ID == space && d.rel == rel && d.loadErr == nil {
-			return d.plainText()
-		}
-	}
-	sp := a.state.Get(space)
-	if sp == nil {
-		return ""
-	}
-	if sp.IsExternal() {
-		full := sp.ExternalFiles[rel]
-		if full == "" {
-			return ""
-		}
-		if b, err := os.ReadFile(full); err == nil {
-			return plainTextOfFile(rel, string(b))
-		}
-		return ""
-	}
-	text, err := vault.Read(sp.Root, rel)
-	if err != nil {
-		return ""
-	}
-	return plainTextOfFile(rel, text)
-}
-
-// plainTextOfFile turns a document's on-disk text into readable plain text: an
-// old .arcmd JSON document is decoded to its plain text, while a Markdown file
-// is returned as is (its light markup reads fine in a context line).
-func plainTextOfFile(rel, text string) string {
-	if strings.EqualFold(path.Ext(rel), ".arcmd") || strings.HasPrefix(strings.TrimSpace(text), `{"format":"arcmd"`) {
-		if doc, err := model.Decode(text); err == nil {
-			return doc.PlainText()
-		}
-	}
-	return text
-}
-
 // resultContext returns the lines around the first match in the document, up
-// to three lines of context.
+// to three lines of context. It remains the simple context helper used by
+// tests and the plain search query path.
 func (a *App) resultContext(space, rel, query string) []contextLine {
 	text := a.documentTextForSearch(space, rel)
 	if text == "" {
@@ -627,32 +1068,45 @@ func (a *App) resultContext(space, rel, query string) []contextLine {
 	return out
 }
 
-// renderContextLine draws one context line inside a file's card: the matched
-// range carries a highlight background only (no bold), and lines wrap rather
-// than truncate, so a wrapped paragraph reads in full.
-func (a *App) renderContextLine(space, rel string, line contextLine, last bool) {
-	t := ui.Current().Theme()
-	row := ui.Column().Style(style.Padding(6, 10), style.Cursor(style.CursorPointer))
-	if !last {
-		row.Style(style.BorderWidth(0), style.BorderColor(style.Palette.Border.Alpha(0.4)))
+// documentTextForSearch is the document's plain text: the open editor's when
+// it is open (unsaved edits included), else the file on disk.
+func (a *App) documentTextForSearch(space, rel string) string {
+	for _, d := range a.residentDocuments() {
+		if d.space != nil && d.space.ID == space && d.rel == rel && d.loadErr == nil {
+			return d.plainText()
+		}
 	}
-	row.Style(style.Hover(style.Background(hoverFill(t))))
-	row.Children(func() {
-		ink := style.Palette.TextMuted
-		if line.match[0] >= 0 {
-			ink = style.Palette.Text
+	sp := a.state.Get(space)
+	if sp == nil {
+		return ""
+	}
+	if sp.IsExternal() {
+		full := sp.ExternalFiles[rel]
+		if full == "" {
+			return ""
 		}
-		if line.match[0] >= 0 && line.match[1] <= len(line.text) {
-			ui.RichText(func() {
-				ui.Text(line.text[:line.match[0]])
-				ui.Text(line.text[line.match[0]:line.match[1]]).Style(style.Background(searchMark(t)), style.Radius(2))
-				ui.Text(line.text[line.match[1]:])
-			}).Style(style.FontSize(12), style.LineHeight(1.4), style.TextColor(ink), style.Wrap(true))
-		} else {
-			ui.Text(line.text).Style(style.FontSize(12), style.LineHeight(1.4), style.TextColor(ink), style.Wrap(true))
+		if b, err := os.ReadFile(full); err == nil {
+			return plainTextOfFile(rel, string(b))
 		}
-	})
-	row.OnClick(func() { a.openAtTextTerm(space, rel, a.rightbar.query, "") })
+		return ""
+	}
+	text, err := vault.Read(sp.Root, rel)
+	if err != nil {
+		return ""
+	}
+	return plainTextOfFile(rel, text)
+}
+
+// plainTextOfFile turns a document's on-disk text into readable plain text: an
+// old .arcmd JSON document is decoded to its plain text, while a Markdown file
+// is returned as is (its light markup reads fine in a context line).
+func plainTextOfFile(rel, text string) string {
+	if strings.EqualFold(path.Ext(rel), ".arcmd") || strings.HasPrefix(strings.TrimSpace(text), `{"format":"arcmd"`) {
+		if doc, err := model.Decode(text); err == nil {
+			return doc.PlainText()
+		}
+	}
+	return text
 }
 
 // rightbarBreadcrumb is a result's location as "空间 › 文件夹 › 文件夹", the
@@ -727,179 +1181,6 @@ func (a *App) rightbarBacklinks() {
 			for _, h := range hits {
 				a.rightbarLinkRow(h)
 			}
-		})
-	})
-}
-
-// rightbarLinkRow is a backlink row: the linking document's name and the line
-// that holds the link.
-// rightbarSearchOptions is the row of search toggles under the query box:
-// case sensitivity, whole words, and the explainer of what the search means,
-// as Obsidian's search panel offers.
-func (a *App) rightbarSearchOptions() {
-	t := ui.Current().Theme()
-	toggle := func(key string, icon *ui.SVG, label, tip string, on *bool) {
-		active := *on
-		b := ui.ButtonBase().Key(key).Style(style.Height(24), style.Width(24), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(label).Tooltip(tip)
-		b.Style(style.Hover(style.Background(hoverFill(t))))
-		if active {
-			b.Style(style.Background(t.Accent.Alpha(0.16)))
-		}
-		b.Children(func() {
-			ink := style.Palette.TextMuted
-			if active {
-				ink = t.Accent
-			}
-			ui.Icon(icon).Style(style.FontSize(14), style.TextColor(ink))
-		})
-		b.OnClick(func() {
-			*on = !active
-			a.rightbar.resultsKey = ""
-			a.modelChanged()
-		})
-	}
-	ui.Row().Style(style.Gap(2), style.Align(style.Center)).Children(func() {
-		toggle("rightbar-case", iconCaseSensitive, i18n.T("区分大小写"), i18n.T("区分大小写"), &a.rightbar.caseSensitive)
-		toggle("rightbar-word", iconWholeWord, i18n.T("全词匹配"), i18n.T("全词匹配"), &a.rightbar.wholeWord)
-		ui.Box().Style(style.Grow(1))
-		meaning := a.rightbar.showMeaning
-		mb := ui.ButtonBase().Key("rightbar-meaning").Style(style.Height(24), style.Padding(0, 8), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(i18n.T("说明搜索含义")).Tooltip(i18n.T("说明搜索含义"))
-		mb.Style(style.Hover(style.Background(hoverFill(t))))
-		if meaning {
-			mb.Style(style.Background(t.Accent.Alpha(0.16)))
-		}
-		mb.Children(func() {
-			ui.Row().Style(style.Gap(4), style.Align(style.Center)).Children(func() {
-				ink := style.Palette.TextMuted
-				if meaning {
-					ink = t.Accent
-				}
-				ui.Icon(iconInfo).Style(style.FontSize(13), style.TextColor(ink))
-				ui.Text(i18n.T("说明")).Style(style.FontSize(11.5), style.TextColor(ink), style.NoWrap(true))
-			})
-		})
-		mb.OnClick(func() {
-			a.rightbar.showMeaning = !meaning
-			a.modelChanged()
-		})
-	})
-	if a.rightbar.showMeaning {
-		a.rightbarMeaningPanel()
-	}
-}
-
-// rightbarMeaningPanel explains what the current search means: its scope, the
-// matching rules, and how results are grouped.
-func (a *App) rightbarMeaningPanel() {
-	t := ui.Current().Theme()
-	scope := i18n.T("当前空间")
-	if a.rightbar.allSpaces {
-		scope = i18n.T("所有空间")
-	}
-	if a.rightbar.folder != "" {
-		scope = fmt.Sprintf(i18n.T("「%s」文件夹"), a.rightbar.folder)
-	}
-	match := i18n.T("不区分大小写")
-	if a.rightbar.caseSensitive {
-		match = i18n.T("区分大小写")
-	}
-	if a.rightbar.wholeWord {
-		match += i18n.T("，全词匹配")
-	}
-	sort := i18n.T("文件名")
-	switch a.rightbar.sort {
-	case "matches":
-		sort = i18n.T("匹配数")
-	case "mtime":
-		sort = i18n.T("修改时间")
-	}
-	lines := []string{
-		fmt.Sprintf(i18n.T("搜索范围：%s"), scope),
-		fmt.Sprintf(i18n.T("匹配方式：%s"), match),
-		i18n.T("多个关键词用空格分隔，需同时出现（AND）。"),
-		fmt.Sprintf(i18n.T("结果按「%s」排序，按文件夹分组。"), sort),
-	}
-	ui.Column().Key("rightbar-meaning-panel").Style(style.Gap(3), style.Padding(8, 10), style.Radius(7), style.Background(style.Palette.Border.Alpha(0.10))).Children(func() {
-		for _, ln := range lines {
-			ui.Row().Style(style.Gap(6), style.Align(style.Start)).Children(func() {
-				ui.Box().Style(style.Width(4), style.Height(4), style.Margin(7, 0, 0, 0), style.Radius(2), style.Background(t.Accent.Alpha(0.6)), style.NoShrink(true))
-				ui.Text(ln).Style(style.FontSize(11.5), style.LineHeight(1.4), style.TextColor(style.Palette.TextMuted), style.Grow(1), style.MinWidth(0))
-			})
-		}
-	})
-}
-
-// rightbarExpandAllBtn folds or unfolds every result at once: files show or
-// hide their matching lines, as Obsidian's "collapse all" / "expand all".
-func (a *App) rightbarExpandAllBtn(hits []search.Hit) {
-	t := ui.Current().Theme()
-	anyExpanded := false
-	for _, h := range hits {
-		if a.rightbar.expanded[h.Space+"\x00"+h.Path] {
-			anyExpanded = true
-			break
-		}
-	}
-	label := i18n.T("展开所有")
-	if anyExpanded {
-		label = i18n.T("折叠所有")
-	}
-	b := ui.ButtonBase().Key("rightbar-expand-all").Style(style.Height(22), style.Padding(0, 7), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(hoverFill(t)))).Label(label).Tooltip(label)
-	b.Children(func() {
-		ui.Row().Style(style.Gap(3), style.Align(style.Center)).Children(func() {
-			icon := iconChevronsUpDown
-			if anyExpanded {
-				icon = iconChevronsUpDown
-			}
-			ui.Icon(icon).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
-			ui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
-		})
-	})
-	b.OnClick(func() {
-		if a.rightbar.expanded == nil {
-			a.rightbar.expanded = map[string]bool{}
-		}
-		if anyExpanded {
-			a.rightbar.expanded = map[string]bool{}
-		} else {
-			for _, h := range hits {
-				a.rightbar.expanded[h.Space+"\x00"+h.Path] = true
-			}
-		}
-		a.rightbar.gen++
-		a.modelChanged()
-	})
-}
-
-// rightbarSortMenu is the sort control beside the result count: file name,
-// most matches, or newest first.
-func (a *App) rightbarSortMenu() {
-	label := i18n.T("文件名")
-	switch a.rightbar.sort {
-	case "matches":
-		label = i18n.T("匹配数")
-	case "mtime":
-		label = i18n.T("修改时间")
-	}
-	btn := a.menuButton(func(m *editor.PopupMenu) {
-		for _, opt := range []struct{ id, label string }{
-			{"name", i18n.T("文件名 (A-Z)")},
-			{"matches", i18n.T("匹配数 (多到少)")},
-			{"mtime", i18n.T("修改时间 (新到旧)")},
-		} {
-			id := opt.id
-			menuChoiceItem(m, opt.label, a.rightbar.sort == id).OnClick(func() {
-				a.rightbar.sort = id
-				a.rightbar.resultsKey = ""
-				a.modelChanged()
-			})
-		}
-	})
-	btn.Style(style.Height(22), style.Padding(0, 7), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(hoverFill(ui.Current().Theme())))).Label(i18n.T("排序"))
-	btn.Children(func() {
-		ui.Row().Style(style.Gap(3), style.Align(style.Center)).Children(func() {
-			ui.Icon(iconArrowUpDown).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
-			ui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
 		})
 	})
 }

@@ -295,6 +295,14 @@ type Editor struct {
 	codeNameID    string
 	codeNameDraft string
 	codeNameAt    ui.Rect
+	// Live right-edge drag of a code block's name box. The logical width in
+	// DIP is written to the block when the pointer is released.
+	codeNameResizeID     string
+	codeNameResizeStartX float32
+	codeNameResizeStartW float32
+	codeNameResizeW      float32
+	codeNameResizeMoved  bool
+	codeNameResizeMaxW   float32
 	// Live height drag of a code card's bottom edge, in document pixels; the
 	// logical height is written to the block when the pointer is released.
 	codeResizeID       string
@@ -644,6 +652,7 @@ type decoration struct {
 	codeExpandable bool
 	codeLineCount  int
 	codeNoWrap     bool
+	codeNameWidth  float32
 	yApplied       float64
 }
 

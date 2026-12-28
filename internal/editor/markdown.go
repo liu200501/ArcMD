@@ -431,7 +431,7 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 					b.MapList = &placement
 				}
 				b.Kind, b.Language = "code", node.Language()
-				b.Language, b.Folded, b.CodeName, b.CodeHeight = splitCodeInfo(node.Info())
+				b.Language, b.Folded, b.CodeName, b.CodeHeight, b.CodeNameWidth = splitCodeInfo(node.Info())
 				b.Runs = []document.Run{{Text: strings.TrimSuffix(parsed.Lines(index), "\n")}}
 			case parser.ThematicBreak:
 				b.Kind = "rule"
@@ -3287,20 +3287,21 @@ func buildChunkBuckets(orig parsedMarkdown) map[uint64][]int {
 // fold survives a restart and moving the app to another folder.
 const foldedCodeInfo = "arcmd-folded"
 
-// A code block's name and custom height travel in its fence's info string
-// too, so they belong to the document: they stay across a restart, show in
-// source mode and move with a copied file. The name is path-escaped so it has
-// no spaces; the height is in DIP (the visible body height).
+// A code block's name, custom height and name-box width travel in its fence's
+// info string too, so they belong to the document: they stay across a restart,
+// show in source mode and move with a copied file. The name is path-escaped so
+// it has no spaces; heights and widths are in DIP.
 const (
-	codeNameInfoPrefix   = "arcmd-name="
-	codeHeightInfoPrefix = "arcmd-h="
+	codeNameInfoPrefix      = "arcmd-name="
+	codeHeightInfoPrefix    = "arcmd-h="
+	codeNameWidthInfoPrefix = "arcmd-nw="
 )
 
 // splitCodeInfo takes the ArcMD markers off an info string: the language left,
-// whether the block was folded, its name and its custom height (zero for
-// automatic). The language is the info string's first word, as a fence's own
-// reader takes it.
-func splitCodeInfo(info string) (lang string, folded bool, name string, height float32) {
+// whether the block was folded, its name, its custom height and its custom
+// name-box width (zero for automatic/default). The language is the info
+// string's first word, as a fence's own reader takes it.
+func splitCodeInfo(info string) (lang string, folded bool, name string, height, nameWidth float32) {
 	for _, f := range strings.Fields(info) {
 		lower := strings.ToLower(f)
 		switch {
@@ -3309,6 +3310,10 @@ func splitCodeInfo(info string) (lang string, folded bool, name string, height f
 		case strings.HasPrefix(lower, codeHeightInfoPrefix):
 			if v, err := strconv.ParseFloat(f[len(codeHeightInfoPrefix):], 32); err == nil && v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
 				height = float32(v)
+			}
+		case strings.HasPrefix(lower, codeNameWidthInfoPrefix):
+			if v, err := strconv.ParseFloat(f[len(codeNameWidthInfoPrefix):], 32); err == nil && v >= 56 && v <= 640 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+				nameWidth = float32(v)
 			}
 		case strings.HasPrefix(lower, codeNameInfoPrefix):
 			if decoded, err := url.PathUnescape(f[len(codeNameInfoPrefix):]); err == nil {
@@ -3320,11 +3325,12 @@ func splitCodeInfo(info string) (lang string, folded bool, name string, height f
 			}
 		}
 	}
-	return lang, folded, name, height
+	return lang, folded, name, height, nameWidth
 }
 
 // codeInfoString is the fence info string of code block b: its language plus
-// the ArcMD markers for a folded block, its name and its custom height.
+// the ArcMD markers for a folded block, its name, custom height and name-box
+// width.
 func codeInfoString(b *document.Block) string {
 	info := strings.TrimSpace(b.Language)
 	if b.Folded && !isMermaidBlock(b) && !isWhiteboardBlock(b) {
@@ -3340,6 +3346,9 @@ func codeInfoString(b *document.Block) string {
 		}
 		if b.CodeHeight > 0 {
 			info = strings.TrimSpace(info + " " + codeHeightInfoPrefix + strconv.FormatFloat(float64(b.CodeHeight), 'f', -1, 32))
+		}
+		if b.CodeNameWidth > 0 {
+			info = strings.TrimSpace(info + " " + codeNameWidthInfoPrefix + strconv.FormatFloat(float64(b.CodeNameWidth), 'f', -1, 32))
 		}
 	}
 	return info
