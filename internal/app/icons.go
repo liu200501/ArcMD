@@ -126,6 +126,7 @@ var (
 	iconCaseSensitive     = lucide(`<path d="m2 16 4.04-10h.92L11 16"/><path d="M3.3 13h6.4"/><path d="M20 16v-4.5a2.5 2.5 0 0 0-5 0"/><path d="M20 14a2.5 2.5 0 0 0-2.5-2.5c-1.4 0-2.5 1-2.5 2.5s1.1 2.5 2.5 2.5A2.5 2.5 0 0 0 20 14Z"/>`)
 	iconWholeWord         = lucide(`<path d="M3 7v10"/><path d="M3 12h4a2 2 0 0 0 0-4H3"/><path d="M3 12h4a2 2 0 0 1 0 4H3"/><path d="M21 7v10"/><path d="M13 12a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v5h-2a2 2 0 0 1-2-2v-1a2 2 0 0 1 2-2h2"/>`)
 	iconInfo              = lucide(`<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>`)
+	iconCircleHelp        = lucide(`<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>`)
 	iconSmile             = lucide(`<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/>`)
 	iconPaperclip         = lucide(`<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>`)
 	iconBookmark          = lucide(`<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>`)
