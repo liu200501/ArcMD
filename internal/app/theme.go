@@ -709,6 +709,78 @@ func field(t *ui.Theme) style.Color {
 	return pick(t, white.Alpha(0.45), white.Alpha(0.08))
 }
 
+// rightbarLook is the flat palette of the right-hand search panel, taken
+// from the 1:1 search prototype instead of the space's glass chrome.
+type rightbarLook struct {
+	panel, panelDeep                  style.Color
+	field, fieldBorder                style.Color
+	line, lineStrong                  style.Color
+	text, textStrong, muted, faint    style.Color
+	accent, accentSoft, hover, active style.Color
+	neg                               style.Color
+	cardBorder, cardHoverBorder       style.Color
+	cardActiveBorder, cardActiveBg    style.Color
+	cardHoverBg                       style.Color
+	markBg, markFg, pathMark          style.Color
+}
+
+// rightbarColors returns the search panel's own colors: the prototype's
+// dark values on a dark theme and a matched light set on paper.
+func rightbarColors(t *ui.Theme) rightbarLook {
+	if t != nil && t.Dark {
+		return rightbarLook{
+			panel:            style.Hex("#16363C"),
+			panelDeep:        style.Hex("#102A30"),
+			field:            style.Hex("#0E252B"),
+			fieldBorder:      style.Hex("#FFFFFF2E"),
+			line:             style.Hex("#FFFFFF1A"),
+			lineStrong:       style.Hex("#FFFFFF2E"),
+			text:             style.Hex("#DCE8E9"),
+			textStrong:       style.Hex("#F2F9F9"),
+			muted:            style.Hex("#99B0B4"),
+			faint:            style.Hex("#6F878C"),
+			accent:           style.Hex("#72C4D8"),
+			accentSoft:       style.Hex("#72C4D824"),
+			hover:            style.Hex("#FFFFFF0D"),
+			active:           style.Hex("#FFFFFF17"),
+			neg:              style.Hex("#D69A9A"),
+			cardBorder:       style.Hex("#FFFFFF29"),
+			cardHoverBorder:  style.Hex("#72C4D87A"),
+			cardActiveBorder: style.Hex("#72C4D8C7"),
+			cardActiveBg:     style.Hex("#72C4D81A"),
+			cardHoverBg:      style.Hex("#FFFFFF09"),
+			markBg:           style.Hex("#C99E3061"),
+			markFg:           style.Hex("#FFF1BF"),
+			pathMark:         style.Hex("#C99E304D"),
+		}
+	}
+	return rightbarLook{
+		panel:            style.Hex("#F4F9FA"),
+		panelDeep:        style.Hex("#E8F1F3"),
+		field:            style.Hex("#FFFFFF"),
+		fieldBorder:      style.Hex("#1E3A3F24"),
+		line:             style.Hex("#1E3A3F14"),
+		lineStrong:       style.Hex("#1E3A3F29"),
+		text:             style.Hex("#22383D"),
+		textStrong:       style.Hex("#10272C"),
+		muted:            style.Hex("#5E777C"),
+		faint:            style.Hex("#8BA1A5"),
+		accent:           style.Hex("#167A92"),
+		accentSoft:       style.Hex("#167A921F"),
+		hover:            style.Hex("#0000000B"),
+		active:           style.Hex("#00000013"),
+		neg:              style.Hex("#B42318"),
+		cardBorder:       style.Hex("#1E3A3F24"),
+		cardHoverBorder:  style.Hex("#167A9280"),
+		cardActiveBorder: style.Hex("#167A92CC"),
+		cardActiveBg:     style.Hex("#167A9214"),
+		cardHoverBg:      style.Hex("#00000007"),
+		markBg:           style.Hex("#D6A62A47"),
+		markFg:           style.Hex("#5A3D00"),
+		pathMark:         style.Hex("#D6A62A3D"),
+	}
+}
+
 // librarySearch is the fill of the library's search field: a faint shade
 // of the chrome's ink.
 func librarySearch(t *ui.Theme) style.Color {

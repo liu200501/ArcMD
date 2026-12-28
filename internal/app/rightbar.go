@@ -460,7 +460,8 @@ func inFolder(rel, dir string) bool {
 func (a *App) rightbarView(targetW, shown func() float32) {
 	c := ui.Current()
 	t := c.Theme()
-	col := ui.Column().Key("rightbar-dock").Style(style.NoShrink(true), style.Overflow(style.Clip))
+	look := rightbarColors(t)
+	col := ui.Column().Key("rightbar-dock").Style(style.NoShrink(true), style.Overflow(style.Clip), style.Radius(8), style.Background(look.panel))
 	col.Style(style.Width(shown)).Hidden(func() bool { return shown() < .5 }).Children(func() {
 		bar := c.TitleBar().Get()
 		width := targetW()
@@ -491,10 +492,14 @@ func (a *App) rightbarView(targetW, shown func() float32) {
 					a.rightbarTabs(t)
 				})
 				ui.Spacer()
-				closeBtn := iconButtonWithTheme(t, "rightbar-close", iconX, i18n.T("关闭侧栏"), i18n.T("关闭侧栏"), false)
+				closeBtn := ui.Box().Role(ui.RoleButton).Key("rightbar-close").Focusable().Label(i18n.T("关闭侧栏")).Tooltip(i18n.T("关闭侧栏"))
+				closeBtn.Style(style.Width(26), style.Height(26), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(look.hover)))
+				closeBtn.Children(func() {
+					ui.Icon(iconX).Style(style.FontSize(15), style.TextColor(look.muted))
+				})
 				closeBtn.OnClick(func() { a.toggleRightbar() })
 			})
-			ui.Box().Style(style.Height(1), style.Margin(0, 4), style.Background(style.Palette.Border.Alpha(0.5)))
+			ui.Box().Style(style.Height(1), style.Margin(0, 4), style.Background(look.line))
 			ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.tab }, func(tab string) {
 				switch tab {
 				case "outline":
@@ -510,6 +515,7 @@ func (a *App) rightbarView(targetW, shown func() float32) {
 }
 
 func (a *App) rightbarTabs(t *ui.Theme) {
+	look := rightbarColors(t)
 	tabs := []struct{ id, label string }{
 		{"search", i18n.T("搜索")},
 		{"outline", i18n.T("大纲")},
@@ -521,14 +527,14 @@ func (a *App) rightbarTabs(t *ui.Theme) {
 			active := a.rightbar.tab == id
 			b := ui.ButtonBase().Key("rightbar-tab:"+id).Style(style.Height(26), style.Padding(0, 9), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(tab.label)
 			if active {
-				b.Style(style.Background(glass(t)))
+				b.Style(style.Background(look.active))
 			} else {
-				b.Style(style.Hover(style.Background(hoverFill(t))))
+				b.Style(style.Hover(style.Background(look.hover)))
 			}
 			b.Children(func() {
-				ink := style.Palette.TextMuted
+				ink := look.muted
 				if active {
-					ink = style.Palette.Text
+					ink = look.textStrong
 				}
 				ui.Text(tab.label).Style(style.FontSize(12.5), style.FontWeight(func() int {
 					if active {
@@ -547,8 +553,9 @@ func (a *App) rightbarTabs(t *ui.Theme) {
 }
 
 // rightbarHighlighted builds a rich text line with all ranges highlighted by
-// the search mark color; base styles apply to the whole line.
-func rightbarHighlighted(text string, ranges [][2]int, t *ui.Theme, attrs ...style.Attr) ui.Element {
+// the given mark colors; base styles apply to the whole line. A zero markFg
+// keeps the surrounding text color, as the file path's mark does.
+func rightbarHighlighted(text string, ranges [][2]int, markBg, markFg style.Color, attrs ...style.Attr) ui.Element {
 	return ui.RichText(func() {
 		pos := 0
 		for _, r := range ranges {
@@ -558,7 +565,11 @@ func rightbarHighlighted(text string, ranges [][2]int, t *ui.Theme, attrs ...sty
 			if r[0] > pos {
 				ui.Text(text[pos:r[0]])
 			}
-			ui.Text(text[r[0]:r[1]]).Style(style.Background(searchMark(t)), style.Radius(2), style.FontWeight(600))
+			markStyle := []style.Attr{style.Background(markBg), style.Radius(2)}
+			if markFg != (style.Color{}) {
+				markStyle = append(markStyle, style.TextColor(markFg), style.FontWeight(600))
+			}
+			ui.Text(text[r[0]:r[1]]).Style(markStyle...)
 			pos = r[1]
 		}
 		if pos < len(text) {
@@ -569,15 +580,16 @@ func rightbarHighlighted(text string, ranges [][2]int, t *ui.Theme, attrs ...sty
 
 func (a *App) rightbarSearch() {
 	t := ui.Current().Theme()
+	look := rightbarColors(t)
 	ui.Column().Style(style.Gap(0), style.Grow(1), style.MinHeight(0)).Children(func() {
 		// Search box: the input sits in a filled rounded field with the case,
 		// whole-word, clear and scope buttons embedded on its right, as in
 		// Obsidian's search panel.
 		ui.Column().Style(style.Gap(5), style.Padding(8, 8, 0, 8), style.NoShrink(true)).Children(func() {
 			ui.Row().Key("rightbar-search-row").Style(style.Gap(6), style.Align(style.Center)).Children(func() {
-				box := ui.Row().Key("rightbar-search-box").Style(style.Grow(1), style.MinWidth(0), style.Height(38), style.Padding(0, 7, 0, 11), style.Gap(7), style.Align(style.Center), style.Background(field(t)), style.BorderWidth(1), style.BorderColor(style.Palette.Border), style.Radius(9))
+				box := ui.Row().Key("rightbar-search-box").Style(style.Grow(1), style.MinWidth(0), style.Height(38), style.Padding(0, 7, 0, 11), style.Gap(7), style.Align(style.Center), style.Background(look.field), style.BorderWidth(1), style.BorderColor(look.fieldBorder), style.Radius(9))
 				box.Children(func() {
-					ui.Icon(iconSearch).Style(style.FontSize(15), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+					ui.Icon(iconSearch).Style(style.FontSize(15), style.TextColor(look.muted), style.NoShrink(true))
 					inp := a.textInput(&a.rightbar.query).Placeholder(i18n.T("搜索当前空间… 试试 path:\"文件夹/\" 关键词"))
 					inp.Label(i18n.T("全文搜索")).Style(style.Grow(1), style.MinWidth(0), style.Height(24), style.FontSize(13.5), style.Background(style.Transparent), style.BorderWidth(0), style.Padding(0, 0))
 					inp.OnChange(func() {
@@ -592,58 +604,68 @@ func (a *App) rightbarSearch() {
 							a.rightbar.focus = false
 						}
 					})
-					toggle := func(key string, icon *ui.SVG, label string, active bool, on func()) {
-						b := ui.ButtonBase().Key(key).Style(style.Width(24), style.Height(24), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(label).Tooltip(label)
-						b.Style(style.Hover(style.Background(hoverFill(t))))
+					toggle := func(key, label string, active bool, content func(ink style.Color), on func()) {
+						b := ui.ButtonBase().Key(key).Style(style.Width(24), style.Height(24), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true), style.Hover(style.Background(look.hover))).Label(label).Tooltip(label)
 						if active {
-							b.Style(style.Background(t.Accent.Alpha(0.16)))
+							b.Style(style.Background(look.accentSoft))
 						}
 						b.Children(func() {
-							ink := style.Palette.TextMuted
+							ink := look.muted
 							if active {
-								ink = t.Accent
+								ink = look.accent
 							}
-							ui.Icon(icon).Style(style.FontSize(13.5), style.TextColor(ink))
+							content(ink)
 						})
 						b.OnClick(on)
 					}
-					toggle("rightbar-case", iconCaseSensitive, i18n.T("区分大小写"), a.rightbar.caseSensitive, func() {
+					toggle("rightbar-case", i18n.T("区分大小写"), a.rightbar.caseSensitive, func(ink style.Color) {
+						ui.Icon(iconCaseSensitive).Style(style.FontSize(13.5), style.TextColor(ink))
+					}, func() {
 						a.rightbar.caseSensitive = !a.rightbar.caseSensitive
 						a.rightbar.resultsKey = ""
 						a.modelChanged()
 					})
-					toggle("rightbar-word", iconWholeWord, i18n.T("全词匹配"), a.rightbar.wholeWord, func() {
+					toggle("rightbar-word", i18n.T("全词匹配"), a.rightbar.wholeWord, func(ink style.Color) {
+						ui.Text(`""`).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(ink), style.NoWrap(true))
+					}, func() {
 						a.rightbar.wholeWord = !a.rightbar.wholeWord
 						a.rightbar.resultsKey = ""
 						a.modelChanged()
 					})
 					ui.Show(func() bool { a.watchModel(); return a.rightbar.query != "" }, func() {
-						toggle("rightbar-clear", iconX, i18n.T("清除搜索"), false, func() {
+						toggle("rightbar-clear", i18n.T("清除搜索"), false, func(ink style.Color) {
+							ui.Icon(iconX).Style(style.FontSize(15), style.TextColor(ink))
+						}, func() {
 							a.rightbar.query = ""
 							a.rightbar.resultsKey = ""
 							a.rightbar.focus = true
 							a.modelChanged()
 						})
 					})
-					filterBtn := a.iconMenuButton("rightbar-filter", iconSliders, i18n.T("搜索范围与筛选"), i18n.T("搜索范围与筛选"), false, func(m *editor.PopupMenu) {
-						a.rightbarScopeMenu(m)
-					})
-					filterBtn.Style(style.Width(34), style.Height(38), style.Radius(8), style.NoShrink(true))
-					if a.rightbar.allSpaces || a.rightbar.folder != "" {
-						filterBtn.Style(style.Background(t.Accent.Alpha(0.16)))
-					}
+				})
+				filterBtn := a.menuButton(func(m *editor.PopupMenu) {
+					a.rightbarScopeMenu(m)
+				}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideBottom, Align: style.End, Offset: 4}})
+				filterBtn.Key("rightbar-filter").Label(i18n.T("搜索范围与筛选")).Tooltip(i18n.T("搜索范围与筛选")).Focusable()
+				filterBtn.Style(style.Width(34), style.Height(38), style.Radius(8), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true), style.Hover(style.Background(look.active)))
+				filterInk := look.muted
+				if a.rightbar.allSpaces || a.rightbar.folder != "" {
+					filterBtn.Style(style.Background(look.accentSoft))
+					filterInk = look.accent
+				}
+				filterBtn.Children(func() {
+					ui.Icon(iconRightbarFilter).Style(style.FontSize(17), style.TextColor(filterInk))
 				})
 			})
 			ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.folder }, func(folder string) {
 				if folder == "" {
 					return
 				}
-				ui.Row().Key("rightbar-folder-scope").Style(style.Gap(6), style.Align(style.Center), style.Padding(4, 8), style.Radius(7), style.Background(style.Palette.Border.Alpha(0.18))).Children(func() {
-					ui.Icon(iconFolder).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-					ui.Text(fmt.Sprintf(i18n.T("正在搜索「%s」"), folder)).Style(style.FontSize(12), style.TextColor(style.Palette.Text), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
-					clear := ui.ButtonBase().Key("rightbar-folder-clear").Style(style.Width(18), style.Height(18), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(i18n.T("清除文件夹范围"))
-					clear.Style(style.Hover(style.Background(hoverFill(ui.Current().Theme()))))
-					clear.Children(func() { ui.Icon(iconX).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted)) })
+				ui.Row().Key("rightbar-folder-scope").Style(style.Gap(6), style.Align(style.Center), style.Padding(4, 8), style.Radius(7), style.Background(look.active)).Children(func() {
+					ui.Icon(iconFolder).Style(style.FontSize(13), style.TextColor(look.muted), style.NoShrink(true))
+					ui.Text(fmt.Sprintf(i18n.T("正在搜索「%s」"), folder)).Style(style.FontSize(12), style.TextColor(look.text), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+					clear := ui.ButtonBase().Key("rightbar-folder-clear").Style(style.Width(18), style.Height(18), style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(look.hover))).Label(i18n.T("清除文件夹范围"))
+					clear.Children(func() { ui.Icon(iconX).Style(style.FontSize(11), style.TextColor(look.muted)) })
 					clear.OnClick(func() {
 						a.rightbar.folder = ""
 						a.rightbar.resultsKey = ""
@@ -673,6 +695,7 @@ func (a *App) rightbarSearch() {
 			return searchView{a.rightbar.query, a.rightbar.allSpaces, a.rightbar.folder, a.rightbar.sort, a.rightbar.caseSensitive, a.rightbar.wholeWord, a.rightbar.gen, a.search.indexedSeq, a.search.liveRevision, sid}
 		}, func(searchView) {
 			t := ui.Current().Theme()
+			look := rightbarColors(t)
 			q := strings.TrimSpace(a.rightbar.query)
 			if q != "" {
 				a.rightbarQueryTree(t, q)
@@ -687,7 +710,7 @@ func (a *App) rightbarSearch() {
 				total += len(g.Lines)
 			}
 			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Padding(8, 8, 7, 8)).Children(func() {
-				ui.Text(fmt.Sprintf(i18n.T("%d 项结果"), total)).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.Grow(1), style.MinWidth(0))
+				ui.Text(fmt.Sprintf(i18n.T("%d 项结果"), total)).Style(style.FontSize(12), style.TextColor(look.muted), style.Grow(1), style.MinWidth(0))
 				if len(groups) > 0 {
 					a.rightbarCollapseAllBtn(groups, t)
 				}
@@ -726,27 +749,36 @@ func (a *App) rightbarScopeLabel() string {
 // rightbarFoot is the fixed 38 DIP bar under the search results: the scope
 // menu on the left and the syntax help / matching options menus on the right.
 func (a *App) rightbarFoot(t *ui.Theme) {
-	ui.Row().Key("rightbar-foot").Style(style.Height(38), style.Padding(0, 4, 0, 8), style.Gap(6), style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1, 0, 0, 0), style.BorderColor(style.Palette.Border.Alpha(0.7))).Children(func() {
+	look := rightbarColors(t)
+	footMenu := func(key string, icon *ui.SVG, label string, build func(*editor.PopupMenu)) ui.Element {
+		b := a.menuButton(build, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideTop, Align: style.End, Offset: 6}})
+		b.Key(key).Label(label).Tooltip(label).Focusable()
+		b.Style(style.Width(26), style.Height(26), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true), style.Hover(style.Background(look.hover)))
+		b.Children(func() {
+			ui.Icon(icon).Style(style.FontSize(14), style.TextColor(look.muted))
+		})
+		return b
+	}
+	ui.Row().Key("rightbar-foot").Style(style.Height(38), style.Padding(0, 4, 0, 8), style.Gap(6), style.Align(style.Center), style.NoShrink(true), style.BorderWidth(1, 0, 0, 0), style.BorderColor(look.line)).Children(func() {
 		scopeBtn := a.menuButton(func(m *editor.PopupMenu) {
 			a.rightbarScopeMenu(m)
 		}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideTop, Align: style.Start, Offset: 6}})
 		scopeBtn.Key("rightbar-foot-scope").Label(i18n.T("搜索范围")).Tooltip(i18n.T("切换搜索范围")).Focusable()
-		scopeBtn.Style(style.Height(26), style.Padding(0, 7), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(hoverFill(t))))
+		scopeBtn.Style(style.Height(26), style.Padding(0, 7), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(look.hover)))
 		scopeBtn.Children(func() {
 			ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
-				ui.Icon(iconFolder).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-				ui.Text(i18n.T("范围：")+a.rightbarScopeLabel()).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
+				ui.Icon(iconFolder).Style(style.FontSize(13), style.TextColor(look.muted), style.NoShrink(true))
+				ui.Text(i18n.T("范围：")+a.rightbarScopeLabel()).Style(style.FontSize(11.5), style.TextColor(look.muted), style.NoWrap(true))
 			})
 		})
 		ui.Spacer()
-		helpBtn := a.iconMenuButton("rightbar-foot-help", iconCircleHelp, i18n.T("搜索语法帮助"), i18n.T("搜索语法帮助"), false, func(m *editor.PopupMenu) {
+		footMenu("rightbar-foot-help", iconCircleHelp, i18n.T("搜索语法帮助"), func(m *editor.PopupMenu) {
 			m.Item(`path:"文件夹/" · ` + i18n.T("只在指定文件夹里搜")).Disabled(true)
 			m.Item(`"精确短语" · ` + i18n.T("精确匹配一整句话")).Disabled(true)
 			m.Item(i18n.T("空格 多词 · 需同时出现")).Disabled(true)
 			m.Item(`-排除词 · ` + i18n.T("排除包含该词的文件")).Disabled(true)
-		}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideTop, Align: style.End, Offset: 6}})
-		helpBtn.Style(style.Width(26), style.Height(26), style.Radius(6), style.NoShrink(true))
-		gearBtn := a.iconMenuButton("rightbar-foot-options", iconSettings, i18n.T("匹配选项"), i18n.T("匹配选项"), false, func(m *editor.PopupMenu) {
+		})
+		footMenu("rightbar-foot-options", iconSettings, i18n.T("匹配选项"), func(m *editor.PopupMenu) {
 			menuChoiceItem(m, i18n.T("区分大小写"), a.rightbar.caseSensitive).OnClick(func() {
 				a.rightbar.caseSensitive = !a.rightbar.caseSensitive
 				a.rightbar.resultsKey = ""
@@ -757,8 +789,7 @@ func (a *App) rightbarFoot(t *ui.Theme) {
 				a.rightbar.resultsKey = ""
 				a.modelChanged()
 			})
-		}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideTop, Align: style.End, Offset: 6}})
-		gearBtn.Style(style.Width(26), style.Height(26), style.Radius(6), style.NoShrink(true))
+		})
 	})
 }
 
@@ -795,17 +826,18 @@ func (a *App) rightbarQueryTree(t *ui.Theme, raw string) {
 	if len(tokens) == 0 {
 		return
 	}
-	ui.Column().Key("rightbar-query-tree").Style(style.Gap(0), style.Padding(6, 8, 2, 8), style.NoShrink(true)).Children(func() {
-		root := ui.Row().Key("rightbar-query-root").Style(style.Gap(3), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Padding(1, 2, 1, 2)).Label(i18n.T("查询解释"))
-		root.Style(style.Hover(style.Background(hoverFill(t))))
+	look := rightbarColors(t)
+	ui.Column().Key("rightbar-query-tree").Style(style.Gap(0), style.Padding(10, 8, 2, 8), style.NoShrink(true)).Children(func() {
+		root := ui.Row().Key("rightbar-query-root").Style(style.Gap(3), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Padding(1, 0, 1, 0)).Label(i18n.T("查询解释"))
+		root.Style(style.Hover(style.Background(look.hover)))
 		root.Children(func() {
 			ui.Icon(func() *ui.SVG {
 				if a.rightbar.treeCollapsed {
 					return iconChevronRight
 				}
 				return iconChevronDown
-			}()).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
-			ui.Text(i18n.T("匹配所有:")).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+			}()).Style(style.FontSize(11.5), style.TextColor(look.muted))
+			ui.Text(i18n.T("匹配所有:")).Style(style.FontSize(11.5), style.TextColor(look.text))
 		})
 		root.OnClick(func() {
 			a.rightbar.treeCollapsed = !a.rightbar.treeCollapsed
@@ -815,33 +847,33 @@ func (a *App) rightbarQueryTree(t *ui.Theme, raw string) {
 		if a.rightbar.treeCollapsed {
 			return
 		}
-		muted := style.Palette.TextMuted
+		muted := look.muted
 		body := ui.Column().Key("rightbar-query-body").Style(style.Gap(0), style.PaddingStart(8))
 		body.Children(func() {
 			for i, tok := range tokens {
 				tok := tok
-				labelColor := style.Palette.Text
+				labelColor := look.text
 				if tok.neg {
-					labelColor = t.Danger
+					labelColor = look.neg
 				}
-				row := ui.Column().Key(fmt.Sprintf("rightbar-query-token:%d", i)).Style(style.Gap(0), style.Padding(0, 0, 1, 10), style.BorderWidth(0, 0, 0, 1), style.BorderColor(style.Palette.Border))
+				row := ui.Column().Key(fmt.Sprintf("rightbar-query-token:%d", i)).Style(style.Gap(0), style.Padding(0, 0, 1, 12), style.BorderWidth(0, 0, 0, 1), style.BorderColor(look.lineStrong))
 				row.Children(func() {
 					if tok.kind == "path" {
 						group := i18n.T("匹配文件路径:")
 						if tok.neg {
 							group = i18n.T("排除文件路径:")
 						}
-						ui.Text(group).Style(style.FontSize(11.5), style.LineHeight(1.65), style.TextColor(style.Palette.Text))
+						ui.Text(group).Style(style.FontSize(11.5), style.LineHeight(1.65), style.TextColor(look.text))
 						branch := i18n.T("包含文本") + ": "
 						shown := tok.value
 						if tok.quoted {
 							branch = i18n.T("精确匹配文本") + ": "
 							shown = `"` + tok.value + `"`
 						}
-						ui.Column().Key(fmt.Sprintf("rightbar-query-branch:%d", i)).Style(style.PaddingStart(12), style.BorderWidth(0, 0, 0, 1), style.BorderColor(style.Palette.Border.Alpha(0.7))).Children(func() {
+						ui.Column().Key(fmt.Sprintf("rightbar-query-branch:%d", i)).Style(style.PaddingStart(13), style.BorderWidth(0, 0, 0, 1), style.BorderColor(look.line)).Children(func() {
 							ui.RichText(func() {
 								ui.Text(branch).Style(style.TextColor(muted))
-								ui.Text(shown).Style(style.TextColor(labelColor), style.FontWeight(500))
+								ui.Text(shown).Style(style.TextColor(labelColor), style.FontWeight(600))
 							}).Style(style.FontSize(11.5), style.LineHeight(1.65), style.Wrap(true))
 						})
 						return
@@ -859,7 +891,7 @@ func (a *App) rightbarQueryTree(t *ui.Theme, raw string) {
 					}
 					ui.RichText(func() {
 						ui.Text(label + ": ").Style(style.TextColor(muted))
-						ui.Text(`"`+tok.value+`"`).Style(style.TextColor(labelColor), style.FontWeight(500))
+						ui.Text(`"`+tok.value+`"`).Style(style.TextColor(labelColor), style.FontWeight(600))
 					}).Style(style.FontSize(11.5), style.LineHeight(1.65), style.Wrap(true))
 				})
 			}
@@ -868,18 +900,20 @@ func (a *App) rightbarQueryTree(t *ui.Theme, raw string) {
 }
 
 func (a *App) rightbarEmptyState(t *ui.Theme, emptyQuery bool) {
+	look := rightbarColors(t)
 	ui.Column().Key("rightbar-empty").Style(style.Grow(1), style.Gap(6), style.Align(style.Center), style.Justify(style.Center), style.Padding(24, 16)).Children(func() {
-		ui.Icon(iconSearch).Style(style.FontSize(26), style.TextColor(style.Palette.TextMuted.Alpha(0.6)))
+		ui.Box().Style(style.Width(44), style.Height(44), style.Radius(12), style.Margin(0, 0, 8, 0), style.Align(style.Center), style.Justify(style.Center), style.Background(look.panelDeep), style.BorderWidth(1), style.BorderColor(look.line)).Children(func() {
+			ui.Icon(iconSearch).Style(style.FontSize(20), style.TextColor(look.muted))
+		})
 		if emptyQuery {
-			ui.Text(i18n.T("输入关键词开始搜索")).Style(style.FontSize(13), style.FontWeight(500), style.TextColor(style.Palette.Text))
-			ui.Text(i18n.T("支持 path:\"文件夹/\" 指定目录、\"精确短语\"、空格多关键词，以及 -排除词。")).Style(style.FontSize(11.5), style.LineHeight(1.45), style.TextColor(style.Palette.TextMuted), style.TextAlign(style.Center), style.Wrap(true), style.MaxWidth(240))
+			ui.Text(i18n.T("输入关键词开始搜索")).Style(style.FontSize(13.5), style.FontWeight(600), style.TextColor(look.text))
+			ui.Text(i18n.T("支持 path:\"文件夹/\" 指定目录、\"精确短语\"、空格多关键词，以及 -排除词。")).Style(style.FontSize(11.5), style.LineHeight(1.65), style.TextColor(look.muted), style.TextAlign(style.Center), style.Wrap(true), style.MaxWidth(265))
 		} else {
-			ui.Text(i18n.T("没有找到匹配内容")).Style(style.FontSize(13), style.FontWeight(500), style.TextColor(style.Palette.Text))
-			ui.Text(i18n.T("试试减少关键词、切换搜索范围，或关闭“全词匹配”。")).Style(style.FontSize(11.5), style.LineHeight(1.45), style.TextColor(style.Palette.TextMuted), style.TextAlign(style.Center), style.Wrap(true), style.MaxWidth(240))
-			btn := ui.ButtonBase().Key("rightbar-reset-query").Style(style.Height(28), style.Padding(0, 10), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.55))).Label(i18n.T("回到默认查询"))
-			btn.Style(style.Hover(style.Background(hoverFill(t))))
+			ui.Text(i18n.T("没有找到匹配内容")).Style(style.FontSize(13.5), style.FontWeight(600), style.TextColor(look.text))
+			ui.Text(i18n.T("试试减少关键词、切换搜索范围，或关闭“全词匹配”。")).Style(style.FontSize(11.5), style.LineHeight(1.65), style.TextColor(look.muted), style.TextAlign(style.Center), style.Wrap(true), style.MaxWidth(265))
+			btn := ui.ButtonBase().Key("rightbar-reset-query").Style(style.Height(28), style.Margin(8, 0, 0, 0), style.Padding(0, 11), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Background(look.panelDeep), style.BorderWidth(1), style.BorderColor(look.lineStrong), style.Hover(style.Background(look.accentSoft), style.BorderColor(look.accent))).Label(i18n.T("回到默认查询"))
 			btn.Children(func() {
-				ui.Text(i18n.T("回到默认查询")).Style(style.FontSize(11.5), style.TextColor(style.Palette.Text))
+				ui.Text(i18n.T("回到默认查询")).Style(style.FontSize(11.5), style.TextColor(look.text))
 			})
 			btn.OnClick(func() {
 				a.rightbar.query = ""
@@ -894,6 +928,7 @@ func (a *App) rightbarEmptyState(t *ui.Theme, emptyQuery bool) {
 }
 
 func (a *App) rightbarCollapseAllBtn(groups []rightbarFileResult, t *ui.Theme) {
+	look := rightbarColors(t)
 	allCollapsed := len(groups) > 0
 	for _, g := range groups {
 		if !a.rightbar.collapsed[rightbarResultKey(g.Space, g.Path)] {
@@ -907,10 +942,9 @@ func (a *App) rightbarCollapseAllBtn(groups []rightbarFileResult, t *ui.Theme) {
 		label = i18n.T("展开全部")
 		icon = iconChevronsUpDown
 	}
-	b := ui.ButtonBase().Key("rightbar-collapse-all").Style(style.Width(23), style.Height(23), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(label).Tooltip(label)
-	b.Style(style.Hover(style.Background(hoverFill(t))))
+	b := ui.ButtonBase().Key("rightbar-collapse-all").Style(style.Width(23), style.Height(23), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true), style.Hover(style.Background(look.hover))).Label(label).Tooltip(label)
 	b.Children(func() {
-		ui.Icon(icon).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+		ui.Icon(icon).Style(style.FontSize(13), style.TextColor(look.muted))
 	})
 	b.OnClick(func() {
 		if a.rightbar.collapsed == nil {
@@ -931,6 +965,7 @@ func (a *App) rightbarCollapseAllBtn(groups []rightbarFileResult, t *ui.Theme) {
 // rightbarSortMenu is the sort control beside the result count: file name,
 // reverse file name, newest first, or most matching lines first.
 func (a *App) rightbarSortMenu(t *ui.Theme) {
+	look := rightbarColors(t)
 	label := i18n.T("文件名 (A-Z)")
 	switch a.rightbar.sort {
 	case "name-desc":
@@ -955,14 +990,15 @@ func (a *App) rightbarSortMenu(t *ui.Theme) {
 			})
 		}
 	}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideBottom, Align: style.End, Offset: 4}})
-	btn.Style(style.Height(26), style.Padding(0, 7), style.Radius(6), style.Gap(4), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(hoverFill(t)))).Label(i18n.T("排序"))
+	btn.Style(style.Height(26), style.Padding(0, 7), style.Radius(6), style.Gap(4), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(look.hover))).Label(i18n.T("排序"))
 	btn.Children(func() {
-		ui.Text(label).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
-		ui.Icon(iconChevronsUpDown).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+		ui.Text(label).Style(style.FontSize(12), style.TextColor(look.muted), style.NoWrap(true))
+		ui.Icon(iconChevronsUpDown).Style(style.FontSize(11), style.TextColor(look.muted), style.NoShrink(true))
 	})
 }
 
 func (a *App) renderRightbarGroup(g rightbarFileResult, t *ui.Theme) {
+	look := rightbarColors(t)
 	key := rightbarResultKey(g.Space, g.Path)
 	collapsed := a.rightbar.collapsed[key]
 	ui.Column().Key("rb-group:" + key).Style(style.Gap(0)).Children(func() {
@@ -974,14 +1010,14 @@ func (a *App) renderRightbarGroup(g rightbarFileResult, t *ui.Theme) {
 						return iconChevronRight
 					}
 					return iconChevronDown
-				}()).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
+				}()).Style(style.FontSize(11), style.TextColor(look.muted), style.NoShrink(true))
 			})
 			_ = chevron
-			rightbarHighlighted(g.Display, g.PathRanges, t,
-				style.FontSize(13.5), style.FontWeight(500), style.TextColor(style.Palette.Text),
+			rightbarHighlighted(g.Display, g.PathRanges, look.pathMark, style.Color{},
+				style.FontSize(13.5), style.FontWeight(500), style.TextColor(look.textStrong),
 				style.LineHeight(1.55), style.Wrap(true), style.Grow(1), style.MinWidth(0),
 			)
-			ui.Text(fmt.Sprintf("%d", len(g.Lines))).Style(style.FontSize(11.5), style.LineHeight(1.8), style.TextColor(style.Palette.TextMuted), style.NoShrink(true), style.MinWidth(18), style.TextAlign(style.End))
+			ui.Text(fmt.Sprintf("%d", len(g.Lines))).Style(style.FontSize(11.5), style.LineHeight(1.8), style.TextColor(look.muted), style.NoShrink(true), style.MinWidth(18), style.TextAlign(style.End))
 		})
 		head.OnClick(func() {
 			if a.rightbar.collapsed == nil {
@@ -1006,18 +1042,18 @@ func (a *App) renderRightbarGroup(g rightbarFileResult, t *ui.Theme) {
 				ln := ln
 				lineKey := fmt.Sprintf("%s:%d", key, ln.Number)
 				active := a.rightbar.activeKey == key && a.rightbar.activeLine == ln.Number
-				border := style.Palette.Border
+				border := look.cardBorder
 				bg := style.Transparent
 				if active {
-					border = t.Accent.Alpha(0.75)
-					bg = t.Accent.Alpha(0.10)
+					border = look.cardActiveBorder
+					bg = look.cardActiveBg
 				}
 				card := ui.Column().Key("rb-line:"+lineKey).Style(style.Padding(9, 11, 9, 11), style.Radius(7), style.BorderWidth(1), style.BorderColor(border), style.Background(bg), style.Cursor(style.CursorPointer))
-				card.Style(style.Hover(style.Background(hoverFill(t))))
+				card.Style(style.Hover(style.Background(look.cardHoverBg), style.BorderColor(look.cardHoverBorder)))
 				card.Children(func() {
 					ui.Row().Style(style.Align(style.Start)).Children(func() {
-						rightbarHighlighted(ln.Text, ln.Ranges, t,
-							style.FontSize(12.5), style.LineHeight(1.68), style.TextColor(style.Palette.Text),
+						rightbarHighlighted(ln.Text, ln.Ranges, look.markBg, look.markFg,
+							style.FontSize(12.5), style.LineHeight(1.68), style.TextColor(look.text),
 							style.Wrap(true), style.Grow(1), style.MinWidth(0),
 						)
 					})
@@ -1031,12 +1067,11 @@ func (a *App) renderRightbarGroup(g rightbarFileResult, t *ui.Theme) {
 			}
 			if remain > 0 {
 				label := fmt.Sprintf(i18n.T("还有 %d 处匹配，展开查看"), remain)
-				more := ui.ButtonBase().Key("rb-more:"+key).Style(style.Padding(8, 11, 8, 11), style.Radius(7), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.75)), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(label)
-				more.Style(style.Hover(style.Background(hoverFill(t))))
+				more := ui.ButtonBase().Key("rb-more:"+key).Style(style.Padding(8, 11, 8, 11), style.Radius(7), style.BorderWidth(1), style.BorderStyle(style.Dashed), style.BorderColor(look.lineStrong), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(look.accentSoft), style.BorderColor(look.accent))).Label(label)
 				more.Children(func() {
 					ui.Row().Style(style.Gap(5), style.Align(style.Center)).Children(func() {
-						ui.Icon(iconChevronDown).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-						ui.Text(label).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+						ui.Icon(iconChevronDown).Style(style.FontSize(11), style.TextColor(look.muted), style.NoShrink(true))
+						ui.Text(label).Style(style.FontSize(11.5), style.TextColor(look.muted))
 					})
 				})
 				more.OnClick(func() {
@@ -1049,12 +1084,11 @@ func (a *App) renderRightbarGroup(g rightbarFileResult, t *ui.Theme) {
 				})
 			} else if expandedMore && len(g.Lines) > 5 {
 				label := i18n.T("收起多余匹配")
-				less := ui.ButtonBase().Key("rb-less:"+key).Style(style.Padding(8, 11, 8, 11), style.Radius(7), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.75)), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(label)
-				less.Style(style.Hover(style.Background(hoverFill(t))))
+				less := ui.ButtonBase().Key("rb-less:"+key).Style(style.Padding(8, 11, 8, 11), style.Radius(7), style.BorderWidth(1), style.BorderStyle(style.Dashed), style.BorderColor(look.lineStrong), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(look.accentSoft), style.BorderColor(look.accent))).Label(label)
 				less.Children(func() {
 					ui.Row().Style(style.Gap(5), style.Align(style.Center)).Children(func() {
-						ui.Icon(iconChevronUp).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-						ui.Text(label).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+						ui.Icon(iconChevronUp).Style(style.FontSize(11), style.TextColor(look.muted), style.NoShrink(true))
+						ui.Text(label).Style(style.FontSize(11.5), style.TextColor(look.muted))
 					})
 				})
 				less.OnClick(func() {
