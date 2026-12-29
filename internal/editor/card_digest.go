@@ -349,24 +349,32 @@ func cardEmbedMaxLines(size string, coverShown bool) int {
 	return 4
 }
 
-func expandedCardHeadingMetrics(level int) (size, lineH, top, bottom float32) {
-	level = min(6, max(1, level))
-	sizes := []float32{20, 18, 16.5, 15, 14.5, 14.5}
-	lines := []float32{27.6, 25.2, 23.4, 21.8, 21.5, 21.5}
-	tops := []float32{14, 12, 11, 10, 9, 9}
-	bottoms := []float32{6, 5, 4, 4, 3, 3}
+// expandedCardHeadingMetrics are a heading's size, leading multiplier and the
+// space above and below it in an expanded card. The card has its own scale, but
+// it follows the reader's heading sizes, so a card tracks the page.
+func (p *Page) expandedCardHeadingMetrics(level int) (size, lineH, top, bottom float32) {
+	level = min(HeadingLevels, max(1, level))
 	i := level - 1
-	return sizes[i], lines[i] / sizes[i], tops[i], bottoms[i]
+	scale := p.HeadingSize(level) / DefaultHeadingSizes[i]
+	sizes := [HeadingLevels]float32{20, 18, 16.5, 15, 14.5, 14.5}
+	lines := [HeadingLevels]float32{27.6, 25.2, 23.4, 21.8, 21.5, 21.5}
+	tops := [HeadingLevels]float32{14, 12, 11, 10, 9, 9}
+	bottoms := [HeadingLevels]float32{6, 5, 4, 4, 3, 3}
+	size = sizes[i] * scale
+	return size, lines[i] * scale / size, tops[i] * scale, bottoms[i] * scale
 }
 
-func compactCardHeadingMetrics(level int) (size, lineH, top, bottom float32) {
-	level = min(6, max(1, level))
-	sizes := []float32{17, 15.5, 14.5, 14, 13.5, 13.5}
-	lines := []float32{23.5, 21.7, 20.6, 20.3, 20.25, 20.25}
-	tops := []float32{12, 11, 10, 9, 8, 8}
-	bottoms := []float32{5, 4, 4, 3, 3, 3}
+// compactCardHeadingMetrics is expandedCardHeadingMetrics for a compact card.
+func (p *Page) compactCardHeadingMetrics(level int) (size, lineH, top, bottom float32) {
+	level = min(HeadingLevels, max(1, level))
 	i := level - 1
-	return sizes[i], lines[i] / sizes[i], tops[i], bottoms[i]
+	scale := p.HeadingSize(level) / DefaultHeadingSizes[i]
+	sizes := [HeadingLevels]float32{17, 15.5, 14.5, 14, 13.5, 13.5}
+	lines := [HeadingLevels]float32{23.5, 21.7, 20.6, 20.3, 20.25, 20.25}
+	tops := [HeadingLevels]float32{12, 11, 10, 9, 8, 8}
+	bottoms := [HeadingLevels]float32{5, 4, 4, 3, 3, 3}
+	size = sizes[i] * scale
+	return size, lines[i] * scale / size, tops[i] * scale, bottoms[i] * scale
 }
 
 // paintCoverExtraBadge draws a compact dark translucent "+N 图" pill in the

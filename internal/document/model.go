@@ -35,9 +35,10 @@ import (
 // explicit table pixel widths, and row heights, version 18 table header
 // column toggle and table visual styles, version 19 custom inline colors,
 // version 20 callouts with structured children, version 21 web link
-// presentation, and version 22 code block names and custom heights.
+// presentation, version 22 code block names and custom heights, and version 23
+// DeepSeek-style code blocks.
 // Older documents are migrated in memory and written back only when edited.
-const CurrentVersion = 22
+const CurrentVersion = 23
 
 // TableStyle values for Block.TableStyle on table blocks.
 const (
@@ -269,18 +270,21 @@ type Block struct {
 	// is its custom visible body height and CodeNameWidth its custom name-box
 	// width in DIP (zero leaves the name empty, the height automatic and the
 	// name box at its default width).
-	CodeName      string    `json:"codeName,omitempty"`
-	CodeHeight    float32   `json:"codeHeight,omitempty"`
-	CodeNameWidth float32   `json:"codeNameWidth,omitempty"`
-	URL           string    `json:"url,omitempty"`
-	Align         string    `json:"align,omitempty"`
-	VAlign        string    `json:"valign,omitempty"`
-	Widths        []float32 `json:"widths,omitempty"`
-	TableWidth    float32   `json:"tableWidth,omitempty"` // Explicit table total width in DIP (version 17); 0 fits container.
-	NoHeader      bool      `json:"noHeader,omitempty"`   // Table first row is regular data, not a header (version 17).
-	HeaderCol     bool      `json:"headerCol,omitempty"`  // Table first column is styled as a header column (version 18).
-	TableStyle    string    `json:"tableStyle,omitempty"` // Table visual style: "" (grid), "horizontal", "three-line", "striped" (version 18).
-	RowHeight     float32   `json:"rowHeight,omitempty"`  // Custom minimum height of a table row in DIP (version 17); 0 is auto.
+	CodeName      string  `json:"codeName,omitempty"`
+	CodeHeight    float32 `json:"codeHeight,omitempty"`
+	CodeNameWidth float32 `json:"codeNameWidth,omitempty"`
+	// DeepSeek marks a code block fenced with "d```" rather than "```": it is
+	// drawn as a DeepSeek web chat card (version 23).
+	DeepSeek   bool      `json:"deepSeek,omitempty"`
+	URL        string    `json:"url,omitempty"`
+	Align      string    `json:"align,omitempty"`
+	VAlign     string    `json:"valign,omitempty"`
+	Widths     []float32 `json:"widths,omitempty"`
+	TableWidth float32   `json:"tableWidth,omitempty"` // Explicit table total width in DIP (version 17); 0 fits container.
+	NoHeader   bool      `json:"noHeader,omitempty"`   // Table first row is regular data, not a header (version 17).
+	HeaderCol  bool      `json:"headerCol,omitempty"`  // Table first column is styled as a header column (version 18).
+	TableStyle string    `json:"tableStyle,omitempty"` // Table visual style: "" (grid), "horizontal", "three-line", "striped" (version 18).
+	RowHeight  float32   `json:"rowHeight,omitempty"`  // Custom minimum height of a table row in DIP (version 17); 0 is auto.
 	// Color is a callout's color, one of CalloutColors (version 2).
 	Color string `json:"color,omitempty"`
 	// Folded is the saved fold state. On a toggle it is the authored default.
@@ -705,6 +709,9 @@ func (d *Document) migrate() error {
 	if d.Version < 20 && hasStructuredCallout(d.Blocks) {
 		return errors.New("document: structured callouts require version 20")
 	}
+	if d.Version < 23 && hasDeepSeekCode(d.Blocks) {
+		return errors.New("document: DeepSeek style code blocks require version 23")
+	}
 	d.Version = CurrentVersion
 	return nil
 }
@@ -730,6 +737,15 @@ func hasV17TableFields(blocks []*Block) bool {
 func hasV18TableFields(blocks []*Block) bool {
 	for _, b := range blocks {
 		if b != nil && (b.HeaderCol || b.TableStyle != "" || hasV18TableFields(b.Children)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDeepSeekCode(blocks []*Block) bool {
+	for _, b := range blocks {
+		if b != nil && (b.DeepSeek || hasDeepSeekCode(b.Children)) {
 			return true
 		}
 	}
@@ -799,7 +815,9 @@ func (d *Document) encode(file bool) (string, error) {
 		// Saves can run concurrently with editing. Only change the copy's header.
 		wire := *d
 		wire.Version = max(15, inlineStyleVersion(d.Blocks))
-		if wire.Version < 20 && hasStructuredCallout(d.Blocks) {
+		if hasDeepSeekCode(d.Blocks) {
+			wire.Version = 23
+		} else if wire.Version < 20 && hasStructuredCallout(d.Blocks) {
 			wire.Version = 20
 		} else if wire.Version < 18 && hasV18TableFields(d.Blocks) {
 			wire.Version = 18
@@ -968,6 +986,7 @@ func (dh *docHasher) block(b *Block, includeLeafRuns bool, leafOverrides map[str
 	dh.str(b.CodeName)
 	dh.float32(b.CodeHeight)
 	dh.float32(b.CodeNameWidth)
+	dh.bool(b.DeepSeek)
 	dh.str(b.URL)
 	dh.str(b.Align)
 	dh.str(b.VAlign)
@@ -1097,6 +1116,7 @@ func SameBlock(a, b *Block) bool {
 		a.ID != b.ID || a.Kind != b.Kind ||
 		a.Level != b.Level || a.Indent != b.Indent || a.Start != b.Start ||
 		a.Checked != b.Checked || a.Language != b.Language || a.CodeName != b.CodeName || a.CodeHeight != b.CodeHeight || a.CodeNameWidth != b.CodeNameWidth ||
+		a.DeepSeek != b.DeepSeek ||
 		a.URL != b.URL || a.Align != b.Align || a.VAlign != b.VAlign ||
 		a.TableWidth != b.TableWidth || a.NoHeader != b.NoHeader || a.HeaderCol != b.HeaderCol || a.TableStyle != b.TableStyle || a.RowHeight != b.RowHeight ||
 		a.Color != b.Color || a.Folded != b.Folded ||
@@ -1192,6 +1212,9 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 		}
 		if b.Folded && !canHoldFold(b) {
 			return errors.New("document: only headings and list items fold")
+		}
+		if b.DeepSeek && b.Kind != "code" {
+			return errors.New("document: DeepSeek style outside a code block")
 		}
 		if (b.ColSpan != 0 || b.RowSpan != 0) && b.Kind != "cell" {
 			return errors.New("document: cell attributes outside a cell")

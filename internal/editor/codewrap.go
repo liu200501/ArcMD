@@ -23,6 +23,11 @@ func (e *Editor) isCodeNoWrap(b *document.Block) bool {
 	if ov, ok := e.codeWrapOverride[b.ID]; ok {
 		return ov
 	}
+	if b.DeepSeek {
+		// A DeepSeek-style block keeps the web chat's unwrapped lines: long
+		// lines scroll sideways instead of folding under the card's width.
+		return true
+	}
 	return e.codeNoWrap
 }
 

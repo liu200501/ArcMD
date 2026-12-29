@@ -124,7 +124,7 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 	result.HeadingNumbering = headingNumbering
 	result.ListNumbering = listNumbering
 
-	parsed, parseText, bracketEdits := parseMarkdownWithBracketMathGuard(text)
+	parsed, parseText, bracketEdits, deepSeekFences := parseMarkdownWithBracketMathGuard(text)
 
 	nextID := func() string {
 		if forSearch {
@@ -468,6 +468,12 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 				b.Kind, b.Language = "code", node.Language()
 				b.Language, b.Folded, b.CodeName, b.CodeHeight, b.CodeNameWidth = splitCodeInfo(node.Info())
 				b.Runs = []document.Run{{Text: strings.TrimSuffix(parsed.Lines(index), "\n")}}
+				// A node's offset is in parseText, where the bracket guard may have
+				// lengthened an earlier "\["; the DeepSeek fence offsets are in the
+				// body's own coordinates. A fence node starts on its first backtick
+				// and the guard recorded the "d" just before that.
+				b.DeepSeek = node.Fenced &&
+					isDeepSeekFenceOffset(mapBracketGuardOrigOffset(node.Start, bracketEdits)-1, deepSeekFences)
 			case parser.ThematicBreak:
 				b.Kind = "rule"
 				b.Runs = []document.Run{{Text: ""}}
@@ -1357,7 +1363,7 @@ func splitObsidianImageParagraph(text string, start, end int, in []parser.Inline
 		}
 		snippet := strings.Join(prose, "\n")
 		prose = prose[:0]
-		sub, _, _ := parseMarkdownWithBracketMathGuard(snippet)
+		sub, _, _, _ := parseMarkdownWithBracketMathGuard(snippet)
 		for cIdx := range sub.Children(0) {
 			cNode := sub.Block(cIdx)
 			switch cNode.Kind {
@@ -4319,12 +4325,19 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 		}
 		text = "> [!" + name + "]\n> " + prefix + strings.ReplaceAll(inline, "\n", "\n> ")
 	case "code":
+		// A DeepSeek-style block keeps its leading "d" outside the fence, so
+		// the fence grows until the body holds no run of backticks long enough
+		// to close it, whichever form the block is written with.
+		prefix := ""
+		if b.DeepSeek {
+			prefix = "d"
+		}
 		fence := "```"
 		for strings.Contains(b.Text(), fence) {
 			fence += "`"
 		}
 		info := codeInfoString(b)
-		text = fence + info + "\n" + b.Text() + "\n" + fence
+		text = prefix + fence + info + "\n" + b.Text() + "\n" + fence
 	case "image":
 		text = exportImageMarkdown(b, b.Align)
 	case "rule":
@@ -6043,6 +6056,9 @@ func sameBlockSemantics(a, b *document.Block) bool {
 	if isNormalCodeBlock(a) && (a.Folded != b.Folded || a.CodeName != b.CodeName || a.CodeHeight != b.CodeHeight) {
 		return false
 	}
+	if isNormalCodeBlock(a) && a.DeepSeek != b.DeepSeek {
+		return false
+	}
 	if !slices.Equal(a.Widths, b.Widths) {
 		return false
 	}
@@ -6191,6 +6207,13 @@ func blockSemanticHash(b *document.Block) uint64 {
 		rowH = 0
 	}
 	h = fnvMixUint32(h, math.Float32bits(rowH))
+	if isNormalCodeBlock(b) {
+		if b.DeepSeek {
+			h = fnvMixByte(h, 1)
+		} else {
+			h = fnvMixByte(h, 0)
+		}
+	}
 	h = hashNormalizedRuns(h, b.Runs)
 	h = fnvMixUint64(h, uint64(len(b.Comments)))
 	for _, c := range b.Comments {

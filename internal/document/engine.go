@@ -1442,6 +1442,141 @@ func (e *Engine) Paste(fragment *Document) {
 	})
 }
 
+// PasteInCallout inserts a fragment inside the callout holding the caret, so
+// pasted multi-line text stays in the callout instead of spilling out of it. A
+// one-paragraph callout becomes a container that keeps its color, icon and
+// alignment; a container replaces only the paragraph the caret stands in. It
+// reports false when the caret is not in a callout.
+func (e *Engine) PasteInCallout(fragment *Document) bool {
+	if e.ReadOnly || fragment == nil || len(fragment.Blocks) == 0 {
+		return false
+	}
+	if e.CaretCallout() == nil {
+		return false
+	}
+	e.Edit(func() { e.pasteInCallout(fragment) })
+	return true
+}
+
+func (e *Engine) pasteInCallout(fragment *Document) {
+	callout := e.CaretCallout()
+	if callout == nil {
+		return
+	}
+	pasted := calloutPasteBlocks(fragment)
+	if len(pasted) == 0 {
+		return
+	}
+	leaf := e.LeafAt(e.Caret)
+	split := max(0, min(e.Caret-leaf.Start, leaf.End-leaf.Start))
+	if leaf.Block == callout {
+		// A one-paragraph callout wraps the caret: what came before the caret,
+		// the pasted blocks, then what came after it.
+		prefix := Compact(SliceRuns(callout.Runs, 0, split))
+		suffix := Compact(SliceRuns(callout.Runs, split, leaf.End-leaf.Start))
+		children := make([]*Block, 0, len(pasted)+2)
+		if runsHasText(prefix) {
+			head := NewBlock("paragraph", "")
+			head.Runs = prefix
+			children = append(children, head)
+		}
+		children = append(children, pasted...)
+		if runsHasText(suffix) {
+			tail := NewBlock("paragraph", "")
+			tail.Runs = suffix
+			children = append(children, tail)
+		}
+		callout.Runs, callout.Comments = nil, nil
+		callout.Children = children
+	} else {
+		// A container keeps its other children; only the paragraph holding the
+		// caret gives way to the pasted blocks.
+		index := -1
+		for i, child := range callout.Children {
+			if child == leaf.Block {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			return
+		}
+		host := callout.Children[index]
+		prefix := Compact(SliceRuns(host.Runs, 0, split))
+		suffix := Compact(SliceRuns(host.Runs, split, leaf.End-leaf.Start))
+		replace := make([]*Block, 0, len(pasted)+2)
+		if runsHasText(prefix) {
+			head := host.Clone()
+			head.Runs = prefix
+			head.Comments = SliceComments(host.Comments, 0, split)
+			replace = append(replace, head)
+		}
+		replace = append(replace, pasted...)
+		if runsHasText(suffix) {
+			tail := host.Clone()
+			tail.ID = NewID()
+			tail.Runs = suffix
+			tail.Comments = SliceComments(host.Comments, split, leaf.End-leaf.Start)
+			replace = append(replace, tail)
+		}
+		children := make([]*Block, 0, len(callout.Children)+len(replace))
+		children = append(children, callout.Children[:index]...)
+		children = append(children, replace...)
+		children = append(children, callout.Children[index+1:]...)
+		callout.Children = children
+	}
+	// The caret goes after the pasted blocks, before the text that followed it.
+	fresh := make(map[*Block]bool, len(pasted))
+	for _, b := range pasted {
+		markPastedBlock(b, fresh)
+	}
+	var caret int
+	found := false
+	for _, l := range e.Doc.Leaves() {
+		if fresh[l.Block] {
+			caret, found = l.End, true
+		}
+	}
+	if found {
+		e.SetSelection(caret, caret)
+	}
+}
+
+// calloutPasteBlocks clones a fragment for a callout's body: every block takes
+// a fresh ID, and indentation counts from the shallowest pasted block so a list
+// copied from elsewhere starts at the callout's own level.
+func calloutPasteBlocks(fragment *Document) []*Block {
+	out := fragment.Clone().Blocks
+	if len(out) == 0 {
+		return nil
+	}
+	minIndent := out[0].Indent
+	for _, b := range out[1:] {
+		minIndent = min(minIndent, b.Indent)
+	}
+	var freshIDs func(*Block)
+	freshIDs = func(b *Block) {
+		b.ID = NewID()
+		for _, child := range b.Children {
+			freshIDs(child)
+		}
+	}
+	for _, b := range out {
+		freshIDs(b)
+		b.Indent = max(0, b.Indent-minIndent)
+	}
+	return out
+}
+
+// markPastedBlock records b and everything under it, so the caret can be put
+// after the last pasted line.
+func markPastedBlock(b *Block, set map[*Block]bool) {
+	set[b] = true
+	for _, child := range b.Children {
+		markPastedBlock(child, set)
+	}
+}
+
 func (e *Engine) setBlockKind(b *Block, kind string, level int) {
 	if b.Kind != kind {
 		switch {

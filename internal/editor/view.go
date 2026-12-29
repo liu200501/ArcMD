@@ -688,6 +688,7 @@ type decoration struct {
 	codeLineCount  int
 	codeNoWrap     bool
 	codeNameWidth  float32
+	codeDeepSeek   bool
 	yApplied       float64
 }
 
@@ -925,6 +926,7 @@ type shapeStyle struct {
 	latinWeight                            int
 	align, kind, language, revealed, notes string
 	checked, header, noWrap                bool
+	deepSeek                               bool
 	visualAutoSpace, smartWrap             bool
 }
 
@@ -4317,10 +4319,15 @@ func (e *Editor) paint(p *ui.Painter, bounds ui.Rect, t *ui.Theme, caret bool) {
 			caretMoving = moving
 			if moving || (caret && e.caretVisible(p, cur)) {
 				cur = offset(cur)
+				caretInk := t.Text
+				if caretBlock.DeepSeek {
+					// A DeepSeek card stays dark, so its caret needs the card's ink.
+					caretInk = e.deepSeekStyle().Text
+				}
 				if hasInlineCaret {
-					p.Clip(offset(e.inlinePopSource), 0, func() { p.Fill(cur, t.Text, 0.85) })
+					p.Clip(offset(e.inlinePopSource), 0, func() { p.Fill(cur, caretInk, 0.85) })
 				} else {
-					p.Fill(cur, t.Text, 0.85)
+					p.Fill(cur, caretInk, 0.85)
 				}
 			}
 		}
@@ -4428,37 +4435,41 @@ func (e *Editor) hoveredHandleButton(x, y float32) bool {
 	return false
 }
 
-// foldedHeadingEllipsisRect returns the document-space hit & hover-box rect
-// for the three trailing dots aligned along the bottom baseline of a folded
-// heading's last visual line.
+// foldedHeadingEllipsisRect returns the document-space box of the three
+// trailing dots drawn at the end of a folded heading's last visual line. The
+// box is both what is painted and what a click toggles, so the hot area never
+// strays onto the heading's other words.
 func (e *Editor) foldedHeadingEllipsisRect(r row) (ui.Rect, bool) {
 	if e.printing || r.layout == nil || r.leaf.Block == nil || r.leaf.Block.Kind != "heading" || !e.IsFolded(r.leaf.Block) {
 		return ui.Rect{}, false
 	}
-	lines := r.layout.Lines()
-	if len(lines) == 0 {
-		return ui.Rect{}, false
-	}
-	last := lines[len(lines)-1]
 	z := e.zoomFactor()
-	pillW := 24 * z
-	pillH := 18 * z
-	endX := r.x + last.Rect.X + last.Rect.W
-	maxRight := r.rect.X + r.rect.W + 4*z
+	pillW, pillH := 22*z, 18*z
+	cardLeft, cardRight := r.rect.X, r.rect.X+r.rect.W
 	if r.rect.W <= 0 {
-		maxRight = e.padding + e.bodyWidth() + 4*z
+		cardLeft, cardRight = e.padding, e.padding+e.bodyWidth()
 	}
-	pillX := min(endX+6*z, maxRight)
+	// An empty foldable heading has no glyphs to follow, so its dots sit where
+	// its text would start.
+	endX := r.x
+	baseline := r.y + max(r.size, 11*z)*0.82
 	// MyGo's text.Line.Baseline already includes line.Y (layout-relative),
 	// so do not add last.Rect.Y again or multi-line wrapped headings shift
 	// the trailing ellipsis down onto a phantom extra line.
-	baselineY := r.y + last.Baseline
-	if last.Baseline <= 0 {
-		baselineY = r.y + last.Rect.Y + last.Rect.H*0.82
+	if lines := r.layout.Lines(); len(lines) > 0 {
+		last := lines[len(lines)-1]
+		endX = r.x + last.Rect.X + last.Rect.W
+		baseline = r.y + last.Baseline
+		if last.Baseline <= 0 {
+			baseline = r.y + last.Rect.Y + last.Rect.H*0.82
+		}
 	}
-	// Anchor the three dots near the bottom baseline of the last visual line.
-	dotCenterY := baselineY - 2*z
-	return ui.Rect{X: pillX, Y: dotCenterY - pillH/2, W: pillW, H: pillH}, true
+	// Sit just right of the last glyph, but never past the card: a heading that
+	// fills its line pulls the dots back inside instead of over the margin.
+	x := min(endX+6*z, cardRight-pillW-2*z)
+	x = max(x, cardLeft+2*z)
+	dotCenterY := baseline - 2*z
+	return ui.Rect{X: x, Y: dotCenterY - pillH/2, W: pillW, H: pillH}, true
 }
 
 func (e *Editor) foldedHeadingEllipsisAt(x, y float32) (string, bool) {
@@ -4629,12 +4640,12 @@ func (e *Editor) paintHint(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) {
 	switch {
 	case b.Kind == "heading":
 		if e.compactCardMode() {
-			size, _, _, _ = compactCardHeadingMetrics(b.Level)
+			size, _, _, _ = e.page.compactCardHeadingMetrics(b.Level)
 			hint = blockLabel(b)
 		} else {
-			size = []float32{26, 22, 20, 18, 16, 16}[max(1, min(6, b.Level))-1]
+			size = e.page.HeadingSize(b.Level)
 			if e.isPageTitle(b) {
-				size, hint = 34, i18n.T("请输入标题")
+				size, hint = e.page.PageTitleSize(), i18n.T("请输入标题")
 			} else {
 				hint = blockLabel(b)
 			}

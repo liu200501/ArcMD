@@ -41,11 +41,34 @@ const (
 	MaxAssistantFontSize     float32 = 28
 )
 
+// Heading size bounds in DIPs; a level left at 0 keeps its default.
+const (
+	MinHeadingSize float32 = 14
+	MaxHeadingSize float32 = 48
+)
+
+// HeadingLevels is the number of heading levels, H1 to H6, that each have
+// their own size.
+const HeadingLevels = 6
+
+// defaultHeadingSizes are H1–H6's sizes in DIPs as the editor laid them out
+// before they were settings: 26, 22, 20, 18, 16 and 16. A first H1 that is the
+// page title is drawn 8 DIP larger, so 34 by default.
+var defaultHeadingSizes = [HeadingLevels]float32{26, 22, 20, 18, 16, 16}
+
 // Assistant panel width bounds and default in DIPs; 0 in prefs.json means DefaultAssistantWidth.
 const (
 	MinAssistantWidth     float32 = 300
 	MaxAssistantWidth     float32 = 720
 	DefaultAssistantWidth float32 = 380
+)
+
+// Right-side panel (search, outline, backlinks) width bounds and default in
+// DIPs; 0 in prefs.json means DefaultRightbarWidth.
+const (
+	MinRightbarWidth     float32 = 320
+	MaxRightbarWidth     float32 = 520
+	DefaultRightbarWidth float32 = 438
 )
 
 // Side panel bounds and defaults in DIPs: its height below the document and its
@@ -184,6 +207,10 @@ type Prefs struct {
 	OutlinePosition string  `json:"outlinePosition,omitempty"`
 	OutlineWidth    float32 `json:"outlineWidth,omitempty"`
 	AssistantWidth  float32 `json:"assistantWidth,omitempty"`
+	// HeadingSizes are H1–H6's sizes in DIPs (14–48), H1 first; an empty list
+	// keeps their defaults, 26, 22, 20, 18, 16 and 16. A document's first H1, its
+	// page title, is drawn 8 DIP larger than H1, so 34 by default.
+	HeadingSizes []float32 `json:"headingSizes,omitempty"`
 	// The side panel sits right of the document, or below it with PanelPlace
 	// PanelBottom, and keeps a size for each place.
 	PanelPlace     string  `json:"panelPlace,omitempty"`
@@ -193,6 +220,9 @@ type Prefs struct {
 	GitRepository string `json:"gitRepository,omitempty"`
 	// SidebarWidth is the docked file sidebar's width. 0 keeps the default 230.
 	SidebarWidth float32 `json:"sidebarWidth,omitempty"`
+	// RightbarWidth is the width of the right-side panel (search, outline and
+	// backlinks). 0 keeps the default 438.
+	RightbarWidth float32 `json:"rightbarWidth,omitempty"`
 	// SidebarClosed folds the file sidebar away across launches; false keeps
 	// the sidebar open by default.
 	SidebarClosed bool `json:"sidebarClosed,omitempty"`
@@ -884,9 +914,109 @@ func (p *Prefs) EffectiveSidebarWidth() float32 {
 	return NormalizeSidebarWidth(p.SidebarWidth)
 }
 
+// DefaultHeadingSize returns level's (1–6) default size in DIPs.
+func DefaultHeadingSize(level int) float32 {
+	if level < 1 || level > HeadingLevels {
+		return defaultHeadingSizes[0]
+	}
+	return defaultHeadingSizes[level-1]
+}
+
+// NormalizeHeadingSize clamps size to [MinHeadingSize, MaxHeadingSize] rounded
+// to whole DIPs, returning level's default for invalid or non-positive values.
+func NormalizeHeadingSize(level int, size float32) float32 {
+	if math.IsNaN(float64(size)) || math.IsInf(float64(size), 0) || size <= 0 {
+		return DefaultHeadingSize(level)
+	}
+	d := float32(math.Round(float64(size)))
+	return min(MaxHeadingSize, max(MinHeadingSize, d))
+}
+
+// EffectiveHeadingSizes returns H1–H6's sizes in DIPs, each level's default
+// where unset, so an old prefs.json renders exactly as before.
+func (p *Prefs) EffectiveHeadingSizes() [HeadingLevels]float32 {
+	var out [HeadingLevels]float32
+	for i := range out {
+		out[i] = defaultHeadingSizes[i]
+		if p != nil && i < len(p.HeadingSizes) && p.HeadingSizes[i] > 0 {
+			out[i] = NormalizeHeadingSize(i+1, p.HeadingSizes[i])
+		}
+	}
+	return out
+}
+
+// SetHeadingSize sets level's (1–6) size in DIPs, clamped to the allowed range;
+// a level left at its default is stored as 0, so the file only says what changed.
+func (p *Prefs) SetHeadingSize(level int, size float32) {
+	if p == nil || level < 1 || level > HeadingLevels {
+		return
+	}
+	sizes := p.HeadingSizes
+	if len(sizes) < HeadingLevels {
+		grown := make([]float32, HeadingLevels)
+		copy(grown, sizes)
+		sizes = grown
+	}
+	sizes[level-1] = size
+	p.HeadingSizes = normalizeHeadingSizes(sizes)
+}
+
+// normalizeHeadingSizes keeps six levels, writing 0 for a default one and
+// dropping the trailing zeros, so the file only states what changed.
+func normalizeHeadingSizes(sizes []float32) []float32 {
+	if len(sizes) == 0 {
+		return nil
+	}
+	out := make([]float32, HeadingLevels)
+	for i := range out {
+		if i >= len(sizes) {
+			continue
+		}
+		v := sizes[i]
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v <= 0 {
+			continue
+		}
+		if v = NormalizeHeadingSize(i+1, v); v == DefaultHeadingSize(i+1) {
+			v = 0
+		}
+		out[i] = v
+	}
+	for len(out) > 0 && out[len(out)-1] == 0 {
+		out = out[:len(out)-1]
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // OutlineOnRight reports whether the outline panel sits on the right side of the page.
 func (p *Prefs) OutlineOnRight() bool {
 	return p != nil && p.OutlinePosition == "right"
+}
+
+// NormalizeRightbarWidth clamps width to [MinRightbarWidth, MaxRightbarWidth]
+// rounded to whole DIPs, returning DefaultRightbarWidth for invalid or non-positive values.
+func NormalizeRightbarWidth(w float32) float32 {
+	if math.IsNaN(float64(w)) || math.IsInf(float64(w), 0) || w <= 0 {
+		return DefaultRightbarWidth
+	}
+	d := float32(math.Round(float64(w)))
+	if d < MinRightbarWidth {
+		return MinRightbarWidth
+	}
+	if d > MaxRightbarWidth {
+		return MaxRightbarWidth
+	}
+	return d
+}
+
+// EffectiveRightbarWidth returns the right-side panel width in DIPs (438 when unset).
+func (p *Prefs) EffectiveRightbarWidth() float32 {
+	if p == nil {
+		return DefaultRightbarWidth
+	}
+	return NormalizeRightbarWidth(p.RightbarWidth)
 }
 
 func (p *Prefs) normalize() {
@@ -987,6 +1117,15 @@ func (p *Prefs) normalize() {
 			p.SidebarWidth = w
 		}
 	}
+	if p.RightbarWidth != 0 {
+		w := NormalizeRightbarWidth(p.RightbarWidth)
+		if w == DefaultRightbarWidth {
+			p.RightbarWidth = 0
+		} else {
+			p.RightbarWidth = w
+		}
+	}
+	p.HeadingSizes = normalizeHeadingSizes(p.HeadingSizes)
 	if !(p.FontSize >= 12 && p.FontSize <= 28) {
 		p.FontSize = 0
 	}

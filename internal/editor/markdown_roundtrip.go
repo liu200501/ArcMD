@@ -16,13 +16,151 @@ type mdLineSpan struct {
 // parseMarkdownWithBracketMathGuard parses Markdown while keeping CommonMark
 // backslash-escaped leading brackets ("\[...") that have no matching closing
 // display-math delimiter ("\]") from being consumed as parser.MathBlock.
-// It returns the AST, the exact text fed to the parser, and the sorted original
-// byte offsets of any "\[" sequences rewritten to "&#91;".
-func parseMarkdownWithBracketMathGuard(text string) (*parser.Document, string, []int) {
-	parseText, edits := guardLiteralBracketEscapes(text)
+// It returns the AST, the exact text fed to the parser, the sorted original
+// byte offsets of any "\[" sequences rewritten to "&#91;", and the original
+// byte offsets of the "d" opening DeepSeek-style ("d```") fences.
+func parseMarkdownWithBracketMathGuard(text string) (*parser.Document, string, []int, []int) {
+	guarded, deepSeek := guardDeepSeekFences(text)
+	parseText, edits := guardLiteralBracketEscapes(guarded)
 	parsed := parser.New(arcmdMarkdownExtensions)
 	parsed.Set(parseText)
-	return parsed, parseText, edits
+	return parsed, parseText, edits, deepSeek
+}
+
+// guardDeepSeekFences rewrites the leading "d" of a "d```" fence line to a
+// space so MyGo's CommonMark block scanner, which only opens a fence on a
+// backtick or tilde, reads the block as an ordinary fenced code block. The
+// rewrite is one byte for one byte, so every byte offset stays valid. It
+// returns the rewritten text and the original offsets of the rewritten "d"s.
+//
+// A line only matches when its container prefix (blockquote markers, list
+// markers, indentation) is followed by "d" and then three or more backticks
+// with no further backtick on the line, so "d ```", "dxxx" and prose keep
+// their meaning. Fence bodies are skipped, so a "d```" inside a code block is
+// left alone.
+func guardDeepSeekFences(text string) (string, []int) {
+	if !strings.Contains(text, "d`") {
+		return text, nil
+	}
+	lines := splitMarkdownLineSpans(text)
+	var edits []int
+
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	fenceQuoteDepth := 0
+	inDollarMath := false
+	dollarQuoteDepth := 0
+	activeListCol := 0
+	activeListQuoteDepth := 0
+
+	for i := 0; i < len(lines); i++ {
+		ln := lines[i]
+		line := text[ln.start:ln.end]
+
+		if inFence {
+			qd, qOff := stripQuoteMarkers(line, fenceQuoteDepth)
+			if qd < fenceQuoteDepth {
+				inFence = false
+			} else {
+				if isBracketGuardClosingFence(line[qOff:], fenceChar, fenceLen) {
+					inFence = false
+				}
+				continue
+			}
+		}
+
+		if inDollarMath {
+			qd, qOff := stripQuoteMarkers(line, dollarQuoteDepth)
+			if qd < dollarQuoteDepth {
+				inDollarMath = false
+			} else {
+				if hasClosingDollarMathLine(line[qOff:]) {
+					inDollarMath = false
+				}
+				continue
+			}
+		}
+
+		if strings.Trim(line, " \t") == "" {
+			continue
+		}
+
+		lineQD, lineQOff := stripQuoteMarkers(line, 0)
+		if lineQD != activeListQuoteDepth {
+			activeListCol = 0
+			activeListQuoteDepth = lineQD
+		} else if activeListCol > 0 && leadingVisualCols(line[lineQOff:]) < activeListCol {
+			activeListCol = 0
+		}
+
+		contentStart, qd, listCol, inList, indentedCode := scanLineContainerPrefix(line, activeListQuoteDepth, activeListCol)
+		if inList {
+			activeListCol = listCol
+			activeListQuoteDepth = qd
+		} else if !indentedCode && contentStart < len(line) && qd == activeListQuoteDepth && leadingVisualCols(line[lineQOff:]) < activeListCol {
+			activeListCol = 0
+		}
+		if indentedCode || contentStart >= len(line) {
+			continue
+		}
+
+		rest := line[contentStart:]
+		if ch, n := scanBracketGuardOpenFence(rest); n >= 3 {
+			inFence = true
+			fenceChar = ch
+			fenceLen = n
+			fenceQuoteDepth = qd
+			continue
+		}
+		if strings.HasPrefix(rest, "$$") {
+			// A display-math body is source, not prose: leave a "d```" line in
+			// it alone.
+			if !strings.Contains(rest[2:], "$$") {
+				inDollarMath = true
+				dollarQuoteDepth = qd
+			}
+			continue
+		}
+		if rest[0] != 'd' || len(rest) < 2 || rest[1] != '`' {
+			continue
+		}
+		fenceChar, fenceLen = scanBracketGuardOpenFence(rest[1:])
+		if fenceLen < 3 {
+			continue
+		}
+		edits = append(edits, ln.start+contentStart)
+		inFence = true
+		fenceQuoteDepth = qd
+	}
+
+	if len(edits) == 0 {
+		return text, nil
+	}
+	out := []byte(text)
+	for _, pos := range edits {
+		out[pos] = ' '
+	}
+	return string(out), edits
+}
+
+// isDeepSeekFenceOffset reports whether offsets holds pos. The offsets are the
+// opening fences' "d" in ascending order, so a binary search keeps the check
+// cheap for documents with many code blocks.
+func isDeepSeekFenceOffset(pos int, offsets []int) bool {
+	lo, hi := 0, len(offsets)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		switch {
+		case offsets[mid] < pos:
+			lo = mid + 1
+		case offsets[mid] > pos:
+			hi = mid
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // mapBracketGuardOrigOffset translates a byte offset in parseText back to the

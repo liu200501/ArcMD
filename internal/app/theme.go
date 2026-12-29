@@ -1159,6 +1159,37 @@ func pageStyleWith(dark bool, cfg *prefs.StyleConfig) editor.Page {
 
 var cardColors = editor.DefaultCardKindColors()
 
+// deepSeekPageStyle are the tokens of a DeepSeek-style code block, the card a
+// "d```" fence marks. The web chat keeps that card dark on light and dark
+// paper alike, so both page styles share this one set.
+func deepSeekPageStyle() editor.DeepSeekCodeStyle {
+	return editor.DeepSeekCodeStyle{
+		Fill:          style.Hex("#1E1F24"),
+		HeaderFill:    style.Hex("#26282E"),
+		HeaderDivider: style.Hex("#FFFFFF12"),
+		Ink:           style.Hex("#E8EAED"),
+		Muted:         style.Hex("#9AA0A8"),
+		Border:        style.Hex("#33363D"),
+		BorderHover:   style.Hex("#4A4E58"),
+		PillFill:      style.Hex("#FFFFFF0F"),
+		PillHover:     style.Hex("#FFFFFF1A"),
+		CopiedFill:    style.Hex("#22C55E24"),
+		CopiedInk:     style.Hex("#4ADE80"),
+		Text:          style.Hex("#E6E8EB"),
+		Tokens: editor.CodeTokens{
+			Comment:   style.Hex("#6E7681"),
+			Keyword:   style.Hex("#FF7B72"),
+			String:    style.Hex("#7EE787"),
+			Number:    style.Hex("#D2A8FF"),
+			Type:      style.Hex("#79C0FF"),
+			Function:  style.Hex("#C084FC"),
+			Constant:  style.Hex("#FFA657"),
+			Decorator: style.Hex("#F472B6"),
+			Operator:  style.Hex("#9CA3AF"),
+		},
+	}
+}
+
 // pageStyle are the page's colors beyond the theme, from the same Feishu
 // document theme: blue list markers, gray code blocks with line numbers,
 // and callouts tinted with a matching border. Dark paper has its own.
@@ -1289,6 +1320,7 @@ func pageStyle(dark bool) editor.Page {
 			Decorator: style.Hex("#C026D3"),
 			Operator:  style.Hex("#57606A"),
 		},
+		DeepSeek: deepSeekPageStyle(),
 		// Keyed as document.CalloutColors: the GitHub alert tones in
 		// Feishu's light callout fills, borders and text colors.
 		Callouts: map[string]editor.Callout{
@@ -1482,6 +1514,7 @@ func darkPageStyle() editor.Page {
 			Decorator: style.Hex("#F472B6"),
 			Operator:  style.Hex("#9CA3AF"),
 		},
+		DeepSeek: deepSeekPageStyle(),
 		Callouts: map[string]editor.Callout{
 			"":       {Fill: style.Hex("#222D44"), Border: style.Hex("#2F4880"), Icon: style.Hex("#5B93FF")},
 			"green":  {Fill: style.Hex("#22342A"), Border: style.Hex("#2F5C38"), Icon: style.Hex("#51C443")},

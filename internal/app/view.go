@@ -923,6 +923,9 @@ func (a *App) mainWithDock(dock func() float32) {
 		ui.DynamicOn(func() bool { a.watchModel(); return a.rightbar.open && a.state.ActiveSpace() != nil }, func(open bool) {
 			if open {
 				a.rightbarView(rbTarget, rbPanel)
+				// The panel ends at the window's right edge (left of the assistant),
+				// so its left edge is the draggable boundary.
+				a.rightbarResizeHandle(dock, panel, rbPanel)
 			}
 		})
 		type rightDockState struct {

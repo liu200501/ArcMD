@@ -19,6 +19,31 @@ type TagBadge struct {
 	Fill, HoverFill, Text, Dot s.Color
 }
 
+// HeadingLevels is the number of heading levels, H1 to H6, that each have a size.
+const HeadingLevels = 6
+
+// Heading sizes in DIPs, and the leading and space above and below each of
+// them, as the page laid headings out before their sizes were settings.
+var (
+	// DefaultHeadingSizes are H1–H6's sizes: 26, 22, 20, 18, 16 and 16.
+	DefaultHeadingSizes = [HeadingLevels]float32{26, 22, 20, 18, 16, 16}
+	headingLineHeights  = [HeadingLevels]float32{36.4, 30.8, 28, 25.2, 26, 26}
+	headingTops         = [HeadingLevels]float32{26, 22, 20, 18, 18, 16}
+	headingBottoms      = [HeadingLevels]float32{10, 8, 8, 8, 8, 8}
+)
+
+// A document's first H1, its page title, is headingPageTitleExtra larger than
+// H1 — 34 at H1's default 26 — and keeps that size's leading and room below.
+const headingPageTitleExtra float32 = 8
+
+// pageTitleSize, pageTitleLineHeight and pageTitleBottom are the page title's
+// size, leading multiplier and space below at its default size of 34.
+const (
+	pageTitleSizeBase   float32 = 34
+	pageTitleLineHeight float32 = 55.25 / 34
+	pageTitleBottomBase float32 = 22
+)
+
 // Page holds the colors of the page beyond ui.Theme. The page's look and
 // metrics follow a Feishu-style theme. ArcMD's app passes them from internal/app/theme.go; a zero Page is derived from the
 // ui.Theme, so tests and other hosts need none.
@@ -82,6 +107,7 @@ type Page struct {
 	Covers     map[string][2]s.Color
 	CodeCard   CodeCardStyle
 	Tokens     CodeTokens
+	DeepSeek   DeepSeekCodeStyle
 	Callouts   map[string]Callout
 	Whiteboard WhiteboardStyle
 	Diagram    DiagramStyle
@@ -95,17 +121,22 @@ type Page struct {
 	HeadingLetterSpacing float32
 	LatinScale           float32
 	InlineCodeScale      float32
-	ParagraphIndent      *bool
-	TableAlign           string
-	TableHeaderAlign     string
-	TableHeaderWeight    int
-	HeadingText          s.Color
-	BoldText             s.Color
-	TableHeaderText      s.Color
-	TableStripe          s.Color
-	HighlightDefault     s.Color
-	InlineTexFill        s.Color
-	TexBlockFill         s.Color
+	// HeadingSizes are H1–H6's sizes in DIPs, H1 first; zero entries keep the
+	// defaults 26, 22, 20, 18, 16 and 16. A document's first H1, its page title,
+	// is drawn pageTitleExtra larger, 34 by default. Line height and the space
+	// above and below each heading scale with its size.
+	HeadingSizes      [HeadingLevels]float32
+	ParagraphIndent   *bool
+	TableAlign        string
+	TableHeaderAlign  string
+	TableHeaderWeight int
+	HeadingText       s.Color
+	BoldText          s.Color
+	TableHeaderText   s.Color
+	TableStripe       s.Color
+	HighlightDefault  s.Color
+	InlineTexFill     s.Color
+	TexBlockFill      s.Color
 }
 
 // WhiteboardStyle holds the Excalidraw-inspired light/dark adaptive design
@@ -159,6 +190,26 @@ type CodeCardStyle struct {
 type CodeTokens struct {
 	Comment, Keyword, String, Number, Type, Function s.Color
 	Constant, Decorator, Operator                    s.Color
+}
+
+// DeepSeekCodeStyle holds the tokens of a DeepSeek-style code block, the web
+// chat card a "d```" fence marks: it keeps its own dark palette whatever the
+// page's paper, so its fill, header, ink and syntax colors stay in one set on
+// a light and a dark theme alike.
+type DeepSeekCodeStyle struct {
+	Fill          s.Color    // Card body background
+	HeaderFill    s.Color    // Header bar background
+	HeaderDivider s.Color    // 1px hairline under the header bar
+	Ink           s.Color    // Language label and control text
+	Muted         s.Color    // Folded preview and quiet controls
+	Border        s.Color    // Card outline at rest
+	BorderHover   s.Color    // Card outline under the pointer
+	PillFill      s.Color    // Control pill fill at rest
+	PillHover     s.Color    // Control pill fill under the pointer
+	CopiedFill    s.Color    // "已复制" pill fill
+	CopiedInk     s.Color    // "已复制" pill text and check
+	Text          s.Color    // Fallback code text ink
+	Tokens        CodeTokens // Syntax colors on the dark card
 }
 
 // Callout is the look of a callout's tone.
@@ -473,6 +524,7 @@ func samePage(a, b Page) bool {
 		a.HeadingLetterSpacing == b.HeadingLetterSpacing &&
 		a.LatinScale == b.LatinScale &&
 		a.InlineCodeScale == b.InlineCodeScale &&
+		a.HeadingSizes == b.HeadingSizes &&
 		equalBoolPtr(a.ParagraphIndent, b.ParagraphIndent) &&
 		a.TableAlign == b.TableAlign &&
 		a.TableHeaderAlign == b.TableHeaderAlign &&
@@ -484,6 +536,7 @@ func samePage(a, b Page) bool {
 		a.HighlightDefault == b.HighlightDefault &&
 		a.CodeCard == b.CodeCard &&
 		a.Tokens == b.Tokens &&
+		a.DeepSeek == b.DeepSeek &&
 		maps.Equal(a.Tints, b.Tints) &&
 		maps.Equal(a.TextColors, b.TextColors) &&
 		maps.Equal(a.Highlights, b.Highlights) &&
@@ -596,6 +649,21 @@ func (p *Page) HeadingFontWeight() int {
 		return p.HeadingWeight
 	}
 	return 400
+}
+
+// HeadingSize returns level's (1–6) size in DIPs; a zero entry in HeadingSizes
+// keeps DefaultHeadingSizes, so a page that sets none lays headings out as before.
+func (p *Page) HeadingSize(level int) float32 {
+	level = min(HeadingLevels, max(1, level))
+	if v := p.HeadingSizes[level-1]; v > 0 {
+		return v
+	}
+	return DefaultHeadingSizes[level-1]
+}
+
+// PageTitleSize is a document's first H1's size: H1's size plus 8, 34 by default.
+func (p *Page) PageTitleSize() float32 {
+	return p.HeadingSize(1) + headingPageTitleExtra
 }
 
 func (e *Editor) tableHeaderWeight() int {

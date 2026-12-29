@@ -255,11 +255,18 @@ func (a *App) pageStyle(dark bool) editor.Page {
 		a.styleCfg.cachedPage[idx] = pageStyleWith(dark, cfg)
 		a.styleCfg.pageValid[idx] = true
 	}
-	p := a.withMenuAccent(a.styleCfg.cachedPage[idx])
+	p := a.withHeadingSizes(a.withMenuAccent(a.styleCfg.cachedPage[idx]))
 	p.Tags = a.tagBadges(dark)
 	if len(p.Tags) > 0 {
 		p.TagFill = p.Tags[0].Fill
 	}
+	return p
+}
+
+// withHeadingSizes gives p the reader's sizes for H1–H6 from the settings;
+// the page reflows with them as they change.
+func (a *App) withHeadingSizes(p editor.Page) editor.Page {
+	p.HeadingSizes = a.prefs.EffectiveHeadingSizes()
 	return p
 }
 

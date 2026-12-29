@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/uitest"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
@@ -647,5 +648,51 @@ func TestSettingsCodeAutoFormatToggle(t *testing.T) {
 	tt.Frame()
 	if got := a.doc.ed.Doc.Blocks[0].Text(); got != `{"x":1,"y":2}` {
 		t.Fatalf("with setting off, paste = %q, want raw JSON", got)
+	}
+}
+
+// The headings tab gives each level its own size, the page takes it at once and
+// Reset puts all six back to 26, 22, 20, 18, 16 and 16.
+func TestSettingsHeadingSizes(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Frame()
+	a.openSettings(tabHeadings)
+	scrollSettingsTo(t, tt, "一级标题")
+	tt.Frame()
+	for _, text := range []string{"一级标题", "六级标题", "26 px"} {
+		if !tt.HasText(text) {
+			t.Fatalf("headings tab is missing %q: %q", text, tt.Texts())
+		}
+	}
+
+	if err := tt.Click("增大一级标题"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := a.prefs.EffectiveHeadingSizes()[0]; got != 27 {
+		t.Fatalf("H1 after one step = %v, want 27", got)
+	}
+	if got := a.pageStyleFor(a.doc, false).HeadingSizes[0]; got != 27 {
+		t.Fatalf("the page lays H1 out at %v, want 27", got)
+	}
+	if p, err := a.prefStore.Load(); err != nil || len(p.HeadingSizes) < 1 || p.HeadingSizes[0] != 27 {
+		t.Fatalf("saved heading sizes = %v, %v", p.HeadingSizes, err)
+	}
+	if !tt.HasText("27 px") {
+		t.Fatalf("the row does not show 27 px: %q", tt.Texts())
+	}
+
+	if err := tt.Click("恢复默认"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.prefs.HeadingSizes != nil {
+		t.Fatalf("heading sizes after reset = %v, want unset", a.prefs.HeadingSizes)
+	}
+	if got := a.prefs.EffectiveHeadingSizes(); got != [prefs.HeadingLevels]float32{26, 22, 20, 18, 16, 16} {
+		t.Fatalf("heading sizes after reset = %v, want the defaults", got)
+	}
+	if !tt.HasText("26 px") {
+		t.Fatalf("the row does not show 26 px again: %q", tt.Texts())
 	}
 }

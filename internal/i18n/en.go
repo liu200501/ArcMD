@@ -2732,6 +2732,8 @@ var en = map[string]string{
 	"目录：恢复默认宽度":     "Outline: Reset Width",
 	"调整侧边栏宽度":       "Resize sidebar",
 	"侧边栏：恢复默认宽度":    "Sidebar: Reset Width",
+	"调整侧栏宽度":        "Resize right panel",
+	"右侧栏：恢复默认宽度":    "Right panel: Reset Width",
 
 	// Sidebar copy path
 	"复制相对路径":       "Copy Relative Path",
@@ -4361,4 +4363,8 @@ var en = map[string]string{
 	"已解决「%s」，剩余 %d 处冲突":           "Resolved “%s” (%d conflicts remaining)",
 	"已放弃「%s」的未提交修改":               "Discarded uncommitted changes in “%s”",
 	"已创建并切换到分支 %s":                "Created and switched to branch %s",
+	"独有改动":                        "Heading Sizes",
+	"标题字号":                        "Heading Sizes",
+	"为一级到六级标题分别设置字号，正文立即按新字号重新排版。": "Set a size for each heading level, from Heading 1 to Heading 6; the page reflows right away.",
+	"页面标题按一级标题的字号加 8 px 显示。":       "A document's page title is drawn 8 px larger than Heading 1.",
 }

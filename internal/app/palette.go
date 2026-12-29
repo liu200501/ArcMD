@@ -572,6 +572,9 @@ func (a *App) appendCommands(out []action) []action {
 	cmdKey(i18n.T("右侧栏：全文搜索"), "", "右侧栏 搜索 全文搜索 search rightbar", func() { a.openRightbarTab("search") })
 	cmdKey(i18n.T("右侧栏：大纲"), "", "右侧栏 大纲 outline rightbar", func() { a.openRightbarTab("outline") })
 	cmdKey(i18n.T("右侧栏：反向链接"), "", "右侧栏 反向链接 backlinks rightbar", func() { a.openRightbarTab("backlinks") })
+	if a.prefs != nil && a.prefs.RightbarWidth != 0 {
+		cmdKey(i18n.T("右侧栏：恢复默认宽度"), "", "右侧栏 侧栏 恢复默认宽度 宽度 rightbar width reset", a.resetRightbarWidth)
+	}
 	cmdKey(i18n.T("助手：新对话"), "", "问答 问答：新对话 新对话 ai ask assistant", func() { a.qa.open = true; a.clearQA() })
 	modeHint := i18n.T("当前：助手")
 	nextMode := agent.ModeAsk

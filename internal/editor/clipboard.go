@@ -495,6 +495,17 @@ func (e *Editor) pasteSelection(read func() string) {
 			e.pasteWebURL(text, style)
 			return
 		}
+		// Text pasted inside a callout stays in it: multi-line Markdown becomes
+		// structured blocks under the callout instead of spilling out of it.
+		if style.Link == "" && e.Anchor == e.Caret && e.Engine.CaretCallout() != nil {
+			if doc := calloutMarkdownPaste(text); doc != nil {
+				e.UnmarkText()
+				if e.Engine.PasteInCallout(doc) {
+					e.sync()
+					return
+				}
+			}
+		}
 		if doc := ImportMarkdown(text); rich(doc) {
 			e.UnmarkText()
 			e.Engine.Paste(doc)
@@ -725,6 +736,70 @@ func rich(doc *document.Document) bool {
 func normalizeLineBreaks(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// calloutMarkdownPaste turns text pasted into a callout into the blocks it
+// becomes there. One line, or blocks a callout cannot keep (a table, a code
+// block, an image), returns nil so the paste keeps its ordinary path.
+func calloutMarkdownPaste(text string) *document.Document {
+	if len(text) >= 8<<20 {
+		return nil
+	}
+	norm := normalizeLineBreaks(text)
+	if !strings.Contains(norm, "\n") {
+		return nil
+	}
+	doc := ImportMarkdown(norm)
+	if len(doc.Blocks) == 1 && doc.Blocks[0].Kind == "paragraph" && !doc.Blocks[0].IsQuoteContainer() {
+		// CommonMark reads plain lines as one paragraph with soft breaks; a
+		// callout keeps them as separate paragraphs, as typing lines does.
+		doc = calloutPasteLines(norm)
+	}
+	if len(doc.Blocks) < 2 {
+		return nil
+	}
+	for _, b := range doc.Blocks {
+		if !calloutKeepsBlock(b) {
+			return nil
+		}
+	}
+	return doc
+}
+
+// calloutPasteLines splits plain lines into the paragraphs they would be if
+// typed one per line, keeping each line's inline formatting and heading level.
+func calloutPasteLines(text string) *document.Document {
+	out := document.New()
+	out.Blocks = nil
+	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		sub := ImportMarkdown(line)
+		if len(sub.Blocks) == 1 && calloutKeepsBlock(sub.Blocks[0]) {
+			out.Blocks = append(out.Blocks, sub.Blocks[0])
+			continue
+		}
+		out.Blocks = append(out.Blocks, document.NewBlock("paragraph", line))
+	}
+	return out
+}
+
+// calloutKeepsBlock reports whether a pasted block can live inside a callout
+// and still round-trip through Markdown, whose alert syntax carries text,
+// headings, lists and quotes.
+func calloutKeepsBlock(b *document.Block) bool {
+	if b == nil {
+		return false
+	}
+	if b.IsQuoteContainer() {
+		return true
+	}
+	switch b.Kind {
+	case "paragraph", "heading", "bullet", "numbered", "task", "quote":
+		return true
+	}
+	return false
 }
 
 func hasIndentedLine(s string) bool {

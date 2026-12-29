@@ -468,7 +468,7 @@ func (e *Editor) paintCodeCompactChrome(p *ui.Painter, bounds ui.Rect, d decorat
 	}
 	z := codeDecZoom(d)
 	ddx, ddy := e.decorationOffset(d)
-	cc := e.page.CodeCard
+	pg, cc := e.codePalette(d)
 	barBox, _, viewH, contentH, scrollY, compact := e.codeVScrollFor(r)
 	if compact {
 		if scrollY < contentH-viewH-1 {
@@ -480,13 +480,13 @@ func (e *Editor) paintCodeCompactChrome(p *ui.Painter, bounds ui.Rect, d decorat
 				Y: bounds.Y + r.y + viewH - fadeTop + ddy,
 				W: fadeW,
 				H: fadeTop + 14*z,
-			}, e.page.CodeFill, 1.0)
+			}, pg.CodeFill, 1.0)
 			p.Fill(ui.Rect{
 				X: fadeX,
 				Y: bounds.Y + r.y + viewH + 12*z + ddy,
 				W: fadeW,
 				H: 6 * z,
-			}, e.page.CodeFill, 0)
+			}, pg.CodeFill, 0)
 		}
 		if e.hovered(d.rect, 0) || e.codeVBarDrag == d.id || scrollY > 0 {
 			barBox.X += bounds.X + ddx
@@ -512,7 +512,7 @@ func (e *Editor) paintCodeCompactChrome(p *ui.Painter, bounds ui.Rect, d decorat
 		H: btn.H,
 	}
 	fill := cc.HeaderFill
-	border := e.page.CodeBorder
+	border := pg.CodeBorder
 	ink := cc.HeaderInk
 	if e.hovered(btn, 0) {
 		fill = cc.PillHover

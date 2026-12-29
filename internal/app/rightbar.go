@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/search"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
@@ -25,6 +27,11 @@ type rightbarState struct {
 	tab   string // "search", "outline", "backlinks"
 	shown float32
 	width float32
+	// dragging is a live press on the panel's left edge; dragOriginX and
+	// dragOriginW are where the pointer was and the width then.
+	dragging    bool
+	dragOriginX float32
+	dragOriginW float32
 
 	query     string
 	allSpaces bool
@@ -59,11 +66,13 @@ type rightbarState struct {
 }
 
 const (
-	rightbarWidth    = float32(438)
-	rightbarMinWidth = float32(320)
-	rightbarMaxWidth = float32(520)
+	rightbarWidth    = prefs.DefaultRightbarWidth
+	rightbarMinWidth = prefs.MinRightbarWidth
+	rightbarMaxWidth = prefs.MaxRightbarWidth
 	// rightbarMinDoc is the least width the document column keeps beside it.
 	rightbarMinDoc = float32(320)
+	// rightbarNudge is how far Left/Right move the focused resize edge.
+	rightbarNudge float32 = 16
 )
 
 func (a *App) toggleRightbar() {
@@ -102,19 +111,170 @@ func (a *App) searchInFolder(sp *space.Space, rel string) {
 }
 
 func (a *App) rightbarPreferredWidth() float32 {
-	if a.rightbar.width > 0 {
+	if a.rightbar.dragging && a.rightbar.width > 0 {
 		return a.rightbar.width
+	}
+	if a.prefs != nil {
+		return a.prefs.EffectiveRightbarWidth()
 	}
 	return rightbarWidth
 }
 
+// setRightbarWidth remembers width, storing nothing when it is the default.
+func (a *App) setRightbarWidth(width float32) {
+	w := prefs.NormalizeRightbarWidth(width)
+	if a.prefs == nil {
+		return
+	}
+	stored := w
+	if stored == prefs.DefaultRightbarWidth {
+		stored = 0
+	}
+	if a.prefs.RightbarWidth != stored {
+		a.prefs.RightbarWidth = stored
+		a.savePrefs()
+	}
+}
+
+// resetRightbarWidth restores the default width of 438.
+func (a *App) resetRightbarWidth() {
+	a.setRightbarWidth(rightbarWidth)
+	a.modelChanged()
+}
+
 func (a *App) rightbarTargetWidth(winW, docked, qa float32) float32 {
-	avail := max(0, winW-docked-qa)
-	maxW := min(rightbarMaxWidth, avail-rightbarMinDoc)
-	if maxW < rightbarMinWidth {
+	// A window that cannot keep the document's room beside the panel does not
+	// show it; everywhere else rightbarWidthFor is the only clamp.
+	if max(0, winW-docked-qa)-rightbarMinDoc < rightbarMinWidth {
 		return 0
 	}
-	return min(maxW, max(rightbarMinWidth, a.rightbarPreferredWidth()))
+	return a.rightbarWidthFor(winW, docked, qa)
+}
+
+// rightbarWidthBounds is the drag range for a window of winW: the panel stops
+// before it takes the room rightbarMinDoc keeps for the document. A window too
+// small for both keeps the panel at its minimum.
+func (a *App) rightbarWidthBounds(winW, docked, qa float32) (minW, maxW float32) {
+	minW, maxW = rightbarMinWidth, rightbarMaxWidth
+	if winW <= 0 {
+		return minW, maxW
+	}
+	if limit := winW - docked - qa - rightbarMinDoc; limit < maxW {
+		maxW = limit
+	}
+	if maxW < minW {
+		maxW = minW
+	}
+	return minW, maxW
+}
+
+// rightbarWidthFor clamps the preferred width to the window's bounds.
+func (a *App) rightbarWidthFor(winW, docked, qa float32) float32 {
+	minW, maxW := a.rightbarWidthBounds(winW, docked, qa)
+	return min(maxW, max(minW, a.rightbarPreferredWidth()))
+}
+
+// rightbarResizeHandle is the edge between the document and the right panel.
+// Dragging changes the width, a double-click restores 438, and Left/Right nudge
+// it while the edge is focused. own is the panel's width, qa the assistant's
+// and dock the file sidebar's; the edge sits at the panel's left, counted from
+// the window's right edge.
+func (a *App) rightbarResizeHandle(dock, qa, own func() float32) {
+	c := ui.Current()
+	ui.OnCleanup(func() { a.rightbar.dragging = false })
+	handle := ui.Box().Key("rightbar-resize").Style(
+		style.Position(style.Absolute),
+		style.Right(func() float32 { return max(0, own()+qa()-4) }),
+		style.Top(max(c.TitleBar().Get().Height, 46)),
+		style.Bottom(8),
+		style.Width(8),
+		style.Cursor(style.CursorResizeEW),
+	).Hidden(func() bool { a.watchModel(); return own() < .5 }).Focusable().Role(ui.RoleSplitter).
+		Label(i18n.T("调整侧栏宽度")).
+		Tooltip(i18n.T("拖动调整宽度；双击恢复默认")).
+		TooltipPlacement(ui.Placement{Side: ui.SideLeft, Align: style.Center, Offset: 6}).
+		TooltipFollowsPointer(style.Vertical)
+
+	winW := func() float32 { return c.Size().Get().Width }
+	current := func() float32 { return a.rightbarWidthFor(winW(), dock(), qa()) }
+	clamp := func(w float32) float32 {
+		minW, maxW := a.rightbarWidthBounds(winW(), dock(), qa())
+		w = float32(math.Round(float64(w)))
+		if w < minW {
+			return minW
+		}
+		if w > maxW {
+			return maxW
+		}
+		return w
+	}
+	apply := func(w float32) {
+		a.rightbar.width = w
+		a.modelChanged()
+	}
+	handle.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Button != 0 && ev.Kind != ui.PointerCancel {
+			return
+		}
+		switch ev.Kind {
+		case ui.PointerPress:
+			if ev.Clicks == 2 {
+				a.rightbar.dragging = false
+				a.resetRightbarWidth()
+				return
+			}
+			cur := current()
+			a.rightbar.dragging = true
+			a.rightbar.dragOriginX = ev.Window.X
+			a.rightbar.dragOriginW = cur
+			apply(cur)
+		case ui.PointerMove:
+			if a.rightbar.dragging {
+				// The panel ends at the window's right edge, so dragging its left
+				// edge left widens it.
+				apply(clamp(a.rightbar.dragOriginW - (ev.Window.X - a.rightbar.dragOriginX)))
+			}
+		case ui.PointerRelease, ui.PointerCancel:
+			if !a.rightbar.dragging {
+				return
+			}
+			live := a.rightbar.width
+			a.rightbar.dragging = false
+			if ev.Kind == ui.PointerCancel || live == a.rightbar.dragOriginW {
+				a.modelChanged()
+				return
+			}
+			a.setRightbarWidth(live)
+			a.modelChanged()
+		}
+	})
+	nudge := func(delta float32) {
+		if a.rightbar.dragging {
+			return
+		}
+		cur := current()
+		if w := clamp(cur + delta); w != cur {
+			a.setRightbarWidth(w)
+			a.modelChanged()
+		}
+	}
+	handle.OnShortcut(0, ui.KeyLeft, func() { nudge(rightbarNudge) })
+	handle.OnShortcut(0, ui.KeyRight, func() { nudge(-rightbarNudge) })
+	handle.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		if !(a.rightbar.dragging || p.Hovered() || p.Pressed() || handle.FocusVisible()) {
+			return
+		}
+		acc := accentFill(a.look)
+		lineAlpha, pillAlpha := float32(0.18), float32(0.55)
+		if a.rightbar.dragging {
+			lineAlpha, pillAlpha = 0.30, 0.85
+		}
+		cx := r.X + r.W/2
+		p.Fill(ui.Rect{X: cx - 0.5, Y: r.Y + 8, W: 1, H: max(0, r.H-16)}, acc.Alpha(lineAlpha), 0.5)
+		if pillH := min(float32(36), max(0, r.H-24)); pillH > 0 {
+			p.Fill(ui.Rect{X: cx - 1.5, Y: r.Y + (r.H-pillH)/2, W: 3, H: pillH}, acc.Alpha(pillAlpha), 1.5)
+		}
+	})
 }
 
 // rightbarQueryToken is one parsed part of an Obsidian-style query:

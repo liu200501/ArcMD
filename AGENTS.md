@@ -12,9 +12,11 @@ ArcMD 是一个开源的原生富文本文档编辑器，交互和气质参考 A
 | UI | `github.com/egoist/mygo`（版本由 `go.mod` 锁定）：`mygo`（窗口、菜单、对话框、Shell）、`ui`（保留式控件）、`ui.ShapeRichText` / `ui.TextInputClient`（底层字形排版与系统输入接口） |
 | 其他依赖 | `golang.org/x/net/html`（HTML 粘贴解析；MyGo 已间接依赖）、`github.com/tetratelabs/wazero` v1.12.0（纯 Go WASM 插件沙箱运行时，无 cgo）、`github.com/go-git/go-git/v5` v5.19.5（纯 Go 的 Git 读写，不需要电脑上装有 git；应用代码里只有 `internal/spacegit` 用它） |
 | cgo | **禁止**。所有代码必须能以 `CGO_ENABLED=0` 构建（与 MyGo 一致） |
-| 平台 | macOS 为主力，Linux / Windows 必须能交叉编译通过 |
+| 平台 | 只支持 Windows（AMD64）；构建、测试与验证都只在 Windows 上做 |
 
 编辑器由 `internal/editor` 自行实现。结构化文档模型、编辑事务、光标、选区、输入法组合和撤销都由 ArcMD 管理。禁止使用 MyGo 的 `ui/richtext`、`ui/editor` 或本地复制的编辑器组件。MyGo 仅提供原生窗口、绘图、字形排版与系统输入接口。
+
+平台相关代码只写 Windows 实现：现有带 `//go:build linux` / `//go:build darwin` 的文件保留但不再维护，新代码不再补非 Windows 版本。
 
 ## 目录结构
 
@@ -70,7 +72,7 @@ go run ./cmd/arcmd-cli help                          # 运行独立纯命令行 
 ARCMD_HOME=/tmp/arcmd-dev go run ./cmd/arcmd         # 开发运行：数据隔离在 /tmp/arcmd-dev
 go test ./...                                        # 全部测试（UI 测试通过 ui.Tester 无窗口运行）
 go vet ./...
-GOOS=linux go build ./... && GOOS=windows go build ./...   # 交叉编译必须通过
+go build ./...                                       # Windows 构建必须通过
 ARCMD_SNAPSHOT=/tmp/shots go test -run Snapshot ./internal/app   # 无窗口渲染界面截图（PNG）用于目检
 ARCMD_VIEWER_SNAP=/tmp/viewer go test -run Snapshot ./internal/editor # 图片查看器、批注与覆盖确认的浅色和深色快照
 ARCMD_AI_KEY=sk-xxx go run ./cmd/arcmd ask -space 工作 "为什么延期？"   # 终端里提问：打印每次搜索与阅读、回答和引用校验（评测用）
@@ -79,7 +81,7 @@ ARCMD_AI_KEY=sk-xxx go run ./cmd/arcmd ask -space 工作 "为什么延期？"   
 
 格式化 Go 文件用 `./tools/gofmt -w <文件>`，它按 `go.mod` 的 `go` 指令选择对应版本的 gofmt。新克隆可运行一次 `git config --local core.hooksPath .githooks`，在提交前检查暂存的 Go 文件。Windows 下在 Git Bash 中运行这些命令。
 
-改动完成前至少跑 `./tools/gofmt --check .`、`go vet ./...`、`go test ./...` 与 Linux/Windows 交叉编译。改了界面就跑 Snapshot 并看图。
+改动完成前至少跑 `./tools/gofmt --check .`、`go vet ./...`、`go test ./...` 与 Windows 构建（本地不编译时交给 CI 执行）。改了界面就跑 Snapshot 并看图。
 
 ## MyGo 使用约定
 

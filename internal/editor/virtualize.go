@@ -777,7 +777,7 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		m.font.LetterSpacing = 0
 		isPageTitle := false
 		if e.compactCardMode() {
-			sz, lh, top, bot := compactCardHeadingMetrics(level)
+			sz, lh, top, bot := e.page.compactCardHeadingMetrics(level)
 			m.font.Size = sz * z
 			m.font.LineHeight = lh
 			m.top = top * z
@@ -786,7 +786,7 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 				m.top = 0
 			}
 		} else if e.cardExpanded {
-			sz, lh, top, bot := expandedCardHeadingMetrics(level)
+			sz, lh, top, bot := e.page.expandedCardHeadingMetrics(level)
 			m.font.Size = sz * z
 			m.font.LineHeight = lh
 			m.top = top * z
@@ -795,19 +795,27 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 				m.top = 0
 			}
 		} else {
-			baseH := []float32{26, 22, 20, 18, 16, 16}[level-1]
+			baseH := e.page.HeadingSize(level)
+			// Leading and the space above and below scale with the size the
+			// heading was laid out at, so a larger heading is never clipped
+			// and never overlaps the block before it.
+			scale := baseH / DefaultHeadingSizes[level-1]
 			m.font.Size = baseH * z
-			m.font.LineHeight = []float32{36.4, 30.8, 28, 25.2, 26, 26}[level-1] / baseH
-			m.top = []float32{26, 22, 20, 18, 18, 16}[level-1] * z
-			m.bottom = []float32{10, 8, 8, 8, 8, 8}[level-1] * z
+			// The leading multiplier stays as it was, so the line grows with
+			// the size instead of clipping a larger heading.
+			m.font.LineHeight = headingLineHeights[level-1] / DefaultHeadingSizes[level-1]
+			m.top = headingTops[level-1] * scale * z
+			m.bottom = headingBottoms[level-1] * scale * z
 			if e.isFirstBlock(b) {
 				if e.Doc.Blocks[0].ID == b.ID {
 					m.top = 0
 				}
 				if b.Level <= 1 {
-					// A level-1 first heading is the page title: 34 on 55.25.
-					m.font.Size, m.font.LineHeight = 34*z, 55.25/34
-					m.bottom = 22 * z
+					// A level-1 first heading is the page title: H1's size plus 8,
+					// 34 by default, on 55.25.
+					title := e.page.PageTitleSize()
+					m.font.Size, m.font.LineHeight = title*z, pageTitleLineHeight
+					m.bottom = pageTitleBottomBase * (title / pageTitleSizeBase) * z
 					isPageTitle = true
 				}
 			}
@@ -834,7 +842,11 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		m.gap = 8 * z
 		m.left, m.right, m.top, m.bottom = 20*z, 20*z, 16*z, 16*z+m.gap
 		if b.Kind == "code" {
-			if isNormalCodeBlock(b) {
+			if b.DeepSeek {
+				// The DeepSeek card has no line-number gutter, so its text starts
+				// at a plain inset and ends above the bottom edge.
+				m.left, m.right, m.top, m.bottom = 18*z, 18*z, 48*z, 14*z+m.gap
+			} else if isNormalCodeBlock(b) {
 				m.left, m.right, m.top, m.bottom = max(float32(48), 56*z), 18*z, 48*z, 14*z+m.gap
 			} else {
 				m.left, m.top, m.bottom = max(float32(44), 60*z), 40, 26*z+m.gap
@@ -922,6 +934,9 @@ func (e *Editor) blockShapeKey(b *document.Block, font textlayout.Font, header b
 		checked:         b.Checked,
 		header:          header,
 		noWrap:          e.isCodeNoWrap(b),
+		// The DeepSeek card highlights with its own dark palette, so its
+		// spans cannot be shared with a plain block of the same text.
+		deepSeek:        b.DeepSeek,
 		visualAutoSpace: !e.noVisualAutoSpace && !e.mapTablePreview,
 		smartWrap:       smartWrap,
 		escapeHint:      e.escapeHint(b),
@@ -932,6 +947,11 @@ func (e *Editor) blockShapeKey(b *document.Block, font textlayout.Font, header b
 func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool, theme *ui.Theme) []ui.Span {
 	pg := e.page
 	if b.Kind == "code" {
+		if b.DeepSeek {
+			// The DeepSeek card is dark whatever the page's paper, so its
+			// fallback ink and syntax colors come from that card's palette.
+			pg = e.deepSeekPage()
+		}
 		if e.codeLex == nil {
 			e.codeLex = map[string]*codeLexCache{}
 		}

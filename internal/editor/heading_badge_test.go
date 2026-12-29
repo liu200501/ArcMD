@@ -2,8 +2,10 @@ package editor
 
 import (
 	"image"
+	"strings"
 	"testing"
 
+	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -323,5 +325,99 @@ func TestWrappedFoldedHeadingEllipsisStaysOnLastLine(t *testing.T) {
 	if erCenterY < lineTop || erCenterY > lineBottom {
 		t.Fatalf("wrapped heading ellipsis centerY=%.1f fell outside last line [%.1f, %.1f] (rowY=%.1f last=%+v)",
 			erCenterY, lineTop, lineBottom, r.y, last)
+	}
+}
+
+// TestFoldedHeadingEllipsisStaysInsideCard covers headings whose last line runs
+// to the card's right edge, and headings that end in bold, a link or inline
+// code: the dots must always stay painted inside the card.
+func TestFoldedHeadingEllipsisStaysInsideCard(t *testing.T) {
+	sources := []string{
+		"## " + strings.Repeat("很长的标题内容", 16),
+		"## 结尾是**加粗文字**",
+		"## 结尾是[一个链接](https://example.com)",
+		"## 结尾是`行内代码`",
+	}
+	for _, src := range sources {
+		ed := FromOwnedDocument(ImportMarkdown(src + "\n\n折叠正文。\n"))
+		ed.Engine.ToggleFold(ed.Doc.Blocks[0].ID)
+		th := *ui.LightTheme()
+		th.Background = style.RGB(255, 255, 255)
+
+		tt := ui.NewTester(func() {
+			ui.Themed(&th).Style(style.Width(760), style.Height(500), style.Background(style.RGB(255, 255, 255))).Children(func() {
+				View(ed, Options{Width: 760, Theme: &th})
+			})
+		}, 760, 500)
+		tt.Frame()
+
+		if !ed.IsFolded(ed.Doc.Blocks[0]) {
+			t.Fatalf("%q: heading did not fold", src)
+		}
+		ri, ok := ed.rowIDs[ed.Doc.Blocks[0].ID]
+		if !ok {
+			t.Fatalf("%q: missing heading row", src)
+		}
+		r := *ed.indexedRow(ri)
+		er, ok := ed.foldedHeadingEllipsisRect(r)
+		if !ok {
+			t.Fatalf("%q: missing folded heading ellipsis", src)
+		}
+		cardLeft, cardRight := r.rect.X, r.rect.X+r.rect.W
+		if er.X < cardLeft || er.X+er.W > cardRight {
+			t.Fatalf("%q: ellipsis %+v escaped the card [%.1f, %.1f]", src, er, cardLeft, cardRight)
+		}
+		// At rest, away from the dots, they still paint on their own.
+		tt.MoveTo(ui.Point{X: 4, Y: 480})
+		tt.Frame()
+		if ink := regionInkCount(tt.Image(), er); ink == 0 {
+			t.Fatalf("%q: folded heading ellipsis not painted at %+v", src, er)
+		}
+	}
+}
+
+// TestEmptyFoldedHeadingEllipsisTogglesSection keeps a folded heading that has
+// no text at all usable: the dots sit where its text would start, and clicking
+// them unfolds the section.
+func TestEmptyFoldedHeadingEllipsisTogglesSection(t *testing.T) {
+	doc := document.New()
+	doc.Blocks = []*document.Block{document.NewBlock("heading", ""), document.NewBlock("paragraph", "折叠正文。")}
+	doc.Blocks[0].Level = 2
+	ed := FromDocument(doc)
+	ed.Engine.ToggleFold(doc.Blocks[0].ID)
+	th := *ui.LightTheme()
+	th.Background = style.RGB(255, 255, 255)
+
+	tt := ui.NewTester(func() {
+		ui.Themed(&th).Style(style.Width(640), style.Height(300), style.Background(style.RGB(255, 255, 255))).Children(func() {
+			View(ed, Options{Width: 640, Theme: &th})
+		})
+	}, 640, 300)
+	tt.Frame()
+
+	if !ed.IsFolded(doc.Blocks[0]) {
+		t.Fatal("empty heading did not fold")
+	}
+	ri, ok := ed.rowIDs[doc.Blocks[0].ID]
+	if !ok {
+		t.Fatal("missing empty heading row")
+	}
+	r := *ed.indexedRow(ri)
+	er, ok := ed.foldedHeadingEllipsisRect(r)
+	if !ok {
+		t.Fatal("missing ellipsis on a folded empty heading")
+	}
+	if er.X < r.rect.X || er.X+er.W > r.rect.X+r.rect.W {
+		t.Fatalf("empty heading ellipsis %+v escaped the card %+v", er, r.rect)
+	}
+	if ink := regionInkCount(tt.Image(), er); ink == 0 {
+		t.Fatalf("empty heading ellipsis not painted at %+v", er)
+	}
+	center := ui.Point{X: er.X + er.W/2, Y: er.Y + er.H/2}
+	tt.Press(center, 0)
+	tt.Release(center)
+	tt.Frame()
+	if ed.IsFolded(doc.Blocks[0]) {
+		t.Fatal("clicking the empty heading ellipsis did not unfold the section")
 	}
 }

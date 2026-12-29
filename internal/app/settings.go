@@ -58,6 +58,7 @@ const (
 	tabSidebar    = "sidebar"
 	tabSpaces     = "spaces"
 	tabShortcuts  = "shortcuts"
+	tabHeadings   = "headings"
 	tabAI         = "ai"
 	tabAbout      = "about"
 )
@@ -96,6 +97,8 @@ func settingsTabTitle(tab string) string {
 		return i18n.T("空间")
 	case tabShortcuts:
 		return i18n.T("快捷键")
+	case tabHeadings:
+		return i18n.T("独有改动")
 	case tabAI:
 		return i18n.T("AI 问答")
 	case tabAbout:
@@ -149,6 +152,7 @@ func (a *App) settingsView() {
 				{tabAppearance, i18n.T("外观"), "type"},
 				{tabSidebar, i18n.T("边栏设置"), "layout"},
 				{tabShortcuts, i18n.T("快捷键"), "keyboard"},
+				{tabHeadings, i18n.T("独有改动"), "heading"},
 			},
 		},
 		{
@@ -371,6 +375,8 @@ func (a *App) settingsView() {
 											modelView(a, a.settingsSpacesKey, func() { a.settingsSpaces(pal) })
 										case tabShortcuts:
 											a.settingsShortcuts(pal)
+										case tabHeadings:
+											modelView(a, func() [prefs.HeadingLevels]float32 { return a.prefs.EffectiveHeadingSizes() }, func() { a.settingsHeadings(pal) })
 										case tabAI:
 											a.settingsAI(pal)
 										case tabAbout:
@@ -1119,6 +1125,76 @@ func (a *App) settingsSidebar(pal settingsLook) {
 	settingsToggleRow(pal, "tabs-truncate", i18n.T("文件名超过 10 个字符时隐藏后面"),
 		i18n.T("标签名超过 10 个字符时，只显示前 10 个字符并以省略号结尾。"),
 		&a.prefs.TabsTruncateName, a.savePrefs)
+}
+
+// settingsHeadings sets each heading level's size on its own: six rows, each
+// with a stepper, and the body reflows as they change. A document's first H1,
+// its page title, stays 8 px larger than H1.
+func (a *App) settingsHeadings(pal settingsLook) {
+	settingsSection(pal, i18n.T("标题字号"), i18n.T("为一级到六级标题分别设置字号，正文立即按新字号重新排版。"))
+	names := [prefs.HeadingLevels]string{"一级标题", "二级标题", "三级标题", "四级标题", "五级标题", "六级标题"}
+	sizes := a.prefs.EffectiveHeadingSizes()
+	for i, size := range sizes {
+		level := i + 1
+		label := i18n.T(names[i])
+		ui.Row().Key(fmt.Sprintf("heading-size-%d", level)).Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2.5)).Children(func() {
+				ui.Text(label).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
+				if level == 1 {
+					ui.Text(i18n.T("页面标题按一级标题的字号加 8 px 显示。")).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
+				}
+			})
+			a.headingSizeStepper(pal, level, label, size)
+		})
+		settingsDivider(pal)
+	}
+	ui.Row().Style(style.Padding(14, 0, 2, 0), style.Align(style.Center)).Children(func() {
+		settingsBtn(pal, "headings-reset", i18n.T("恢复默认"), sbtnSecondary, false).OnClick(func() {
+			a.resetHeadingSizes()
+		})
+	})
+}
+
+// setHeadingSize gives one heading level its own size, in whole DIPs, and the
+// open document reflows at once; a level at its default is stored as unset.
+func (a *App) setHeadingSize(level int, size float32) {
+	a.prefs.SetHeadingSize(level, size)
+	a.savePrefs()
+}
+
+// resetHeadingSizes puts all six heading levels back to their defaults:
+// 26, 22, 20, 18, 16 and 16, the page title staying 34.
+func (a *App) resetHeadingSizes() {
+	a.prefs.HeadingSizes = nil
+	a.savePrefs()
+}
+
+// headingSizeStepper is a heading row's − / value / + control, in whole DIPs
+// from prefs.MinHeadingSize to prefs.MaxHeadingSize.
+func (a *App) headingSizeStepper(pal settingsLook, level int, label string, value float32) {
+	ui.Row().Key("stepper").Style(style.Height(32), style.Padding(3), style.Gap(2), style.Radius(9.5), style.Background(pal.segTrackBg), style.BorderWidth(1), style.BorderColor(pal.segTrackRim), style.Align(style.Center)).Children(func() {
+		step := func(key, aria string, icon *ui.SVG, disabled bool, delta float32) {
+			btn := ui.ButtonBase().Key(key).Style(style.Width(28), style.Height(26)).Style(style.Radius(6.5), style.Align(style.Center), style.Justify(style.Center)).
+				Focusable().Role(ui.RoleButton).Label(aria).Disabled(disabled)
+			ic := pal.text.Alpha(0.84)
+			if disabled {
+				ic = pal.muted.Alpha(0.40)
+			} else {
+				btn.Style(style.Cursor(style.CursorPointer)).Style(style.Background(pal.segThumbBg)).Style(style.BorderWidth(1), style.BorderColor(pal.segThumbRim))
+				btn.Style(style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 2, Spread: 0, Color: pal.segThumbShadow}))
+				btn.Style(style.Hover(style.Background(pal.btnHover), style.BorderWidth(1), style.BorderColor(pal.btnHoverBorder), style.TextColor(pal.text)), style.Pressed(style.Shadow(style.BoxShadow{})))
+			}
+			btn.Children(func() {
+				ui.Icon(icon).Style(style.FontSize(13), style.TextColor(ic))
+			})
+			btn.OnClick(func() {
+				a.setHeadingSize(level, max(prefs.MinHeadingSize, min(prefs.MaxHeadingSize, value+delta)))
+			})
+		}
+		step("dec", i18n.T("减小")+label, iconMinus, value <= prefs.MinHeadingSize+0.001, -1)
+		ui.Textf("%d px", int(value)).Style(style.Width(52), style.FontSize(13), style.FontWeight(600), style.TextColor(pal.text), style.TextAlign(style.Center), style.NoWrap(true))
+		step("inc", i18n.T("增大")+label, iconPlus, value >= prefs.MaxHeadingSize-0.001, 1)
+	})
 }
 
 // settingsAppearance leads with a framed live paper preview and Vektora-style

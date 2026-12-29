@@ -902,3 +902,53 @@ func TestAISendShortcutLoadUnknownValue(t *testing.T) {
 		t.Fatalf("unexpected normalization: %+v", p.AI)
 	}
 }
+
+// Heading sizes keep the page's own defaults until the reader changes one, and
+// a level back at its default is written as unset.
+func TestHeadingSizesDefaultRoundTripAndBounds(t *testing.T) {
+	store := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [HeadingLevels]float32{26, 22, 20, 18, 16, 16}
+	if got := p.EffectiveHeadingSizes(); got != want {
+		t.Fatalf("default heading sizes = %v, want %v", got, want)
+	}
+
+	p.SetHeadingSize(2, 30)
+	if err := store.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	q, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := q.EffectiveHeadingSizes(); got[1] != 30 || got[0] != 26 {
+		t.Fatalf("saved heading sizes = %v, want H2 30 and H1 26", got)
+	}
+	if q.HeadingSizes[0] != 0 {
+		t.Fatalf("H1 kept a value %v while it is at its default", q.HeadingSizes[0])
+	}
+
+	// Out of range values come back inside the allowed 14–48, in whole DIPs.
+	q.SetHeadingSize(3, 80)
+	q.SetHeadingSize(4, 3)
+	q.SetHeadingSize(5, 17.6)
+	if got := q.EffectiveHeadingSizes(); got[2] != MaxHeadingSize || got[3] != MinHeadingSize || got[4] != 18 {
+		t.Fatalf("clamped sizes = %v, want %v, %v and 18", got[2], MaxHeadingSize, MinHeadingSize)
+	}
+
+	// All six back at their defaults leave nothing in the file.
+	q.HeadingSizes = nil
+	if err := store.Save(q); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "headingSizes") {
+		t.Fatalf("default heading sizes are written: %s", data)
+	}
+}
