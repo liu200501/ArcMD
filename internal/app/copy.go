@@ -54,6 +54,17 @@ func (a *App) copyEntries(sp *space.Space, rels []string) {
 	a.notify("已复制 %d 个项目", len(items))
 }
 
+// databaseFirst orders files so that databases are copied before folders.
+func databaseFirst(a, b string) int {
+	switch {
+	case vault.IsDatabase(a) == vault.IsDatabase(b):
+		return 0
+	case vault.IsDatabase(a):
+		return -1
+	}
+	return 1
+}
+
 // entryDisplayName formats a document or folder path for toast notices.
 func entryDisplayName(rel string) string {
 	if vault.IsDocument(rel) {
@@ -105,6 +116,8 @@ func (a *App) pasteInto(dst *space.Space, dir, afterRel string) {
 	if len(items) == 0 {
 		return
 	}
+	// The folder of its records gets the number that the database gets.
+	slices.SortStableFunc(items, func(a, b place) int { return databaseFirst(a.rel, b.rel) })
 
 	var beforeNames []string
 	insertAfter := -1
@@ -307,7 +320,7 @@ func (a *App) trashCopied(targets []*place) {
 		}
 		kept, ok, commentArchID, kErr := a.keepDeletedChecked(sp.ID, sp.Name, sp.Root, t.rel)
 		if kErr != nil {
-			a.notify("将 %s 移到废纸篓失败。%v", path.Base(t.rel), kErr)
+			a.notify("将 %s 移到废纸篓失败。%v", path.Base(t.rel), saveProblem(kErr))
 			continue
 		}
 		itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, t.rel, p)
@@ -318,7 +331,7 @@ func (a *App) trashCopied(targets []*place) {
 			if !sp.IsExternal() && commentArchID != "" {
 				comments.DiscardTrashBackup(sp.Root, commentArchID)
 			}
-			a.notify("将 %s 移到废纸篓失败。%v", path.Base(t.rel), err)
+			a.notify("将 %s 移到废纸篓失败。%v", path.Base(t.rel), saveProblem(err))
 			continue
 		}
 		a.recordOSTrashPaths(&kept, ok, itemTrashPath, assetsTrashPath)
@@ -448,7 +461,9 @@ func (a *App) copyWithResources(src *space.Space, rel string, dst *space.Space, 
 			}
 		}
 		sameDir := src.ID == dst.ID && targetDir == srcDir && !usesPerDocAssets
+		copied := newMovedFiles(src, sourceRoot, dst, dst.Root, vault.Moves{{From: sourcePath, To: copiedTo}})
 		if !sameDir {
+			copies := map[string]string{} // of files that stay in the other space
 			for old := range d.urls {
 				if _, _, section := wiki.ParseSectionRef(old); section {
 					if src.ID != dst.ID || targetDir != srcDir {
@@ -460,7 +475,10 @@ func (a *App) copyWithResources(src *space.Space, rel string, dst *space.Space, 
 				if vault.IsWhiteboard(oldBase) || vault.IsPDF(oldBase) || vault.IsBook(oldBase) {
 					clean := strings.TrimPrefix(path.Clean(unescapeImagePath(oldBase)), "/")
 					if !underAssetsOrAttachmentFolder(clean, attachmentFolder(src), srcAssetsName) {
-						continue
+						if next, ok := copied.image(sourcePath+d.rel[len(rel):], target, old); ok {
+							d.urls[old] = next
+							continue
+						}
 					}
 				}
 				file, resolveErr := resolveSpaceImage(src, d.rel, oldBase)
@@ -488,15 +506,18 @@ func (a *App) copyWithResources(src *space.Space, rel string, dst *space.Space, 
 					newURL = docRelativeURL(targetDir, asset)
 					coverURL = escapeImagePath(asset)
 				default:
-					var made string
+					var fileRel, made string
 					var copyErr error
-					_, made, newURL, coverURL, copyErr = copyDocAssetForRelocate(src, dst, d.rel, targetDir, target, oldBase, asset, data)
+					fileRel, made, newURL, coverURL, copyErr = copyDocAssetForRelocate(src, dst, d.rel, targetDir, target, oldBase, asset, data)
 					if copyErr != nil {
 						return "", copyErr
 					}
 					if made != "" {
 						created = append(created, made)
 						a.markSelfWrite(made)
+					}
+					if src.ID != dst.ID {
+						copies[asset] = fileRel
 					}
 				}
 				if hasFrag {
@@ -509,6 +530,13 @@ func (a *App) copyWithResources(src *space.Space, rel string, dst *space.Space, 
 					coverURLs[old] = coverURL
 				}
 			}
+			d.followLinks(target, src.ID == dst.ID, func(file string) (string, bool) {
+				if now, ok := (vault.Moves{{From: rel, To: copiedTo}}).Path(file); ok {
+					return now, true
+				}
+				now, ok := copies[file]
+				return now, ok
+			})
 		}
 		text, idMap, rewriteErr := copyDocumentText(target, d.original, d.urls, coverURLs)
 		if rewriteErr != nil {
@@ -622,12 +650,7 @@ func (a *App) copyDocuments(sp *space.Space, rel string) ([]*movingDocument, err
 			return nil, err
 		}
 		doc.MapImages(func(url string) string { d.urls[url] = url; return url })
-		doc.MapLinks(func(url string) string {
-			if a.isAttachmentLink(sp, p.Path, url) {
-				d.urls[url] = url
-			}
-			return url
-		})
+		doc.MapLinks(func(url string) string { d.collectLink(a, sp, url); return url })
 		docs = append(docs, d)
 	}
 	return docs, nil
@@ -713,6 +736,7 @@ func copyDocumentText(rel, text string, urls, coverURLs map[string]string) (stri
 		}
 		doc := editor.ImportMarkdown(text)
 		mapCopyURLs(doc)
+		doc.ImportSource = editor.RelocateSource(doc.ImportSource, urls, urls)
 		if err := doc.Validate(); err != nil {
 			return "", nil, err
 		}

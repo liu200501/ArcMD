@@ -20,15 +20,16 @@ type leafComposition struct {
 
 type Buffer struct {
 	*document.Engine
-	text        string
-	textDoc     *document.Document
-	textVersion uint64
-	textLength  int
-	textKnown   bool
-	mark        *ui.TextInputRange
-	markAtCaret bool // The IME has only replaced its own insertion at the caret.
-	composition *document.Snapshot
-	leafComp    *leafComposition
+	text          string
+	textDoc       *document.Document
+	textVersion   uint64
+	textLength    int
+	textKnown     bool
+	mark          *ui.TextInputRange
+	markAtCaret   bool // The IME has only replaced its own insertion at the caret.
+	markUntouched bool // The IME only marked existing text (e.g. setComposingRegion) without edits.
+	composition   *document.Snapshot
+	leafComp      *leafComposition
 	// refused is set when typing reached a read-only document, so the page
 	// can say why nothing happened.
 	refused       bool
@@ -55,7 +56,7 @@ func (b *Buffer) sync() {
 	b.textDoc, b.textVersion = b.Doc, b.Revision()
 }
 func (b *Buffer) Composing() bool {
-	return b.composition != nil || b.leafComp != nil
+	return b.composition != nil || b.leafComp != nil || b.markUntouched
 }
 
 func (b *Buffer) Text() string {
@@ -63,6 +64,18 @@ func (b *Buffer) Text() string {
 		return b.Committed().PlainText()
 	}
 	return b.displayText()
+}
+
+// TextSelection is the anchor and the caret in Text. While an input method
+// composes, that is where they were before, for Text has nothing of it yet.
+func (b *Buffer) TextSelection() (anchor, caret int) {
+	switch {
+	case b.composition != nil:
+		return b.composition.Anchor, b.composition.Caret
+	case b.leafComp != nil:
+		return b.leafComp.state.Anchor, b.leafComp.state.Caret
+	}
+	return b.Anchor, b.Caret
 }
 
 // displayText materializes only when a consumer needs the complete value.
@@ -159,6 +172,7 @@ func (b *Buffer) ReplaceText(r *ui.TextInputRange, text string) {
 		return
 	}
 	b.readOnlySpace = false
+	b.markUntouched = false
 	b.sync()
 	target := b.Selection().Range
 	if b.mark != nil {
@@ -188,10 +202,35 @@ func (b *Buffer) ReplaceText(r *ui.TextInputRange, text string) {
 			b.Engine.Replace(target.Start, target.End, text)
 		})
 	default:
+		b.mark = nil
 		b.Engine.Replace(target.Start, target.End, text)
 	}
 	b.sync()
 }
+
+func (b *Buffer) remarkOnlyTarget(r *ui.TextInputRange, text string, selected ui.TextInputRange) (ui.TextInputRange, bool) {
+	if r == nil {
+		return ui.TextInputRange{}, false
+	}
+	b.sync()
+	target := b.validRange(*r)
+	if target.Start >= target.End {
+		return ui.TextInputRange{}, false
+	}
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	if norm != b.slice(target.Start, target.End) {
+		return ui.TextInputRange{}, false
+	}
+	textLen := target.End - target.Start
+	selStart := b.clamp(target.Start + max(0, min(selected.Start, textLen)))
+	selEnd := b.clamp(target.Start + max(0, min(selected.End, textLen)))
+	cur := b.Selection().Range
+	if min(selStart, selEnd) != cur.Start || max(selStart, selEnd) != cur.End {
+		return ui.TextInputRange{}, false
+	}
+	return target, true
+}
+
 func (b *Buffer) SetMarkedText(r *ui.TextInputRange, text string, selected ui.TextInputRange) {
 	if b.ReadOnly {
 		b.readOnlySpace = false
@@ -205,6 +244,19 @@ func (b *Buffer) SetMarkedText(r *ui.TextInputRange, text string, selected ui.Te
 		}
 		return
 	}
+	if target, ok := b.remarkOnlyTarget(r, text, selected); ok {
+		if b.mark == nil {
+			b.markAtCaret = false
+			b.markUntouched = true
+		} else if target != *b.mark {
+			b.markAtCaret = false
+		}
+		marked := target
+		b.mark = &marked
+		b.sync()
+		return
+	}
+	b.markUntouched = false
 	target := b.Selection().Range
 	if b.mark != nil {
 		target = *b.mark
@@ -254,9 +306,23 @@ func (b *Buffer) SetMarkedText(r *ui.TextInputRange, text string, selected ui.Te
 	b.sync()
 }
 func (b *Buffer) UnmarkText() {
-	if b.mark != nil {
-		text := b.slice(b.mark.Start, b.mark.End)
-		b.ReplaceText(nil, text)
+	if b.mark == nil {
+		return
+	}
+	if b.markUntouched {
+		b.mark = nil
+		b.markUntouched = false
+		return
+	}
+	collapsed := b.Anchor == b.Caret
+	prevCaret := b.Caret
+	prevLen := b.Len()
+	mark := *b.mark
+	text := b.slice(mark.Start, mark.End)
+	b.ReplaceText(nil, text)
+	if collapsed && prevCaret >= mark.Start && prevCaret < mark.End &&
+		b.Len() == prevLen && b.Anchor == b.Caret && b.Caret == mark.End {
+		b.Engine.SetSelection(prevCaret, prevCaret)
 	}
 }
 func (b *Buffer) cancelComposition() {
@@ -267,10 +333,14 @@ func (b *Buffer) cancelComposition() {
 		b.Engine.Restore(*b.composition)
 	}
 	b.composition, b.mark = nil, nil
+	b.markUntouched = false
 	b.sync()
 }
 func (b *Buffer) Undo() {
-	if b.Composing() {
+	if b.markUntouched {
+		b.mark = nil
+		b.markUntouched = false
+	} else if b.Composing() {
 		b.cancelComposition()
 		return
 	}

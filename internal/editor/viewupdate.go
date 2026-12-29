@@ -17,6 +17,7 @@ type editorMount struct {
 	revision     *ui.Signal[uint64]
 	next         *ui.FrameLoop
 	glide        *ui.FrameLoop
+	cancelWarm   func()
 	due          time.Time
 	cancel       func()
 }
@@ -48,25 +49,54 @@ func (e *Editor) RefreshResources() {
 }
 
 // Focus requests the native keyboard for this editor when its surface is mounted.
-func (e *Editor) Focus() { e.RequestFocus = true; e.updateAfter(0) }
+func (e *Editor) Focus() {
+	e.clearCaretMenu()
+	e.clearCaretMenuSuppress()
+	if !e.ReadOnly && (!e.phone || e.Anchor == e.Caret) {
+		e.touch.imeAllowed = true
+	}
+	e.RequestFocus = true
+	e.updateAfter(0)
+}
+
+func (m *editorMount) cancelWheelWarmup() {
+	if m != nil && m.cancelWarm != nil {
+		m.cancelWarm()
+		m.cancelWarm = nil
+	}
+}
 
 func (e *Editor) bindView() *editorMount {
 	m := &editorMount{revision: ui.NewSignal(uint64(0))}
 	m.next = ui.OnFrame(func(ui.Frame) bool { m.revision.Set(m.revision.Peek() + 1); return false })
 	m.next.Stop()
-	m.glide = ui.OnFrame(func(ui.Frame) bool { return e.stepScrollAnimations() })
-	if !e.scrollGlide.active && e.outlineState.jump.id == "" {
+	m.glide = ui.OnFrame(func(ui.Frame) bool {
+		more := e.stepScrollAnimations()
+		if e.mount == m && e.scrollGlide.active && e.scrollGlide.wheel && !e.resizePending && m.cancelWarm == nil && e.shouldVirtualize() {
+			// Shape on the window thread after this frame.
+			m.cancelWarm = ui.Current().After(0, func() {
+				m.cancelWarm = nil
+				if e.mount == m && e.scrollGlide.wheel && e.scrollGlide.active {
+					e.warmWheelParagraphs()
+				}
+			})
+		}
+		return more
+	})
+	if !e.scrollGlide.active && !e.outlineState.jump.active() {
 		m.glide.Stop()
 	}
 	if e.mounts == nil {
 		e.mounts = make(map[*editorMount]bool)
 	}
 	e.mounts[m] = true
+	e.mount.cancelWheelWarmup()
 	e.mount = m
 	ui.OnCleanup(func() {
 		if m.cancel != nil {
 			m.cancel()
 		}
+		m.cancelWheelWarmup()
 		delete(e.mounts, m)
 		if e.mount == m {
 			e.mount = nil
@@ -76,6 +106,11 @@ func (e *Editor) bindView() *editorMount {
 			}
 		}
 		if e.mount == nil {
+			if e.imageSource != nil {
+				e.imageSource = nil
+				e.ready = false
+			}
+			e.clearCaretMenuSuppress()
 			e.web.hover = linkHover{}
 			e.cancelWebRequest()
 		}
@@ -127,7 +162,7 @@ func (e *Editor) notifyScrollbars(dx, dy float32) {
 func (e *Editor) stepScrollAnimations() bool {
 	e.stepJump()
 	e.stepScrollGlide()
-	return e.scrollGlide.active || e.outlineState.jump.id != ""
+	return e.scrollGlide.active || e.outlineState.jump.active()
 }
 
 func (e *Editor) repaintSurfaces() {
@@ -177,7 +212,12 @@ func (e *Editor) updateAfter(d time.Duration) {
 
 // SetTextSelection implements the optional native selection protocol in UTF-16.
 func (e *Editor) SetTextSelection(r ui.TextInputRange) {
+	prevA, prevC := e.Anchor, e.Caret
 	e.SetSelection(r.Start, r.End)
+	if e.Anchor != prevA || e.Caret != prevC {
+		e.clearCaretMenu()
+		e.clearCaretMenuSuppress()
+	}
 	e.reveal, e.vertical = true, false
 	e.invalidate()
 }
@@ -204,7 +244,7 @@ func (e *Editor) Command(name string, run bool) bool {
 	case "cut", "delete":
 		enabled = selected && !e.ReadOnly
 	case "undo":
-		enabled = !e.ReadOnly && e.Engine.CanUndo()
+		enabled = !e.ReadOnly && ((e.Composing() && !e.markUntouched) || e.Engine.CanUndo())
 	case "redo":
 		enabled = !e.ReadOnly && e.Engine.CanRedo()
 	case "selectAll":
@@ -216,6 +256,9 @@ func (e *Editor) Command(name string, run bool) bool {
 	}
 	if !enabled || !run {
 		return enabled
+	}
+	if name != "undo" { // which takes back what is composed
+		e.LeavePreedit()
 	}
 	done := e.command(name, e.services.Clipboard().Text, e.services.WriteClipboard)
 	if done {

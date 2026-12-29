@@ -274,6 +274,11 @@ func TestCardAssetSaveDoesNotBlackoutLibraryCovers(t *testing.T) {
 	}
 	a.cardIndex = nil
 	a.ensureCardIndex()
+	// Index publication shares the UI queue with image completion.
+	drainAsync(1)
+	if a.cardIdx.busy {
+		t.Fatal("index scan did not publish")
+	}
 
 	// Warm all 3 card covers into the real async cardImgDocs cache.
 	for _, c := range savedCards {

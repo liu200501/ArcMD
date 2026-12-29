@@ -126,6 +126,19 @@ func tableView(
 				st.FocusRecordID = ""
 			}
 		}
+		// A row about to be edited has to be on screen: its input is built, and
+		// takes the keys, only there. The table may be built again before that.
+		revealEdited := false
+		if st.EditFocusPending && st.Editing.Peek() {
+			if rIdx, ok := recIdxByID[st.EditRecordID.Peek()]; ok {
+				pendingScrollItemIdx = recordItemIndices[rIdx]
+				first, last := 0, 0
+				if st.RowScroll != nil {
+					first, last = st.RowScroll.Visible()
+				}
+				revealEdited = pendingScrollItemIdx <= first || pendingScrollItemIdx >= last-1
+			}
+		}
 		if len(recordItemIndices) == 0 {
 			st.FocusRow, st.FocusCol = -1, -1
 			st.FocusRecordID = ""
@@ -421,9 +434,17 @@ func tableView(
 									})
 								}
 							}).Style(s.Grow(1), s.MinHeight(0)).MoveAnimation(dbSpringList)
+							align := s.Alignment(0)
+							if revealEdited {
+								// The place kept from before would win over ScrollTo. Rows not
+								// measured yet are taken for lower than they are, so that a row
+								// just below the view would pass for one in it: End measures.
+								st.RowScrollPosition = ui.NewScrollState()
+								align = s.End
+							}
 							st.RowScroll.Key("table-rows").TrackScroll(st.RowScrollPosition)
 							if pendingScrollItemIdx >= 0 {
-								st.RowScroll.ScrollTo(pendingScrollItemIdx, 0)
+								st.RowScroll.ScrollTo(pendingScrollItemIdx, align)
 							}
 
 							// 3. Sticky Aggregation Footer Row.
@@ -796,7 +817,7 @@ func renderColumnHeaderCell(
 				colHandle.Children(func() {
 					ui.Icon(iconMoreHoriz).Style(s.FontSize(10), s.TextColor(be.primaryFg))
 				})
-				columnMenuPopup(menu, pal, buildColMenu)
+				columnMenuPopup(menu, buildColMenu)
 				ui.Watch(colOpen.Get, func(open, _ bool) {
 					if open {
 						st.TableColMenuPropID = prop.ID
@@ -847,7 +868,7 @@ func renderColumnHeaderCell(
 		})
 	})
 
-	columnMenuPopup(ui.ContextMenuBase(cell, ui.NewSignal(false)), pal, buildColMenu)
+	columnMenuPopup(ui.ContextMenuBase(cell, ui.NewSignal(false)), buildColMenu)
 }
 
 func renderGroupHeaderRow(
@@ -1030,7 +1051,7 @@ func renderRecordRow(
 		openMode = OpenSidePeek
 	}
 
-	buildRowMenu := func(m *ui.Menu) {
+	buildRowMenu := func(m *dbMenu) {
 		if !opts.ReadOnly {
 			dbMenuItem(m, iconPlus, i18n.T("在上方插入行")).OnClick(func() {
 				insertRecordRelative(st, view, db, res, rec, it.groupProp, it.groupValue, -1, opts)
@@ -1065,7 +1086,7 @@ func renderRecordRow(
 			})
 		}
 	}
-	uimenu.Context(row, buildRowMenu)
+	dbContextMenu(row, buildRowMenu)
 
 	row.Children(func() {
 		// Right scrollable columns (borderless vertical columns matching beUI).
@@ -1134,7 +1155,7 @@ func renderRecordRow(
 					rowHandle.Children(func() {
 						ui.Icon(iconMoreVert).Style(s.FontSize(10), s.TextColor(be.primaryFg))
 					})
-					rowHandle.PopoverMenuButton(buildRowMenu, dbGlassMenuBtnOptions(ui.PopoverMenuButtonOptions{Open: rowOpen}))
+					dbMenuButton(rowHandle, buildRowMenu, rowOpen)
 					ui.Watch(rowOpen.Get, func(open, _ bool) {
 						if open {
 							st.TableRowMenuRecordID = rec.ID
@@ -1264,7 +1285,7 @@ func renderAggFooterCell(
 			})
 		}
 	})
-	cell.PopoverMenuButton(func(m *ui.Menu) {
+	dbMenuButton(cell, func(m *dbMenu) {
 		for _, agg := range aggregationsForType(prop.Type) {
 			cand := agg
 			m.Item(aggregationLabel(cand)).Checked(curAgg == cand || (cand == database.AggNone && curAgg == "")).OnClick(func() {
@@ -1283,7 +1304,7 @@ func renderAggFooterCell(
 				saveViewAndNotify(st, vc, opts)
 			})
 		}
-	}, dbGlassMenuBtnOptions())
+	})
 }
 
 func aggregationShortPrefix(agg database.AggregationType) string {

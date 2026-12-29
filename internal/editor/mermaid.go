@@ -32,6 +32,10 @@ const (
 	defaultMermaidState     = "stateDiagram-v2\n    [*] --> 待处理\n    待处理 --> 处理中: 开始\n    处理中 --> 已完成: 成功\n    处理中 --> 失败: 异常\n    已完成 --> [*]\n    失败 --> [*]"
 	defaultMermaidTimeline  = "timeline\n    title 项目迭代流程\n    v1.0 : 需求评审\n         : 原型设计\n    v1.1 : 核心开发\n         : 联调测试\n    v2.0 : 正式发布"
 	defaultMermaidER        = "erDiagram\n    USER ||--o{ ORDER : \"下单\"\n    ORDER ||--|{ ORDER_ITEM : \"包含\"\n    USER {\n        bigint id PK\n        string name\n        string email UK\n    }\n    ORDER {\n        bigint id PK\n        bigint user_id FK\n        date created_at\n    }\n    ORDER_ITEM {\n        bigint id PK\n        bigint order_id FK\n        int quantity\n    }"
+	defaultMermaidSankey    = "sankey\n    %% 源节点,目标节点,流量\n    自然搜索,首页,120\n    内容推荐,首页,80\n    首页,文档阅读,135\n    首页,立即注册,45\n    首页,直接离开,20"
+	defaultMermaidPie       = "pie showData\n    title 时间分配\n    \"核心开发\" : 45\n    \"方案设计\" : 25\n    \"测试验证\" : 20\n    \"沟通评审\" : 10"
+	defaultMermaidQuadrant  = "quadrantChart\n    title 需求优先级矩阵\n    x-axis 实现成本低 --> 实现成本高\n    y-axis 影响小 --> 影响大\n    quadrant-1 重点规划\n    quadrant-2 优先推进\n    quadrant-3 按需安排\n    quadrant-4 暂缓处理\n    性能优化: [0.25, 0.82]\n    图表扩展: [0.35, 0.72]\n    架构升级: [0.78, 0.85]\n    边角样式: [0.22, 0.28]"
+	defaultMermaidXYChart   = "xychart-beta\n    title \"上半年增长趋势\"\n    x-axis [1月, 2月, 3月, 4月, 5月, 6月]\n    y-axis \"数量\" 0 --> 120\n    bar \"新增\" [42, 58, 65, 84, 96, 112]\n    line \"活跃\" [35, 48, 62, 74, 88, 106]"
 )
 
 type mermaidShape struct {
@@ -111,6 +115,18 @@ func (e *Editor) InsertMermaidTimeline() { e.insertMermaidBlock(defaultMermaidTi
 
 // InsertMermaidER inserts a starter Mermaid ER diagram at the caret.
 func (e *Editor) InsertMermaidER() { e.insertMermaidBlock(defaultMermaidER) }
+
+// InsertMermaidSankey inserts a starter Mermaid Sankey diagram at the caret.
+func (e *Editor) InsertMermaidSankey() { e.insertMermaidBlock(defaultMermaidSankey) }
+
+// InsertMermaidPie inserts a starter Mermaid Pie chart at the caret.
+func (e *Editor) InsertMermaidPie() { e.insertMermaidBlock(defaultMermaidPie) }
+
+// InsertMermaidQuadrant inserts a starter Mermaid Quadrant chart at the caret.
+func (e *Editor) InsertMermaidQuadrant() { e.insertMermaidBlock(defaultMermaidQuadrant) }
+
+// InsertMermaidXYChart inserts a starter Mermaid XY chart at the caret.
+func (e *Editor) InsertMermaidXYChart() { e.insertMermaidBlock(defaultMermaidXYChart) }
 
 func (e *Editor) insertMermaidBlock(src string) {
 	if e.ReadOnly {
@@ -334,6 +350,14 @@ func (e *Editor) openMermaidPreview(id string) bool {
 		title = i18n.T("时间线图")
 	case "er":
 		title = i18n.T("实体关系图")
+	case "sankey":
+		title = i18n.T("桑基图")
+	case "pie":
+		title = i18n.T("饼图")
+	case "quadrant":
+		title = i18n.T("四象限图")
+	case "xychart":
+		title = i18n.T("柱状折线图")
 	}
 	e.mermaidViewer = mermaidViewer{
 		open:       true,
@@ -496,7 +520,7 @@ func (e *Editor) paintMermaid(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 	}
 	if r.mermaid == nil {
 		if !e.printing {
-			hint := textlayout.ShapeText(i18n.T("输入 Mermaid 流程图、时序图、状态图、时间线图或实体关系图"), style.Of(style.Font("system-ui"), style.FontSize(14)), 0)
+			hint := textlayout.ShapeText(i18n.T("输入 Mermaid 图表代码"), style.Of(style.Font("system-ui"), style.FontSize(14)), 0)
 			hw, hh := hint.Size()
 			hint.Draw(p, x+(r.rect.W-hw)/2, y+r.mermaidTop+(36-hh)/2, e.page.Placeholder)
 		}
@@ -1135,7 +1159,7 @@ func (e *Editor) mermaidPreviewCanvas(w, h float32, watch func() uint64, notify 
 				p.RepaintNext()
 			}
 		}
-		t := c.Theme()
+		t := p.Theme()
 		if e.ready {
 			ct := e.cacheTheme
 			t = &ct

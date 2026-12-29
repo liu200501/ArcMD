@@ -71,6 +71,11 @@ func (e *Editor) relayoutText(o Options) bool {
 				return false
 			}
 			e.outline = slices.Delete(e.outline, at, at+1)
+			for k := range e.laidSlots {
+				if e.laidSlots[k].outStart > at {
+					e.laidSlots[k].outStart--
+				}
+			}
 			e.outlineState.version++
 		case at >= 0:
 			e.outline[at].text = text
@@ -81,6 +86,11 @@ func (e *Editor) relayoutText(o Options) bool {
 			}
 			at = sort.Search(len(e.outline), func(j int) bool { return e.outline[j].y >= old.rect.Y })
 			e.outline = slices.Insert(e.outline, at, outlineItem{b.ID, text, b.Level, old.rect.Y, 0})
+			for k := range e.laidSlots {
+				if e.laidSlots[k].y > old.rect.Y {
+					e.laidSlots[k].outStart++
+				}
+			}
 			e.outlineState.version++
 		}
 	}
@@ -205,6 +215,7 @@ func (e *Editor) shiftFollowing(after int, bottom, dy float32, decStart, decEnd 
 				e.foldYOff.addRange(ends.foldEnd, dy)
 				e.resizerYOff.addRange(ends.resEnd, dy)
 				e.outlineYOff.addRange(ends.outEnd, dy)
+				e.slotYOff.addRange(sort.Search(len(e.laidSlots), func(k int) bool { return e.laidSlots[k].beforeHandle > hi }), dy)
 				e.height += dy
 				e.contentEnd += dy
 			}
@@ -212,15 +223,7 @@ func (e *Editor) shiftFollowing(after int, bottom, dy float32, decStart, decEnd 
 		}
 	}
 	for j := after; j < len(e.rows); j++ {
-		r := e.indexedRow(j)
-		r.rect.Y += dy
-		r.y += dy
-		if f := r.picture; f != nil {
-			f.bounds.Y += dy
-			for i := range f.actions {
-				f.actions[i].bounds.Y += dy
-			}
-		}
+		e.indexedRow(j).moveY(dy)
 	}
 	e.rowSpace.refitSuffix(after)
 	firstDecoration := len(e.decorations)
@@ -266,6 +269,21 @@ func (e *Editor) shiftFollowing(after int, bottom, dy float32, decStart, decEnd 
 		item := e.indexedOutline(j)
 		if item.y >= bottom {
 			item.y += dy
+		}
+	}
+	if len(e.laidSlots) > 0 {
+		if hi, ok := e.handleIDs[owner]; ok {
+			for k := range e.laidSlots {
+				if e.laidSlots[k].afterHandle >= hi {
+					e.laidSlots[k].y += dy
+				}
+			}
+		} else {
+			for k := range e.laidSlots {
+				if e.laidSlots[k].y >= bottom {
+					e.laidSlots[k].y += dy
+				}
+			}
 		}
 	}
 	e.height += dy

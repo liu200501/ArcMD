@@ -3,11 +3,13 @@ package editor
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/net/html"
 )
 
 func TestTypedMarkdownImage(t *testing.T) {
@@ -302,6 +304,31 @@ func TestIssue94InlineAndHTMLImageImportExport(t *testing.T) {
 	})
 }
 
+// Read the first image directly from the source so artwork changes don't
+// invalidate the import test. Keep the width check independent of the importer.
+func readmeIntroImage(t *testing.T, name, src string) (string, float32) {
+	t.Helper()
+	z := html.NewTokenizer(strings.NewReader(src))
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			t.Fatalf("%s: no intro image found: %v", name, z.Err())
+		case html.StartTagToken, html.SelfClosingTagToken:
+			tag := z.Token()
+			if tag.Data != "img" {
+				continue
+			}
+			img := &html.Node{Attr: tag.Attr}
+			url := attr(img, "src")
+			width, err := strconv.Atoi(attr(img, "width"))
+			if url == "" || err != nil || width <= 0 {
+				t.Fatalf("%s: expected an intro image with a source and positive width, got %s", name, tag)
+			}
+			return url, float32(width)
+		}
+	}
+}
+
 func TestRepositoryReadmeImportsWithoutRawHTMLBadges(t *testing.T) {
 	for _, name := range []string{"README.md", "README.en.md"} {
 		path := filepath.Join("..", "..", name)
@@ -319,8 +346,14 @@ func TestRepositoryReadmeImportsWithoutRawHTMLBadges(t *testing.T) {
 				t.Errorf("%s block %d stayed raw: %q", name, i, b.Text())
 			}
 		}
-		if len(doc.Blocks) == 0 || doc.Blocks[0].Kind != "image" || doc.Blocks[0].Align != "center" || doc.Blocks[0].ImageWidth != 400 {
-			t.Fatalf("%s first block should be centered logo image, got %+v", name, doc.Blocks[0])
+		if len(doc.Blocks) == 0 {
+			t.Fatalf("%s imported without any blocks", name)
+		}
+		wantURL, wantWidth := readmeIntroImage(t, name, src)
+		first := doc.Blocks[0]
+		if first.Kind != "image" || first.Align != "center" || first.URL != wantURL || first.ImageWidth != wantWidth {
+			t.Fatalf("%s first block: got %s align=%q src=%q width=%g, want centered image src=%q width=%g",
+				name, first.Kind, first.Align, first.URL, first.ImageWidth, wantURL, wantWidth)
 		}
 		inlineImages := 0
 		linkedInlineImages := 0

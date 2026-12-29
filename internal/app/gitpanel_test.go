@@ -10,29 +10,42 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/spacegit"
 	"github.com/Ciao1019/ArcMD/internal/vault"
+	"github.com/egoist/mygo/ui"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 )
 
-func writeGitTestDoc(t *testing.T, dir, rel, content string) {
-	t.Helper()
-	p := filepath.Join(dir, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
+// settleGit runs what the panel does, and what moves in it, to its end.
+func settleGit(tt *ui.Tester) {
+	for range 6 {
+		tt.Frame()
 	}
-	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	tt.Advance(3 * time.Second)
+	tt.Frame()
 }
 
-// repoPathForSpaceFile returns the repository-relative path of a file inside
-// the active space.
-func repoPathForSpaceFile(a *App, rel string) string {
-	r, err := filepath.Rel(a.gitRepoRoot(), filepath.Join(root(a), filepath.FromSlash(rel)))
-	if err != nil {
-		return filepath.ToSlash(rel)
+// gitRemotePair makes an empty remote for the space in dir, pushes to it, and
+// returns the folder of someone else who has the same.
+func gitRemotePair(t *testing.T, dir string) (other string) {
+	t.Helper()
+	ctx, bare := context.Background(), t.TempDir()
+	if _, err := git.PlainInitWithOptions(bare, &git.PlainInitOptions{
+		InitOptions: git.InitOptions{DefaultBranch: plumbing.NewBranchReferenceName("main")},
+		Bare:        true,
+	}); err != nil {
+		t.Fatal(err)
 	}
-	return filepath.ToSlash(r)
+	if err := spacegit.SetRemote(dir, "origin", bare); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spacegit.Push(ctx, dir, spacegit.RemoteConfig{Name: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	other = t.TempDir()
+	if _, err := git.PlainClone(other, false, &git.CloneOptions{URL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	return other
 }
 
 func TestGitPanelToggleAndMutex(t *testing.T) {
@@ -45,29 +58,40 @@ func TestGitPanelToggleAndMutex(t *testing.T) {
 	tt.Resize(1280, 820)
 	tt.Frame()
 
-	// Summon button is visible while bottom Git panel is collapsed.
-	if !tt.HasText("版本控制") {
-		t.Fatalf("expected bottom summon button visible when closed, texts=%v", tt.Texts())
+	// The button in the toolbar opens the panel, right of the document.
+	if err := tt.Click("版本控制"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
+	if !a.gitPanel.open || !a.sideBesideDoc() || a.rightPanelKind() != rightPanelNone {
+		t.Fatalf("the button opens the panel beside the document: open=%v kind=%v", a.gitPanel.open, a.rightPanelKind())
 	}
 
-	a.toggleGitPanel()
-	tt.Frame()
-	if !a.gitPanel.open {
-		t.Fatal("expected bottom git panel open")
-	}
-
-	// Opening right-side QA panel keeps bottom Git panel open (no conflict).
+	// There, the assistant and the panel take each other's room.
 	a.toggleQA()
-	tt.Frame()
-	if !a.gitPanel.open || !a.qa.open || a.rightPanelKind() != rightPanelQA {
-		t.Fatalf("expected bottom Git and right QA to coexist: git=%v qa=%v", a.gitPanel.open, a.qa.open)
+	settleGit(tt)
+	if a.gitPanel.open || !a.qa.open || a.rightPanelKind() != rightPanelQA {
+		t.Fatalf("the assistant takes the panel's room: git=%v qa=%v", a.gitPanel.open, a.qa.open)
+	}
+	a.toggleGitPanel()
+	settleGit(tt)
+	if !a.gitPanel.open || a.qa.open {
+		t.Fatalf("the panel takes the assistant's room: git=%v qa=%v", a.gitPanel.open, a.qa.open)
 	}
 
-	// Closing bottom Git panel leaves QA intact.
+	// Below the document, it and the assistant show at the same time.
+	a.switchSidePlace()
+	a.toggleQA()
+	settleGit(tt)
+	if !a.gitPanel.open || !a.qa.open || a.rightPanelKind() != rightPanelQA {
+		t.Fatalf("expected the panel below and the assistant to coexist: git=%v qa=%v", a.gitPanel.open, a.qa.open)
+	}
+
+	// Closing the panel leaves the assistant.
 	a.toggleGitPanel()
-	tt.Frame()
+	settleGit(tt)
 	if a.gitPanel.open || !a.qa.open {
-		t.Fatalf("expected bottom Git closed and QA still open: git=%v qa=%v", a.gitPanel.open, a.qa.open)
+		t.Fatalf("expected the panel closed and the assistant still open: git=%v qa=%v", a.gitPanel.open, a.qa.open)
 	}
 }
 
@@ -82,13 +106,15 @@ func TestGitPanelInitCommitAndAnimation(t *testing.T) {
 	tt.Frame()
 
 	a.openGitPanel()
-	tt.Frame()
+	settleGit(tt)
 	if a.gitPanel.snap.IsRepo {
 		t.Fatal("expected space not to be a git repo yet")
 	}
 
-	a.gitInitRepo()
-	tt.Frame()
+	if err := tt.Click("开启 Git"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
 	if !a.gitPanel.snap.IsRepo || !a.gitPanel.snap.HasHead {
 		t.Fatalf("expected initialized repo with initial commit, got %+v", a.gitPanel.snap)
 	}
@@ -98,63 +124,61 @@ func TestGitPanelInitCommitAndAnimation(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.refreshGitPanel()
-	tt.Frame()
+	settleGit(tt)
 	if len(a.gitPanel.snap.Changes) != 1 || a.gitPanel.snap.TotalAdded < 2 {
 		t.Fatalf("expected 1 modified file with >=2 added lines, got %+v", a.gitPanel.snap)
 	}
 
-	// Commit and verify wave animation starts then settles.
+	// Committing shows the version arriving, and then it rests.
 	a.gitPanel.commitMsg = "Add two lines"
 	a.gitSubmitCommit()
 	tt.Frame()
-	if a.gitPanel.anim.phase != gitAnimMergedWave {
-		t.Fatalf("expected gitAnimMergedWave right after commit, got %d", a.gitPanel.anim.phase)
-	}
 	if len(a.gitPanel.timeline.Nodes) != 2 {
 		t.Fatalf("expected 2 commits on timeline, got %d", len(a.gitPanel.timeline.Nodes))
 	}
-
-	// Advance past scramble and wave durations.
-	tt.Advance(gitWaveDuration + 120*time.Millisecond)
+	if !tt.FrameRequested() {
+		t.Fatal("expected the new version to move in right after commit")
+	}
+	tt.Advance(2 * time.Second)
 	tt.Frame()
-	if a.gitPanel.anim.phase != gitAnimIdle {
-		t.Fatalf("expected animation settled to idle, got %d", a.gitPanel.anim.phase)
+	if tt.FrameRequested() {
+		t.Fatal("expected everything at rest two seconds after the commit")
+	}
+	if !tt.HasText("Add two lines") || !tt.HasText("没有要提交的改动") {
+		t.Fatalf("expected the new version and nothing left to commit, got %v", tt.Texts())
 	}
 
-	// Switch to Activity tab and verify commit message & file chip are shown.
-	a.gitPanel.tab = gitTabActivity
-	a.gitPanel.revision++
-	a.modelChanged()
-	tt.Frame()
-	tt.Advance(260 * time.Millisecond)
-	tt.Frame()
-	if !tt.HasText("Add two lines") || !tt.HasText("Notes.md") {
+	// The activity tells about the commit and its file.
+	if err := tt.Click("动态"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
+	if !tt.HasText("Add two lines") || !tt.HasText("Notes") {
 		t.Fatalf("expected commit and file chip in Activity view, got %v", tt.Texts())
 	}
 }
 
 func TestGitPanelRewindAndDirtyGuard(t *testing.T) {
 	a, tt := newTestApp(t)
-	dir := root(a)
-	repo := a.gitRepoRoot()
+	repoDir, dir := a.gitRoot(), root(a)
 	if err := vault.Write(dir, "doc.md", "v1\n"); err != nil {
 		t.Fatal(err)
 	}
-	if err := spacegit.Init(repo); err != nil {
+	if err := spacegit.Init(repoDir); err != nil {
 		t.Fatal(err)
 	}
-	tl0, err := spacegit.BuildTimeline(repo, 10)
+	tl0, err := spacegit.BuildTimeline(repoDir, 10)
 	if err != nil || len(tl0.Nodes) != 1 {
 		t.Fatalf("expected 1 node, got %+v err=%v", tl0, err)
 	}
 	firstHash := tl0.Nodes[0].Hash
 
 	writeGitTestDoc(t, dir, "doc.md", "v2\n")
-	if _, err := spacegit.CommitAll(repo, "Second step", "", "Alice", "a@e.com"); err != nil {
+	if _, err := spacegit.CommitAll(repoDir, "Second step", "", "Alice", "a@e.com"); err != nil {
 		t.Fatal(err)
 	}
 	writeGitTestDoc(t, dir, "doc.md", "v3\n")
-	if _, err := spacegit.CommitAll(repo, "Third step", "", "Alice", "a@e.com"); err != nil {
+	if _, err := spacegit.CommitAll(repoDir, "Third step", "", "Alice", "a@e.com"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -162,68 +186,57 @@ func TestGitPanelRewindAndDirtyGuard(t *testing.T) {
 	a.open("doc.md")
 	tt.Resize(1280, 860)
 	a.openGitPanel()
-	tt.Frame()
+	settleGit(tt)
 
-	// Dirty worktree triggers confirmation guard instead of discarding changes.
+	// Uncommitted changes ask first instead of being overwritten.
 	writeGitTestDoc(t, dir, "doc.md", "dirty local draft\n")
 	a.refreshGitPanel()
-	a.gitRewind(firstHash, false)
-	tt.Frame()
-	if a.gitPanel.rewindPending != firstHash {
-		t.Fatalf("expected rewindPending guard set, got %q", a.gitPanel.rewindPending)
+	a.gitRewind(firstHash, ui.Element{})
+	settleGit(tt)
+	if a.gitPanel.question == nil || !tt.HasText("先提交现在的 1 个改动？") {
+		t.Fatalf("expected to be asked first, got %v", tt.Texts())
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "doc.md")); string(got) != "dirty local draft\n" {
 		t.Fatalf("expected dirty draft preserved, got %q", string(got))
 	}
 
-	// Confirm commit-and-rewind forks cleanly onto checkpoint-2.
-	a.gitRewind(firstHash, true)
-	tt.Frame()
-	if a.gitPanel.rewindPending != "" {
-		t.Fatalf("expected rewindPending cleared after rewind")
+	// Saying yes commits them and goes on from the old version on its own
+	// branch.
+	if err := tt.Click("提交并回到这个版本"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
+	settleGit(tt)
+	if a.gitPanel.question != nil {
+		t.Fatal("expected the question gone after going back")
 	}
 	if a.gitPanel.snap.Branch != "checkpoint-2" {
 		t.Fatalf("expected branch checkpoint-2, got %q", a.gitPanel.snap.Branch)
 	}
-	if a.gitPanel.timeline.MaxLane < 1 || a.gitPanel.timeline.BranchCount != 2 {
-		t.Fatalf("expected forked side lane and 2 branches, got MaxLane=%d BranchCount=%d",
-			a.gitPanel.timeline.MaxLane, a.gitPanel.timeline.BranchCount)
+	if len(a.gitPanel.timeline.Sides) != 1 || a.gitPanel.timeline.BranchCount != 2 {
+		t.Fatalf("expected one branch left behind and 2 branches, got %+v", a.gitPanel.timeline)
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "doc.md")); string(got) != "v1\n" {
 		t.Fatalf("expected doc.md rewound to v1, got %q", string(got))
+	}
+	// Nothing is lost: the draft is the last commit of main.
+	a.gitSwitchBranch("main")
+	settleGit(tt)
+	if got, _ := os.ReadFile(filepath.Join(dir, "doc.md")); string(got) != "dirty local draft\n" {
+		t.Fatalf("expected the draft back on main, got %q", string(got))
 	}
 }
 
 func TestGitPanelRemoteConflictAndThreeWayMerge(t *testing.T) {
 	ctx := context.Background()
-	bareDir := t.TempDir()
-	if _, err := git.PlainInitWithOptions(bareDir, &git.PlainInitOptions{
-		InitOptions: git.InitOptions{DefaultBranch: plumbing.NewBranchReferenceName("main")},
-		Bare:        true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	a, tt := newTestApp(t)
-	dir := root(a)
-	repo := a.gitRepoRoot()
-	sharedRepoPath := repoPathForSpaceFile(a, "shared.md")
+	repoDir, dir := a.gitRoot(), root(a)
 	writeGitTestDoc(t, dir, "shared.md", "alpha\nbeta\ngamma\n")
-	if err := spacegit.Init(repo); err != nil {
+	if err := spacegit.Init(repoDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := spacegit.SetRemote(repo, "origin", bareDir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := spacegit.Push(ctx, repo, spacegit.RemoteConfig{Name: "origin"}); err != nil {
-		t.Fatal(err)
-	}
-
-	other := t.TempDir()
-	if _, err := git.PlainClone(other, false, &git.CloneOptions{URL: bareDir}); err != nil {
-		t.Fatal(err)
-	}
-	writeGitTestDoc(t, other, sharedRepoPath, "REMOTE-CHANGE\nbeta\ngamma\n")
+	other := gitRemotePair(t, repoDir)
+	writeGitTestDoc(t, gitSpaceIn(a, other), "shared.md", "REMOTE-CHANGE\nbeta\ngamma\n")
 	if _, err := spacegit.CommitAll(other, "Remote edits line 1", "", "Lena", "lena@example.com"); err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +245,7 @@ func TestGitPanelRemoteConflictAndThreeWayMerge(t *testing.T) {
 	}
 
 	writeGitTestDoc(t, dir, "shared.md", "LOCAL-CHANGE\nbeta\ngamma\n")
-	if _, err := spacegit.CommitAll(repo, "Local edits line 1", "", "You", "you@example.com"); err != nil {
+	if _, err := spacegit.CommitAll(repoDir, "Local edits line 1", "", "You", "you@example.com"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -240,50 +253,53 @@ func TestGitPanelRemoteConflictAndThreeWayMerge(t *testing.T) {
 	a.open("shared.md")
 	tt.Resize(1280, 860)
 	a.openGitPanel()
-	tt.Frame()
+	settleGit(tt)
 
 	a.gitPull()
-	tt.Frame()
-	if a.gitPanel.anim.phase != gitAnimConflict || a.gitPanelConflictCount() != 1 {
-		t.Fatalf("expected conflict state with 1 conflict, phase=%d count=%d", a.gitPanel.anim.phase, a.gitPanelConflictCount())
+	settleGit(tt)
+	if a.gitPanelConflictCount() != 1 {
+		t.Fatalf("expected conflict state with 1 conflict, got %d", a.gitPanelConflictCount())
 	}
-
-	// Open floating conflict snippet popover.
-	a.gitPanel.conflictPop = true
-	a.gitPanel.revision++
-	a.modelChanged()
-	tt.Frame()
-	tt.Advance(260 * time.Millisecond)
-	tt.Frame()
-	if !tt.HasText("冲突详情") || !tt.HasText("REMOTE-CHANGE") {
-		t.Fatalf("expected conflict snippet popover text, got %v", tt.Texts())
-	}
-
-	// Open three-way merge, accept local side for conflict, commit merge.
-	a.gitOpenNextConflict()
-	tt.Frame()
-	if !a.mergeUI.open || !a.mergeUI.gitMerge || a.mergeUI.session == nil {
-		t.Fatalf("expected git 3-way merge modal open")
-	}
-	for i := range a.mergeUI.session.Chunks {
-		if a.mergeUI.session.Chunks[i].Kind == 4 { // merge.ChunkConflict
-			a.mergeUI.session.AcceptLeft(i)
+	for _, want := range []string{"需要你决定", "两边都改过 · 1 处冲突", "等你决定", "正在合并远端的提交", "还没完成", "Remote edits line 1"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected the panel to show %q, got %v", want, tt.Texts())
 		}
 	}
-	a.commitThreeWayMerge()
+
+	// Resolving takes the local side here, and the last one commits the merge.
+	if err := tt.Click("解决「shared」的冲突"); err != nil {
+		t.Fatal(err)
+	}
 	tt.Frame()
-	if a.mergeUI.open {
-		t.Fatal("expected merge modal closed after resolving last conflict")
+	settleGit(tt)
+	m := a.openMerge(a.doc)
+	if m == nil || m.source != mergeGit || len(m.places) != 1 {
+		t.Fatalf("expected the merge on the page with one place to decide")
+	}
+	if !strings.Contains(strings.Join(m.places[0].sides[1].lines, "\n"), "REMOTE-CHANGE") {
+		t.Fatal("expected the remote's text to choose from")
+	}
+	if err := tt.Click("采用本机"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
+	if err := tt.Click("完成合并"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
+	if a.openMerge(a.doc) != nil {
+		t.Fatal("expected the document back after resolving the last conflict")
 	}
 	if a.gitPanelConflictCount() != 0 {
 		t.Fatalf("expected 0 remaining conflicts, got %d", a.gitPanelConflictCount())
 	}
-	if a.gitPanel.anim.phase != gitAnimMergedWave {
-		t.Fatalf("expected purple merged wave after completing merge, got %d", a.gitPanel.anim.phase)
-	}
+	settleGit(tt)
 	got := a.gitPanel.timeline.Nodes[len(a.gitPanel.timeline.Nodes)-1]
-	if !got.IsMerge || len(got.Parents) != 2 {
+	if !got.IsMerge || len(got.Parents) != 2 || !got.IsHead {
 		t.Fatalf("expected 2-parent merge commit at HEAD, got %+v", got)
+	}
+	if tt.HasText("还没完成") || !tt.HasText("合并完成，已经自动提交") {
+		t.Fatalf("expected the merge told as done, got %v", tt.Texts())
 	}
 	if data, _ := os.ReadFile(filepath.Join(dir, "shared.md")); !strings.Contains(string(data), "LOCAL-CHANGE") {
 		t.Fatalf("expected resolved content written to disk, got %q", string(data))
@@ -291,19 +307,57 @@ func TestGitPanelRemoteConflictAndThreeWayMerge(t *testing.T) {
 }
 
 func TestGitPanelClosedSummaryAndSpaceSwitch(t *testing.T) {
+	// A space without Git takes all of that away.
+	t.Run("each", func(t *testing.T) {
+		gitFor(t, gitEach)
+		a, tt := closedSummary(t)
+		dirB := t.TempDir()
+		writeGitTestDoc(t, dirB, "b.md", "# B\n")
+		a.switchSpace(a.state.Add("Work", dirB).ID)
+		tt.Frame()
+		if a.gitPanel.snap.IsRepo || a.gitPanel.snap.Branch != "" || len(a.gitPanel.snap.Changes) != 0 {
+			t.Fatalf("expected Space A git state cleared after switching to non-repo Space B, got %+v", a.gitPanel.snap)
+		}
+		if got := a.gitBadge(); got != (gitBadge{}) {
+			t.Fatalf("expected no badge in Space B, got %+v", got)
+		}
+	})
+	// With one repository for all, it is about the other space too.
+	t.Run("shared", func(t *testing.T) {
+		gitFor(t, gitShared)
+		a, tt := closedSummary(t)
+		dirB := filepath.Join(a.gitMain(), "Work")
+		writeGitTestDoc(t, dirB, "b.md", "# B\n")
+		spB := a.state.Add("Work", dirB)
+		a.switchSpace(spB.ID)
+		a.onGitSpaceChanged(spB.ID)
+		tt.Advance(220 * time.Millisecond)
+		tt.Frame()
+		if !a.gitPanel.snap.IsRepo || a.gitPanel.snap.Branch != "feature-a" || len(a.gitPanel.snap.Changes) != 2 {
+			t.Fatalf("expected the state of both spaces (2 changes), got %+v", a.gitPanel.snap)
+		}
+		if got := a.gitBadge(); got != (gitBadge{gitBadgeChanges, 2}) {
+			t.Fatalf("expected both changes counted in Space B, got %+v", got)
+		}
+	})
+}
+
+// closedSummary is a space with a change the toolbar tells of while the panel is
+// closed.
+func closedSummary(t *testing.T) (*App, *ui.Tester) {
+	t.Helper()
 	a, tt := newTestApp(t)
-	dirA := root(a)
-	repo := a.gitRepoRoot()
+	repoDir, dirA := a.gitRoot(), root(a)
 	writeGitTestDoc(t, dirA, "a.md", "# A\n")
-	if err := spacegit.Init(repo); err != nil {
+	if err := spacegit.Init(repoDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := spacegit.CreateBranch(repo, "feature-a"); err != nil {
+	if err := spacegit.CreateBranch(repoDir, "feature-a"); err != nil {
 		t.Fatal(err)
 	}
 	writeGitTestDoc(t, dirA, "a.md", "# A modified\n")
 
-	// Even while closed, onGitSpaceChanged debounces (180ms) and refreshes branch & dirty count.
+	// Even while closed, a change is noticed after a moment.
 	a.onGitSpaceChanged(a.state.ActiveSpace().ID)
 	a.refreshTree()
 	a.open("a.md")
@@ -316,31 +370,17 @@ func TestGitPanelClosedSummaryAndSpaceSwitch(t *testing.T) {
 	if !a.gitPanel.snap.IsRepo || a.gitPanel.snap.Branch != "feature-a" || len(a.gitPanel.snap.Changes) != 1 {
 		t.Fatalf("expected closed summary to track feature-a + 1 dirty file, got %+v", a.gitPanel.snap)
 	}
-	if !tt.HasText("feature-a") {
-		t.Fatalf("expected summon pill to show feature-a, texts=%v", tt.Texts())
+	if got := a.gitBadge(); got != (gitBadge{gitBadgeChanges, 1}) || !tt.HasText("1") {
+		t.Fatalf("expected the toolbar's button to count the change, got %+v, texts=%v", got, tt.Texts())
 	}
-
-	// Add a second Space outside the shared spaces folder and switch to it:
-	// the Git panel now covers the whole spaces folder, so its state persists.
-	dirB := t.TempDir()
-	writeGitTestDoc(t, dirB, "b.md", "# B\n")
-	spB := a.state.Add("Work", dirB)
-	a.switchSpace(spB.ID)
-	tt.Frame()
-	if !a.gitPanel.snap.IsRepo || a.gitPanel.snap.Branch != "feature-a" || len(a.gitPanel.snap.Changes) != 1 {
-		t.Fatalf("expected shared spaces repo state kept after switching space, got %+v", a.gitPanel.snap)
-	}
-	if !tt.HasText("feature-a") {
-		t.Fatalf("expected branch badge visible in the second space, texts=%v", tt.Texts())
-	}
+	return a, tt
 }
 
 func TestGitPanelComposerFocusStableAndRemotePrompt(t *testing.T) {
 	a, tt := newTestApp(t)
-	dir := root(a)
-	repo := a.gitRepoRoot()
+	repoDir, dir := a.gitRoot(), root(a)
 	writeGitTestDoc(t, dir, "note.md", "# Note\n")
-	if err := spacegit.Init(repo); err != nil {
+	if err := spacegit.Init(repoDir); err != nil {
 		t.Fatal(err)
 	}
 	writeGitTestDoc(t, dir, "note.md", "# Note\nedited\n")
@@ -348,14 +388,10 @@ func TestGitPanelComposerFocusStableAndRemotePrompt(t *testing.T) {
 	a.open("note.md")
 	tt.Resize(1280, 860)
 	a.openGitPanel()
-	for range 4 {
-		tt.Frame()
-	}
-	tt.Advance(300 * time.Millisecond)
-	tt.Frame()
+	settleGit(tt)
 
-	// Focus commit title input, type partial text, fire background refreshGitPanel(), then type more.
-	if err := tt.Click("输入提交说明…"); err != nil {
+	// Reading the repository again leaves the message alone.
+	if err := tt.Click("提交说明"); err != nil {
 		t.Fatalf("click commit input: %v", err)
 	}
 	tt.Type("Fix ")
@@ -367,36 +403,28 @@ func TestGitPanelComposerFocusStableAndRemotePrompt(t *testing.T) {
 		t.Fatalf("expected commit input to keep focus across refresh, got %q", a.gitPanel.commitMsg)
 	}
 
-	// Selecting Remote target without RemoteURL opens remote config modal instead of silently committing locally.
-	a.gitPanel.syncTarget = 1
-	a.gitSubmitCommit()
-	tt.Frame()
-	if !a.gitPanel.remote.open {
-		t.Fatal("expected remote settings modal to open when submitting with Remote target and no URL")
+	// Pushing without a remote asks for one instead of silently committing.
+	if err := tt.Click("其他提交方式"); err != nil {
+		t.Fatal(err)
 	}
-	if len(a.gitPanel.snap.Changes) != 1 {
-		t.Fatalf("expected uncommitted change preserved (not silently committed locally), got %+v", a.gitPanel.snap.Changes)
+	settleGit(tt)
+	if err := tt.Click("提交并推送"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
+	if !a.gitPanel.remote.open {
+		t.Fatal("expected remote settings to open when pushing without a remote")
+	}
+	if len(a.gitPanel.snap.Changes) != 1 || a.gitPanel.commitMsg != "Fix header" {
+		t.Fatalf("expected uncommitted change and message preserved, got %+v %q", a.gitPanel.snap.Changes, a.gitPanel.commitMsg)
 	}
 	a.closeGitRemoteModal()
 }
 
 func TestGitPanelMultiConflictSequenceAbortAndBinary(t *testing.T) {
 	ctx := context.Background()
-	bareDir := t.TempDir()
-	if _, err := git.PlainInitWithOptions(bareDir, &git.PlainInitOptions{
-		InitOptions: git.InitOptions{DefaultBranch: plumbing.NewBranchReferenceName("main")},
-		Bare:        true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	a, tt := newTestApp(t)
-	dir := root(a)
-	repo := a.gitRepoRoot()
-	firstRepoPath := repoPathForSpaceFile(a, "first.md")
-	secondRepoPath := repoPathForSpaceFile(a, "second.md")
-	imgRepoPath := repoPathForSpaceFile(a, "img.png")
-	extraRepoPath := repoPathForSpaceFile(a, "extra.md")
+	repoDir, dir := a.gitRoot(), root(a)
 	binBase := "\x89PNG\r\n\x1a\n\x00BASE"
 	binRem := "\x89PNG\r\n\x1a\n\x00REMOTE"
 	binLoc := "\x89PNG\r\n\x1a\n\x00LOCAL"
@@ -404,24 +432,14 @@ func TestGitPanelMultiConflictSequenceAbortAndBinary(t *testing.T) {
 	writeGitTestDoc(t, dir, "first.md", "one\n")
 	writeGitTestDoc(t, dir, "second.md", "two\n")
 	writeGitTestDoc(t, dir, "img.png", binBase)
-	if err := spacegit.Init(repo); err != nil {
+	if err := spacegit.Init(repoDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := spacegit.SetRemote(repo, "origin", bareDir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := spacegit.Push(ctx, repo, spacegit.RemoteConfig{Name: "origin"}); err != nil {
-		t.Fatal(err)
-	}
-
-	other := t.TempDir()
-	if _, err := git.PlainClone(other, false, &git.CloneOptions{URL: bareDir}); err != nil {
-		t.Fatal(err)
-	}
-	writeGitTestDoc(t, other, firstRepoPath, "REMOTE-1\n")
-	writeGitTestDoc(t, other, secondRepoPath, "REMOTE-2\n")
-	writeGitTestDoc(t, other, imgRepoPath, binRem)
-	writeGitTestDoc(t, other, extraRepoPath, "remote extra\n")
+	other := gitRemotePair(t, repoDir)
+	writeGitTestDoc(t, gitSpaceIn(a, other), "first.md", "REMOTE-1\n")
+	writeGitTestDoc(t, gitSpaceIn(a, other), "second.md", "REMOTE-2\n")
+	writeGitTestDoc(t, gitSpaceIn(a, other), "img.png", binRem)
+	writeGitTestDoc(t, gitSpaceIn(a, other), "extra.md", "remote extra\n")
 	if _, err := spacegit.CommitAll(other, "Remote multi", "", "Lena", "l@e.com"); err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +450,7 @@ func TestGitPanelMultiConflictSequenceAbortAndBinary(t *testing.T) {
 	writeGitTestDoc(t, dir, "first.md", "LOCAL-1\n")
 	writeGitTestDoc(t, dir, "second.md", "LOCAL-2\n")
 	writeGitTestDoc(t, dir, "img.png", binLoc)
-	if _, err := spacegit.CommitAll(repo, "Local multi", "", "You", "y@e.com"); err != nil {
+	if _, err := spacegit.CommitAll(repoDir, "Local multi", "", "You", "y@e.com"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -440,67 +458,84 @@ func TestGitPanelMultiConflictSequenceAbortAndBinary(t *testing.T) {
 	a.open("first.md")
 	tt.Resize(1280, 860)
 	a.openGitPanel()
-	tt.Frame()
+	settleGit(tt)
 
 	// Pull produces 3 conflicts (first.md, img.png, second.md) + writes extra.md.
 	a.gitPull()
-	tt.Frame()
+	settleGit(tt)
 	if a.gitPanelConflictCount() != 3 {
 		t.Fatalf("expected 3 conflicts, got %d", a.gitPanelConflictCount())
 	}
 
 	// Abort merge rolls back extra.md and clears conflict state.
-	a.gitAbortMerge()
-	tt.Frame()
+	if err := tt.Click("放弃合并"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
 	if a.gitPanelConflictCount() != 0 {
 		t.Fatalf("expected 0 conflicts after abort, got %d", a.gitPanelConflictCount())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "extra.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected extra.md rolled back on abort, err=%v", err)
 	}
+	for rel, want := range map[string]string{"first.md": "LOCAL-1\n", "second.md": "LOCAL-2\n", "img.png": binLoc} {
+		if got, _ := os.ReadFile(filepath.Join(dir, rel)); string(got) != want {
+			t.Fatalf("expected %s as before the pull, got %q", rel, got)
+		}
+	}
 
 	// Pull again and resolve all 3 conflicts cleanly without race re-opening first.md.
 	a.gitPull()
-	tt.Frame()
-	a.gitOpenNextConflict()
-	tt.Frame()
-	if !a.mergeUI.open || a.mergeUI.rel != "first.md" {
-		t.Fatalf("expected first.md opened first, got open=%v rel=%q", a.mergeUI.open, a.mergeUI.rel)
+	settleGit(tt)
+	merge := waitingMerge{a: a, tt: tt}
+	a.settleNext(mergeGit)
+	settleMerge(tt)
+	if m := merge.open(); m == nil || m.rel != "first.md" {
+		t.Fatalf("expected first.md opened first, got %+v", m)
 	}
-	a.mergeUI.session.AcceptAllLeft()
-	a.commitThreeWayMerge()
-	tt.Frame()
+	merge.click(t, "采用本机")
+	merge.click(t, "完成合并")
 
-	// Next conflict in alphabetical order is img.png (binary), so modal closes and focuses panel; resolve binary to remote.
-	if a.mergeUI.open {
-		t.Fatalf("expected binary conflict not to open text merge modal, got rel=%q", a.mergeUI.rel)
+	// Next conflict in alphabetical order is img.png (binary): it is offered and not opened, and one side is taken whole.
+	if merge.open() != nil || !tt.HasText("「first」已合并，还有 2 个文件需要你决定") {
+		t.Fatalf("expected the next file offered, got %q", tt.Texts())
 	}
-	a.gitResolveBinaryConflict(imgRepoPath, true)
-	tt.Frame()
+	merge.click(t, "下一个")
+	if m := merge.open(); m == nil || m.rel != "img.png" || m.whole == nil {
+		t.Fatalf("expected both sides of img.png, got %+v", m)
+	}
+	merge.click(t, "采用远端")
+	settleGit(tt)
 	if got, _ := os.ReadFile(filepath.Join(dir, "img.png")); string(got) != binRem {
 		t.Fatalf("expected binary img.png resolved to remote bytes, got %q", string(got))
 	}
+	if a.gitPanelConflictCount() != 1 || !tt.HasText("已合并") {
+		t.Fatalf("expected the resolved files to stay in the list, got %d open, %v", a.gitPanelConflictCount(), tt.Texts())
+	}
 
 	// Now resolve the final text conflict (second.md) -> auto-creates 2-parent merge commit.
-	a.gitOpenNextConflict()
-	tt.Frame()
-	if !a.mergeUI.open || a.mergeUI.rel != "second.md" {
-		t.Fatalf("expected second.md opened next (never re-opening first.md), got open=%v rel=%q", a.mergeUI.open, a.mergeUI.rel)
+	merge.click(t, "下一个")
+	if m := merge.open(); m == nil || m.rel != "second.md" {
+		t.Fatalf("expected second.md opened next (never re-opening first.md), got %+v", m)
 	}
-	a.mergeUI.session.AcceptAllRight()
-	a.commitThreeWayMerge()
-	tt.Frame()
-	if a.mergeUI.open || a.gitPanelConflictCount() != 0 {
-		t.Fatalf("expected all conflicts resolved and merge committed, open=%v conflicts=%d", a.mergeUI.open, a.gitPanelConflictCount())
+	merge.click(t, "采用远端")
+	merge.click(t, "完成合并")
+	settleGit(tt)
+	if merge.open() != nil || a.gitPanelConflictCount() != 0 || a.gitPanel.snap.PendingMerge != nil {
+		t.Fatalf("expected all conflicts resolved and merge committed, open=%v conflicts=%d", merge.open() != nil, a.gitPanelConflictCount())
+	}
+	for rel, want := range map[string]string{"first.md": "LOCAL-1\n", "second.md": "REMOTE-2\n", "img.png": binRem, "extra.md": "remote extra\n"} {
+		if got, _ := os.ReadFile(filepath.Join(dir, rel)); string(got) != want {
+			t.Fatalf("expected the chosen %s, got %q", rel, got)
+		}
 	}
 }
 
 func TestGitPanelDiscardBranchAndFoldedTopBar(t *testing.T) {
 	a, tt := newTestApp(t)
-	dir := root(a)
-	repo := a.gitRepoRoot()
+	repoDir, dir := a.gitRoot(), root(a)
 	writeGitTestDoc(t, dir, "doc.md", "clean\n")
-	if err := spacegit.Init(repo); err != nil {
+	if err := spacegit.Init(repoDir); err != nil {
 		t.Fatal(err)
 	}
 	writeGitTestDoc(t, dir, "doc.md", "dirty edit\n")
@@ -508,11 +543,18 @@ func TestGitPanelDiscardBranchAndFoldedTopBar(t *testing.T) {
 	a.open("doc.md")
 	tt.Resize(1280, 860)
 	a.openGitPanel()
-	tt.Frame()
+	settleGit(tt)
 
-	// Discard uncommitted change via UI action restores "clean\n".
-	a.gitDiscardFile(repoPathForSpaceFile(a, "doc.md"))
-	tt.Frame()
+	// Discarding asks, and then restores "clean\n".
+	a.gitAskDiscard("doc.md", ui.Element{})
+	settleGit(tt)
+	if len(a.gitPanel.snap.Changes) != 1 {
+		t.Fatal("expected nothing discarded before the answer")
+	}
+	if err := tt.Click("放弃改动"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
 	if len(a.gitPanel.snap.Changes) != 0 {
 		t.Fatalf("expected 0 changes after discard, got %+v", a.gitPanel.snap.Changes)
 	}
@@ -521,172 +563,45 @@ func TestGitPanelDiscardBranchAndFoldedTopBar(t *testing.T) {
 	}
 
 	// Create and switch/delete branch.
-	a.gitPanel.newBranchName = "draft-v2"
-	a.gitCreateBranch()
-	tt.Frame()
+	a.openBranchCard()
+	settleGit(tt)
+	tt.Type("draft-v2")
+	if err := tt.Click("创建并切换"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
 	if a.gitPanel.snap.Branch != "draft-v2" {
 		t.Fatalf("expected active branch draft-v2, got %q", a.gitPanel.snap.Branch)
 	}
 	a.gitSwitchBranch("main")
-	a.gitDeleteBranch("draft-v2")
-	tt.Frame()
+	settleGit(tt)
+	a.gitAskDelete("draft-v2")
+	settleGit(tt)
+	if len(a.gitPanel.snap.Branches) != 2 {
+		t.Fatal("expected no branch deleted before the answer")
+	}
+	if err := tt.Click("删除"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
 	if len(a.gitPanel.snap.Branches) != 1 {
 		t.Fatalf("expected 1 remaining branch after delete, got %+v", a.gitPanel.snap.Branches)
 	}
 
-	// Fold sidebar into topTabBar and verify top-git-panel button is present.
+	// With the sidebar folded into the bar at the top, the button is there.
 	a.toggleSidebar()
-	for range 4 {
-		tt.Frame()
-	}
-	tt.Advance(800 * time.Millisecond)
-	tt.Frame()
-	if err := tt.Click("收起版本控制面板"); err != nil {
+	settleGit(tt)
+	if err := tt.Click("收起面板"); err != nil {
 		t.Fatalf("collapse git panel: %v", err)
 	}
-	tt.Frame()
+	settleGit(tt)
+	if a.gitPanel.open {
+		t.Fatal("expected the panel closed")
+	}
 	if err := tt.Click("版本控制"); err != nil {
 		t.Fatalf("expected Git button accessible when sidebar is folded into topTabBar: %v", err)
 	}
 	if !a.gitPanel.open {
 		t.Fatal("expected Git panel reopened from folded top bar")
-	}
-}
-
-func TestGitPanelCoversWholeSpacesFolder(t *testing.T) {
-	a, tt := newTestApp(t)
-	repo := a.gitRepoRoot()
-	spA := a.state.ActiveSpace()
-	dirA := spA.Root
-	dirB := filepath.Join(repo, "Work")
-	if err := os.MkdirAll(dirB, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	spB := a.state.Add("Work", dirB)
-	outside := t.TempDir()
-	a.state.Add("Outside", outside)
-
-	writeGitTestDoc(t, dirA, "a.md", "# A\n")
-	writeGitTestDoc(t, dirB, "b.md", "# B\n")
-	writeGitTestDoc(t, dirA, ".arcmd/history/a.json", "{}")
-	writeGitTestDoc(t, dirB, ".arcmd/history/b.json", "{}")
-	writeGitTestDoc(t, outside, "o.md", "# Outside\n")
-
-	a.refreshTree()
-	tt.Resize(1280, 860)
-	a.openGitPanel()
-	tt.Frame()
-	a.gitInitRepo()
-	tt.Frame()
-	if !a.gitPanel.snap.IsRepo || !a.gitPanel.snap.HasHead {
-		t.Fatalf("expected shared spaces repo initialized, got %+v", a.gitPanel.snap)
-	}
-	if len(a.gitPanel.timeline.Nodes) == 0 {
-		t.Fatal("expected initial commit in timeline")
-	}
-	for _, f := range a.gitPanel.timeline.Nodes[0].Files {
-		if strings.Contains(f.Path, ".arcmd") {
-			t.Fatalf("internal .arcmd file must not be committed: %+v", f)
-		}
-	}
-
-	// Changes in every space inside the spaces folder appear in one list.
-	writeGitTestDoc(t, dirA, "a.md", "# A2\n")
-	writeGitTestDoc(t, dirB, "b.md", "# B2\n")
-	writeGitTestDoc(t, outside, "o.md", "# Outside 2\n")
-	a.refreshGitPanel()
-	tt.Frame()
-	if len(a.gitPanel.snap.Changes) != 2 {
-		t.Fatalf("expected 2 changes across spaces (outside space excluded), got %+v", a.gitPanel.snap.Changes)
-	}
-	seen := map[string]bool{}
-	for _, ch := range a.gitPanel.snap.Changes {
-		seen[ch.Path] = true
-	}
-	if !seen[filepath.ToSlash(filepath.Join(filepath.Base(dirA), "a.md"))] ||
-		!seen[filepath.ToSlash(filepath.Join("Work", "b.md"))] {
-		t.Fatalf("expected repo-relative paths with space folder names, got %+v", a.gitPanel.snap.Changes)
-	}
-
-	a.gitPanel.commitMsg = "Update all spaces"
-	a.gitSubmitCommit()
-	tt.Frame()
-	if len(a.gitPanel.snap.Changes) != 0 {
-		t.Fatalf("expected clean tree after global commit, got %+v", a.gitPanel.snap.Changes)
-	}
-
-	// Switching spaces keeps the shared repository panel and tracks edits in
-	// the newly active space too.
-	a.switchSpace(spB.ID)
-	tt.Frame()
-	if !a.gitPanel.snap.IsRepo {
-		t.Fatalf("expected shared repo visible in second space, got %+v", a.gitPanel.snap)
-	}
-	writeGitTestDoc(t, dirB, "b.md", "# B3\n")
-	a.refreshGitPanel()
-	tt.Frame()
-	if len(a.gitPanel.snap.Changes) != 1 {
-		t.Fatalf("expected 1 change after editing active space, got %+v", a.gitPanel.snap.Changes)
-	}
-}
-
-func TestGitRemoteConfigAdoptsLegacySpaceSecrets(t *testing.T) {
-	a, _ := newTestApp(t)
-	repo := a.gitRepoRoot()
-	if err := spacegit.Init(repo); err != nil {
-		t.Fatal(err)
-	}
-	sp := a.state.ActiveSpace()
-	sec := a.gitSecrets()
-	legacy := map[string]string{
-		"remote-url": "https://example.com/notes.git",
-		"auth":       "https",
-		"user":       "alice",
-		"token":      "secret-token",
-	}
-	for kind, val := range legacy {
-		if err := sec.Set(gitSecretKey(sp.ID, kind), []byte(val)); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	cfg := a.loadGitRemoteConfig(repo)
-	if cfg.URL != legacy["remote-url"] || cfg.AuthType != spacegit.AuthHTTPSToken ||
-		cfg.Username != "alice" || cfg.Token != "secret-token" {
-		t.Fatalf("legacy credentials not adopted: %+v", cfg)
-	}
-	if raw, err := sec.Get(gitSecretKey(gitSpacesSecretID, "token")); err != nil || string(raw) != "secret-token" {
-		t.Fatalf("expected shared token copied, got %q err=%v", string(raw), err)
-	}
-
-	if err := a.saveGitRemoteConfig(repo, &gitRemoteModalState{
-		remoteName: "origin",
-		url:        "https://example.com/new.git",
-		proxy:      "127.0.0.1:10808",
-		authType:   spacegit.AuthHTTPSToken,
-		username:   "bob",
-		token:      "new-token",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	cfg = a.loadGitRemoteConfig(repo)
-	if cfg.URL != "https://example.com/new.git" || cfg.Username != "bob" || cfg.Token != "new-token" {
-		t.Fatalf("shared remote config not updated: %+v", cfg)
-	}
-	if cfg.Proxy != "http://127.0.0.1:10808" {
-		t.Fatalf("proxy setting = %q, want normalized http://127.0.0.1:10808", cfg.Proxy)
-	}
-	if err := a.saveGitRemoteConfig(repo, &gitRemoteModalState{
-		remoteName: "origin",
-		url:        "https://example.com/new.git",
-		proxy:      "direct",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if cfg = a.loadGitRemoteConfig(repo); cfg.Proxy != "direct" {
-		t.Fatalf("proxy setting = %q, want direct", cfg.Proxy)
-	}
-	if err := a.saveGitRemoteConfig(repo, &gitRemoteModalState{proxy: "ftp://127.0.0.1:21"}); err == nil {
-		t.Fatal("expected invalid proxy scheme to be rejected")
 	}
 }

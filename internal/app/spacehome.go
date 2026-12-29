@@ -94,7 +94,7 @@ type spaceHomeCacheKey struct {
 
 type spaceHomeDBRow struct {
 	title  string
-	status string
+	value  string // in the column next to the title
 	accent bool
 }
 
@@ -110,6 +110,7 @@ type spaceHomeCard struct {
 	excerpt    string
 	boardScene *whiteboard.Scene
 	dbRows     []spaceHomeDBRow
+	dbColumn   string // what the values of dbRows are, "" without any
 }
 
 type spaceHomeCalCell struct {
@@ -209,6 +210,12 @@ type spaceHomeState struct {
 	beaverNodAt      time.Time
 	justCaptured     string
 
+	// morphField is the composer's field, as it was built last.
+	morphField interface {
+		Focused() bool
+		TextSelection() (start, end int)
+	}
+
 	unlinkedOpen bool
 	hoverBarIdx  int
 	hoverCalIdx  int
@@ -249,7 +256,8 @@ func (s *spaceHomeState) closeOverlays() {
 }
 
 // isSpaceDeskActive reports whether the main content card is currently showing
-// the Space Desk home surface rather than an open document, split, or draft.
+// the Space Desk home surface rather than an open document, split, or draft, or
+// a page of changes in its place.
 func (a *App) isSpaceDeskActive() bool {
 	if a.updates.whatsNewOpen {
 		return false
@@ -257,7 +265,7 @@ func (a *App) isSpaceDeskActive() bool {
 	if a.spaceForm.open && a.spaceForm.id == "" {
 		return false
 	}
-	if a.doc != nil || a.split != nil || a.treeErr != nil {
+	if a.doc != nil || a.split != nil || a.treeErr != nil || a.coverFor(nil) != nil {
 		return false
 	}
 	sp := a.state.ActiveSpace()
@@ -273,6 +281,8 @@ func (a *App) openSpaceHome() {
 		return
 	}
 	if a.doc == nil && a.split == nil {
+		a.leaveCover(nil)
+		a.reviewAsked++
 		if a.updates.whatsNewOpen {
 			a.closeWhatsNew()
 		}
@@ -291,6 +301,8 @@ func (a *App) openSpaceHome() {
 	} else if !a.confirmLeaveDocs(a.leavingCurrentDoc(), a.openSpaceHome) {
 		return
 	}
+	a.leaveCover(nil) // it stayed there since the panes came back
+	a.reviewAsked++
 	if a.updates.whatsNewOpen {
 		a.closeWhatsNew()
 	}
@@ -723,8 +735,7 @@ func (a *App) spaceHomeView(sp *space.Space, cardWidth float32) {
 		shortcut(ui.KeyN, func() { a.setMorphView(homeMorphComposer, homeActNote) })
 		shortcut(ui.KeyC, func() { a.setMorphView(homeMorphMenu, h.morphAction) })
 	})
-	pal := spaceDeskColors(a.look.Dark, a.look)
-	root := ui.ScrollView().Key("space-desk-scroll").Style(style.Grow(1), style.MinHeight(0), style.Background(pal.deskBg)).TrackScroll(h.scroll.Track())
+	root := ui.ScrollView().Key("space-desk-scroll").Style(style.Grow(1), style.MinHeight(0)).TrackScroll(h.scroll.Track())
 	size := root.Size()
 	ui.Watch(h.scroll.Y, func(y, _ float32) {
 		if h.revealActive && !h.revealPending && math.Abs(float64(y-h.revealLastY)) > 1.5 {
@@ -735,6 +746,7 @@ func (a *App) spaceHomeView(sp *space.Space, cardWidth float32) {
 		width   float32
 		cache   spaceHomeCacheKey
 		loading bool
+		shade   shade
 	}
 	root.Children(func() {
 		ui.DynamicOn(func() deskData {
@@ -744,8 +756,11 @@ func (a *App) spaceHomeView(sp *space.Space, cardWidth float32) {
 			if width <= 0 {
 				width = cardWidth
 			}
-			return deskData{width, h.cacheKey, data.loading}
+			return deskData{width, h.cacheKey, data.loading, a.paperShade}
 		}, func(state deskData) {
+			// The page belongs to the space the pager moves to, so it takes
+			// that space's own look, not the mixed one on the way there.
+			pal := spaceDeskColors(a.paperLook.Dark, a.paperLook)
 			cardWidth := state.width
 			data := a.ensureSpaceHomeData(sp, now)
 			compact := cardWidth < 940
@@ -1316,6 +1331,13 @@ func (a *App) renderActionMorphOverlay(sp *space.Space, slot ui.Element, hasDocs
 							borderCol = pal.accent
 						}
 						submit := func() { a.submitHomeMorph(sp, activeSpec); a.modelChanged() }
+						// Built anew under the user's hands, as when the desktop turns
+						// dark, the field goes on where the one before it was.
+						typing, caret, end := false, 0, 0
+						if f := h.morphField; f != nil && ui.Untrack(f.Focused) {
+							typing, h.morphFocus = true, true
+							caret, end = f.TextSelection()
+						}
 						if activeSpec.multiline {
 							in := a.textArea(&draft.text).Lines(activeSpec.lines, activeSpec.lines).Placeholder(activeSpec.placeholder)
 							in.Label(activeSpec.label).Style(style.FontSize(14), style.TextColor(pal.ink), style.Background(pal.morphFieldBg), style.Radius(12), style.BorderWidth(1), style.BorderColor(borderCol), style.Padding(9, 12), style.Width(style.Percent(100)))
@@ -1330,9 +1352,11 @@ func (a *App) renderActionMorphOverlay(sp *space.Space, slot ui.Element, hasDocs
 								in.Focus(ui.FocusOptions{PreventScroll: true})
 								h.morphFocus = false
 							}
-							if in.Focused() {
-								in.Style(style.Background(pal.morphFieldFocusBg)).Style(style.BorderColor(pal.accent))
+							if typing {
+								in.SetTextSelection(caret, end)
 							}
+							h.morphField = in
+							in.Style(style.Focused(style.Background(pal.morphFieldFocusBg), style.BorderColor(pal.accent)))
 							ui.Effect(func() {
 								a.watchModel()
 								if h.morphFocus {
@@ -1355,9 +1379,11 @@ func (a *App) renderActionMorphOverlay(sp *space.Space, slot ui.Element, hasDocs
 								in.Focus(ui.FocusOptions{PreventScroll: true})
 								h.morphFocus = false
 							}
-							if in.Focused() {
-								in.Style(style.Background(pal.morphFieldFocusBg)).Style(style.BorderColor(pal.accent))
+							if typing {
+								in.SetTextSelection(caret, end)
 							}
+							h.morphField = in
+							in.Style(style.Focused(style.Background(pal.morphFieldFocusBg), style.BorderColor(pal.accent)))
 							ui.Effect(func() {
 								a.watchModel()
 								if h.morphFocus {
@@ -1592,7 +1618,7 @@ func (a *App) renderHomeRecentDocs(sp *space.Space, data spaceHomeData, pal spac
 			ui.Row().Key("recent-meta").Style(style.Wrap(true), style.Align(style.Center), style.Gap(8)).Children(func() {
 				if len(data.tags) > 0 {
 					paper := documentTheme(pal.dark).Background
-					deskBadges := spaceTagBadges(a.activeLookForBadges(pal.dark), paper, pal.ink, pal.dark)
+					deskBadges := spaceTagBadges(a.paperLook, paper, pal.ink, pal.dark)
 					maxTags := min(5, len(data.tags))
 					for i := 0; i < maxTags; i++ {
 						tc := data.tags[i]
@@ -2381,7 +2407,9 @@ func (a *App) renderPaperSheetPreview(item spaceHomeCard, pal spaceDeskPalette, 
 		ui.Column().Key("db-mini").Style(style.Grow(1), style.Gap(0)).Children(func() {
 			ui.Row().Style(style.Height(20), style.Align(style.Center), style.Justify(style.SpaceBetween), style.BorderColor(pal.line), style.Padding(0, 2, 3, 2), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 				ui.Text(i18n.T("条目")).Style(style.FontSize(11.5), style.FontWeight(500), style.TextColor(pal.faint))
-				ui.Text(i18n.T("状态")).Style(style.FontSize(11.5), style.FontWeight(500), style.TextColor(pal.faint))
+				if item.dbColumn != "" {
+					ui.Text(item.dbColumn).Style(style.FontSize(11.5), style.FontWeight(500), style.TextColor(pal.faint), style.SingleLine(true), style.MinWidth(0))
+				}
 			})
 			maxR := min(3, len(item.dbRows))
 			for i := 0; i < maxR; i++ {
@@ -2392,7 +2420,7 @@ func (a *App) renderPaperSheetPreview(item spaceHomeCard, pal spaceDeskPalette, 
 				}
 				rowEl.Children(func() {
 					ui.Text(r.title).Style(style.FontSize(11.5), style.TextColor(pal.ink), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
-					if r.status != "" {
+					if r.value != "" {
 						bg, ink := pal.subtleBg, pal.muted
 						w := 500
 						if r.accent {
@@ -2400,7 +2428,7 @@ func (a *App) renderPaperSheetPreview(item spaceHomeCard, pal spaceDeskPalette, 
 							w = 600
 						}
 						ui.Box().Style(style.Padding(1, 6), style.Radius(5), style.Background(bg), style.NoShrink(true)).Children(func() {
-							ui.Text(r.status).Style(style.FontSize(11), style.FontWeight(style.Weight(w)), style.TextColor(ink), style.SingleLine(true))
+							ui.Text(r.value).Style(style.FontSize(11), style.FontWeight(style.Weight(w)), style.TextColor(ink), style.SingleLine(true))
 						})
 					}
 				})
@@ -2875,15 +2903,15 @@ func buildSpaceHomeData(sp *space.Space, ix *search.Index, now time.Time, captur
 		return strings.Compare(x.Path, y.Path)
 	})
 
-	existingTitles := make(map[string]bool, len(stats))
+	pages := wiki.Catalog{}
 	for id, rel := range ix.Paths {
 		if id != sp.ID {
-			existingTitles[strings.ToLower(vault.Title(rel))] = true
+			pages.Add(wiki.Page{Space: id, Path: rel, Title: vault.Title(rel)})
 		}
 	}
 	var dbPrefixes []string
 	for _, st := range stats {
-		existingTitles[strings.ToLower(st.Title())] = true
+		pages.Add(wiki.Page{Space: sp.ID, Path: st.Path, Title: st.Title()})
 		if vault.IsDatabase(st.Path) {
 			if mdir := strings.TrimSuffix(st.Path, vault.ExtDatabase); mdir != "" && !sp.IsPinned(mdir) {
 				dbPrefixes = append(dbPrefixes, mdir+"/")
@@ -2908,10 +2936,11 @@ func buildSpaceHomeData(sp *space.Space, ix *search.Index, now time.Time, captur
 	docLinks := make([]int, len(stats))
 	for i, st := range stats {
 		txt, ok := ix.TextOf(sp.ID, st.Path)
+		spans := ix.CodeSpansOf(sp.ID, st.Path)
 		if !ok && i < 8 && st.Size < 256<<10 && !vault.IsPDF(st.Path) && !vault.IsBook(st.Path) && !vault.IsMDZ(st.Path) {
 			if raw, err := vault.Read(sp.Root, st.Path); err == nil {
 				ex, _ := extractText(st.Path, raw)
-				txt = ex.Text
+				txt, spans = ex.Text, ex.CodeSpans
 			}
 		}
 		w := countHomeWords(txt)
@@ -2925,16 +2954,18 @@ func buildSpaceHomeData(sp *space.Space, ix *search.Index, now time.Time, captur
 		}
 
 		if strings.Contains(txt, "[[") {
-			links := wiki.Links(txt)
+			links := wiki.LinksExcluding(txt, spans)
 			docLinks[i] = len(links)
 			out.totalLinks += len(links)
 			for _, l := range links {
 				target := strings.TrimSpace(l.Target)
-				if target == "" {
+				// This popover only offers creation of bare names. Never
+				// turn a path (including an unresolved one) into a filename.
+				if target == "" || strings.ContainsAny(target, `/\`) {
 					continue
 				}
 				low := strings.ToLower(target)
-				if !existingTitles[low] && !unlinkedSeen[low] {
+				if _, found := pages.Resolve(sp.ID, st.Path, target); !found && !unlinkedSeen[low] {
 					// Wiki names and already-lowercase map keys are slices
 					// of txt. Keep neither tied to the full disk-backed page.
 					name := strings.Clone(target)
@@ -3176,7 +3207,7 @@ func buildSpaceHomeFolders(sp *space.Space, ix *search.Index, stats []vault.DocS
 
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	for i, st := range stats {
-		if isManagedDBRow(st.Path) {
+		if isManagedDBRow(st.Path) || slices.ContainsFunc(strings.Split(st.Dir(), "/"), vault.IsAssetsDirName) {
 			continue
 		}
 		top := firstPathSegment(st.Path)
@@ -3307,7 +3338,7 @@ func buildSpaceHomeCard(sp *space.Space, ix *search.Index, st vault.DocStat, wor
 		card.kind = "db"
 		card.kindDetail = i18n.T("数据库")
 		if raw, err := vault.Read(sp.Root, st.Path); err == nil {
-			card.dbRows = extractHomeDBRows(sp.Root, st.Path, raw)
+			card.dbRows, card.dbColumn = extractHomeDBRows(sp.Root, st.Path, raw)
 		}
 	case vault.IsPDF(st.Path):
 		card.kind = "pdf"
@@ -3354,8 +3385,7 @@ func buildSpaceHomeCard(sp *space.Space, ix *search.Index, st vault.DocStat, wor
 	return card
 }
 
-func extractHomeDBRows(spaceRoot, dbRel, raw string) []spaceHomeDBRow {
-	var rows []spaceHomeDBRow
+func extractHomeDBRows(spaceRoot, dbRel, raw string) (rows []spaceHomeDBRow, column string) {
 	// Only parse the header, separator and three visible rows with the same
 	// Markdown table parser as the editor (including escaped pipes and links).
 	if table := database.SnapshotMarkdown(raw); table != "" {
@@ -3365,17 +3395,20 @@ func extractHomeDBRows(spaceRoot, dbRel, raw string) []spaceHomeDBRow {
 			if block.Kind != "table" || len(block.Children) < 2 {
 				continue
 			}
+			if head := block.Children[0].Children; len(head) > 1 {
+				column = strings.TrimSpace(head[1].Text())
+			}
 			for _, row := range block.Children[1:] {
 				if len(row.Children) == 0 {
 					continue
 				}
 				item := spaceHomeDBRow{title: cleanWikiCell(row.Children[0].Text()), accent: len(rows) == 0}
 				if len(row.Children) > 1 {
-					item.status = cleanWikiCell(row.Children[1].Text())
+					item.value = cleanWikiCell(row.Children[1].Text())
 				}
 				rows = append(rows, item)
 			}
-			return rows
+			return rows, column
 		}
 	}
 
@@ -3398,7 +3431,7 @@ func extractHomeDBRows(spaceRoot, dbRel, raw string) []spaceHomeDBRow {
 			}
 		}
 	}
-	return rows
+	return rows, ""
 }
 
 func cleanWikiCell(s string) string {

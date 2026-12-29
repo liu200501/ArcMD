@@ -423,6 +423,98 @@ func TestMDZInPlaceEditImagesIntoArchiveAssets(t *testing.T) {
 	}
 }
 
+// An .mdz has no versions, so the side of a conflict that goes can be brought
+// back from what was deleted recently.
+func TestTheSideOfAnMDZConflictThatGoes(t *testing.T) {
+	for _, press := range []string{"用磁盘上的版本", "保留我的修改"} {
+		for _, external := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s external=%v", press, external), func(t *testing.T) {
+				a, tt := newTestApp(t)
+				raw, orig := buildRichEditableTestMDZ(t)
+				full := filepath.Join(a.state.ActiveSpace().Root, "Trip.mdz")
+				if external {
+					full = filepath.Join(t.TempDir(), "Trip.mdz")
+				}
+				if err := os.WriteFile(full, raw, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				a.refreshTree()
+				a.openSystemFile(full)
+				settle(tt)
+				d := a.doc
+				if d == nil || !d.isMDZ() || d.space.IsExternal() != external {
+					t.Fatalf("setup: %+v", d)
+				}
+				a.setDocumentReadOnly(d, false)
+				ed := d.mdz.activeEditor()
+				ed.Engine.Edit(func() { ed.Doc.Blocks[1].Runs = []model.Run{{Text: "What I wrote"}} })
+				theirs, err := mdz.Build(mdz.WriteOptions{
+					Manifest: mdz.Manifest{Title: "Other", EntryPoint: "index.md"},
+					Files:    []mdz.File{{Path: "index.md", Data: []byte("# Written elsewhere\n")}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, theirs, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				a.checkDisk()
+				settle(tt)
+				click := func() {
+					t.Helper()
+					if err := tt.Click(press); err != nil {
+						t.Fatalf("%v: %q", err, tt.Texts())
+					}
+					settle(tt)
+				}
+				click()
+				if external { // nothing could bring a copy back
+					if !d.conflict || !tt.HasText("另一份留不下副本") || !tt.HasText("MDZ 文件没有版本历史") {
+						t.Fatalf("not told: %q", tt.Texts())
+					}
+					click()
+				}
+				if a.doc.conflict || a.doc.dirty() {
+					t.Fatalf("the conflict stays: %q", tt.Texts())
+				}
+				in, out := "What I wrote", "Written elsewhere"
+				if press == "用磁盘上的版本" {
+					in, out = out, in
+				}
+				if got := string(readZIPRawMap(t, full)["index.md"]); !strings.Contains(got, in) {
+					t.Fatalf("the file has %q", got)
+				}
+				items, err := a.bin.List(time.Now())
+				if err != nil || len(items) == 0 != external {
+					t.Fatalf("kept %v, %v", items, err)
+				}
+				if external {
+					return
+				}
+				if !tt.HasText("已经放进「最近删除」") {
+					t.Fatalf("nothing tells of the copy: %q", tt.Texts())
+				}
+				if err := tt.Click("查看"); err != nil {
+					t.Fatal(err)
+				}
+				settle(tt)
+				if !a.library.open || a.library.page != libTrash {
+					t.Fatal("the copy does not show")
+				}
+				a.restoreDeleted(items[0])
+				settle(tt)
+				copy := readZIPRawMap(t, a.doc.fullPath())
+				if a.doc.rel == d.rel || !strings.Contains(string(copy["index.md"]), out) {
+					t.Fatalf("%s has %q", a.doc.rel, copy["index.md"])
+				}
+				if press == "用磁盘上的版本" && sha256OfBytes(copy["extensions/custom-state.bin"]) != sha256OfBytes(orig["extensions/custom-state.bin"]) {
+					t.Fatal("the copy is not whole")
+				}
+			})
+		}
+	}
+}
+
 func TestMDZInPlaceEditExternalConflictAndMissing(t *testing.T) {
 	t.Run("external_modify_use_disk_version", func(t *testing.T) {
 		a, tt := newTestApp(t)
@@ -465,26 +557,32 @@ func TestMDZInPlaceEditExternalConflictAndMissing(t *testing.T) {
 		}
 		a.modelChanged()
 		settle(tt)
-		if !a.doc.conflict || !tt.HasText("使用磁盘上的版本") || !tt.HasText("保留我的修改") {
+		if !a.doc.conflict || !tt.HasText("用磁盘上的版本") || !tt.HasText("保留我的修改") {
 			t.Fatalf("expected conflict bar for externally modified .mdz")
 		}
-		if tt.HasText("三栏合并…") {
+		if tt.HasText("逐处选择") {
 			t.Fatalf("conflict bar must not expose text three-way merge for binary .mdz archives")
 		}
 		for _, act := range a.actions() {
-			if strings.Contains(act.title, "三栏合并") {
+			if strings.Contains(act.title, "逐处选择") {
 				t.Fatalf("command palette must not expose three-way merge for .mdz conflict, got %q", act.title)
 			}
 		}
-		a.openMergeForDiskConflict(a.doc)
-		if a.mergeUI.open {
-			t.Fatalf("openMergeForDiskConflict must ignore .mdz archives")
+		a.settleOn(a.doc)
+		if len(a.merges) != 0 {
+			t.Fatalf("a .mdz archive must not be merged as text")
 		}
-		a.refreshGitChanges()
-		for _, item := range a.gitChanges.items {
-			if strings.HasPrefix(item.Key, "disk-conflict:") && item.Path == a.doc.rel {
-				t.Fatalf("git changes must not list a binary .mdz disk conflict as text diff: %+v", item)
-			}
+		// The changes panel tells of it, and leaves the choice to the strip.
+		waits := a.cloudConflicts()
+		if len(waits) != 1 || waits[0].rel != a.doc.rel || !waits[0].whole {
+			t.Fatalf("the changes panel lists %+v for a binary .mdz disk conflict", waits)
+		}
+		if card := a.cloudConflictCards()[waits[0].id()]; card.says != "文件在别处改过" {
+			t.Fatalf("the card of a binary .mdz disk conflict says %q", card.says)
+		}
+		a.cloudResolve(waits[0].id())
+		if len(a.merges) != 0 {
+			t.Fatalf("a .mdz archive must not be merged as text from the changes panel")
 		}
 
 		// Choose "使用磁盘上的版本".

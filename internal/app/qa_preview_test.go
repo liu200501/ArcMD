@@ -378,6 +378,10 @@ func TestQAMermaidRenderPixelsHeightCapAndSourceModeInsert(t *testing.T) {
 		{"state", "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Running: start\n  Running --> [*]", "state"},
 		{"timeline", "timeline\n  title Release\n  v1 : Alpha\n  v2 : Beta : GA", "timeline"},
 		{"er", "erDiagram\n  USER ||--o{ ORDER : places\n  USER {\n    int id PK\n    string name\n  }\n  ORDER {\n    int id PK\n    int user_id FK\n  }", "er"},
+		{"sankey", "sankey\n  Electricity grid,Over generation / exports,104.453\n  Electricity grid,Heating and cooling - homes,113.726\n  Electricity grid,H2 conversion,27.14", "sankey"},
+		{"pie", "pie showData\n  title Share\n  \"Core\" : 60\n  \"Data\" : 40", "pie"},
+		{"quadrant", "quadrantChart\n  title Matrix\n  x-axis Low --> High\n  y-axis Low --> High\n  quadrant-1 Q1\n  quadrant-2 Q2\n  A: [0.3, 0.7]\n  B: [0.8, 0.4]", "quadrant"},
+		{"xychart", "xychart-beta\n  title \"Growth\"\n  x-axis [Jan, Feb, Mar]\n  y-axis \"Count\" 0 --> 100\n  bar [30, 60, 90]\n  line [25, 55, 85]", "xychart"},
 	}
 	for _, tc := range diagrams {
 		diag, err := qaParseMermaid(tc.src)

@@ -316,6 +316,7 @@ func (e *Editor) pasteSelection(read func() string) {
 	if e.ReadOnly {
 		return
 	}
+	e.UnmarkText()
 	kind := e.Engine.LeafAt(e.Caret).Block.Kind
 	inLiteral := kind == "code" || kind == "raw" || kind == "math"
 	offered := e.services.Clipboard().Formats()

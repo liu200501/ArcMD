@@ -354,3 +354,117 @@ func TestResizeDefersOffscreenTableCells(t *testing.T) {
 		}
 	}
 }
+
+func TestVirtualizedWindowResizeClearsPendingAndKeepsCaretGlide(t *testing.T) {
+	var source strings.Builder
+	source.WriteString("Hello world top paragraph for smooth caret glide verification.\n\n")
+	for i := 1; i < virtualizeLeafThreshold+80; i++ {
+		fmt.Fprintf(&source, "Paragraph %d with enough text to wrap across multiple lines when the window width changes.\n\n", i)
+	}
+	for _, fullWidth := range []bool{false, true} {
+		name := "column"
+		if fullWidth {
+			name = "fullwidth"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := New(source.String())
+			if !e.shouldVirtualize() {
+				t.Fatalf("expected virtualized fixture, leaves=%d", e.Engine.LeafCount())
+			}
+			tt := ui.NewTester(func() {
+				c := ui.Current()
+				View(e, Options{Width: c.Size().Get().Width, Theme: c.Theme(), FullWidth: fullWidth})
+			}, 1200, 650)
+			tt.Frame()
+			// Populate offscreen cache entries before resizing.
+			e.Scroll.SetY(3000)
+			tt.Frame()
+			e.Scroll.SetY(0)
+			tt.Frame()
+
+			assertGlides := func(stage string) {
+				t.Helper()
+				focus(e, tt)
+				e.SetSelection(0, 0)
+				tt.Frame()
+				tt.Advance(250 * time.Millisecond)
+				startX := e.motion.caret.current.X
+
+				e.SetSelection(5, 5)
+				tt.Frame()
+				tt.Advance(24 * time.Millisecond)
+				midX := e.motion.caret.current.X
+				targetX := e.motion.caret.target.X
+				if !(midX > startX && midX < targetX) {
+					t.Fatalf("%s: caret snapped instead of gliding: start=%.2f mid=%.2f target=%.2f motion.resizing=%v resizePending=%v winResizePending=%v",
+						stage, startX, midX, targetX, e.motion.resizing, e.resizePending, e.windowResize.pending)
+				}
+				tt.Advance(250 * time.Millisecond)
+				if e.motion.caret.current.X != targetX {
+					t.Fatalf("%s: caret did not settle at target: got=%.2f want=%.2f", stage, e.motion.caret.current.X, targetX)
+				}
+			}
+
+			assertGlides("initial")
+
+			// Narrow / half-screen resize changes shapeWidth; during quiet period
+			// offscreen deferral stays active, then clears without extra input.
+			tt.Resize(600, 650)
+			tt.Advance(windowResizeQuiet / 2)
+			if !e.resizePending {
+				t.Fatal("expected offscreen deferral during window resize quiet period")
+			}
+			tt.Advance(windowResizeQuiet + 100*time.Millisecond)
+			if e.resizePending || e.windowResize.pending || e.motion.resizing {
+				t.Fatalf("resize state stuck after narrow resize: resizePending=%v winPending=%v motionResizing=%v",
+					e.resizePending, e.windowResize.pending, e.motion.resizing)
+			}
+			assertGlides("after_narrow")
+
+			// Maximize / widen back and confirm caret glide keeps working.
+			tt.Resize(1400, 900)
+			tt.Advance(windowResizeQuiet + 100*time.Millisecond)
+			if e.resizePending || e.windowResize.pending || e.motion.resizing {
+				t.Fatalf("resize state stuck after wide resize: resizePending=%v winPending=%v motionResizing=%v",
+					e.resizePending, e.windowResize.pending, e.motion.resizing)
+			}
+			assertGlides("after_wide")
+		})
+	}
+}
+
+func TestWindowResizeBatchReschedulesWhenClockMatchesBatchAt(t *testing.T) {
+	var source strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&source, "Paragraph %d with enough text to wrap across multiple lines when the window width changes.\n\n", i)
+	}
+	e := New(source.String())
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		View(e, Options{Width: c.Size().Get().Width, Theme: c.Theme(), FullWidth: true})
+	}, 1100, 650)
+	tt.Frame()
+	tt.Resize(560, 650)
+	// Advance until the first completion batch runs while more offscreen blocks remain.
+	tt.Advance(windowResizeQuiet + 16*time.Millisecond)
+	if !e.resizePending || !e.windowResize.pending {
+		t.Fatalf("expected multi-batch completion in progress: resizePending=%v winPending=%v", e.resizePending, e.windowResize.pending)
+	}
+	// Simulate the 8ms timer having fired while the frame clock stayed at batchAt:
+	// layoutForView must still re-arm the follow-up timer instead of stalling.
+	if e.mount.cancel != nil {
+		e.mount.cancel()
+		e.mount.cancel = nil
+	}
+	e.windowResize.batchAt = e.services.Now().Add(16 * time.Millisecond)
+	e.invalidate()
+	tt.Frame()
+	if e.mount.cancel == nil {
+		t.Fatal("layoutForView dropped follow-up timer when now == batchAt")
+	}
+	tt.Advance(500 * time.Millisecond)
+	if e.resizePending || e.windowResize.pending || e.motion.resizing {
+		t.Fatalf("batched resize never completed after same-timestamp tick: resizePending=%v winPending=%v motionResizing=%v",
+			e.resizePending, e.windowResize.pending, e.motion.resizing)
+	}
+}

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -392,4 +393,90 @@ func TestSpaceSwitchImmediatelyDismissesPreview(t *testing.T) {
 			t.Fatalf("preview remained visible during swipe: shown=%+v hover=%+v", a.preview.shown, a.preview.hover)
 		}
 	})
+}
+
+// A menu without room below its row opens above the pointer, which then still
+// rests on the row.
+func TestNoPreviewOverTheMenuOfARow(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.state.Favorites = nil
+	sp := a.state.ActiveSpace()
+	for i := range 14 {
+		if err := os.WriteFile(filepath.Join(sp.Root, "Journal", fmt.Sprintf("Plan %02d.md", i)), []byte("# Plan\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.refreshTree()
+	settle(tt)
+	over := func(rel string) ui.Point {
+		r := rowRect(a, rel)
+		return ui.Point{X: r.X + 40, Y: r.Y + r.H/2}
+	}
+	for _, rests := range []time.Duration{0, 200 * time.Millisecond, time.Second} {
+		// The preview of the row before is still there.
+		tt.MoveTo(over("Journal/Plan 02.md"))
+		tt.Frame()
+		tt.Advance(time.Second)
+		tt.Frame()
+		if a.preview.shown == nil {
+			t.Fatal("no preview")
+		}
+		tt.MoveTo(over("Journal/Plan 09.md"))
+		tt.Advance(rests)
+		tt.RightClickAt(over("Journal/Plan 09.md"))
+		for range 60 {
+			tt.Advance(33 * time.Millisecond)
+			tt.Frame()
+		}
+		if last, ok := tt.Find("移到废纸篓"); !ok || last.Y > over("Journal/Plan 09.md").Y {
+			t.Fatalf("the menu is not above the row: %+v", last)
+		}
+		if a.preview.shown != nil {
+			t.Errorf("after %v there is a preview beside the menu", rests)
+		}
+		tt.Key(0, ui.KeyEscape)
+		tt.MoveTo(ui.Point{X: 700, Y: 700})
+		tt.Advance(time.Second)
+		tt.Frame()
+	}
+}
+
+// What takes the keys while a preview is shown keeps them when the preview
+// goes.
+func TestPreviewLeavesTheKeysWhereTheyAre(t *testing.T) {
+	for _, tc := range []struct{ name, rel string }{{"document", "Journal/Ideas.md"}, {"folder", "Journal"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, tt := newTestApp(t)
+			a.state.Favorites = nil
+			a.state.ActiveSpace().SetExpanded("Journal", tc.name == "document")
+			a.sidebarChanged()
+			settle(tt)
+			caretAtEnd(a, tt)
+			hoverRow(t, a, tt, tc.rel)
+			tt.Advance(time.Second)
+			tt.Frame()
+			if a.preview.shown == nil {
+				t.Fatal("no preview")
+			}
+			tt.Key(ui.Cmd, ui.KeyK)
+			for range 20 {
+				tt.Advance(33 * time.Millisecond)
+				tt.Frame()
+			}
+			before := a.doc.ed.Text()
+			tt.Type("x")
+			settle(tt)
+			if a.palette.query != "x" || a.doc.ed.Text() != before {
+				t.Errorf("the command bar has %q, the document %q", a.palette.query, a.doc.ed.Text())
+			}
+			tt.Key(0, ui.KeyEscape)
+			settle(tt)
+			if a.palette.open {
+				t.Fatal("the command bar is still open")
+			}
+			if tc.name == "document" && !a.doc.ed.Focused() {
+				t.Error("the document does not get the keys back")
+			}
+		})
+	}
 }

@@ -19,7 +19,9 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/go-text/typesetting/font"
 	"github.com/go-text/typesetting/font/opentype"
+	xfont "golang.org/x/image/font"
 	"golang.org/x/image/font/sfnt"
+	"golang.org/x/image/math/fixed"
 )
 
 const MaxFontBytes int64 = 64 << 20
@@ -28,12 +30,13 @@ var ErrTooLarge = errors.New("font file exceeds 64 MiB")
 
 // Face describes one face of a TrueType/OpenType font or collection.
 type Face struct {
-	Family     string
-	Style      string
-	Index      int
-	Monospaced bool
-	Bold       bool
-	Italic     bool
+	Family       string
+	Style        string
+	Index        int
+	XHeightRatio float32
+	Monospaced   bool
+	Bold         bool
+	Italic       bool
 }
 
 // Asset owns immutable font bytes and their metadata. ID is a content hash,
@@ -53,6 +56,27 @@ func (a Asset) Families() []string {
 		}
 	}
 	return names
+}
+
+// XHeightRatioFor returns the regular (or first) face's x-height / em ratio for
+// family when present in this asset, or 0 if unavailable.
+func (a Asset) XHeightRatioFor(family string) float32 {
+	if family == "" {
+		return 0
+	}
+	var fallback float32
+	for _, face := range a.Faces {
+		if !strings.EqualFold(face.Family, family) || face.XHeightRatio <= 0 {
+			continue
+		}
+		if !face.Bold && !face.Italic {
+			return face.XHeightRatio
+		}
+		if fallback == 0 {
+			fallback = face.XHeightRatio
+		}
+	}
+	return fallback
 }
 
 // Inspect validates every face before the native text engine sees the data.
@@ -99,16 +123,27 @@ func Inspect(data []byte) (Asset, error) {
 		if family == "" || len(family) > 512 || strings.ContainsFunc(family, unicode.IsControl) {
 			return Asset{}, errors.New("font has no usable family name")
 		}
-		subfamily, _ := parsed.Name(&buffer, sfnt.NameIDSubfamily)
-		subfamily = strings.TrimSpace(subfamily)
-		if len(subfamily) > 128 || strings.ContainsFunc(subfamily, unicode.IsControl) {
-			subfamily = ""
+		// Legacy subfamilies can say Regular for several weights in one family.
+		var subfamily string
+		for _, id := range []sfnt.NameID{sfnt.NameIDTypographicSubfamily, sfnt.NameIDSubfamily} {
+			name, err := parsed.Name(&buffer, id)
+			name = strings.TrimSpace(name)
+			if err == nil && name != "" && len(name) <= 128 && !strings.ContainsFunc(name, unicode.IsControl) {
+				subfamily = name
+				break
+			}
 		}
 		face := Face{Family: family, Style: subfamily, Index: i,
 			Bold:   description.Aspect.Weight >= font.WeightSemibold,
 			Italic: description.Aspect.Style != font.StyleNormal}
 		if post := parsed.PostTable(); post != nil {
 			face.Monospaced = post.IsFixedPitch
+		}
+		const ppem = fixed.Int26_6(1000 << 6)
+		if m, mErr := parsed.Metrics(&buffer, ppem, xfont.HintingNone); mErr == nil && m.XHeight > 0 {
+			if ratio := float32(m.XHeight) / float32(ppem); ratio >= 0.25 && ratio <= 0.85 {
+				face.XHeightRatio = ratio
+			}
 		}
 		a.Faces = append(a.Faces, face)
 	}

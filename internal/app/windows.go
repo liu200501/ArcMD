@@ -16,6 +16,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -33,7 +34,11 @@ type windowHandle interface {
 // docWindow is a document shown in a window of its own.
 type docWindow struct {
 	win windowHandle
+	ctx *ui.Context
 	doc *document
+	// paper is the theme of the window's page: that of the document's own
+	// space, which need not be the one the main window shows.
+	paper *ui.Signal[*ui.Theme]
 }
 
 // windowOf is the window showing the document at rel of the space with
@@ -56,10 +61,11 @@ func (a *App) openInWindow(sp *space.Space, rel string) {
 		w.win.Focus()
 		return
 	}
+	open := a.residentDocument(sp.ID, rel)
 	if a.autosaveEnabled() && !a.flush() {
 		return
 	}
-	d := a.documentForWindow(sp, rel)
+	d := a.documentForWindow(sp, open.relOr(rel))
 	if d == nil {
 		return
 	}
@@ -178,6 +184,7 @@ func (a *App) makeWindow(title string, view func(), close func() bool) windowHan
 // closeWindow saves the window's document and lets the window go, unless
 // it cannot be saved.
 func (a *App) closeWindow(w *docWindow) bool {
+	uimenu.FinishEdit(w.ctx)
 	if d := w.doc; d != nil {
 		if a.autosaveEnabled() {
 			ok := true
@@ -211,8 +218,13 @@ func (a *App) closeWindow(w *docWindow) bool {
 	return true
 }
 
-// backToMain closes the window and shows its document in the main window.
-func (a *App) backToMain(w *docWindow) {
+// backToMain closes the window and shows its document in the main window. shown,
+// when given, runs on it there.
+func (a *App) backToMain(w *docWindow, shown ...func(*document)) {
+	if w.doc != nil && !a.autosaveEnabled() && !a.confirmLeaveDocs([]*document{w.doc}, func() { a.backToMain(w, shown...) }) {
+		w.win.Focus()
+		return
+	}
 	d := w.doc
 	if d == nil || !a.closeWindow(w) {
 		return
@@ -222,13 +234,14 @@ func (a *App) backToMain(w *docWindow) {
 	if sp != a.state.ActiveSpace() && !a.state.IsFavorite(sp.ID, d.rel) {
 		a.switchSpace(sp.ID)
 	}
-	a.openIn(sp, d.rel)
+	a.openIn(sp, d.rel, shown...)
 }
 
 // windowView is a document's window: a bar to drag it by, with its name,
 // over the page.
 func (a *App) windowView(w *docWindow) {
 	c := ui.Current()
+	w.ctx = c
 	a.bindWindowModel(c, false)
 	c.SetMenuPresentation(ui.PopoverMenus)
 	paperFor := func(base *ui.Theme) *ui.Theme {
@@ -246,6 +259,7 @@ func (a *App) windowView(w *docWindow) {
 		return a.documentTheme(dark)
 	}
 	paperTheme := ui.NewSignalFunc(paperFor(c.Theme()), func(x, y *ui.Theme) bool { return reflect.DeepEqual(x, y) })
+	w.paper = paperTheme
 	type themeKey struct {
 		rev  uint64
 		base *ui.Theme
@@ -281,6 +295,9 @@ func (a *App) windowDocument(w *docWindow, d *document, paperTheme *ui.Signal[*u
 
 	ui.Themed(paperTheme).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.DynamicOn(a.shortcutGeneration, func(uint64) {
+			ui.Shortcut(0, ui.KeyEscape, func() { a.escapeCover(d) })
+			a.commandShortcut("change-prev", func() { a.stepPlace(d, -1) })
+			a.commandShortcut("change-next", func() { a.stepPlace(d, 1) })
 			a.commandShortcut("save", func() { a.withDocument(d, func() { a.flushCurrent() }) })
 			a.commandShortcut("reveal", func() {
 				if !a.modalBlocksLibraryEsc() {
@@ -352,6 +369,7 @@ func (a *App) windowDocument(w *docWindow, d *document, paperTheme *ui.Signal[*u
 				})
 				ui.Box().Style(s.Width(func() float32 { return c.TitleBar().Get().Right })).Hidden(func() bool { return c.TitleBar().Get().Right <= 0 })
 			})
+			a.documentStrip(func() *document { return d })
 			type winDocState struct {
 				pres documentPresentation
 				w    float32
@@ -367,6 +385,10 @@ func (a *App) windowDocument(w *docWindow, d *document, paperTheme *ui.Signal[*u
 			}, func(state winDocState) {
 				d := state.pres.doc
 				if d == nil {
+					return
+				}
+				if cover := state.pres.cover; cover != nil {
+					cover.view(c.Size().Peek().Width)
 					return
 				}
 				if d.loadErr != nil {
@@ -401,7 +423,7 @@ func (a *App) windowDocument(w *docWindow, d *document, paperTheme *ui.Signal[*u
 			})
 		})
 		a.modalView(func() bool { return a.dbPeek.open && a.dbPeek.mode == dbview.OpenCenterPeek }, a.databasePeekModal)
-		a.modalView(func() bool { return a.unsaved.open && len(a.unsaved.docs) == 1 && a.unsaved.docs[0] == d }, a.unsavedPromptView)
+		a.unsavedModal(func() bool { return a.asksIn(d) })
 	})
 }
 

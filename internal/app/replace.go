@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/search"
 	"github.com/Ciao1019/ArcMD/internal/space"
@@ -221,7 +222,7 @@ func (a *App) replaceEverywhere() {
 		return
 	}
 	a.replace.open = false
-	a.offerUndo(fmt.Sprintf(i18n.T("已在 %d 篇文档中替换 %d 处%s"), docs, count, note), "「"+find+"」→「"+r.with+"」", func() {
+	a.offerUndo(fmt.Sprintf(i18n.T("已在 %d 篇文档中替换 %d 处%s"), docs, count, note), fmt.Sprintf(i18n.T("「%s」→「%s」"), find, r.with), func() {
 		a.undoReplace(files, edited)
 	})
 }
@@ -247,14 +248,14 @@ func (a *App) undoReplace(files []replacedFile, edited []*document) {
 			kept++
 			continue
 		}
+		done := fsutil.Exclusive()
 		now, err := readFile(sp, f.rel)
 		if err != nil || now != f.after {
 			kept++ // changed since: leave it
-			continue
-		}
-		if err := writeFile(sp, f.rel, f.before); err != nil {
+		} else if err := writeFile(sp, f.rel, f.before); err != nil {
 			kept++
 		}
+		done()
 	}
 	a.refreshSearch()
 	if kept > 0 {
@@ -320,7 +321,7 @@ func (a *App) replaceView() {
 						case !search.Worth(r.find):
 							ui.Text(i18n.T("输入至少两个字符（或一个汉字）开始查找。")).Style(style.FontSize(13), style.TextColor(t.TextMuted), style.Padding(16, 4))
 						case len(hits) == 0:
-							ui.Text(i18n.T("没有找到「")+strings.TrimSpace(r.find)+"」。").Style(style.FontSize(13), style.TextColor(t.TextMuted), style.Padding(16, 4))
+							ui.Text(fmt.Sprintf(i18n.T("没有找到「%s」。"), strings.TrimSpace(r.find))).Style(style.FontSize(13), style.TextColor(t.TextMuted), style.Padding(16, 4))
 						}
 						for _, hit := range hits {
 							a.replaceRow(hit)

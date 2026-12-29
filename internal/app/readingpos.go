@@ -238,6 +238,10 @@ func preserveDocumentViewState(from, to *document) {
 	if from == nil || to == nil {
 		return
 	}
+	followCaret(from, to)
+	if from.ed != nil && to.ed != nil {
+		to.ed.KeepSlotHeights(from.ed)
+	}
 	// A reload must never unlock the editor, including inherently read-only files.
 	if from.ed != nil && from.ed.ReadOnly && to.ed != nil && !to.ed.ReadOnly {
 		to.ed.SetReadOnly(true)
@@ -247,6 +251,9 @@ func preserveDocumentViewState(from, to *document) {
 	}
 	if from.baseZoom > 0 {
 		to.baseZoom = from.baseZoom
+	}
+	if from.review != nil {
+		to.review, from.review.over = from.review, to
 	}
 	if from.hasDocZoom && !to.hasDocZoom {
 		to.hasDocZoom = true

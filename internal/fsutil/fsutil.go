@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 )
 
 var linkFile = os.Link
@@ -46,6 +48,34 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return writeAtomic(path, data, perm, false, true)
 }
 
+var replacing sync.Mutex
+
+// Exclusive keeps apart the parts of ArcMD that look at a file before they
+// write it. The autosave, the sync and Git do so at the same time, each to
+// leave alone what it does not know, and what one of them wrote between the
+// look and the write of another would be gone. It waits for its turn, which
+// ends when the returned function is called.
+func Exclusive() (done func()) {
+	replacing.Lock()
+	return replacing.Unlock
+}
+
+// leaving has the files on their way to the trash.
+var leaving sync.Map
+
+func leavingKey(path string) string { return strings.ToLower(filepath.Clean(path)) }
+
+// Leave is for a file that goes to the trash as it was found: call it during
+// one's turn, after the look at the file. The turn cannot last until the file
+// is in the trash, for that takes the window's thread, which may be waiting
+// for a turn itself. So from here on, and until the returned function is
+// called, nothing is written to path any more, as if the file were gone.
+func Leave(path string) (done func()) {
+	key := leavingKey(path)
+	leaving.Store(key, true)
+	return func() { leaving.Delete(key) }
+}
+
 // WriteFileAtomicNoSync writes atomically via temp file and rename without fsync,
 // suitable for rebuildable cache/snapshot files written in bulk.
 func WriteFileAtomicNoSync(path string, data []byte, perm os.FileMode) error {
@@ -59,7 +89,18 @@ func CreateFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return writeAtomic(path, data, perm, true, true)
 }
 
+// IsTemp tells by its name whether path is a file that is being written. It
+// is there for a moment, unless ArcMD was stopped just then.
+func IsTemp(path string) bool {
+	name, ok := strings.CutSuffix(filepath.Base(path), ".tmp")
+	at := strings.LastIndexByte(name, '.')
+	return ok && at > 0 && name[0] == '.' && at+1 < len(name) && strings.Trim(name[at:], ".0123456789") == ""
+}
+
 func writeAtomic(path string, data []byte, perm os.FileMode, exclusive, syncFile bool) error {
+	if _, gone := leaving.Load(leavingKey(path)); gone {
+		return &fs.PathError{Op: "write", Path: path, Err: fs.ErrNotExist}
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

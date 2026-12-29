@@ -1,6 +1,6 @@
 // Package merge provides Git-style unified diff hunks (with collapsible context
-// skip blocks and grapheme-accurate inline spans) and an interactive three-way
-// merge engine modeled after JetBrains IntelliJ IDEA's three-pane merge tool.
+// skip blocks and grapheme-accurate inline spans) and a three-way merge by
+// lines, whose conflicts grow to the whole blocks of a document (Places).
 // It has no dependency on MyGo or any UI package.
 package merge
 
@@ -17,7 +17,6 @@ const (
 	StatusModified FileStatus = iota
 	StatusAdded
 	StatusDeleted
-	StatusConflict
 )
 
 // LineKind classifies a single row in a unified diff hunk.
@@ -77,6 +76,15 @@ func JoinLines(lines []string, trailingNewline bool) string {
 		return s + "\n"
 	}
 	return s
+}
+
+// WithLineEndingsOf gives text, whose lines end with LF, the line endings most
+// lines of like have.
+func WithLineEndingsOf(text, like string) string {
+	if 2*strings.Count(like, "\r\n") <= strings.Count(like, "\n") {
+		return text
+	}
+	return strings.ReplaceAll(text, "\n", "\r\n")
 }
 
 // UnifiedDiff computes a Git-style unified diff from oldText to newText,

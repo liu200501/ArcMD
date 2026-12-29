@@ -27,158 +27,326 @@ func saveViewAndNotify(st *State, view database.ViewConfig, opts Options) {
 	}
 }
 
+func filterRuleUsesTextInput(rule database.FilterRule, prop database.Property) bool {
+	switch rule.Op {
+	case database.OpIsEmpty, database.OpIsNotEmpty, database.OpChecked, database.OpUnchecked,
+		database.OpDateWithin, database.OpStatusGroupIs, database.OpStatusGroupNot:
+		return false
+	}
+	if (prop.Type == database.PropSelect || prop.Type == database.PropStatus || prop.Type == database.PropMultiSelect) && len(prop.Options) > 0 {
+		return false
+	}
+	return true
+}
+
+func filterPopoverStructureKey(st *State) string {
+	db := st.Store.SchemaSnapshot()
+	if db == nil {
+		return ""
+	}
+	view := st.activeViewFrom(db)
+	if view == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(view.ID)
+	b.WriteByte('\x00')
+	for _, p := range db.Properties {
+		b.WriteString(p.ID)
+		b.WriteByte('\x1f')
+		b.WriteString(p.Name)
+		b.WriteByte('\x1f')
+		b.WriteString(string(p.Type))
+		for _, opt := range p.Options {
+			b.WriteByte('\x1e')
+			b.WriteString(opt.Name)
+		}
+		b.WriteByte('\x00')
+	}
+	fg := view.Filter
+	if fg == nil {
+		b.WriteString("nil")
+		return b.String()
+	}
+	if fg.Conjunction == "or" {
+		b.WriteString("or")
+	} else {
+		b.WriteString("and")
+	}
+	fmt.Fprintf(&b, "|g=%d|", len(fg.Groups))
+	for _, r := range fg.Rules {
+		prop, propIdx := db.PropertyByID(r.PropertyID)
+		if (propIdx < 0 || prop == nil) && len(db.Properties) > 0 {
+			prop = &db.Properties[0]
+		}
+		if prop == nil {
+			continue
+		}
+		b.WriteString(r.ID)
+		b.WriteByte('\x1f')
+		b.WriteString(prop.ID)
+		b.WriteByte('\x1f')
+		b.WriteString(string(prop.Type))
+		b.WriteByte('\x1f')
+		b.WriteString(string(r.Op))
+		if !filterRuleUsesTextInput(r, *prop) {
+			b.WriteByte('\x1f')
+			b.WriteString(r.Value.PlainString())
+			for _, item := range r.Value.List {
+				b.WriteByte('\x1e')
+				b.WriteString(item)
+			}
+		}
+		b.WriteByte('\x00')
+	}
+	return b.String()
+}
+
+func parseFilterRuleDraft(propType database.PropertyType, draft string) (database.Value, bool) {
+	trimmed := strings.TrimSpace(draft)
+	switch propType {
+	case database.PropNumber:
+		if trimmed == "" {
+			return database.EmptyValue(), true
+		}
+		if n, err := strconv.ParseFloat(trimmed, 64); err == nil {
+			return database.NumberValue(n), true
+		}
+		return database.EmptyValue(), false
+	case database.PropDate, database.PropCreatedTime, database.PropEditedTime:
+		if trimmed == "" {
+			return database.EmptyValue(), true
+		}
+		if _, _, ok := database.ParseDateString(trimmed, time.UTC); ok {
+			return database.DateRangeValue(trimmed, "", false), true
+		}
+		return database.EmptyValue(), false
+	default:
+		return database.TextValue(draft), true
+	}
+}
+
 func filterPopover(
 	anchor ui.Element,
 	st *State,
-	view database.ViewConfig,
-	db *database.Database,
+	trackRev func(),
 	opts Options,
 	pal Palette,
 ) {
 	styledPopover("pop-filter", anchor, st.FilterOpen, pal, func() {
-		fg := view.Filter.Clone()
-		if fg == nil {
-			fg = &database.FilterGroup{Conjunction: "and"}
+		ui.OnCleanup(func() {
+			clear(st.FilterDrafts)
+		})
+		mutateFilter := func(fn func(view *database.ViewConfig, fg *database.FilterGroup) bool) {
+			cur := st.ActiveView()
+			if cur == nil {
+				return
+			}
+			fg := cur.Filter.Clone()
+			if fg == nil {
+				fg = &database.FilterGroup{Conjunction: "and"}
+			}
+			if !fn(cur, fg) {
+				return
+			}
+			if len(fg.Rules) == 0 && len(fg.Groups) == 0 {
+				cur.Filter = nil
+			} else {
+				cur.Filter = fg
+			}
+			saveViewAndNotify(st, *cur, opts)
 		}
 
-		ui.Column().Key("filter-box").Style(s.Width(470), s.Gap(8), s.Padding(6)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Text(i18n.T("筛选条件")).Style(s.FontSize(13), s.FontWeight(600), s.TextColor(pal.Text))
-				ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
-					andBtn := ui.Button(i18n.T("满足全部 (AND)")).Key("fg-and").Style(s.Height(24), s.Padding(0, 8))
-					orBtn := ui.Button(i18n.T("满足任一 (OR)")).Key("fg-or").Style(s.Height(24), s.Padding(0, 8))
-					if fg.Conjunction != "or" {
-						andBtn.Style(s.Background(pal.AccentSoft)).Style(s.TextColor(pal.Accent))
-					} else {
-						orBtn.Style(s.Background(pal.AccentSoft)).Style(s.TextColor(pal.Accent))
-					}
-					andBtn.OnClick(func() {
-						if fg.Conjunction != "and" {
-							fg.Conjunction = "and"
-							view.Filter = fg
-							saveViewAndNotify(st, view, opts)
-						}
-					})
-					orBtn.OnClick(func() {
+		ui.DynamicOn(func() string {
+			trackRev()
+			return filterPopoverStructureKey(st)
+		}, func(string) {
+			db := st.Store.SchemaSnapshot()
+			if db == nil {
+				return
+			}
+			view := st.activeViewFrom(db)
+			if view == nil {
+				return
+			}
+			fg := view.Filter.Clone()
+			if fg == nil {
+				fg = &database.FilterGroup{Conjunction: "and"}
+			}
+
+			ui.Column().Key("filter-box").Style(s.Width(470), s.Gap(8), s.Padding(6)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+					ui.Text(i18n.T("筛选条件")).Style(s.FontSize(13), s.FontWeight(600), s.TextColor(pal.Text))
+					ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+						andBtn := ui.Button(i18n.T("满足全部 (AND)")).Key("fg-and").Style(s.Height(24), s.Padding(0, 8))
+						orBtn := ui.Button(i18n.T("满足任一 (OR)")).Key("fg-or").Style(s.Height(24), s.Padding(0, 8))
 						if fg.Conjunction != "or" {
-							fg.Conjunction = "or"
-							view.Filter = fg
-							saveViewAndNotify(st, view, opts)
-						}
-					})
-				})
-			})
-
-			if len(fg.Rules) == 0 {
-				ui.Text(i18n.T("暂无筛选条件，点击下方按钮添加。")).Style(s.FontSize(12), s.TextColor(pal.TextMuted), s.Padding(4, 2))
-			}
-
-			for i := range fg.Rules {
-				idx := i
-				rule := &fg.Rules[idx]
-				prop, propIdx := db.PropertyByID(rule.PropertyID)
-				if (propIdx < 0 || prop == nil) && len(db.Properties) > 0 {
-					prop = &db.Properties[0]
-					rule.PropertyID = prop.ID
-				}
-				if prop == nil {
-					continue
-				}
-
-				ui.Row().Key("frule:"+rule.ID).Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-					// Property selector.
-					propBtn := ui.ButtonBase().Key("fprop").Style(s.Height(28), s.Padding(0, 8), s.Radius(6), s.Background(pal.Surface), s.Cursor(s.CursorPointer), s.Width(118), s.Align(s.Center)).
-						Role(ui.RoleMenuButton).Label(i18n.T("选择属性"))
-					propBtn.Children(func() {
-						ui.Icon(PropertyIcon(prop.Type)).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
-						ui.Box().Style(s.Width(4))
-						ui.Text(prop.Name).Style(s.FontSize(12), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-					})
-					propBtn.PopoverMenuButton(func(m *ui.Menu) {
-						for _, candidate := range db.Properties {
-							cand := candidate
-							m.Item(cand.Name).Checked(cand.ID == prop.ID).OnClick(func() {
-								rule.PropertyID = cand.ID
-								rule.Op = defaultFilterOpFor(cand.Type)
-								rule.Value = database.EmptyValue()
-								delete(st.FilterDrafts, rule.ID)
-								view.Filter = fg
-								saveViewAndNotify(st, view, opts)
-							})
-						}
-					}, dbGlassMenuBtnOptions())
-
-					// Operator selector.
-					ops := filterOpsForType(prop.Type)
-					opBtn := ui.ButtonBase().Key("fop").Style(s.Height(28), s.Padding(0, 8), s.Radius(6), s.Background(pal.Surface), s.Cursor(s.CursorPointer), s.Width(118), s.Align(s.Center)).
-						Role(ui.RoleMenuButton).Label(i18n.T("选择条件"))
-					opBtn.Children(func() {
-						ui.Text(filterOpLabel(rule.Op)).Style(s.FontSize(12), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-						ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
-					})
-					opBtn.PopoverMenuButton(func(m *ui.Menu) {
-						for _, op := range ops {
-							opChoice := op
-							m.Item(filterOpLabel(opChoice)).Checked(rule.Op == opChoice).OnClick(func() {
-								rule.Op = opChoice
-								if opChoice == database.OpDateWithin && rule.Value.Text == "" {
-									rule.Value = database.TextValue("today")
-								}
-								if (opChoice == database.OpStatusGroupIs || opChoice == database.OpStatusGroupNot) && rule.Value.Text == "" {
-									rule.Value = database.TextValue(string(database.StatusTodo))
-								}
-								view.Filter = fg
-								saveViewAndNotify(st, view, opts)
-							})
-						}
-					}, dbGlassMenuBtnOptions())
-
-					// Value input / picker.
-					filterRuleValueEditor(st, rule, *prop, func() {
-						view.Filter = fg
-						saveViewAndNotify(st, view, opts)
-					}, pal)
-
-					del := ui.Box().Key("fdel").Style(s.Width(24), s.Height(24)).Style(s.Radius(5), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
-						Role(ui.RoleButton).Label(i18n.T("删除条件"))
-					del.Style(s.Hover(s.Background(pal.RowHover)))
-					del.Children(func() {
-						ui.Icon(iconX).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
-					})
-					del.OnClick(func() {
-						fg.Rules = slices.Delete(fg.Rules, idx, idx+1)
-						delete(st.FilterDrafts, rule.ID)
-						if len(fg.Rules) == 0 && len(fg.Groups) == 0 {
-							view.Filter = nil
+							andBtn.Style(s.Background(pal.AccentSoft)).Style(s.TextColor(pal.Accent))
 						} else {
-							view.Filter = fg
+							orBtn.Style(s.Background(pal.AccentSoft)).Style(s.TextColor(pal.Accent))
 						}
-						saveViewAndNotify(st, view, opts)
+						andBtn.OnClick(func() {
+							mutateFilter(func(_ *database.ViewConfig, cur *database.FilterGroup) bool {
+								if cur.Conjunction == "and" {
+									return false
+								}
+								cur.Conjunction = "and"
+								return true
+							})
+						})
+						orBtn.OnClick(func() {
+							mutateFilter(func(_ *database.ViewConfig, cur *database.FilterGroup) bool {
+								if cur.Conjunction == "or" {
+									return false
+								}
+								cur.Conjunction = "or"
+								return true
+							})
+						})
 					})
 				})
-			}
 
-			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-				ui.Button("+ "+i18n.T("添加筛选条件")).Key("f-add").Style(s.Height(28), s.Padding(0, 10)).OnClick(func() {
-					if len(db.Properties) > 0 {
-						p0 := db.Properties[0]
-						fg.Rules = append(fg.Rules, database.FilterRule{
-							ID:         "fr_" + database.NewID()[:6],
-							PropertyID: p0.ID,
-							Op:         defaultFilterOpFor(p0.Type),
+				if len(fg.Rules) == 0 {
+					ui.Text(i18n.T("暂无筛选条件，点击下方按钮添加。")).Style(s.FontSize(12), s.TextColor(pal.TextMuted), s.Padding(4, 2))
+				}
+
+				for i := range fg.Rules {
+					rule := fg.Rules[i]
+					ruleID := rule.ID
+					prop, propIdx := db.PropertyByID(rule.PropertyID)
+					if (propIdx < 0 || prop == nil) && len(db.Properties) > 0 {
+						prop = &db.Properties[0]
+						rule.PropertyID = prop.ID
+					}
+					if prop == nil {
+						continue
+					}
+
+					ui.Row().Key("frule:"+ruleID).Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+						// Property selector.
+						propBtn := ui.ButtonBase().Key("fprop").Style(s.Height(28), s.Padding(0, 8), s.Radius(6), s.Background(pal.Surface), s.Cursor(s.CursorPointer), s.Width(118), s.Align(s.Center)).
+							Role(ui.RoleMenuButton).Label(i18n.T("选择属性"))
+						propBtn.Children(func() {
+							ui.Icon(PropertyIcon(prop.Type)).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
+							ui.Box().Style(s.Width(4))
+							ui.Text(prop.Name).Style(s.FontSize(12), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 						})
-						view.Filter = fg
-						saveViewAndNotify(st, view, opts)
+						dbMenuButton(propBtn, func(m *dbMenu) {
+							for _, candidate := range db.Properties {
+								cand := candidate
+								m.Item(cand.Name).Checked(cand.ID == prop.ID).OnClick(func() {
+									delete(st.FilterDrafts, ruleID)
+									mutateFilter(func(_ *database.ViewConfig, cur *database.FilterGroup) bool {
+										for j := range cur.Rules {
+											if cur.Rules[j].ID == ruleID {
+												cur.Rules[j].PropertyID = cand.ID
+												cur.Rules[j].Op = defaultFilterOpFor(cand.Type)
+												cur.Rules[j].Value = database.EmptyValue()
+												return true
+											}
+										}
+										return false
+									})
+								})
+							}
+						})
+
+						// Operator selector.
+						ops := filterOpsForType(prop.Type)
+						opBtn := ui.ButtonBase().Key("fop").Style(s.Height(28), s.Padding(0, 8), s.Radius(6), s.Background(pal.Surface), s.Cursor(s.CursorPointer), s.Width(118), s.Align(s.Center)).
+							Role(ui.RoleMenuButton).Label(i18n.T("选择条件"))
+						opBtn.Children(func() {
+							ui.Text(filterOpLabel(rule.Op)).Style(s.FontSize(12), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+							ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
+						})
+						dbMenuButton(opBtn, func(m *dbMenu) {
+							for _, op := range ops {
+								opChoice := op
+								m.Item(filterOpLabel(opChoice)).Checked(rule.Op == opChoice).OnClick(func() {
+									mutateFilter(func(_ *database.ViewConfig, cur *database.FilterGroup) bool {
+										for j := range cur.Rules {
+											if cur.Rules[j].ID == ruleID {
+												cur.Rules[j].Op = opChoice
+												if opChoice == database.OpDateWithin && cur.Rules[j].Value.Text == "" {
+													cur.Rules[j].Value = database.TextValue("today")
+												}
+												if (opChoice == database.OpStatusGroupIs || opChoice == database.OpStatusGroupNot) && cur.Rules[j].Value.Text == "" {
+													cur.Rules[j].Value = database.TextValue(string(database.StatusTodo))
+												}
+												return true
+											}
+										}
+										return false
+									})
+								})
+							}
+						})
+
+						// Value input / picker.
+						filterRuleValueEditor(st, trackRev, rule, *prop, func(nextVal database.Value) {
+							mutateFilter(func(_ *database.ViewConfig, cur *database.FilterGroup) bool {
+								for j := range cur.Rules {
+									if cur.Rules[j].ID == ruleID {
+										if cur.Rules[j].Value.Equal(nextVal) {
+											return false
+										}
+										cur.Rules[j].Value = nextVal.Clone()
+										return true
+									}
+								}
+								return false
+							})
+						}, pal)
+
+						del := ui.Box().Key("fdel").Style(s.Width(24), s.Height(24)).Style(s.Radius(5), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
+							Role(ui.RoleButton).Label(i18n.T("删除条件"))
+						del.Style(s.Hover(s.Background(pal.RowHover)))
+						del.Children(func() {
+							ui.Icon(iconX).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
+						})
+						del.OnClick(func() {
+							delete(st.FilterDrafts, ruleID)
+							mutateFilter(func(_ *database.ViewConfig, cur *database.FilterGroup) bool {
+								for j := range cur.Rules {
+									if cur.Rules[j].ID == ruleID {
+										cur.Rules = slices.Delete(cur.Rules, j, j+1)
+										return true
+									}
+								}
+								return false
+							})
+						})
+					})
+				}
+
+				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Button("+ "+i18n.T("添加筛选条件")).Key("f-add").Style(s.Height(28), s.Padding(0, 10)).OnClick(func() {
+						curDB := st.Store.SchemaSnapshot()
+						if curDB == nil || len(curDB.Properties) == 0 {
+							return
+						}
+						p0 := curDB.Properties[0]
+						mutateFilter(func(_ *database.ViewConfig, cur *database.FilterGroup) bool {
+							cur.Rules = append(cur.Rules, database.FilterRule{
+								ID:         "fr_" + database.NewID()[:6],
+								PropertyID: p0.ID,
+								Op:         defaultFilterOpFor(p0.Type),
+							})
+							return true
+						})
+					})
+					ui.Spacer()
+					if len(fg.Rules) > 0 || len(fg.Groups) > 0 {
+						ui.Button(i18n.T("清空筛选")).Key("f-clear").Style(s.Height(28), s.Padding(0, 10)).OnClick(func() {
+							clear(st.FilterDrafts)
+							mutateFilter(func(_ *database.ViewConfig, cur *database.FilterGroup) bool {
+								cur.Rules = nil
+								cur.Groups = nil
+								return true
+							})
+						})
 					}
 				})
-				ui.Spacer()
-				if len(fg.Rules) > 0 || len(fg.Groups) > 0 {
-					ui.Button(i18n.T("清空筛选")).Key("f-clear").Style(s.Height(28), s.Padding(0, 10)).OnClick(func() {
-						clear(st.FilterDrafts)
-						view.Filter = nil
-						saveViewAndNotify(st, view, opts)
-					})
-				}
 			})
 		})
 	})
@@ -186,9 +354,10 @@ func filterPopover(
 
 func filterRuleValueEditor(
 	st *State,
-	rule *database.FilterRule,
+	trackRev func(),
+	rule database.FilterRule,
 	prop database.Property,
-	commit func(),
+	commit func(database.Value),
 	pal Palette,
 ) {
 	switch rule.Op {
@@ -225,15 +394,14 @@ func filterRuleValueEditor(
 			ui.Text(curLabel).Style(s.FontSize(12), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 			ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
 		})
-		btn.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(btn, func(m *dbMenu) {
 			for _, ch := range choices {
 				choice := ch
 				m.Item(choice.label).Checked(rule.Value.Text == choice.tok).OnClick(func() {
-					rule.Value = database.TextValue(choice.tok)
-					commit()
+					commit(database.TextValue(choice.tok))
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 		return
 	case database.OpStatusGroupIs, database.OpStatusGroupNot:
 		groups := []struct {
@@ -257,15 +425,14 @@ func filterRuleValueEditor(
 			ui.Text(curLabel).Style(s.FontSize(12), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 			ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
 		})
-		btn.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(btn, func(m *dbMenu) {
 			for _, g := range groups {
 				grp := g
 				m.Item(grp.label).Checked(rule.Value.Text == string(grp.tok)).OnClick(func() {
-					rule.Value = database.TextValue(string(grp.tok))
-					commit()
+					commit(database.TextValue(string(grp.tok)))
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 		return
 	}
 
@@ -280,56 +447,66 @@ func filterRuleValueEditor(
 			ui.Text(cur).Style(s.FontSize(12), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 			ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
 		})
-		btn.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(btn, func(m *dbMenu) {
 			for _, opt := range prop.Options {
 				name := opt.Name
 				selected := strings.EqualFold(rule.Value.Text, name) || slices.Contains(rule.Value.List, name)
 				m.Item(name).Checked(selected).OnClick(func() {
 					if prop.Type == database.PropMultiSelect {
 						next := toggleStringInSlice(slices.Clone(rule.Value.List), name)
-						rule.Value = database.ListValue(next...)
+						commit(database.ListValue(next...))
 					} else {
-						rule.Value = database.TextValue(name)
+						commit(database.TextValue(name))
 					}
-					commit()
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 		return
 	}
 
-	draft, ok := st.FilterDrafts[rule.ID]
+	ruleID := rule.ID
+	propType := prop.Type
+	initial, ok := st.FilterDrafts[ruleID]
 	if !ok {
-		draft = rule.Value.PlainString()
-		st.FilterDrafts[rule.ID] = draft
+		initial = rule.Value.PlainString()
+		st.FilterDrafts[ruleID] = initial
 	}
-	in := uimenu.TextInput(&draft)
-	in.
+	draftSig := ui.NewSignal(initial)
+	lastApplied := rule.Value.PlainString()
+	in := uimenu.BoundTextInput(draftSig)
+	in.Key("fval:"+ruleID).
 		Placeholder(i18n.T("输入值…")).Label(i18n.T("筛选值")).
 		Style(s.Grow(1), s.MinWidth(0), s.Height(28), s.Padding(2, 8), s.Radius(6), s.Background(pal.Surface), s.TextColor(pal.Text))
+
+	// Reflect external updates (such as Undo/Redo) into the bound input while
+	// leaving in-progress user drafts intact.
+	ui.Effect(func() {
+		trackRev()
+		curView := st.ActiveView()
+		if curView == nil || curView.Filter == nil {
+			return
+		}
+		for i := range curView.Filter.Rules {
+			if curView.Filter.Rules[i].ID == ruleID {
+				storeVal := curView.Filter.Rules[i].Value.PlainString()
+				if storeVal != lastApplied {
+					lastApplied = storeVal
+					st.FilterDrafts[ruleID] = storeVal
+					if draftSig.Peek() != storeVal {
+						draftSig.Set(storeVal)
+					}
+				}
+				return
+			}
+		}
+	})
+
 	saveDraft := func() {
-		st.FilterDrafts[rule.ID] = draft
-		trimmed := strings.TrimSpace(draft)
-		switch prop.Type {
-		case database.PropNumber:
-			if trimmed == "" {
-				rule.Value = database.EmptyValue()
-				commit()
-			} else if n, err := strconv.ParseFloat(trimmed, 64); err == nil {
-				rule.Value = database.NumberValue(n)
-				commit()
-			}
-		case database.PropDate, database.PropCreatedTime, database.PropEditedTime:
-			if trimmed == "" {
-				rule.Value = database.EmptyValue()
-				commit()
-			} else if _, _, ok := database.ParseDateString(trimmed, time.UTC); ok {
-				rule.Value = database.DateRangeValue(trimmed, "", false)
-				commit()
-			}
-		default:
-			rule.Value = database.TextValue(draft)
-			commit()
+		draft := draftSig.Peek()
+		st.FilterDrafts[ruleID] = draft
+		if nextVal, shouldCommit := parseFilterRuleDraft(propType, draft); shouldCommit {
+			lastApplied = nextVal.PlainString()
+			commit(nextVal)
 		}
 	}
 	in.OnChange(saveDraft)
@@ -368,7 +545,7 @@ func sortPopover(
 						ui.Icon(PropertyIcon(propType)).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
 						ui.Text(propLabel).Style(s.FontSize(12), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 					})
-					pBtn.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(pBtn, func(m *dbMenu) {
 						for _, p := range db.Properties {
 							cand := p
 							m.Item(cand.Name).Checked(cand.ID == sr.PropertyID).OnClick(func() {
@@ -377,7 +554,7 @@ func sortPopover(
 								saveViewAndNotify(st, view, opts)
 							})
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 
 					dirLabel := i18n.T("升序")
 					if sr.Desc {
@@ -467,7 +644,7 @@ func groupPopover(
 				ui.Text(curName).Style(s.FontSize(12.5), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 				ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
 			})
-			btn.PopoverMenuButton(func(m *ui.Menu) {
+			dbMenuButton(btn, func(m *dbMenu) {
 				m.Item(i18n.T("不分组")).Checked(curProp == nil).OnClick(func() {
 					view.Group = nil
 					saveViewAndNotify(st, view, opts)
@@ -486,7 +663,7 @@ func groupPopover(
 						saveViewAndNotify(st, view, opts)
 					})
 				}
-			}, dbGlassMenuBtnOptions())
+			})
 
 			if grp != nil && curProp != nil {
 				if curProp.Type == database.PropStatus {
@@ -497,7 +674,7 @@ func groupPopover(
 							modeLabel = i18n.T("按状态组")
 						}
 						mb := ui.Button(modeLabel).Key("g-status-by").Style(s.Height(26), s.Padding(0, 8))
-						mb.PopoverMenuButton(func(m *ui.Menu) {
+						dbMenuButton(mb, func(m *dbMenu) {
 							m.Item(i18n.T("按选项")).Checked(grp.StatusBy != "group").OnClick(func() {
 								grp.StatusBy = "option"
 								view.Group = grp
@@ -508,7 +685,7 @@ func groupPopover(
 								view.Group = grp
 								saveViewAndNotify(st, view, opts)
 							})
-						}, dbGlassMenuBtnOptions())
+						})
 					})
 				}
 
@@ -530,7 +707,7 @@ func groupPopover(
 							}
 						}
 						dbBtn := ui.Button(dl).Key("g-date-by").Style(s.Height(26), s.Padding(0, 8))
-						dbBtn.PopoverMenuButton(func(m *ui.Menu) {
+						dbMenuButton(dbBtn, func(m *dbMenu) {
 							for _, dm := range dateModes {
 								mode := dm
 								m.Item(mode.label).Checked(grp.DateBy == mode.id).OnClick(func() {
@@ -539,7 +716,7 @@ func groupPopover(
 									saveViewAndNotify(st, view, opts)
 								})
 							}
-						}, dbGlassMenuBtnOptions())
+						})
 					})
 				}
 
@@ -553,7 +730,7 @@ func groupPopover(
 						sl = i18n.T("降序")
 					}
 					sb := ui.Button(sl).Key("g-sort").Style(s.Height(26), s.Padding(0, 8))
-					sb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(sb, func(m *dbMenu) {
 						for _, opt := range []struct{ id, label string }{
 							{"manual", i18n.T("默认")},
 							{"asc", i18n.T("升序")},
@@ -566,7 +743,7 @@ func groupPopover(
 								saveViewAndNotify(st, view, opts)
 							})
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -730,7 +907,7 @@ func addPropertyPopover(
 			if !database.ValidPropertyType(pt) || pt == database.PropTitle {
 				pt = database.PropText
 			}
-			key := uniquePropKey(db, name)
+			key := database.UniquePropertyKey(db, name)
 			p := database.Property{
 				ID:   "prop_" + database.NewID()[:8],
 				Key:  key,
@@ -793,14 +970,14 @@ func addPropertyPopover(
 				ui.Text(propertyTypeLabel(st.NewPropType)).Style(s.FontSize(12.5), s.TextColor(pal.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 				ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(pal.TextMuted))
 			})
-			typeBtn.PopoverMenuButton(func(m *ui.Menu) {
+			columnMenuPopup(typeBtn.MenuBase(ui.NewSignal(false)), func(m *columnMenu) {
 				for _, pt := range creatablePropertyTypes() {
 					cand := pt
-					m.Item(propertyTypeLabel(cand)).Checked(st.NewPropType == cand).OnClick(func() {
+					m.item(PropertyIcon(cand), propertyTypeLabel(cand), st.NewPropType == cand).OnClick(func() {
 						st.NewPropType = cand
 					})
 				}
-			}, dbGlassMenuBtnOptions())
+			})
 
 			ui.Row().Style(s.Justify(s.End), s.Gap(6)).Children(func() {
 				ui.Button(i18n.T("取消")).Key("np-cancel").Style(s.Height(28), s.Padding(0, 10)).OnClick(func() {
@@ -1144,7 +1321,7 @@ func layoutPopover(
 			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 				ui.Text(i18n.T("默认打开方式")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 				mb := ui.Button(openLbl).Key("lay-open").Style(s.Height(26), s.Padding(0, 8))
-				mb.PopoverMenuButton(func(m *ui.Menu) {
+				dbMenuButton(mb, func(m *dbMenu) {
 					for _, om := range openModes {
 						mode := om
 						m.Item(mode.label).Checked(curOpen == mode.id).OnClick(func() {
@@ -1153,7 +1330,7 @@ func layoutPopover(
 							saveViewAndNotify(st, vc, opts)
 						})
 					}
-				}, dbGlassMenuBtnOptions())
+				})
 			})
 
 			switch view.Type {
@@ -1234,7 +1411,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("泳道子分组")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					sb := ui.Button(subName).Key("lay-sub").Style(s.Height(26), s.Padding(0, 8))
-					sb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(sb, func(m *dbMenu) {
 						m.Item(i18n.T("不分子分组")).Checked(bcfg.SubGroup == nil || bcfg.SubGroup.PropertyID == "").OnClick(func() {
 							vc := view.Clone()
 							ensureBoardConfig(&vc).SubGroup = nil
@@ -1258,7 +1435,7 @@ func layoutPopover(
 								saveViewAndNotify(st, vc, opts)
 							})
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 				if bcfg.SubGroup != nil && bcfg.SubGroup.PropertyID != "" {
 					hideSub := bcfg.SubGroup.HideEmpty
@@ -1300,7 +1477,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("成员筛选字段")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					ab := ui.Button(assigneeName).Key("lay-bassignee").Style(s.Height(26), s.Padding(0, 8))
-					ab.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(ab, func(m *dbMenu) {
 						isNone := bcfg.AssigneePropID == database.PropBindNone || (curAssignee == nil && bcfg.AssigneePropID == "")
 						m.Item(i18n.T("关闭")).Checked(isNone).OnClick(func() {
 							vc := view.Clone()
@@ -1320,7 +1497,7 @@ func layoutPopover(
 								})
 							}
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				curPri := resolveBoardPriorityProp(db, *bcfg, cardPropsAll)
@@ -1331,13 +1508,13 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("优先级徽标")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					pb := ui.Button(priName).Key("lay-bpri").Style(s.Height(26), s.Padding(0, 8))
-					pb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(pb, func(m *dbMenu) {
 						appendColorPropMenuItems(m, db, curPri, bcfg.PriorityPropID, i18n.T("关闭"), opts.ReadOnly, func(propID string) {
 							vc := view.Clone()
 							ensureBoardConfig(&vc).PriorityPropID = propID
 							saveViewAndNotify(st, vc, opts)
 						}, nil)
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				curBDate := resolveBoardDateProp(db, *bcfg, cardPropsAll)
@@ -1354,7 +1531,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("卡片日期字段")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					dbtn := ui.Button(bDateName).Key("lay-bdate").Style(s.Height(26), s.Padding(0, 8))
-					dbtn.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(dbtn, func(m *dbMenu) {
 						appendDatePropMenuItems(m, db, curBDateID, true, opts.ReadOnly, func(propID string) {
 							vc := view.Clone()
 							ensureBoardConfig(&vc).DatePropID = propID
@@ -1362,7 +1539,7 @@ func layoutPopover(
 						}, func() {
 							addDefaultDateProperty(st, db, view, opts)
 						})
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 			case database.ViewGallery:
@@ -1423,7 +1600,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("日历日期属性")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					btn := ui.Button(resolvedDate.Name).Key("lay-cal-prop").Style(s.Height(26), s.Padding(0, 8))
-					btn.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(btn, func(m *dbMenu) {
 						appendDatePropMenuItems(m, db, curDateID, false, opts.ReadOnly, func(propID string) {
 							vc := view.Clone()
 							ensureCalendarConfig(&vc, db).DatePropID = propID
@@ -1431,7 +1608,7 @@ func layoutPopover(
 						}, func() {
 							addDefaultDateProperty(st, db, view, opts)
 						})
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				resolvedColor := resolveColorProp(db, ccfg.ColorPropID)
@@ -1442,7 +1619,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("分类着色")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					cbtn := ui.Button(colorName).Key("lay-cal-color").Style(s.Height(26), s.Padding(0, 8))
-					cbtn.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(cbtn, func(m *dbMenu) {
 						appendColorPropMenuItems(m, db, resolvedColor, ccfg.ColorPropID, i18n.T("不按分类着色"), opts.ReadOnly, func(propID string) {
 							vc := view.Clone()
 							ensureCalendarConfig(&vc, db).ColorPropID = propID
@@ -1450,7 +1627,7 @@ func layoutPopover(
 						}, func() {
 							addDefaultStatusProperty(st, db, view, opts)
 						})
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -1566,7 +1743,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("开始日期属性")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					btn := ui.Button(resolvedStart.Name).Key("lay-tl-start").Style(s.Height(26), s.Padding(0, 8))
-					btn.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(btn, func(m *dbMenu) {
 						appendDatePropMenuItems(m, db, curStartID, false, opts.ReadOnly, func(propID string) {
 							vc := view.Clone()
 							ensureTimelineConfig(&vc, db).StartPropID = propID
@@ -1574,7 +1751,7 @@ func layoutPopover(
 						}, func() {
 							addDefaultDateProperty(st, db, view, opts)
 						})
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				resolvedTLColor := resolveColorProp(db, tcfg.ColorPropID)
@@ -1585,7 +1762,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("条形配色")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					cbtn := ui.Button(tlColorName).Key("lay-tl-color").Style(s.Height(26), s.Padding(0, 8))
-					cbtn.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(cbtn, func(m *dbMenu) {
 						appendColorPropMenuItems(m, db, resolvedTLColor, tcfg.ColorPropID, i18n.T("不按属性着色"), opts.ReadOnly, func(propID string) {
 							vc := view.Clone()
 							ensureTimelineConfig(&vc, db).ColorPropID = propID
@@ -1593,12 +1770,12 @@ func layoutPopover(
 						}, func() {
 							addDefaultStatusProperty(st, db, view, opts)
 						})
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("结束日期属性")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					btn := ui.Button(epName).Key("lay-tl-end").Style(s.Height(26), s.Padding(0, 8))
-					btn.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(btn, func(m *dbMenu) {
 						m.Item(i18n.T("使用同一日期范围")).Checked(tcfg.EndPropID == "").OnClick(func() {
 							vc := view.Clone()
 							ensureTimelineConfig(&vc, db).EndPropID = ""
@@ -1616,14 +1793,14 @@ func layoutPopover(
 								saveViewAndNotify(st, vc, opts)
 							})
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("时间缩放")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					zLbl := timelineZoomLabel(tcfg.Zoom)
 					zb := ui.Button(zLbl).Key("lay-tl-zoom").Style(s.Height(26), s.Padding(0, 8))
-					zb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(zb, func(m *dbMenu) {
 						for _, z := range timelineZoomLevels() {
 							cand := z
 							m.Item(cand.label).Checked(tcfg.Zoom == cand.id).OnClick(func() {
@@ -1632,7 +1809,7 @@ func layoutPopover(
 								saveViewAndNotify(st, vc, opts)
 							})
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				showTbl := tcfg.ShowTable
@@ -1648,7 +1825,7 @@ func layoutPopover(
 					ui.Text(i18n.T("图表类型")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					kLbl := chartKindLabel(chCfg.Kind)
 					kb := ui.Button(kLbl).Key("lay-ch-kind").Style(s.Height(26), s.Padding(0, 8))
-					kb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(kb, func(m *dbMenu) {
 						for _, ck := range chartKindsList() {
 							cand := ck
 							m.Item(cand.label).Checked(chCfg.Kind == cand.id).OnClick(func() {
@@ -1657,7 +1834,7 @@ func layoutPopover(
 								saveViewAndNotify(st, vc, opts)
 							})
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				// X-axis property selector.
@@ -1670,7 +1847,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("X 轴属性")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					xb := ui.Button(xName).Key("lay-ch-x").Style(s.Height(26), s.Padding(0, 8))
-					xb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(xb, func(m *dbMenu) {
 						for _, p := range db.Properties {
 							cand := p
 							m.Item(cand.Name).Checked(cand.ID == chCfg.XPropID).OnClick(func() {
@@ -1679,7 +1856,7 @@ func layoutPopover(
 								saveViewAndNotify(st, vc, opts)
 							})
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				if xProp != nil && (xProp.Type == database.PropDate || xProp.Type == database.PropCreatedTime || xProp.Type == database.PropEditedTime) {
@@ -1699,7 +1876,7 @@ func layoutPopover(
 					ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						ui.Text(i18n.T("日期粒度")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 						dbtn := ui.Button(dLbl).Key("lay-ch-dateby").Style(s.Height(26), s.Padding(0, 8))
-						dbtn.PopoverMenuButton(func(m *ui.Menu) {
+						dbMenuButton(dbtn, func(m *dbMenu) {
 							for _, dm := range dateModes {
 								cand := dm
 								m.Item(cand.label).Checked(chCfg.XDateBy == cand.id || (cand.id == "month" && chCfg.XDateBy == "")).OnClick(func() {
@@ -1708,7 +1885,7 @@ func layoutPopover(
 									saveViewAndNotify(st, vc, opts)
 								})
 							}
-						}, dbGlassMenuBtnOptions())
+						})
 					})
 				}
 
@@ -1729,7 +1906,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("X 轴排序")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					sb := ui.Button(sortLbl).Key("lay-ch-xsort").Style(s.Height(26), s.Padding(0, 8))
-					sb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(sb, func(m *dbMenu) {
 						for _, sc := range sortChoices {
 							cand := sc
 							m.Item(cand.label).Checked(chCfg.XSort == cand.id || (cand.id == "manual" && chCfg.XSort == "")).OnClick(func() {
@@ -1738,7 +1915,7 @@ func layoutPopover(
 								saveViewAndNotify(st, vc, opts)
 							})
 						}
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				// Y-axis mode + numeric property selector.
@@ -1749,7 +1926,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("Y 轴计算")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					yb := ui.Button(yModeLbl).Key("lay-ch-ymode").Style(s.Height(26), s.Padding(0, 8))
-					yb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(yb, func(m *dbMenu) {
 						m.Item(i18n.T("记录数")).Checked(chCfg.YMode != "prop").OnClick(func() {
 							vc := view.Clone()
 							ensureChartConfig(&vc, db).YMode = "count"
@@ -1770,7 +1947,7 @@ func layoutPopover(
 							}
 							saveViewAndNotify(st, vc, opts)
 						})
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				if chCfg.YMode == "prop" {
@@ -1781,7 +1958,7 @@ func layoutPopover(
 					ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						ui.Text(i18n.T("Y 轴属性")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 						ypb := ui.Button(ypName).Key("lay-ch-yprop").Style(s.Height(26), s.Padding(0, 8))
-						ypb.PopoverMenuButton(func(m *ui.Menu) {
+						dbMenuButton(ypb, func(m *dbMenu) {
 							for _, p := range db.Properties {
 								cand := p
 								m.Item(cand.Name).Checked(cand.ID == chCfg.YPropID).OnClick(func() {
@@ -1794,7 +1971,7 @@ func layoutPopover(
 									saveViewAndNotify(st, vc, opts)
 								})
 							}
-						}, dbGlassMenuBtnOptions())
+						})
 					})
 
 					aggLbl := aggregationLabel(chCfg.YAgg)
@@ -1804,7 +1981,7 @@ func layoutPopover(
 					ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						ui.Text(i18n.T("聚合方式")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 						ab := ui.Button(aggLbl).Key("lay-ch-yagg").Style(s.Height(26), s.Padding(0, 8))
-						ab.PopoverMenuButton(func(m *ui.Menu) {
+						dbMenuButton(ab, func(m *dbMenu) {
 							for _, a := range []database.AggregationType{
 								database.AggSum, database.AggAverage, database.AggMedian,
 								database.AggMin, database.AggMax, database.AggCountNotEmpty,
@@ -1816,7 +1993,7 @@ func layoutPopover(
 									saveViewAndNotify(st, vc, opts)
 								})
 							}
-						}, dbGlassMenuBtnOptions())
+						})
 					})
 				}
 
@@ -1828,7 +2005,7 @@ func layoutPopover(
 					ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						ui.Text(i18n.T("堆叠分组")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 						sb := ui.Button(stkName).Key("lay-ch-stack").Style(s.Height(26), s.Padding(0, 8))
-						sb.PopoverMenuButton(func(m *ui.Menu) {
+						dbMenuButton(sb, func(m *dbMenu) {
 							m.Item(i18n.T("不堆叠")).Checked(chCfg.StackPropID == "").OnClick(func() {
 								vc := view.Clone()
 								ensureChartConfig(&vc, db).StackPropID = ""
@@ -1846,7 +2023,7 @@ func layoutPopover(
 									saveViewAndNotify(st, vc, opts)
 								})
 							}
-						}, dbGlassMenuBtnOptions())
+						})
 					})
 				}
 
@@ -1889,7 +2066,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("状态徽标")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					sb := ui.Button(fsName).Key("lay-fd-status").Style(s.Height(26), s.Padding(0, 8))
-					sb.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(sb, func(m *dbMenu) {
 						appendColorPropMenuItems(m, db, feedStatus, fcfg.StatusPropID, i18n.T("关闭"), opts.ReadOnly, func(propID string) {
 							vc := view.Clone()
 							ensureFeedConfig(&vc).StatusPropID = propID
@@ -1897,7 +2074,7 @@ func layoutPopover(
 						}, func() {
 							addDefaultStatusProperty(st, db, view, opts)
 						})
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				feedDate := resolveFeedDateProp(db, *fcfg)
@@ -1914,7 +2091,7 @@ func layoutPopover(
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(i18n.T("时间徽标")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 					dbtn := ui.Button(fdName).Key("lay-fd-date").Style(s.Height(26), s.Padding(0, 8))
-					dbtn.PopoverMenuButton(func(m *ui.Menu) {
+					dbMenuButton(dbtn, func(m *dbMenu) {
 						appendDatePropMenuItems(m, db, fdID, true, opts.ReadOnly, func(propID string) {
 							vc := view.Clone()
 							ensureFeedConfig(&vc).DatePropID = propID
@@ -1922,7 +2099,7 @@ func layoutPopover(
 						}, func() {
 							addDefaultDateProperty(st, db, view, opts)
 						})
-					}, dbGlassMenuBtnOptions())
+					})
 				})
 
 				showEx := fcfg.ShowExcerpt
@@ -2043,14 +2220,14 @@ func renderCoverSourceSelector(key string, db *database.Database, cur string, pa
 	ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 		ui.Text(i18n.T("卡片预览")).Style(s.FontSize(12.5), s.TextColor(pal.Text))
 		btn := ui.Button(curLbl).Key(key).Style(s.Height(26), s.Padding(0, 8))
-		btn.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(btn, func(m *dbMenu) {
 			for _, ch := range choices {
 				cand := ch
 				m.Item(cand.label).Checked(cur == cand.id).OnClick(func() {
 					onPick(cand.id)
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 	})
 }
 
@@ -2073,42 +2250,6 @@ func creatablePropertyTypes() []database.PropertyType {
 		database.PropRollup,
 		database.PropFormula,
 	}
-}
-
-func uniquePropKey(db *database.Database, name string) string {
-	base := strings.ToLower(strings.TrimSpace(name))
-	base = strings.Map(func(r rune) rune {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_':
-			return r
-		case r == ' ' || r == '-':
-			return '_'
-		default:
-			return -1
-		}
-	}, base)
-	base = strings.Trim(base, "_")
-	if base == "" {
-		base = "field"
-	}
-	taken := func(k string) bool {
-		for _, p := range db.Properties {
-			if p.Key == k {
-				return true
-			}
-		}
-		return false
-	}
-	if !taken(base) {
-		return base
-	}
-	for i := 2; i < 1000; i++ {
-		cand := fmt.Sprintf("%s_%d", base, i)
-		if !taken(cand) {
-			return cand
-		}
-	}
-	return "field_" + database.NewID()[:6]
 }
 
 func defaultFilterOpFor(pt database.PropertyType) database.FilterOp {

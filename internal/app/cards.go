@@ -204,27 +204,6 @@ func (a *App) cardSpaceRefs() []cards.SpaceRef {
 	return refs
 }
 
-func (a *App) ensureCardIndex() *cards.Index {
-	if a.cardIndex == nil {
-		a.cardIndex = cards.NewIndex()
-		a.cardIndex.Refresh(a.cardSpaceRefs())
-	}
-	return a.cardIndex
-}
-
-// refreshCards rescans all spaces' card directories incrementally and wakes
-// any embedded card views or related-card sidebars.
-func (a *App) refreshCards() {
-	if a.cardIndex == nil {
-		a.cardIndex = cards.NewIndex()
-	}
-	a.cardIndex.Refresh(a.cardSpaceRefs())
-	a.cardGen++
-	a.noteRevision++
-	a.pruneCardNoteCache()
-	a.modelChanged()
-}
-
 // A refresh can be the file watcher's echo of our own write. The section
 // loader checks revisions, so only retire resources belonging to deleted cards.
 func (a *App) pruneCardNoteCache() {
@@ -602,6 +581,7 @@ func (a *App) checkCardFile(sp *space.Space, card cards.Card) error {
 }
 
 func (a *App) syncSavedCard(sp *space.Space, saved cards.Card, oldRel string) {
+	a.recordSavedCard(sp, saved, oldRel)
 	if oldRel != "" && oldRel != saved.RelPath {
 		a.moved(sp, oldRel, saved.RelPath)
 	}
@@ -1711,13 +1691,10 @@ func (a *App) saveCardCoverSettings(c cards.Card, cover, coverFit string, coverX
 	a.syncSavedCard(sp, saved, oldRel)
 	a.cardUI.detailCoverMoving = false
 	a.cardUI.detailCoverKey = ""
-	if oldRel == saved.RelPath && a.cardIndex != nil && a.cardIndex.UpdateSaved(saved) {
-		a.cardGen++
-		a.noteRevision++
-		a.modelChanged()
-	} else {
+	if oldRel != saved.RelPath || a.asyncPost() != nil {
 		a.refreshCards()
 	}
+	a.modelChanged()
 	return true
 }
 
@@ -2052,6 +2029,7 @@ func (a *App) insertCardIntoDoc(d *document, c cards.Card, asPlain bool) *editor
 			return nil
 		}
 		c = saved
+		a.recordSavedCard(d.space, saved, "")
 		a.refreshCards()
 	}
 	ed.InsertCardEmbed(cards.EmbedRef(c.RelPath))
@@ -2308,6 +2286,7 @@ func (a *App) followCardSourceMove(sp *space.Space, from, to string) {
 		}
 	}
 	if changed > 0 {
+		a.cardIdx.invalidateAll()
 		a.refreshCards()
 	}
 }

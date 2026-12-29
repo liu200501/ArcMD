@@ -30,6 +30,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/uitest"
 	"github.com/Ciao1019/ArcMD/internal/update"
+	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -314,6 +315,17 @@ func (m *mockCloudSyncInstance) listDAVFiles(spaceURL, user, pass string) (map[s
 	return files, nil
 }
 
+// mockSyncMerges reports whether the plugin puts two versions of a file
+// together and keeps what they started from. Of any other one that changed on
+// both sides it makes a copy.
+func mockSyncMerges(rel string) bool {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".md", ".markdown", ".mdx", ".txt":
+		return !vault.IsDatabase(rel)
+	}
+	return false
+}
+
 func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, error) {
 	spaceSvc := plugin.SpaceServiceFromContext(ctx)
 	if spaceSvc == nil {
@@ -338,7 +350,7 @@ func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, 
 		selectedSpaces[id] = true
 	}
 
-	uploaded := 0
+	uploaded, copies := 0, 0
 	var conflicts []persistedConflict
 
 	for _, sp := range spaceSvc.ListSpaces() {
@@ -360,6 +372,13 @@ func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, 
 			_ = json.Unmarshal(raw, &baseline)
 			if baseline.Files == nil {
 				baseline.Files = map[string]persistedBaselineRow{}
+			}
+		}
+		baseline.Target = "webdav|" + spaceURL
+
+		keep := func(rel string, data []byte) {
+			if mockSyncMerges(rel) {
+				writeCloudBaseSnapshot(filepath.Dir(basePath), sp.ID, rel, string(data))
 			}
 		}
 
@@ -416,7 +435,7 @@ func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, 
 					RemoteSize:   int64(len(data)),
 					RemoteETag:   etag,
 				}
-				writeCloudBaseSnapshot(filepath.Dir(basePath), sp.ID, rel, string(data))
+				keep(rel, data)
 				uploaded++
 
 			case hasLocal && !hasRemote && hasBase:
@@ -430,6 +449,12 @@ func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, 
 					}
 					delete(baseline.Files, rel)
 				}
+
+			case !hasLocal && hasRemote && hasBase && rMeta.ETag == bRow.RemoteETag:
+				if code, _, _, err := m.davReq(http.MethodDelete, fileURL, user, pass, "", nil); err != nil || code >= 400 {
+					return nil, fmt.Errorf("DELETE %s failed: %d %v", rel, code, err)
+				}
+				delete(baseline.Files, rel)
 
 			case hasLocal && hasRemote:
 				data, meta, err := spaceSvc.ReadFile(sp.ID, rel)
@@ -455,7 +480,7 @@ func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, 
 						RemoteETag:    rMeta.ETag,
 						RemoteModUnix: rMeta.ModUnix,
 					}
-					writeCloudBaseSnapshot(filepath.Dir(basePath), sp.ID, rel, string(rBody))
+					keep(rel, rBody)
 				} else if localChanged && !remoteChanged && !meta.Dirty {
 					if dir := path.Dir(rel); dir != "." {
 						_ = m.ensureDAVDir(spaceURL, dir, user, pass)
@@ -471,14 +496,44 @@ func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, 
 						RemoteSize:   int64(len(data)),
 						RemoteETag:   strings.Trim(hdr.Get("ETag"), "\""),
 					}
-					writeCloudBaseSnapshot(filepath.Dir(basePath), sp.ID, rel, string(data))
+					keep(rel, data)
 					uploaded++
 				} else if localChanged && remoteChanged {
 					code, _, rBody, err := m.davReq(http.MethodGet, fileURL, user, pass, "", nil)
 					if err != nil || code >= 400 {
 						return nil, fmt.Errorf("GET conflict %s failed: %d %v", rel, code, err)
 					}
+					if !mockSyncMerges(rel) {
+						if meta.Dirty {
+							continue
+						}
+						made, err := spaceSvc.WriteConflict(sp.ID, rel, rBody)
+						if err != nil {
+							return nil, err
+						}
+						for _, side := range []struct {
+							plugin.SpaceFileMeta
+							data []byte
+						}{{made, rBody}, {meta, data}} {
+							code, hdr, _, err := m.davReq(http.MethodPut, spaceURL+escapeAppDAVPath(side.Path), user, pass, "", side.data)
+							if err != nil || code >= 400 {
+								return nil, fmt.Errorf("PUT %s failed: %d %v", side.Path, code, err)
+							}
+							baseline.Files[side.Path] = persistedBaselineRow{
+								LocalSize:    side.Size,
+								LocalModNano: side.ModTimeUnixNano,
+								LocalSHA256:  side.SHA256,
+								RemoteSize:   int64(len(side.data)),
+								RemoteETag:   strings.Trim(hdr.Get("ETag"), "\""),
+							}
+						}
+						copies++
+						continue
+					}
 					baseSnap, _ := readCloudBaseSnapshot(filepath.Dir(basePath), sp.ID, rel)
+					if textSum(baseSnap) != bRow.LocalSHA256 {
+						baseSnap = ""
+					}
 					conflicts = append(conflicts, persistedConflict{
 						SpaceID:       sp.ID,
 						SpaceName:     sp.Name,
@@ -498,6 +553,9 @@ func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, 
 		bJSON, _ := json.Marshal(baseline)
 		_ = os.MkdirAll(filepath.Dir(basePath), 0o755)
 		_ = os.WriteFile(basePath, bJSON, 0o600)
+		if clock := m.app.gitPanel.clock; clock != nil {
+			_ = os.Chtimes(basePath, clock(), clock())
+		}
 	}
 
 	cfPath, err := m.app.pluginsUI.cfg.StatePath(m.p.Manifest.ID, "conflicts.json")
@@ -510,6 +568,9 @@ func (m *mockCloudSyncInstance) syncNow(ctx context.Context) (*plugin.Response, 
 		}
 	}
 	msg := fmt.Sprintf("云端同步完成：上传 %d", uploaded)
+	if copies > 0 {
+		msg += fmt.Sprintf("，待合并冲突 %d", copies)
+	}
 	return &plugin.Response{Status: msg, Toast: msg}, nil
 }
 
@@ -873,17 +934,14 @@ func TestPluginCloudSyncWebDAVLiveReloadConflictAndTrash(t *testing.T) {
 	if len(matches) != 0 {
 		t.Fatalf("expected 0 conflict copy files for text merge, got %v", matches)
 	}
-	if !a.mergeUI.open {
-		t.Fatal("expected 3-way merge modal to open automatically on sync conflict")
+	merge := waitingMerge{a: a, tt: tt}
+	merge.click(t, "解决冲突")
+	merge.click(t, "全部采用")
+	merge.click(t, "剩下的都采用本机的写法")
+	merge.click(t, "完成合并")
+	if len(a.loadPersistedConflicts()) != 0 {
+		t.Fatalf("the conflict was not settled: %q", tt.Texts())
 	}
-	if err := tt.Click("全部采用本地"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if err := tt.Click("完成合并并保存"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
 
 	// 5. Remote deletion of Journal/Ideas.md moves local copy into ArcMD trashbin ("最近删除").
 	dav.mu.Lock()
@@ -1880,23 +1938,19 @@ func TestCloudSyncUXImprovements(t *testing.T) {
 		t.Fatalf("expected RemoteDoc.md synced after Confirm, err=%v data=%q", err, got)
 	}
 
-	// 10. gitChangesView renders busy indicator & error state for cloud sync.
+	// 10. The changes panel shows that a sync is under way, and why it failed.
 	a.pluginsUI.settings.open = false
-	a.openGitChanges()
-	st.busy = true
-	st.busyLabel = "正在同步云端空间…"
-	a.modelChanged()
-	tt.Frame()
-	if !tt.HasText("同步中…") || !tt.HasText("正在同步云端空间…") {
-		t.Fatalf("expected syncing state inside gitChangesView, got %q", tt.Texts())
+	a.openCloudPanel()
+	st.busy, st.busyCmd = true, "sync-now"
+	settleGit(tt)
+	if !tt.HasText("正在同步…") {
+		t.Fatalf("expected syncing state inside the changes panel, got %q", tt.Texts())
 	}
-	st.busy = false
-	st.busyLabel = ""
-	st.err = "上次同步出错"
-	a.modelChanged()
-	tt.Frame()
-	if !tt.HasText("上次同步出错") {
-		t.Fatalf("expected sync error inside gitChangesView, got %q", tt.Texts())
+	st.busy, st.busyCmd = false, ""
+	a.cloudSyncEnds("上次同步出错", "", true, false)
+	settleGit(tt)
+	if !tt.HasText("同步失败") || !tt.HasText("上次同步出错") || tt.HasText("正在同步…") {
+		t.Fatalf("expected sync error inside the changes panel, got %q", tt.Texts())
 	}
 }
 

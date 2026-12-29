@@ -114,7 +114,6 @@ func (a *App) settingsView() {
 	if !a.settingsOpen {
 		return
 	}
-	t := c.Theme()
 
 	w, h := c.Size().Peek().Width, c.Size().Peek().Height
 	modalW := min(float32(800), max(float32(540), w-36))
@@ -126,8 +125,15 @@ func (a *App) settingsView() {
 	}
 	const modalRadius float32 = 16
 
-	pal := settingsColors(t, a.look)
-	contentTheme := settingsContentTheme(t, pal)
+	// The window stays while its colors change, and with it what is typed in
+	// it; the page in it is made anew, where it was scrolled to.
+	shell := func() settingsLook { a.watchModel(); return settingsColors(a.chromeTheme, a.look) }
+	type page struct {
+		tab   string
+		shade shade
+	}
+	var shown string
+	var scroll *ui.ScrollState
 
 	type navItem struct {
 		id, label, icon string
@@ -161,10 +167,15 @@ func (a *App) settingsView() {
 	}
 
 	a.dialog("settings", &a.settingsOpen, func() { a.settingsOpen = false }, func(backdrop, panel ui.Element) {
-		styleModalBackdrop(backdrop, t, a.look)
+		backdrop.Style(style.Background(func() style.Color { a.watchModel(); return modalScrim(a.look.Dark) }))
 
-		panel.Style(style.Width(modalW), style.Height(modalH), style.Radius(modalRadius), style.Background(pal.shellBg), style.Shadow(style.BoxShadow{Y: 24, Blur: 64, Spread: -12, Color: pal.shadow}), style.Overflow(style.Clip)).
+		panel.Style(style.Width(modalW), style.Height(modalH), style.Radius(modalRadius), style.Overflow(style.Clip)).
+			Style(style.Dynamic(func() style.Attr {
+				pal := shell()
+				return style.Of(style.Background(pal.shellBg), style.Shadow(style.BoxShadow{Y: 24, Blur: 64, Spread: -12, Color: pal.shadow}))
+			})).
 			Draw(func(pt *ui.Painter, r ui.Rect) {
+				pal := ui.Untrack(shell)
 				if len(a.look.stops) >= 2 {
 					a.look.paint(pt, r, modalRadius, false)
 				} else {
@@ -175,7 +186,12 @@ func (a *App) settingsView() {
 			Style(modalTransition)
 
 		panel.Children(func() {
-			ui.DynamicOn(func() string { a.watchModel(); return a.settingsTab }, func(string) {
+			ui.DynamicOn(func() page { a.watchModel(); return page{a.settingsTab, a.shade} }, func(page) {
+				pal := ui.Untrack(shell)
+				contentTheme := settingsContentTheme(a.chromeTheme, pal)
+				if scroll == nil || shown != a.settingsTab {
+					shown, scroll = a.settingsTab, ui.NewScrollState()
+				}
 				ui.Row().Key("settings-body").Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0), style.Align(style.Stretch)).Children(func() {
 					// Left neutral navigation rail. Top header matches right sticky header
 					// height (8px inset + 54px bar = 62px) so RoleTabList aligns cleanly
@@ -281,11 +297,18 @@ func (a *App) settingsView() {
 											a.newSpaceForm()
 										})
 									case tabShortcuts:
+										tip := i18n.T("将标题 1–6 设为 ⌘1–⌘6（切换空间仍可用 ⌃1–⌃9）")
+										if ui.Cmd == ui.Ctrl {
+											tip = i18n.T("将标题 1–6 设为 Ctrl+1–Ctrl+6（这几个键不再切换空间）")
+										}
 										settingsBtn(pal, "keys-typora-headings", i18n.T("Typora 标题键"), sbtnSecondary, a.prefs == nil).
-											Tooltip(i18n.T("将标题 1–6 设为 ⌘1–⌘6（切换空间仍可用 ⌃1–⌃9）")).OnClick(func() {
+											Tooltip(tip).OnClick(func() {
 											a.applyTyporaHeadings()
 										})
-										ui.DynamicOn(func() bool { a.watchModel(); return a.prefs == nil || len(a.prefs.Keys) == 0 }, func(dis bool) {
+										ui.DynamicOn(func() bool {
+											a.watchModel()
+											return a.prefs == nil || (len(a.prefs.Keys) == 0 && !a.prefs.DisableWheelZoom)
+										}, func(dis bool) {
 											settingsBtn(pal, "keys-reset-all", i18n.T("全部恢复默认"), sbtnSecondary, dis).OnClick(func() {
 												a.resetKeys("")
 												a.recording = ""
@@ -332,7 +355,7 @@ func (a *App) settingsView() {
 										scrollPadTop, scrollPadBot = 4, 20
 									}
 									sv := ui.ScrollView().Key("settings-page-"+a.settingsTab).Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(scrollPadTop, max(padH, uiscroll.Gutter+4), scrollPadBot, padH), style.Gap(0))
-									uiscroll.Attach(sv, uiscroll.Options{Vertical: true})
+									uiscroll.Attach(sv, uiscroll.Options{Vertical: true, Track: scroll})
 									sv.Children(func() {
 										switch a.settingsTab {
 										case tabAppearance:
@@ -412,12 +435,18 @@ func settingsGroup(key string, rows func()) {
 // settingsBtn renders a sculpted tactile button (elevated warm-white/satin secondary,
 // luminous satin-blue primary, soft rose danger, or quiet ghost).
 func settingsBtn(pal settingsLook, key, label string, variant int, disabled bool) ui.Element {
+	return dressButton(ui.ButtonBase(), pal, key, label, variant, disabled, nil)
+}
+
+// dressButton gives b, a button without a look, that of variant, with the icon
+// after its label.
+func dressButton(b ui.Element, pal settingsLook, key, label string, variant int, disabled bool, icon *ui.SVG) ui.Element {
 	const r float32 = 8.5
 	padX := float32(12.5)
 	if variant == sbtnPrimary {
 		padX = 14
 	}
-	b := ui.ButtonBase().Key(key).Style(style.Height(30), style.Padding(0, padX, 0, padX), style.Radius(r), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Focusable().Role(ui.RoleButton).Label(label).Disabled(disabled)
+	b.Key(key).Style(style.Height(30), style.Padding(0, padX, 0, padX), style.Radius(r), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Focusable().Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled {
 
 		b.Style(style.Cursor(style.CursorPointer))
@@ -463,14 +492,14 @@ func settingsBtn(pal settingsLook, key, label string, variant int, disabled bool
 		raised(style.BoxShadow{Y: 1, Blur: 2.5, Color: pal.btnShadow})
 		paintSecondaryButton(b, pal, r, disabled)
 	}
-	if disabled {
-
-		b.Style(ui.LiveOpacity(0.45))
-	}
+	b.Style(style.Disabled(style.Opacity(0.45))) // else it is dimmed once more
 	if label != "" {
 		b.Children(func() {
 
 			ui.Text(label).Style(style.FontSize(12.5), style.FontWeight(500), style.TextColor(fg), style.NoWrap(true))
+			if icon != nil {
+				ui.Icon(icon).Style(style.FontSize(12), style.TextColor(fg), style.MarginLeft(5), style.MarginRight(-2))
+			}
 		})
 	}
 	return b
@@ -704,13 +733,14 @@ func (a *App) setDefaultSpacesDir(dir string) {
 		return
 	}
 	dir = strings.TrimSpace(dir)
+	was := a.gitMain()
 	if dir == "" {
-		if a.prefs.SpacesDir == "" {
+		if a.prefs.SpacesDir == "" || !a.gitLetsMainGo() {
 			return
 		}
 		a.prefs.SpacesDir = ""
 		a.savePrefs()
-		a.syncGitSpace()
+		a.gitMainMoved(was)
 		return
 	}
 	clean, err := filepath.Abs(dir)
@@ -723,16 +753,19 @@ func (a *App) setDefaultSpacesDir(dir string) {
 		return
 	}
 	if defClean, err := filepath.Abs(a.cfg.DocumentsDir); err == nil && clean == defClean {
-		if a.prefs.SpacesDir != "" {
+		if a.prefs.SpacesDir != "" && a.gitLetsMainGo() {
 			a.prefs.SpacesDir = ""
 			a.savePrefs()
-			a.syncGitSpace()
+			a.gitMainMoved(was)
 		}
+		return
+	}
+	if !a.gitLetsMainGo() {
 		return
 	}
 	a.prefs.SpacesDir = clean
 	a.savePrefs()
-	a.syncGitSpace()
+	a.gitMainMoved(was)
 }
 
 func (a *App) chooseDefaultSpacesDir() {
@@ -794,7 +827,31 @@ func (a *App) settingsGeneral(pal settingsLook) {
 		a.savePrefs()
 	})
 	settingsDivider(pal)
-	settingsToggleRow(pal, "auto-space", i18n.T("中英文之间自动加空格"), i18n.T("输入时在汉字与英文字母、数字之间加一个空格；代码与公式不受影响。"), &a.prefs.AutoSpace, a.savePrefs)
+	autoSpaceAt := 0
+	for i, m := range prefs.AutoSpaceModes {
+		if m == a.prefs.EffectiveAutoSpaceMode() {
+			autoSpaceAt = i
+			break
+		}
+	}
+	ui.Row().Key("auto-space").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2.5)).Children(func() {
+			ui.Text(i18n.T("中英文之间自动留白")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
+			ui.Text(i18n.T("自动拉开汉字与英文字母、数字的混排间距；视觉留白不修改 Markdown 原文。")).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
+		})
+		settingsSegmented(pal, "choice", i18n.T("中英文之间自动留白"), &autoSpaceAt, i18n.T("视觉留白"), i18n.T("写入空格"), i18n.T("不留白")).OnChange(func() {
+			a.prefs.SetAutoSpaceMode(prefs.AutoSpaceModes[autoSpaceAt])
+			a.savePrefs()
+		})
+	})
+	settingsDivider(pal)
+	smartWrap := a.prefs.SmartWrap()
+	settingsToggleRow(pal, "smart-wrap", i18n.T("智能断行优化"), i18n.T("标题自动均衡各行长度，正文避免末行孤字；正在输入的段落保持稳定不跳行。"), &smartWrap, func() {
+		a.prefs.NoSmartWrap = !smartWrap
+		a.savePrefs()
+	})
+	settingsDivider(pal)
+	settingsToggleRow(pal, "paragraph-indent", i18n.T("正文首行缩进"), i18n.T("普通正文段落首行自动缩进两个汉字宽度，不修改 Markdown 原文。"), &a.prefs.ParagraphIndent, a.savePrefs)
 	settingsDivider(pal)
 	settingsToggleRow(pal, "copy-plain-text", i18n.T("默认复制去除 Markdown 格式"), i18n.T("常规复制到其他应用时去除列表符号、标题与样式标记；在 ArcMD 内粘贴仍保留格式。"), &a.prefs.CopyPlainText, a.savePrefs)
 	settingsDivider(pal)
@@ -1082,6 +1139,12 @@ func (a *App) settingsAppearance(pal settingsLook) {
 	size := a.prefs.ReadingSize()
 	line := a.prefs.ReadingLine()
 
+	latinOpt := textlayout.LatinStyle{
+		Family: latinFamily,
+		Scale:  textlayout.OpticalLatinScale(latinFamily, a.latinXHeightRatio(), samplePage.LatinScale),
+		Weight: samplePage.LatinWeight,
+	}
+
 	ui.Box().Key("appearance-preview-well").Style(style.Margin(12, 0, 8, 0), style.Padding(10), style.Radius(12), style.Background(pal.wellBg), style.BorderWidth(1), style.BorderColor(pal.wellRim)).Children(func() {
 		ui.Column().Key("appearance-sample").Style(style.Padding(14, 16), style.Gap(5), style.Radius(8.5), style.Background(sampleTheme.Background), style.BorderWidth(1), style.BorderColor(sampleTheme.Border), style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: pal.sheetShadow})).Children(func() {
 			ui.Row().Style(style.Align(style.Center)).Children(func() {
@@ -1090,10 +1153,10 @@ func (a *App) settingsAppearance(pal settingsLook) {
 					ui.Textf("%.2g px · %.2g", size, line).Style(style.FontSize(10.5), style.FontWeight(500), style.TextColor(sampleTheme.TextMuted), style.NoWrap(true))
 				})
 			})
-			ui.Spans(textlayout.SplitLatinText(i18n.T("留一点空白"), latinFamily)).
+			ui.Spans(textlayout.SplitLatinTextWith(i18n.T("留一点空白"), size*1.25, latinOpt)).
 				Style(style.Font(family), style.FontSize(size*1.25), style.FontWeight(style.Weight(samplePage.HeadingFontWeight())), style.TextColor(sampleHeading))
-			ui.Spans(textlayout.SplitLatinText(i18n.T("写作可以很简单。打开一页，记下此刻的想法，让文字慢慢成为自己的形状。Quiet words, written slowly."), latinFamily)).
-				Style(style.Font(family), style.FontSize(size), style.LineHeight(line), style.TextColor(sampleTheme.Text))
+			ui.Spans(textlayout.SplitLatinTextWith(i18n.T("写作可以很简单。打开一页，记下此刻的想法，让文字慢慢成为自己的形状。Quiet words, written slowly."), size, latinOpt)).
+				Style(style.Font(family), style.FontSize(size), style.FontWeight(style.Weight(samplePage.BodyFontWeight())), style.LineHeight(line), style.TextColor(sampleTheme.Text))
 			ui.Text(`const idea = "写下你的想法";`).Style(style.Font(a.prefs.CodeFamily()), style.FontSize(12.5), style.TextColor(sampleTheme.Text),
 				style.Padding(7, 9), style.Radius(6), style.Background(samplePage.CodeFill), style.SingleLine(true)).Label(i18n.T("代码字体预览"))
 		})
@@ -1285,7 +1348,7 @@ func (a *App) settingsAppearance(pal settingsLook) {
 	ui.Row().Key("style-config-row").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
 		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2.5)).Children(func() {
 			ui.Text(i18n.T("自定义样式配置 (style.json)")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
-			ui.Text(i18n.T("配置浅色与深色纸面配色、标题与粗体字重、表格对齐及高亮颜色，保存后自动生效。")).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
+			ui.Text(i18n.T("配置纸面配色、正文字重（如 450）、字距、西文缩放、表格对齐及高亮颜色，保存后自动生效。")).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
 		})
 		ui.Row().Style(style.Gap(6), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 			settingsBtn(pal, "reload-style", i18n.T("重新载入样式配置"), sbtnSecondary, false).OnClick(func() {
@@ -1385,11 +1448,13 @@ func (a *App) settingsSpacesKey() string {
 		fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%v|%v|%v;", sp.ID, sp.Name, sp.Root, sp.Icon, sp.Symbol, isActive, sp.ExternalHistory, offline)
 	}
 	fmt.Fprintf(&b, "|%v|%d|%v|%v", a.look.systemDark, a.regularSpaceCount(), a.prefs.ExternalRemember, a.prefs.ExternalSiblingFolder)
+	fmt.Fprintf(&b, "|%d|%v", a.gitPanel.way, a.gitPanel.change.open)
 	return b.String()
 }
 
 func (a *App) settingsSpaces(pal settingsLook) {
-	settingsLead(pal, i18n.T("从 ArcMD 移除空间只删除记录，不会删除文件夹。"))
+	a.settingsGitWay(pal)
+	settingsSection(pal, i18n.T("空间列表"), i18n.T("从 ArcMD 移除空间只删除记录，不会删除文件夹。"))
 	active := a.state.ActiveSpace()
 	for i, s := range a.state.Spaces {
 		sp := s

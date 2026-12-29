@@ -10,11 +10,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"weak"
 
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
+	"github.com/Ciao1019/ArcMD/internal/history"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pdf"
 	"github.com/Ciao1019/ArcMD/internal/search"
@@ -87,7 +89,7 @@ func (a *App) boardOptionsFor(d *document) editor.BoardOptions {
 	services := c
 	return editor.BoardOptions{
 		Theme:             c.Theme(),
-		Page:              a.pageStyle(a.paperDark),
+		Page:              a.pageStyle(a.paperDarkForDoc(d)),
 		Phone:             a.cfg.Phone,
 		ReadOnly:          d.boardReadOnly,
 		WikiSuggest:       func(q string) []string { return a.boardWikiNames(d, q) },
@@ -104,7 +106,7 @@ func (a *App) boardWikiNames(d *document, q string) []string {
 	items := a.wikiSuggestFor(d, q)
 	out := make([]string, 0, len(items))
 	for _, it := range items {
-		out = append(out, it.Name)
+		out = append(out, it.LinkTarget())
 	}
 	return out
 }
@@ -113,12 +115,16 @@ func (a *App) openWikiFromBoard(d *document, name string, split bool) {
 	if d == nil {
 		return
 	}
-	if sp, rel, ok := a.findNamedFrom(d.space.ID, name); ok {
+	if sp, rel, ok := a.findWiki(d.space.ID, d.rel, name); ok {
 		if split {
 			a.openSplit(sp, rel, false, false)
 		} else {
 			a.navigateInPane(d, func() { a.openAnywhere(sp.ID, rel) })
 		}
+		return
+	}
+	if strings.ContainsAny(name, `/\`) {
+		a.notify("找不到文档「%s」。", name)
 		return
 	}
 	// Create missing note beside the whiteboard and optionally open in split.
@@ -171,7 +177,7 @@ func (a *App) linkedMentionsFor(d *document, services *ui.Context) ([]string, bo
 	// The scan can outlive a space change. Copy just the data needed to
 	// enumerate its documents and resolve external file registrations.
 	sources := make([]space.Space, 0, len(a.state.Spaces))
-	for _, sp := range a.spacesActiveFirst() {
+	for _, sp := range a.state.Spaces {
 		order := maps.Clone(sp.Order)
 		for dir, names := range order {
 			order[dir] = slices.Clone(names)
@@ -199,39 +205,90 @@ func (a *App) linkedMentionsFor(d *document, services *ui.Context) ([]string, bo
 }
 
 func scanBoardMentions(ix *search.Index, board place, sources []space.Space) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(name string) {
-		if !seen[name] {
-			seen[name] = true
-			out = append(out, name)
-		}
+	// Preserve source identity until the final conversion to the whiteboard's
+	// string-based link menu. Two sources with one title need distinct targets.
+	pages := wiki.Catalog{}
+	type sourceDoc struct {
+		sp  *space.Space
+		rel string
 	}
-	title, base := vault.Title(board.rel), path.Base(board.rel)
-	for _, h := range ix.Backlinks(title, search.Live{Space: board.space, Path: board.rel}, nil) {
-		add(vault.Title(h.Path))
-	}
-	// Include Markdown embeds, even on a cold start before indexing finishes.
+	var docs []sourceDoc
 	for i := range sources {
 		sp := &sources[i]
 		nodes, _ := readTree(sp)
 		visitDocNodes(nodes, func(n *vault.Node) bool {
-			if !vault.IsMarkdown(n.Path) && !strings.EqualFold(path.Ext(n.Path), ".arcmd") {
-				return true
-			}
-			text, ok := ix.TextOf(sp.ID, n.Path)
-			if !ok {
-				var err error
-				text, err = readFile(sp, n.Path)
-				if err != nil {
-					return true
-				}
-			}
-			if strings.Contains(text, base) || strings.Contains(text, "[["+title) {
-				add(n.Title())
+			pages.Add(wiki.Page{Space: sp.ID, Path: n.Path, Title: n.Title()})
+			if vault.IsMarkdown(n.Path) || strings.EqualFold(path.Ext(n.Path), ".arcmd") {
+				docs = append(docs, sourceDoc{sp, n.Path})
 			}
 			return true
 		})
+	}
+	var out []string
+	seen := map[place]bool{}
+	add := func(src place) {
+		if seen[src] || src == board {
+			return
+		}
+		seen[src] = true
+		p := wiki.Page{Space: src.space, Path: src.rel, Title: vault.Title(src.rel)}
+		target := p.Title
+		if group := pages.Candidates(p.Title); len(group) > 1 {
+			target = p.Reference(group, board.space, board.rel)
+		}
+		out = append(out, target)
+	}
+	// The tree may already contain a namesake that the current index
+	// has not loaded yet. Include its identity in the title tie-break.
+	title := vault.Title(board.rel)
+	var missing []search.Live
+	for _, p := range pages.Candidates(title) {
+		if !ix.Has(p.Space, p.Path) {
+			missing = append(missing, search.Live{Space: p.Space, Path: p.Path})
+		}
+	}
+	for _, h := range ix.WithLive(missing).Backlinks(title, search.Live{Space: board.space, Path: board.rel}, nil) {
+		add(place{h.Space, h.Path})
+	}
+	// Cold indexes still need to resolve links. A substring match would
+	// mistake [[Mapping]] or inline code for a link to [[Map]].
+	for _, d := range docs {
+		src := place{d.sp.ID, d.rel}
+		if seen[src] {
+			continue
+		}
+		text, indexed := ix.TextOf(src.space, src.rel)
+		if !indexed {
+			raw, err := readFile(d.sp, src.rel)
+			if err != nil {
+				continue
+			}
+			text = raw
+			for _, l := range wiki.MarkdownLinks(text) {
+				if dest, ok := pages.Resolve(src.space, src.rel, l.Target); ok && dest.Space == board.space && dest.Path == board.rel {
+					add(src)
+					break
+				}
+			}
+		}
+		if seen[src] || src.space != board.space || !strings.Contains(text, path.Base(board.rel)) {
+			continue
+		}
+		// Preserve the separate Markdown image-embed lookup.
+		var doc *model.Document
+		if strings.EqualFold(path.Ext(src.rel), ".arcmd") && !indexed {
+			doc, _ = model.Decode(text)
+		} else if strings.Contains(text, "![") {
+			doc = editor.ImportMarkdown(text)
+		}
+		if doc != nil {
+			doc.MapImages(func(url string) string {
+				if dest, ok := pages.Resolve(src.space, src.rel, unescapeImagePath(url)); ok && dest.Space == board.space && dest.Path == board.rel {
+					add(src)
+				}
+				return url
+			})
+		}
 	}
 	return out
 }
@@ -250,10 +307,15 @@ func (a *App) documentCornerWidth(d *document, cardWidth float32) {
 	type controls struct {
 		revision uint64
 		source   bool
+		cover    pageCover
 	}
-	ui.DynamicOn(func() controls { a.watchModel(); return controls{a.optionsRevision, d.source} }, func(controls) { a.documentCornerContents(d, cardWidth) })
+	ui.DynamicOn(func() controls { a.watchModel(); return controls{a.optionsRevision, d.source, a.coverFor(d)} }, func(controls) { a.documentCornerContents(d, cardWidth) })
 }
 func (a *App) documentCornerContents(d *document, cardWidth float32) {
+	if a.coverFor(d) != nil {
+		a.coveredCorner(d, cardWidth)
+		return
+	}
 	if d == nil || d.loadErr != nil {
 		return
 	}
@@ -298,12 +360,22 @@ func (a *App) documentCornerContents(d *document, cardWidth float32) {
 	})
 }
 
+// errNoBoardYet is the error for a board without a file, which drawing on it
+// creates.
+type errNoBoardYet struct{}
+
+func (errNoBoardYet) Error() string        { return i18n.T("这个路径下没有文件。") }
+func (errNoBoardYet) Is(target error) bool { return target == fs.ErrNotExist }
+
 func (a *App) loadWhiteboardFor(d *document, url string) (*whiteboard.Scene, uint64, error) {
 	if d == nil || d.space == nil || url == "" {
 		return nil, 0, errors.New("invalid whiteboard reference")
 	}
 	sp, rel, ok := a.resolveWhiteboardRef(d, url)
 	if !ok {
+		if newBoardPath(d, url) != "" {
+			return nil, 0, errNoBoardYet{}
+		}
 		return nil, 0, errors.New(i18n.T("这个路径下没有文件。"))
 	}
 	// Prefer live resident whiteboard so split edits show up immediately.
@@ -328,11 +400,11 @@ func (a *App) loadWhiteboardFor(d *document, url string) (*whiteboard.Scene, uin
 		return c.scene, c.rev, c.err
 	}
 	text, err := readFile(sp, rel)
-	var scene *whiteboard.Scene
-	if err == nil {
-		scene, err = whiteboard.Decode(text)
+	if err != nil {
+		return nil, 0, err // it may be readable again in a moment
 	}
-	rev := uint64(modNano) ^ uint64(size<<12)
+	scene, err := whiteboard.Decode(text)
+	rev := boardFileRevision(info)
 	a.putCachedWhiteboard(key, cachedWhiteboard{modNano: modNano, size: size, rev: rev, scene: scene, err: err})
 	return scene, rev, err
 }
@@ -449,44 +521,148 @@ func (a *App) createWhiteboardAssetFor(d *document, scene *whiteboard.Scene) (st
 	return rel, err
 }
 
-func (a *App) saveWhiteboardFor(d *document, url string, scene *whiteboard.Scene) uint64 {
+// newBoardPath is where the board that d shows at url goes when it has no file
+// yet, or "" if no board can be there.
+func newBoardPath(d *document, url string) string {
+	clean := unescapeImagePath(strings.TrimSpace(url))
+	if d.space.IsExternal() || !vault.IsWhiteboard(clean) || strings.Contains(clean, "://") {
+		return ""
+	}
+	rel := path.Join(path.Dir(d.rel), clean)
+	if strings.HasPrefix(clean, "/") {
+		rel = path.Clean(clean)[1:]
+	}
+	if _, err := vault.Resolve(d.space.Root, rel); err != nil {
+		return ""
+	}
+	return rel
+}
+
+// whiteboardLockedFor reports whether the board that d shows at url is locked,
+// which the user is told.
+func (a *App) whiteboardLockedFor(d *document, url string) bool {
+	if d == nil || d.space == nil {
+		return false
+	}
+	sp, rel, exists := a.resolveWhiteboardRef(d, url)
+	if !exists || !sp.IsReadOnly(rel) {
+		return false
+	}
+	a.notify("「%s」已锁定，解锁后才能修改。", vault.Title(rel))
+	return true
+}
+
+// saveWhiteboardFor writes scene to the board that d shows at url and returns
+// its new revision. The user drew scene on the board as it was at the revision
+// base. The result is 0 if it could not be saved, which the user is told.
+func (a *App) saveWhiteboardFor(d *document, url string, scene *whiteboard.Scene, base uint64) uint64 {
 	if d == nil || d.space == nil || url == "" || scene == nil {
 		return 0
 	}
-	sp, rel, ok := a.resolveWhiteboardRef(d, url)
-	if !ok {
-		return 0
+	sp, rel, exists := a.resolveWhiteboardRef(d, url)
+	if !exists {
+		if len(scene.Elements) == 0 {
+			return 0 // nothing is drawn yet
+		}
+		if sp, rel = d.space, newBoardPath(d, url); rel == "" {
+			a.notify("保存白板失败。%v", i18n.T("这个路径下没有文件。"))
+			return 0
+		}
 	}
 	if sp.IsReadOnly(rel) {
 		a.notify("保存白板失败。%v", i18n.T("只读"))
 		return 0
 	}
-	if res := a.residentDocument(sp.ID, rel); res != nil && res.loadErr == nil && res.isWhiteboard() {
+	rev, tell, err := a.writeEmbeddedBoard(d, url, sp, rel, scene, base)
+	if err != nil {
+		a.notify("保存白板失败。%v", errText(err))
+		return 0
+	}
+	if !exists {
+		a.refreshTree()
+	}
+	a.refreshSearch()
+	tell()
+	return rev
+}
+
+// writeEmbeddedBoard writes scene for saveWhiteboardFor to the board rel of sp.
+// If the board changed since base, a copy of what it has now is kept, and tell
+// says so.
+func (a *App) writeEmbeddedBoard(d *document, url string, sp *space.Space, rel string, scene *whiteboard.Scene, base uint64) (rev uint64, tell func(), err error) {
+	res := a.residentDocument(sp.ID, rel)
+	if res != nil && (res.loadErr != nil || !res.isWhiteboard()) {
+		res = nil
+	}
+	if res == nil {
+		defer fsutil.Exclusive()()
+	} else if err := res.write(false); err != nil {
+		// What the open board has and its file does not stays there. In a
+		// conflict the user has to choose first.
+		return 0, nil, err
+	}
+	tell = func() {}
+	_, now, err := a.loadWhiteboardFor(d, url)
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
+		return 0, nil, err
+	}
+	if !missing && now != base {
+		at, ok := &document{space: sp, rel: rel}, false
+		if tell, ok = a.keepSide(at, false); !ok {
+			return 0, nil, errors.New(at.unkept)
+		}
+	}
+	if res != nil {
 		res.board.ReplaceScene(scene, true)
-		_ = res.write(false)
-		a.refreshSearch()
-		return res.board.Revision()
+		if err := res.write(false); err != nil {
+			a.notify("保存白板失败。%v", errText(err)) // the open board has it and tries again
+		}
+		return res.board.Revision(), tell, nil
 	}
 	encoded, err := encodeWhiteboardFile(rel, scene)
 	if err != nil {
-		return 0
+		return 0, nil, err
 	}
-	if err := writeFile(sp, rel, encoded); err != nil {
-		a.notify("保存白板失败。%v", err)
-		return 0
+	full, err := resolveFile(sp, rel)
+	if err != nil {
+		return 0, nil, err
 	}
-	key := sp.ID + "/" + rel
-	prevRev := a.wbCache[key].rev
-	var modNano, size int64
-	if full, err := resolveFile(sp, rel); err == nil {
-		if info, stErr := os.Stat(full); stErr == nil {
-			modNano, size = info.ModTime().UnixNano(), info.Size()
+	if missing {
+		if err = os.MkdirAll(filepath.Dir(full), 0o755); err == nil {
+			err = fsutil.CreateFileAtomic(full, []byte(encoded), 0o644)
+		}
+	} else {
+		var before string
+		if before, err = readFile(sp, rel); err == nil {
+			if now != d.drawn[full] { // else d goes on with what it drew there itself
+				_ = history.Retain(a.historyRoot(sp), rel, before, time.Now().Add(-time.Second))
+			}
+			err = writeFile(sp, rel, encoded)
 		}
 	}
-	rev := max(prevRev+1, uint64(modNano)^uint64(size<<12))
-	a.putCachedWhiteboard(key, cachedWhiteboard{modNano: modNano, size: size, rev: rev, scene: scene.Clone(), err: nil})
-	a.refreshSearch()
-	return rev
+	if err != nil {
+		return 0, nil, err
+	}
+	_ = history.Record(a.historyRoot(sp), rel, encoded, time.Now(), false)
+	info, err := os.Stat(full)
+	if err != nil {
+		return 0, nil, err
+	}
+	rev = boardFileRevision(info)
+	if rev == now {
+		rev++ // written twice within one tick of the clock of the disk
+	}
+	a.putCachedWhiteboard(sp.ID+"/"+rel, cachedWhiteboard{modNano: info.ModTime().UnixNano(), size: info.Size(), rev: rev, scene: scene.Clone()})
+	if d.drawn == nil {
+		d.drawn = map[string]uint64{}
+	}
+	d.drawn[full] = rev
+	return rev, tell, nil
+}
+
+func boardFileRevision(info fs.FileInfo) uint64 {
+	return uint64(info.ModTime().UnixNano()) ^ uint64(info.Size()<<12)
 }
 
 func (a *App) exportWhiteboardSVG(d *document) {
@@ -569,7 +745,12 @@ func (a *App) boardDropDocCard(paneDoc *document, localX, localY float32, srcSpa
 	if a.split != nil {
 		ly -= 36
 	}
-	paneDoc.board.InsertDocCardAt(localX, max(20, ly), title, short)
+	target := title
+	if group := a.wikiCandidates(title); len(group) > 1 {
+		p := wiki.Page{Space: srcSpaceID, Path: srcRel, Title: title}
+		target = p.Reference(group, paneDoc.space.ID, paneDoc.rel)
+	}
+	paneDoc.board.InsertDocCardAt(localX, max(20, ly), target, short)
 }
 
 func (a *App) exportWhiteboardPDF(d *document, printing bool) {

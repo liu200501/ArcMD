@@ -82,6 +82,10 @@ var insertions = []insertion{
 	{name: "状态图", kind: "mermaid-state", search: "mermaid state statediagram diagram zhuangtaitu ztt", icon: iconState, tint: "teal", category: "diagrams"},
 	{name: "时间线图", kind: "mermaid-timeline", search: "mermaid timeline diagram shijianxian sjx shijianxiantu sjxt", icon: iconTimeline, tint: "teal", category: "diagrams"},
 	{name: "实体关系图", kind: "mermaid-er", search: "mermaid er erdiagram entity relation diagram shitiguanxitu stgxt er图", icon: iconER, tint: "teal", category: "diagrams"},
+	{name: "桑基图", kind: "mermaid-sankey", search: "mermaid sankey flow diagram sangjitu sjt", icon: iconSankey, tint: "teal", category: "diagrams"},
+	{name: "饼图", kind: "mermaid-pie", search: "mermaid pie chart diagram bingtu bt", icon: iconPieChart, tint: "teal", category: "diagrams"},
+	{name: "四象限图", kind: "mermaid-quadrant", search: "mermaid quadrant quadrantchart matrix diagram sixiangxiantu sxxt", icon: iconQuadrant, tint: "teal", category: "diagrams"},
+	{name: "柱状折线图", kind: "mermaid-xychart", search: "mermaid xy xychart bar line chart diagram 柱状图 折线图 zhuzhuangtu zhexiantu zhuzhuangzhexiantu zzt zxt", icon: iconXYChart, tint: "teal", category: "diagrams"},
 	{name: "手绘白板", kind: "whiteboard", search: "whiteboard excalidraw sketch canvas draw baiban bb shouhui sh", icon: iconWhiteboard, tint: "indigo", md: "```excalidraw", category: "diagrams"},
 	{name: "关联数据库视图", kind: "db-link", search: "database linked view db guanlianshitu glst shujuku sjk", icon: iconDatabase, tint: "blue", md: "<!-- arcmd-db:view -->", category: "database"},
 	{name: "内嵌数据库", kind: "db-new", search: "database embed inline db neiqianshujuku nqsjk", icon: iconDatabase, tint: "teal", category: "database"},
@@ -129,6 +133,10 @@ var (
 			{kind: "mermaid-state"},
 			{kind: "mermaid-timeline"},
 			{kind: "mermaid-er"},
+			{kind: "mermaid-sankey"},
+			{kind: "mermaid-pie"},
+			{kind: "mermaid-quadrant"},
+			{kind: "mermaid-xychart"},
 			{kind: "whiteboard"},
 		},
 		"database": {
@@ -305,8 +313,10 @@ func (e *Editor) tint(name string) mygostyle.Color {
 
 var popoverTransition = mygostyle.Of(ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Opacity: true, Pose: true}), mygostyle.Enter(mygostyle.Opacity(0.9)))
 
-func slidingPill(match any, fill mygostyle.Color, radius float32) {
-	ui.Box().Key("active-pill").Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(0), mygostyle.Top(0), mygostyle.Right(0), mygostyle.Bottom(0), mygostyle.Radius(radius), mygostyle.Background(fill), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 95 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Match: match})).PassThrough(true)
+// slidingPill is the fill behind the active row: matched across rows, it
+// flies to whichever row is active over anim.
+func slidingPill(match any, fill mygostyle.Color, radius float32, anim ui.Animation) {
+	ui.Box().Key("active-pill").Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(0), mygostyle.Top(0), mygostyle.Right(0), mygostyle.Bottom(0), mygostyle.Radius(radius), mygostyle.Background(fill), ui.Animate(&ui.Transition{Animation: anim, Position: true, Size: true, Colors: true, Shadow: true, Match: match})).PassThrough(true)
 
 }
 
@@ -977,7 +987,7 @@ func turnItems(b *document.Block) []insertion {
 	}
 	for _, it := range insertions {
 		switch {
-		case it.kind == "rule" || it.kind == "table" || it.kind == "columns" || it.kind == "image" || it.kind == "pdf" || it.kind == "mermaid-flow" || it.kind == "mermaid-seq" || it.kind == "mermaid-state" || it.kind == "mermaid-timeline" || it.kind == "mermaid-er" || it.kind == "whiteboard" || it.kind == "db-link" || it.kind == "db-new":
+		case it.kind == "rule" || it.kind == "table" || it.kind == "columns" || it.kind == "image" || it.kind == "pdf" || strings.HasPrefix(it.kind, "mermaid-") || it.kind == "whiteboard" || it.kind == "db-link" || it.kind == "db-new":
 		case b.Kind == "code" && it.kind == "callout":
 		case b.Kind == "callout" && (it.kind == "code" || it.kind == "quote"):
 		default:
@@ -1047,7 +1057,11 @@ func blockSideMenuHeight(b *document.Block, sub string) float32 {
 	}
 	h := float32(80)
 	if b.Kind != "code" && b.Kind != "callout" && b.Kind != "rule" && b.Kind != "table" && b.Kind != "columns" {
-		h += 111
+		if b.Kind == "image" {
+			h += 111
+		} else {
+			h += 143
+		}
 	}
 	return h
 }
@@ -1260,9 +1274,17 @@ func (e *Editor) blockMenu(surface ui.Element) {
 								if b.Kind != "code" && b.Kind != "callout" && b.Kind != "rule" && b.Kind != "table" && b.Kind != "columns" {
 									isCompactCard := e.compactCardEmbedAt(b)
 									pairedCard := isCompactCard && e.isCompactCardInPair(id)
-									for _, a := range []struct{ key, label, value string }{{"al-l", i18n.T("左对齐"), "left"}, {"al-c", i18n.T("居中对齐"), "center"}, {"al-r", i18n.T("右对齐"), "right"}} {
+									alignItems := []struct{ key, label, value string }{
+										{"al-l", i18n.T("左对齐"), "left"},
+										{"al-c", i18n.T("居中对齐"), "center"},
+										{"al-r", i18n.T("右对齐"), "right"},
+									}
+									if b.Kind != "image" {
+										alignItems = append(alignItems, struct{ key, label, value string }{"al-j", i18n.T("两端对齐"), "justify"})
+									}
+									for _, a := range alignItems {
 										on := !pairedCard && (b.Align == a.value || a.value == "left" && b.Align == "")
-										icon := map[string]*ui.SVG{"left": iconAlignLeft, "center": iconAlignCenter, "right": iconAlignRight}[a.value]
+										icon := map[string]*ui.SVG{"left": iconAlignLeft, "center": iconAlignCenter, "right": iconAlignRight, "justify": iconAlignJustify}[a.value]
 										e.glassMenuRow(a.key, icon, mygostyle.Color{}, a.label, "", glassRowOpts{checked: on}, pal).OnClick(func() {
 											if isCompactCard {
 												act(func() { e.SetCardEmbedAlign(id, a.value) })()
@@ -1368,7 +1390,8 @@ func (e *Editor) selectionBar(surface ui.Element) {
 	canFormat := e.canInlineFormat()
 	canComment := e.onCommentSelection != nil && e.CanCommentSelection()
 	// TeX source has no rich-text marks, and the bar can cover its popover.
-	if (!e.focused && !menuWasOpen) || sel.Start == sel.End || e.dragging || e.inlineEditing != "" || e.slashOpen || e.mark != nil || e.menuOpen || e.linkOpen || e.ctxMenuOpen || (!canFormat && !canComment) {
+	// Phone uses compact phoneSelectionBar instead of the 486px desktop bar.
+	if e.phone || (!e.focused && !menuWasOpen) || sel.Start == sel.End || sel == e.cellTabSelection || e.dragging || e.inlineEditing != "" || e.slashOpen || e.mark != nil || e.menuOpen || e.linkOpen || e.ctxMenuOpen || (!canFormat && !canComment) {
 		e.selTurnOpen, e.selAlignOpen = false, false
 		e.annotatePanel = false
 		return
@@ -1475,12 +1498,20 @@ func (e *Editor) selectionBar(surface ui.Element) {
 				}
 			})
 			sep()
-			align := map[string]*ui.SVG{"center": iconAlignCenter, "right": iconAlignRight}[leaf.Block.Align]
+			align := map[string]*ui.SVG{"center": iconAlignCenter, "right": iconAlignRight, "justify": iconAlignJustify}[leaf.Block.Align]
 			if align == nil {
 				align = iconAlignLeft
 			}
 			drop("float:align", i18n.T("对齐方式"), align, &e.selAlignOpen, func(m *PopupMenu) {
-				for _, a := range []struct{ name, value string }{{i18n.T("左对齐"), "left"}, {i18n.T("居中对齐"), "center"}, {i18n.T("右对齐"), "right"}} {
+				alignOpts := []struct{ name, value string }{
+					{i18n.T("左对齐"), "left"},
+					{i18n.T("居中对齐"), "center"},
+					{i18n.T("右对齐"), "right"},
+				}
+				if leaf.Block.Kind != "cell" && leaf.Block.Kind != "image" {
+					alignOpts = append(alignOpts, struct{ name, value string }{i18n.T("两端对齐"), "justify"})
+				}
+				for _, a := range alignOpts {
 					GlassChoiceItem(m, a.name, leaf.Block.Align == a.value || a.value == "left" && leaf.Block.Align == "").OnClick(func() {
 						e.Engine.Align(a.value)
 						e.Focus()

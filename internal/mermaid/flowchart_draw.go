@@ -31,7 +31,14 @@ const (
 	toneOrange
 	toneTeal
 	toneGray
+	tonePink
+	toneYellow
+	toneRed
 )
+
+// flowGroupTones is how many of the tones subgraphs and tables take in turn.
+// The rest is for flowcharts with many branches.
+const flowGroupTones = int(toneGray)
 
 // drawn maps canonical coordinates to the diagram.
 func (l *flowLayout) drawn(p [2]float32) [2]float32 {
@@ -50,9 +57,16 @@ func (l *flowLayout) drawnRect(r flowRect) (x, y, w, h float32) {
 	return x, y, abs32(a[0] - b[0]), abs32(a[1] - b[1])
 }
 
+// flowBlockedLabel records an edge whose label collided with a node, title, or
+// earlier label, together with its canonical flow coordinate v.
+type flowBlockedLabel struct {
+	edge int
+	v    float32
+}
+
 // draw emits the diagram. It also returns the edges whose label found no free
 // place.
-func (l *flowLayout) draw(r *flowRouter) (Diagram, []int) {
+func (l *flowLayout) draw(r *flowRouter) (Diagram, []flowBlockedLabel) {
 	d := Diagram{Kind: "flowchart"}
 	var looks []flowLook
 	groupTone := make([]uint8, len(l.groups))
@@ -62,7 +76,7 @@ func (l *flowLayout) draw(r *flowRouter) (Diagram, []int) {
 		if g.parent >= 0 {
 			groupTone[gi] = groupTone[g.parent]
 		} else {
-			groupTone[gi] = uint8(roots%FlowTones) + 1
+			groupTone[gi] = uint8(roots%flowGroupTones) + 1
 			roots++
 		}
 		if g.maxRank < 0 {
@@ -193,7 +207,14 @@ func outlineInset(kind ShapeKind, w, h, off float32, sideways bool) float32 {
 	return 0
 }
 
-func (l *flowLayout) drawNodes(d *Diagram, r *flowRouter, groupTone []uint8) ([]int, []flowLook) {
+// flowCardTones are the tones that cards outside subgraphs take in turn. Gray is
+// left out, because it would look like no color at all.
+var flowCardTones = [...]uint8{toneBlue, tonePurple, toneGreen, toneOrange, toneTeal, tonePink, toneYellow, toneRed}
+
+// nodeLooks colors the nodes. A node in a subgraph takes its tone, and some
+// shapes outside have one of their own. The other cards take the tones that are
+// left, one for each branch. Without any branches, each rank has its own.
+func (l *flowLayout) nodeLooks(groupTone []uint8) []flowLook {
 	in, out := make([]bool, len(l.nodes)), make([]bool, len(l.nodes))
 	for _, e := range l.edges {
 		if !e.from.isSubgraph {
@@ -203,14 +224,12 @@ func (l *flowLayout) drawNodes(d *Diagram, r *flowRouter, groupTone []uint8) ([]
 			in[e.to.index] = true
 		}
 	}
-	// Short labels read best centred. Once one card holds a real paragraph,
-	// every card with details starts at the left.
-	left := slices.ContainsFunc(l.nodes, func(n *flowNode) bool { return len(n.details) > 0 && n.lineCount() > 2 })
-	shapes, looks := make([]int, len(l.nodes)), make([]flowLook, len(l.nodes))
+	looks := make([]flowLook, len(l.nodes))
+	taken := slices.Clone(groupTone)
 	for i, n := range l.nodes {
-		x, y, w, h := l.drawnRect(r.nodeBox[i])
-		s := ShapeOp{Kind: n.shape, Role: RoleNode, X: x, Y: y, W: w, H: h, Radius: 10}
 		switch {
+		case n.table != nil:
+			looks[i].tone = n.table.tone
 		case n.subgraph >= 0:
 			looks[i].tone = groupTone[n.subgraph]
 		case n.shape == ShapeDiamond:
@@ -221,10 +240,115 @@ func (l *flowLayout) drawNodes(d *Diagram, r *flowRouter, groupTone []uint8) ([]
 			looks[i] = flowLook{tone: toneBlue, tinted: true}
 		case n.shape == ShapeStadium && !out[i]:
 			looks[i] = flowLook{tone: toneGreen, tinted: true}
+		default:
+			continue
 		}
+		taken = append(taken, looks[i].tone)
+	}
+	// Subgraphs and shapes never take all of them.
+	var free []uint8
+	for _, tone := range flowCardTones {
+		if !slices.Contains(taken, tone) {
+			free = append(free, tone)
+		}
+	}
+	branch, branches := l.branches()
+	hasTrunk := false
+	if branches > 0 {
+		for i := range l.nodes {
+			if looks[i].tone == 0 && branch[i] == 0 {
+				hasTrunk = true
+				break
+			}
+		}
+	}
+	tones := map[int]uint8{} // of each branch or rank
+	branchPool := free
+	if hasTrunk {
+		tones[0] = free[0]
+		branchPool = free[1:]
+	}
+	usedBranches := 0
+	for rank, row := range l.ranks {
+		for _, i := range row {
+			if i >= len(l.nodes) || looks[i].tone > 0 {
+				continue
+			}
+			key := rank
+			if branches > 0 {
+				key = branch[i]
+			}
+			if tones[key] == 0 {
+				if branches > 0 {
+					tones[key] = branchPool[usedBranches%len(branchPool)]
+					usedBranches++
+				} else {
+					tones[key] = free[len(tones)%len(free)]
+				}
+			}
+			looks[i] = flowLook{tone: tones[key], tinted: true}
+		}
+	}
+	return looks
+}
+
+// branches finds the branch of every node outside subgraphs, and how many there
+// are. A branch starts where the flow divides, and everything that only it leads
+// to belongs to it. Branch 0 is the trunk: what comes before the flow divides,
+// and where it joins again.
+func (l *flowLayout) branches() ([]int, int) {
+	// A top-level subgraph counts as one node of the trunk.
+	vertex := func(ep flowEndpoint) int {
+		gi := ep.index
+		if !ep.isSubgraph {
+			if gi = l.nodes[ep.index].subgraph; gi < 0 {
+				return ep.index
+			}
+		}
+		for l.groups[gi].parent >= 0 {
+			gi = l.groups[gi].parent
+		}
+		return len(l.nodes) + gi
+	}
+	sources, targets := make([][]int, len(l.nodes)+len(l.groups)), make([][]int, len(l.nodes)+len(l.groups))
+	for _, e := range l.edges {
+		from, to := vertex(e.from), vertex(e.to)
+		if e.reversed || from == to || slices.Contains(targets[from], to) {
+			continue
+		}
+		targets[from] = append(targets[from], to)
+		sources[to] = append(sources[to], from)
+	}
+	branch, count := make([]int, len(l.nodes)+len(l.groups)), 0
+	for _, row := range l.ranks {
+		for _, i := range row {
+			if i >= len(l.nodes) || l.nodes[i].subgraph >= 0 || len(sources[i]) == 0 {
+				continue
+			}
+			first := sources[i][0]
+			switch {
+			case slices.ContainsFunc(sources[i], func(s int) bool { return branch[s] != branch[first] }):
+			case branch[first] > 0:
+				branch[i] = branch[first]
+			case len(sources[i]) == 1 && len(targets[first]) > 1:
+				count++
+				branch[i] = count
+			}
+		}
+	}
+	return branch, count
+}
+
+func (l *flowLayout) drawNodes(d *Diagram, r *flowRouter, groupTone []uint8) ([]int, []flowLook) {
+	// Short labels read best centred. Once one card holds a real paragraph,
+	// every card with details starts at the left.
+	left := slices.ContainsFunc(l.nodes, func(n *flowNode) bool { return len(n.details) > 0 && n.lineCount() > 2 })
+	shapes, looks := make([]int, len(l.nodes)), l.nodeLooks(groupTone)
+	for i, n := range l.nodes {
+		x, y, w, h := l.drawnRect(r.nodeBox[i])
+		s := ShapeOp{Kind: n.shape, Role: RoleNode, X: x, Y: y, W: w, H: h, Radius: 10}
 		if n.table != nil {
 			s.DividerY = n.table.headerH
-			looks[i].tone = n.table.tone
 		}
 		d.Shapes = append(d.Shapes, s)
 		shapes[i] = len(d.Shapes)
@@ -280,7 +404,7 @@ func (b flowLabelBox) crossedBy(p, q [2]float32) bool {
 
 // placeEdgeLabels puts every edge label on the straight piece of its own line
 // where it covers the least.
-func (l *flowLayout) placeEdgeLabels(d *Diagram, r *flowRouter, paths []int) []int {
+func (l *flowLayout) placeEdgeLabels(d *Diagram, r *flowRouter, paths []int) []flowBlockedLabel {
 	box := func(rect flowRect) flowLabelBox {
 		x, y, w, h := l.drawnRect(rect)
 		return flowLabelBox{x, y, x + w, y + h}
@@ -293,7 +417,7 @@ func (l *flowLayout) placeEdgeLabels(d *Diagram, r *flowRouter, paths []int) []i
 		frames = append(frames, box(r.groupBox[gi]))
 		titles = append(titles, box(r.titles[gi]))
 	}
-	var blocked []int
+	var blocked []flowBlockedLabel
 	for ei, e := range l.edges {
 		if e.label == "" || paths[ei] < 0 {
 			continue
@@ -376,19 +500,35 @@ func (l *flowLayout) placeEdgeLabels(d *Diagram, r *flowRouter, paths []int) []i
 				from, to = (from+to)/2, (from+to)/2
 			}
 			mid := (from + to) / 2
-			for off := float32(0); off <= (to-from)/2; off += 12 {
-				for _, at := range [2]float32{mid - off, mid + off} {
-					x, y := pts[i][0]+ux*at, pts[i][1]+uy*at
-					b := flowLabelBox{x - e.labelW/2, y - e.labelH/2, x + e.labelW/2, y + e.labelH/2}
-					if c := base + 0.1*abs32(start+at-total/2) + cost(b, i); c < bestCost {
-						best, bestCost = [2]float32{x, y}, c
-					}
+			half := (to - from) / 2
+			tryAt := func(at float32) {
+				x, y := pts[i][0]+ux*at, pts[i][1]+uy*at
+				b := flowLabelBox{x - e.labelW/2, y - e.labelH/2, x + e.labelW/2, y + e.labelH/2}
+				if c := base + 0.1*abs32(start+at-total/2) + cost(b, i); c < bestCost {
+					best, bestCost = [2]float32{x, y}, c
 				}
+			}
+			for off := float32(0); off < half; off += 8 {
+				tryAt(mid - off)
+				if off > 0 {
+					tryAt(mid + off)
+				}
+			}
+			tryAt(from)
+			if half > 0 {
+				tryAt(to)
 			}
 			start += n
 		}
 		if bestCost >= 400 {
-			blocked = append(blocked, ei)
+			v := best[1]
+			if l.horizontal {
+				v = best[0]
+			}
+			if l.mirrored {
+				v = -v
+			}
+			blocked = append(blocked, flowBlockedLabel{edge: ei, v: v})
 		}
 		x, y := best[0], best[1]
 		placed = append(placed, flowLabelBox{x - e.labelW/2, y - e.labelH/2, x + e.labelW/2, y + e.labelH/2})

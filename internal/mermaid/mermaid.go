@@ -1,6 +1,7 @@
 // Package mermaid parses and lays out a core subset of Mermaid diagrams
 // (flowchart/graph, sequenceDiagram, stateDiagram/stateDiagram-v2, timeline,
-// and erDiagram) into pure vector primitives without any UI toolkit dependency.
+// erDiagram, sankey, pie, quadrantChart, and xychart) into pure vector
+// primitives without any UI toolkit dependency.
 package mermaid
 
 import (
@@ -127,7 +128,7 @@ type LabelOp struct {
 
 // Diagram holds the measured size and drawing primitives of a parsed diagram.
 type Diagram struct {
-	Kind   string // "flowchart", "sequence", "state", "timeline", or "er"
+	Kind   string // "flowchart", "sequence", "state", "timeline", "er", "sankey", "pie", "quadrant", or "xychart"
 	W      float32
 	H      float32
 	Shapes []ShapeOp
@@ -143,8 +144,8 @@ func ParseAndLayout(src string, measure MeasureFunc) (Diagram, error) {
 	if measure == nil {
 		measure = defaultMeasure
 	}
-	body, fmTitle := stripFrontmatterAndDirectives(src)
-	cleanLines := cleanDiagramLines(body)
+	body, fmTitle, baseLine := stripFrontmatterAndDirectivesWithOffset(src)
+	cleanLines, lineNos := cleanDiagramLinesWithNumbers(body, baseLine)
 	if len(cleanLines) == 0 {
 		return Diagram{}, errors.New("empty diagram")
 	}
@@ -159,6 +160,14 @@ func ParseAndLayout(src string, measure MeasureFunc) (Diagram, error) {
 		return layoutTimeline(cleanLines, fmTitle, measure)
 	case "erdiagram":
 		return layoutERDiagram(cleanLines, fmTitle, measure)
+	case "sankey", "sankey-beta":
+		return layoutSankey(cleanLines, lineNos, fmTitle, measure)
+	case "pie":
+		return layoutPie(cleanLines, lineNos, fmTitle, measure)
+	case "quadrantchart":
+		return layoutQuadrant(cleanLines, lineNos, fmTitle, measure)
+	case "xychart", "xychart-beta":
+		return layoutXYChart(cleanLines, lineNos, fmTitle, measure)
 	}
 	lines := splitStatementLines(cleanLines)
 	switch kw {
@@ -196,16 +205,29 @@ func preprocessLines(src string) []string {
 }
 
 func stripFrontmatterAndDirectives(src string) (body string, fmTitle string) {
-	// Normalize Windows line endings, strip optional leading YAML frontmatter,
-	// and strip optional %%{init:...}%% blocks.
+	body, fmTitle, _ = stripFrontmatterAndDirectivesWithOffset(src)
+	return body, fmTitle
+}
+
+// stripFrontmatterAndDirectivesWithOffset strips optional leading YAML
+// frontmatter and %%{init:...}%% blocks while preserving newline counts so
+// caller line numbers stay aligned with the original source.
+func stripFrontmatterAndDirectivesWithOffset(src string) (body string, fmTitle string, baseLine int) {
+	baseLine = 1
 	src = strings.ReplaceAll(src, "\r\n", "\n")
 	src = strings.ReplaceAll(src, "\r", "\n")
 	if trimmed := strings.TrimLeft(src, " \t\n"); strings.HasPrefix(trimmed, "---\n") {
+		leadN := len(src) - len(trimmed)
 		rest := trimmed[4:]
 		if end := strings.Index(rest, "\n---"); end >= 0 {
 			after := rest[end+4:]
 			if after == "" || after[0] == '\n' {
 				fmTitle = extractFrontmatterTitle(rest[:end])
+				consumed := leadN + 4 + end + 4
+				if strings.HasPrefix(after, "\n") {
+					consumed++
+				}
+				baseLine += strings.Count(src[:consumed], "\n")
 				src = strings.TrimPrefix(after, "\n")
 			}
 		}
@@ -219,9 +241,12 @@ func stripFrontmatterAndDirectives(src string) (body string, fmTitle string) {
 		if end < 0 {
 			break
 		}
-		src = src[:start] + src[start+3+end+3:]
+		removed := src[start : start+3+end+3]
+		// Preserve newline count inside multi-line directives so later line numbers stay exact.
+		newlines := strings.Repeat("\n", strings.Count(removed, "\n"))
+		src = src[:start] + newlines + src[start+3+end+3:]
 	}
-	return src, fmTitle
+	return src, fmTitle, baseLine
 }
 
 func extractFrontmatterTitle(fm string) string {
@@ -242,9 +267,16 @@ func extractFrontmatterTitle(fm string) string {
 }
 
 func cleanDiagramLines(src string) []string {
+	lines, _ := cleanDiagramLinesWithNumbers(src, 1)
+	return lines
+}
+
+func cleanDiagramLinesWithNumbers(src string, baseLine int) ([]string, []int) {
 	rawLines := strings.Split(src, "\n")
 	var out []string
+	var lineNos []int
 	for i := 0; i < len(rawLines); i++ {
+		startLine := baseLine + i
 		// Strip trailing %% comments when not inside quotes.
 		clean := strings.TrimSpace(stripLineComment(rawLines[i]))
 		if clean == "" {
@@ -269,9 +301,10 @@ func cleanDiagramLines(src string) []string {
 		}
 		if clean != "" {
 			out = append(out, clean)
+			lineNos = append(lineNos, startLine)
 		}
 	}
-	return out
+	return out, lineNos
 }
 
 func needsLineContinuation(s string) bool {

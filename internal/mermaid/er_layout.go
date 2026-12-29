@@ -188,7 +188,7 @@ func (l *flowLayout) toneTables() {
 			root = parent[root]
 		}
 		if tones[root] == 0 {
-			tones[root] = uint8(len(tones)%FlowTones) + 1
+			tones[root] = uint8(len(tones)%flowGroupTones) + 1
 		}
 		n.table.tone = tones[root]
 	}

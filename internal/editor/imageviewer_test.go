@@ -923,6 +923,34 @@ func TestImageViewerVisualSnapshots(t *testing.T) {
 		if dark {
 			suffix = "dark"
 		}
+		source := New("# 图片引用\n\n![[assets/雪山与湖泊.png|清晨的湖面|520]]\n\n照片拍摄于清晨。")
+		shot := ui.NewTesterWith(func() {
+			View(source, Options{Width: 800, Theme: ui.Current().Theme(), LoadImage: func(string) ImageResource { return ImageResource{Bitmap: bmp, Local: true} }})
+		}, 800, 660, ui.TesterOptions{Dark: dark})
+		shot.Frame()
+		hoverSourceImage(t, shot, "雪山与湖泊.png")
+		savePNG("image-source-hover-"+suffix, shot.Image())
+		clickImageControl(t, shot, "编辑图片源码")
+		savePNG("image-source-"+suffix, shot.Image())
+		shot.Close()
+		broken := New("![缺失的照片](<assets/summer holiday.png>)\n\n下一段")
+		narrow := ui.NewTesterWith(func() {
+			View(broken, Options{Width: 340, Theme: ui.Current().Theme(), HideHeader: true,
+				LoadImage:    func(string) ImageResource { return ImageResource{Problem: ImageMissing, Local: true} },
+				ReplaceImage: func(string, string) {}, RevealImage: func(string) {}})
+		}, 340, 420, ui.TesterOptions{Dark: dark})
+		narrow.Frame()
+		savePNG("image-missing-"+suffix, narrow.Image())
+		clickImageControl(t, narrow, "编辑图片源码")
+		narrow.Key(ui.Cmd, ui.KeyA)
+		narrow.Type("![](")
+		narrow.Frame()
+		savePNG("image-source-invalid-"+suffix, narrow.Image())
+		if broken.CanUndo() {
+			t.Fatal("invalid draft saved")
+		}
+		narrow.Close()
+
 		e := New("# 视觉检验文档\n\n这是一段用于展示高斯模糊背景效果的正文文字，包含排版与对比层次。\n\n![sample](sample.png)")
 		e.Doc.Cover = "cover.png"
 		refs := ImageRefInfo{Local: true, InSpace: true, CanOverwriteAll: true, CanOverwriteCurrent: true, RefCount: 1}

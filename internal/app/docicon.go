@@ -12,9 +12,9 @@ import (
 
 // A document's icon uses a leading emoji when the author puts one in the
 // title; otherwise it shows a clean monochrome Lucide glyph tailored to the
-// file type (Markdown, Database, Whiteboard, PDF, EPUB, HTML).
+// file type (Markdown, Database, Whiteboard, PDF, EPUB, HTML, picture).
 
-// fileIconGlyph returns the monochrome Lucide icon for the document path rel.
+// fileIconGlyph returns the monochrome Lucide icon for the file path rel.
 func fileIconGlyph(rel string) *ui.SVG {
 	switch {
 	case vault.IsDatabase(rel):
@@ -29,15 +29,18 @@ func fileIconGlyph(rel string) *ui.SVG {
 		return iconFileCode
 	case vault.IsMDZ(rel):
 		return iconFileArchive
+	case isDisplayImageExt(rel):
+		return iconImage
 	default:
 		return iconFile
 	}
 }
 
 // fileIcon draws the icon of rel/title: a leading emoji if present, otherwise
-// the file type's monochrome Lucide glyph in a size×size box.
+// the file type's monochrome Lucide glyph in a size×size box, in the ink of
+// the theme around it.
 func fileIcon(rel, title string, size float32) ui.Element {
-	return fileIconWithInk(rel, title, size, docIconInk(ui.Untrack(ui.Current().Theme)))
+	return fileIconWithInk(rel, title, size, docIconTone)
 }
 
 // A page can be mounted before its space becomes active. A palette ink

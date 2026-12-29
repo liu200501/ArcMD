@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// TonePalette is one flowchart tone as CSS colors.
-type TonePalette struct{ Fill, Line, Text string }
+// TonePalette is one flowchart/chart tone as CSS colors.
+type TonePalette struct{ Fill, Line, Text, Solid string }
 
 // ink resolves a flowchart color. A palette without flowchart colors falls back
 // to the ones every diagram has.
@@ -40,6 +40,10 @@ func (pal Palette) ink(i Ink) string {
 		return or(tone.Line, pal.NodeBorder)
 	case InkToneText:
 		return or(tone.Text, pal.Caption)
+	case InkToneSolid:
+		return or(tone.Solid, or(tone.Text, pal.Caption))
+	case InkOnSolid:
+		return "#FFFFFF"
 	}
 	return "none"
 }
@@ -61,8 +65,17 @@ func writeFlowchart(b *strings.Builder, ops []DrawOp, pal Palette) {
 			continue
 		}
 		paint := fmt.Sprintf(`fill="%s"`, pal.ink(op.Fill))
+		if op.Alpha > 0 && op.Alpha < 1 && op.Fill.Kind != InkNone {
+			paint += fmt.Sprintf(` fill-opacity="%.3f"`, op.Alpha)
+		}
 		if op.Width > 0 {
 			paint += fmt.Sprintf(` stroke="%s" stroke-width="%.2f"`, pal.ink(op.Stroke), op.Width)
+			if op.Alpha > 0 && op.Alpha < 1 && op.Stroke.Kind != InkNone {
+				paint += fmt.Sprintf(` stroke-opacity="%.3f"`, op.Alpha)
+			}
+			if op.Dash {
+				paint += ` stroke-dasharray="4 3"`
+			}
 		}
 		if op.Verbs == nil {
 			fmt.Fprintf(b, `<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f" %s/>`, op.X, op.Y, op.W, op.H, op.Radius, paint)

@@ -536,7 +536,10 @@ func (e *Editor) exportVectorRows(
 		}
 
 		if r.dbEmbed {
-			ExportDatabaseEmbedToVectorPage(vp, r.dbPrintTitle, r.dbPrintRows, pg, t, px(r.dbRect.X), py(r.dbRect.Y), pw(r.dbRect.W), ph(r.dbRect.H), sc)
+			if r.dbPrint == nil {
+				continue
+			}
+			ExportDatabaseEmbedToVectorPage(vp, r.dbPrint.title, r.dbPrint.rows, pg, t, px(r.dbRect.X), py(r.dbRect.Y), pw(r.dbRect.W), ph(r.dbRect.H), sc)
 			continue
 		}
 
@@ -665,13 +668,22 @@ func (e *Editor) exportVectorMarker(
 			pdf.TextStyle{Family: pdf.FontMono}, pdfRGBA(pg.Marker))
 		return
 	}
-	if kind != "bullet" && kind != "numbered" && kind != "task" {
+	if kind != "bullet" && kind != "numbered" && kind != "task" && kind != "toggle" {
 		return
 	}
 	caret := r.layout.Caret(0)
 	cy := r.y + caret.Y + max(caret.H, 26)/2
 	col := pdfRGBA(pg.Marker)
 	switch kind {
+	case "toggle":
+		cx := r.x - 13
+		segs := []pdf.PathSegment{
+			{Op: 0, X0: px(cx - 3.7), Y0: py(cy - 2.0)},
+			{Op: 1, X0: px(cx + 3.7), Y0: py(cy - 2.0)},
+			{Op: 1, X0: px(cx), Y0: py(cy + 2.8)},
+			{Op: 4},
+		}
+		vp.DrawPath(segs, pdfRGBA(pg.Caption), [4]uint8{}, 0, false)
 	case "bullet":
 		switch r.leaf.Block.Indent % 3 {
 		case 0:
@@ -1224,7 +1236,7 @@ func (e *Editor) exportVectorRowText(
 			}
 			rects := r.layout.SelectionRects(ui.TextInputRange{Start: a, End: z})
 			if k := len(rects) - 1; k >= 0 && z == kr.end && kr.trimLast {
-				rects[k].W -= trailingPadAt(r.leaf.Block.Runs, kr.end, font.Size)
+				rects[k].W -= e.trailingPadAtBlock(r.leaf.Block, kr.end, font.Size)
 			}
 			for _, rc := range rects {
 				if rc.W < 1 || rc.H <= 0 {
@@ -1652,7 +1664,7 @@ func (e *Editor) exportVectorAnnotations(
 		color := e.annotationColor(run.variant, run.color)
 		rects := r.layout.SelectionRects(ui.TextInputRange{Start: run.start, End: run.end})
 		if k := len(rects) - 1; k >= 0 {
-			rects[k].W -= trailingPadAt(r.leaf.Block.Runs, run.end, size)
+			rects[k].W -= e.trailingPadAtBlock(r.leaf.Block, run.end, size)
 		}
 		for i, rect := range rects {
 			if rect.W < 1 {

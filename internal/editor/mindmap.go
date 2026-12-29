@@ -594,6 +594,7 @@ func (b *mapBody) needsMeasure(o Options) bool {
 	if isWhiteboardEmbed(b.source) && o.LoadWhiteboard != nil {
 		scene, rev, err := o.LoadWhiteboard(b.source.URL)
 		cached, ok := b.editor.embedBoards[b.source.URL]
+		ok = ok && cached.err == nil
 		if err != nil || scene == nil {
 			return ok
 		}
@@ -836,7 +837,7 @@ func mapAnnotationBounds(ed *Editor, ink ui.Rect) ui.Rect {
 			if !ok {
 				continue
 			}
-			for _, line := range annotationLineRects(r, run, look, r.size) {
+			for _, line := range ed.annotationLineRects(r, run, look, r.size) {
 				if line.W < 1 {
 					continue
 				}

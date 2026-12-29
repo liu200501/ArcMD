@@ -43,7 +43,7 @@ func (a *App) menuButton(build func(*editor.PopupMenu), base ...ui.PopoverMenuBu
 
 func (a *App) iconMenuButton(key string, icon *ui.SVG, label, tip string, disabled bool, build func(*editor.PopupMenu), base ...ui.PopoverMenuButtonOptions) ui.Element {
 	b := a.menuButton(build, base...)
-	return styleIconButton(b, ui.Untrack(func() *ui.Theme { return ui.Current().Theme() }), key, icon, label, tip, disabled)
+	return styleIconButtonInk(b, style.Palette.Text, style.Hover(style.Background(hoverTone)), key, icon, label, tip, disabled)
 }
 
 func menuItem(m *editor.PopupMenu, icon *ui.SVG, label string) *editor.PopupItem {
@@ -69,13 +69,15 @@ func submenuItem(m *editor.PopupMenu, icon *ui.SVG, label string, build func(*ed
 }
 
 func (a *App) glassInput(el ui.Element) ui.Element {
-	return editor.GlassTextInputPage(el, func() editor.Page { return a.pageStyle(ui.Current().Theme().Dark) })
+	return editor.GlassTextInputPage(el)
 }
 
 func (a *App) textInput(value *string) *ui.TextInputElement {
 	draft := ui.NewSignal(*value)
 	ui.Watch(func() string { a.watchModel(); return *value }, func(text, _ string) { draft.Set(text) })
-	return uimenu.BoundTextInput(draft).OnChange(func() { *value = draft.Peek(); a.modelChanged() })
+	in := uimenu.BoundTextInput(draft).OnChange(func() { *value = draft.Peek(); a.modelChanged() })
+	a.goesOnIn(typedText{value, draft, in}, func(start, end int) { in.SetTextSelection(start, end) })
+	return in
 }
 
 func (a *App) textArea(value *string) *ui.TextAreaElement {
@@ -90,7 +92,34 @@ func (a *App) textArea(value *string) *ui.TextAreaElement {
 	// MyGo restores undo/redo snapshots through the value signal without
 	// firing OnChange. Keep normal edits synchronous for other handlers.
 	ui.Watch(draft.Get, func(_, _ string) { syncDraft() })
-	return uimenu.BoundTextArea(draft).OnChange(syncDraft)
+	in := uimenu.BoundTextArea(draft).OnChange(syncDraft)
+	a.goesOnIn(typedText{value, draft, in}, func(start, end int) { in.SetTextSelection(start, end) })
+	return in
+}
+
+// typedText is a text and the field one types it in.
+type typedText struct {
+	value *string
+	draft *ui.Signal[string]
+	in    interface {
+		Focused() bool
+		TextSelection() (start, end int)
+	}
+}
+
+// goesOnIn has a new field begin with the caret where it is in the field that
+// has the keyboard, if that is for the same text: the new one is made in its
+// place, as when a view is made anew in other colors. MyGo hands the keyboard
+// on, but the caret only between fields of one signal.
+func (a *App) goesOnIn(next typedText, selects func(start, end int)) {
+	if was := a.typing; was.value == next.value && was.draft.Peek() == next.draft.Peek() && ui.Untrack(was.in.Focused) {
+		selects(was.in.TextSelection())
+	}
+	ui.Watch(next.in.Focused, func(on, _ bool) {
+		if on {
+			a.typing = next
+		}
+	})
 }
 
 func glassTextInput(value *string) *ui.TextInputElement {

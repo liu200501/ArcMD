@@ -2,8 +2,10 @@ package app
 
 import (
 	"image/color"
+	"math"
 	"testing"
 
+	"github.com/Ciao1019/ArcMD/internal/mermaid"
 	s "github.com/egoist/mygo/style"
 )
 
@@ -65,6 +67,32 @@ func TestDarkPageKeepsNamedColors(t *testing.T) {
 	for k := range light.Callouts {
 		if _, ok := dark.Callouts[k]; !ok {
 			t.Errorf("callout %q missing on dark paper", k)
+		}
+	}
+}
+
+func TestDiagramSolidToneWhiteContrast(t *testing.T) {
+	relLum := func(c s.Color) float64 {
+		ch := func(v uint8) float64 {
+			f := float64(v) / 255
+			if f <= 0.03928 {
+				return f / 12.92
+			}
+			return math.Pow((f+0.055)/1.055, 2.4)
+		}
+		return 0.2126*ch(c.R) + 0.7152*ch(c.G) + 0.0722*ch(c.B)
+	}
+	for _, dark := range []bool{false, true} {
+		pg := pageStyle(dark)
+		if len(pg.Diagram.Tones) != mermaid.FlowTones {
+			t.Fatalf("dark=%v len(Diagram.Tones)=%d, want %d", dark, len(pg.Diagram.Tones), mermaid.FlowTones)
+		}
+		for i, tone := range pg.Diagram.Tones {
+			ratio := (1.0 + 0.05) / (relLum(tone.Solid) + 0.05)
+			if ratio < 4.5 {
+				t.Errorf("dark=%v Diagram.Tones[%d].Solid (%#02x%02x%02x) contrast vs white = %.2f:1, want >= 4.5:1",
+					dark, i, tone.Solid.R, tone.Solid.G, tone.Solid.B, ratio)
+			}
 		}
 	}
 }

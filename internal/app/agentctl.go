@@ -251,5 +251,9 @@ func (a *App) resolveTargetSpace(arg string) (*space.Space, error) {
 
 func (a *App) saveStateStrict() error {
 	a.captureSplits()
-	return a.store.Save(a.state)
+	if err := a.store.Save(a.state); err != nil {
+		return err
+	}
+	a.syncGitSpacesManifestOnSave()
+	return nil
 }

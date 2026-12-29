@@ -84,8 +84,14 @@ func renameFile(sp *space.Space, rel, name string) (string, error) {
 		return "", err
 	}
 	wasTemp := sp.IsTemporaryExternal(rel)
+	records := recordNames(sp, rel)
 	to, err := vault.Rename(root, disk, name)
 	if err == nil && sp.IsExternal() {
+		for _, name := range records {
+			if in, err := filepath.Rel(filepath.Join(root, vault.RecordsDir(disk)), sp.ExternalFiles[name]); err == nil {
+				sp.ExternalFiles[name] = filepath.Join(root, vault.RecordsDir(to), in)
+			}
+		}
 		joined := filepath.Join(root, to)
 		if wasTemp {
 			to = sp.AddExternalTemporary(joined)
@@ -94,6 +100,30 @@ func renameFile(sp *space.Space, rel, name string) (string, error) {
 		}
 	}
 	return to, err
+}
+
+// recordNames are the paths in the list of sp of the records of the database
+// at rel that go along with it: the folder with them, or for an external
+// database those of its records that are in the list.
+func recordNames(sp *space.Space, rel string) []string {
+	if sp == nil || vault.RecordsDir(rel) == "" {
+		return nil
+	}
+	if !sp.IsExternal() {
+		return []string{vault.RecordsDir(rel)}
+	}
+	root, disk, err := fileLocation(sp, rel)
+	if err != nil {
+		return nil
+	}
+	folder := filepath.Join(root, vault.RecordsDir(disk))
+	var names []string
+	for name, full := range sp.ExternalFiles {
+		if in, err := filepath.Rel(folder, full); err == nil && filepath.IsLocal(in) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (d *document) localImage(url string) (string, error) {
@@ -168,12 +198,10 @@ func (a *App) forgetExternal(sp *space.Space, rel string) {
 		return
 	}
 	doc := a.residentDocument(sp.ID, rel)
-	if !a.flush() {
+	if !a.confirmLeaveDocs(a.documentsIn(sp, rel), func() { a.forgetExternal(sp, doc.relOr(rel)) }) {
 		return
 	}
-	if doc != nil {
-		rel = doc.rel // the first save may have migrated Markdown
-	}
+	rel = doc.relOr(rel) // the first save may have migrated Markdown
 	for _, d := range a.residentDocuments() {
 		if d.space == sp && d.rel == rel {
 			a.replaceReferences(d, nil)
@@ -232,6 +260,7 @@ func (a *App) cleanupHiddenExternalSpace(sp *space.Space, restorePrevious bool) 
 	a.forgetCopiedSpace(sp.ID)
 	delete(a.sessions, sp.ID)
 	delete(a.pageTrees, sp.ID)
+	delete(a.cloud.spaces, sp.ID)
 	a.saveState()
 	a.refreshTree()
 	a.refreshSearch()
@@ -286,12 +315,6 @@ func (a *App) clearAndHideExternal() {
 		panelDocs = append(panelDocs, a.versions.for_)
 		a.versions = versionsState{}
 	}
-	if a.mergeUI.open && (a.mergeUI.spaceID == sp.ID || (a.mergeUI.diskConflictDoc != nil && a.mergeUI.diskConflictDoc.space == sp)) {
-		if a.mergeUI.diskConflictDoc != nil && a.mergeUI.diskConflictDoc.space == sp {
-			panelDocs = append(panelDocs, a.mergeUI.diskConflictDoc)
-		}
-		a.mergeUI = threeWayMergeState{}
-	}
 	a.retireClosedDocuments(panelDocs...)
 	for _, d := range a.residentDocuments() {
 		if d.space == sp {
@@ -314,6 +337,7 @@ func (a *App) clearAndHideExternal() {
 	if a.state.HideExternal() != nil {
 		return
 	}
+	a.dropMerges()
 	a.cleanupHiddenExternalSpace(sp, false)
 	a.notify("已清空并隐藏外部空间，文件保留在原位置。")
 }

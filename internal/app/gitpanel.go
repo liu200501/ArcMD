@@ -1,2649 +1,2549 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
+	"os"
 	"path"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
-	"github.com/Ciao1019/ArcMD/internal/editor"
+	"github.com/Ciao1019/ArcMD/internal/comments"
+	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
-	"github.com/Ciao1019/ArcMD/internal/merge"
-	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/spacegit"
+	"github.com/Ciao1019/ArcMD/internal/trashbin"
 	"github.com/Ciao1019/ArcMD/internal/vault"
-	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-const (
-	gitTabCheckpoints uint8 = iota
-	gitTabActivity
-)
+// This file has the state of the version control panel and what its buttons
+// do. gitrows.go makes the rows of its two timelines from the state,
+// gitrail.go draws the lines between them, and gitview.go the panel.
 
 const (
-	gitMinDocHeight   = float32(220)
-	gitSidePaneWidth  = float32(340)
+	// gitNetworkTimeout is how long the remote may take to answer a question.
+	// A push or a pull takes as long as it goes on.
 	gitNetworkTimeout = 30 * time.Second
+	// gitLookTimeout is the same while the user waits for something to be saved.
+	gitLookTimeout = 10 * time.Second
+	// gitPatience is how long closing the app waits for the network.
+	gitPatience = 10 * time.Second
+	// gitFrame is enough time for what changed to show.
+	gitFrame = 32 * time.Millisecond
+	// gitSoon is how long an operation takes before the buttons that wait for
+	// it show that, and gitTwice how close a second click counts as part of a
+	// double click.
+	gitSoon  = 300 * time.Millisecond
+	gitTwice = 400 * time.Millisecond
+	// gitWorkShown is the least time, in milliseconds, that the panel says
+	// what it is doing, so that quick work does not flash.
+	gitWorkShown = float32(500)
+	gitPage      = 60
+	gitCheckGap  = 5 * time.Minute
+	gitToastTime = 6500 * time.Millisecond
+	gitToastID   = "git"
+	gitWayToast  = "git-way" // offers to have the other kind of repositories again
+	// gitFewFiles is how many changed files show before the others are asked
+	// for.
+	gitFewFiles = 4
 )
+
+// gitBusy is what the panel is doing.
+type gitBusy uint8
+
+const (
+	gitIdle gitBusy = iota
+	gitReading
+	gitStarting // making the repository
+	gitCommitting
+	gitPushing
+	gitPulling
+	gitWorking // something short that needs no words
+)
+
+// gitPending is a merge that is not finished.
+type gitPending struct {
+	*spacegit.PendingMerge
+	Since time.Time
+	Count int // the commits it brings
+	// Places counts where the user has to decide in each file.
+	Places map[string]int
+	Gone   map[string]bool // the files to decide about that the folder no longer has
+}
+
+// gitOp is a push on its way, as the activity tells it.
+type gitOp struct{ act spacegit.Activity }
+
+// gitAway is a push or a pull that goes on while its repository does not show.
+type gitAway struct {
+	busy   gitBusy
+	op     *gitOp
+	cancel context.CancelFunc
+}
+
+// gitFailure is what went wrong last, for the last line of the panel.
+type gitFailure struct {
+	kind   gitBusy
+	why    string
+	remote bool // the settings of the remote may help
+	behind bool // the remote has to be pulled first
+	final  bool // trying again does not
+	misfit bool // the remote is for the other kind of repository
+}
+
+// gitQuestion asks before something that changes files or loses commits.
+type gitQuestion struct {
+	title, text, action string
+	danger              bool
+	left                bool // it is aligned with the left of what it points to
+	run                 func()
+	// at is what it points to in the panel, once it was shown: a panel that is
+	// made anew has nothing there yet.
+	at ui.Rect
+}
+
+type gitDraft struct {
+	msg, body string
+	note      bool
+}
 
 type gitPanelState struct {
-	open           bool
-	height         float32
-	dragStartH     float32
-	dragStartY     float32
-	dragging       bool
-	tab            uint8 // gitTabCheckpoints or gitTabActivity
-	repoRoot       string
-	snap           spacegit.RepoSnapshot
-	timeline       spacegit.Timeline
-	loadErr        string
-	lastErr        string
-	commitMsg      string
-	commitBody     string
-	showNoteInput  bool
-	syncTarget     uint8 // 0 = 本地, 1 = 远端 (提交并推送)
-	diffExpanded   bool  // toggles detailed per-file list (with discard button) vs compact chips
-	conflictPop    bool
-	hoveredHash    string
-	expandedHash   string // clicked Checkpoint row showing commit note & changed files
-	rewindPending  string // non-empty when dirty worktree needs user confirmation
-	newBranchOpen  bool
-	newBranchName  string
-	branchMenuOpen bool
-	refreshQueued  bool
-	revision       uint64
+	open     bool
+	activity bool // shows what happened instead of the versions
+	repoRoot string
 
-	cpScroll      *ui.ScrollState
-	actScroll     *ui.ScrollState
-	scrollToEnd   bool
-	lastHeadShown string
+	// chosen says that the user chose way, and folders are where the spaces are
+	// in the shared repository (see gitPlaceOf).
+	way     gitOwner
+	chosen  bool
+	folders map[[2]string]string
+	change  gitSwitch
+	moving  string // the space whose folder is copied into the main one
 
-	cancelOp context.CancelFunc
+	// The cards tell about snap; edited is when its files were written, and
+	// changeAt where each is among its changes.
+	snap     spacegit.RepoSnapshot
+	edited   map[string]time.Time
+	changeAt map[string]int
+	loadErr  string
+	planned  string // the address of the remote that is set before Git is on
+
+	// The timelines tell about these. They run ahead of the cards while a
+	// pull brings its commits in one after another.
+	timeline        spacegit.Timeline
+	branch, origin  string
+	author          string
+	pending         *gitPending
+	brought         map[string]int // the newest commit of pending to change a file
+	log             []spacegit.Activity
+	limit           int
+	commits, events *gitList
+	sides           map[string]gitSide
+	expanded        string // the version that shows its files
+	fx              *gitFX
+
+	busy     gitBusy
+	begun    time.Time // when the operation or the question began, by the clock of the motions
+	op       *gitOp
+	failed   *gitFailure
+	cancelOp context.CancelFunc // of a push or a pull that was not canceled yet
+	canceled bool               // it was, and has not ended
 	opID     uint64
+	leaving  []func() // what gitLater waits with, for when the space is left first
 
-	anim   gitAnimState
+	// running counts the operations of each repository that have not ended, also
+	// of one that no longer shows. left says that the one of this repository
+	// began before it was left for a while: only its end will be known. away are
+	// the pushes and pulls of the others. missed are files that went during an
+	// operation, and rested is what waits for all of them to end.
+	running map[string]int
+	left    bool
+	away    map[string]gitAway
+	missed  map[string][]string
+	rested  func()
+	// awayPins are the pins of each space that are known to be in another
+	// version of it only.
+	awayPins map[string]string
+
+	// reads numbers what is read from the repository. reading is the one on
+	// its way, 0 without one, and again says to read once more after it, whole
+	// that this is for the timelines too. stale is when files changed during
+	// an operation, look says that the remote should be asked for news, and
+	// after what to do once the repository is read.
+	reads, reading uint64
+	again, whole   bool
+	stale          time.Time
+	look           bool
+	refreshQueued  bool
+	after          func()
+	checked        map[string]time.Time
+	stopCheck      context.CancelFunc
+
+	commitMsg, commitBody string
+	noteOpen              bool
+	noteFocus             bool // the note takes the keys
+	pushAfter             bool // committing also pushes
+	drafts                map[string]gitDraft
+	allFiles, allMerged   bool   // the lists show all their files
+	allOf                 string // and so does this version
+
+	branchOpen  bool
+	branchFocus bool // the name of the new branch takes the keys
+	branchName  string
+	question    *gitQuestion
+	from        ui.Element // what the question points to
+	asker       string     // the version whose button asked it
+	branchBtn   ui.Element
+	message     ui.Element
+
 	remote gitRemoteModalState
+	saves  sync.Map // the *gitSaved of each login
+
+	// Tests replace these: clock is the time of day, and background runs
+	// work and then, in the window, what it returns.
+	clock      func() time.Time
+	background func(work func() (done func()))
 }
 
-// gitAsyncPost posts background Git callbacks onto the live window thread without
-// sharing a.runAsync (which search/autosave unit tests capture with bounded channels).
-func (a *App) gitAsyncPost() func(func()) {
-	if a.win == nil {
+// gitSpace returns the current space when it is a folder Git can keep.
+func (a *App) gitSpace() *space.Space {
+	sp := a.state.ActiveSpace()
+	if sp == nil || sp.IsExternal() || sp.Root == "" {
 		return nil
 	}
-	return func(fn func()) {
-		a.win.Update(func() {
-			fn()
-			a.modelChanged()
-		})
+	return sp
+}
+
+func (a *App) gitNow() time.Time {
+	if a.gitPanel.clock != nil {
+		return a.gitPanel.clock()
+	}
+	return time.Now()
+}
+
+// inBackground runs work in the background and then, in the window, what it
+// returns. Without a window it waits for the work.
+func (a *App) inBackground(work func() (done func())) {
+	switch {
+	case a.gitPanel.background != nil:
+		a.gitPanel.background(work)
+	case a.win == nil:
+		work()()
+	default:
+		go func() { a.win.Update(work()) }()
 	}
 }
 
-func (a *App) ensureGitScrollStates() {
-	if a.gitPanel.cpScroll == nil {
-		a.gitPanel.cpScroll = ui.NewScrollState()
-	}
-	if a.gitPanel.actScroll == nil {
-		a.gitPanel.actScroll = ui.NewScrollState()
-	}
-}
-
-func (a *App) requestGitScrollToBottom() {
-	a.ensureGitScrollStates()
-	a.gitPanel.scrollToEnd = true
-	a.gitPanel.cpScroll.ScrollTo(0, 1e9)
-	a.gitPanel.actScroll.ScrollTo(0, 1e9)
-}
-
-func (a *App) startGitCancelableOp() (context.Context, uint64) {
-	if a.gitPanel.cancelOp != nil {
-		a.gitPanel.cancelOp()
-		a.gitPanel.cancelOp = nil
-	}
-	a.gitPanel.opID++
-	id := a.gitPanel.opID
-	ctx, cancel := context.WithTimeout(context.Background(), gitNetworkTimeout)
-	a.gitPanel.cancelOp = cancel
-	return ctx, id
-}
-
-func (a *App) cancelGitOp() {
-	if a.gitPanel.cancelOp != nil {
-		a.gitPanel.cancelOp()
-		a.gitPanel.cancelOp = nil
-	}
-	a.gitPanel.opID++
-	if a.gitPanel.anim.busy() {
-		a.gitPanel.anim.phase = gitAnimIdle
-		a.gitPanel.revision++
-		a.notify(i18n.T("已取消操作"))
-		a.modelChanged()
-	}
-}
-
-// gitRepoRoot is the single repository root shared by every space: the folder
-// where spaces live (the configured SpacesDir, or cfg.DocumentsDir by default).
-func (a *App) gitRepoRoot() string {
-	root := strings.TrimSpace(a.defaultSpacesDir())
+// gitDo runs work in the background and then done in the window, unless the
+// panel shows another repository by then.
+func gitDo[T any](a *App, work func() T, done func(T)) {
+	root := a.gitRoot()
 	if root == "" {
-		return ""
-	}
-	return filepath.Clean(root)
-}
-
-// spaceForRepoPath resolves a repository-relative path to the non-external
-// space whose root contains it, returning the space and the path inside it.
-func (a *App) spaceForRepoPath(rel string) (*space.Space, string) {
-	root := a.gitRepoRoot()
-	if root == "" || rel == "" {
-		return nil, ""
-	}
-	full := filepath.Join(root, filepath.FromSlash(rel))
-	var best *space.Space
-	bestRoot := ""
-	bestRel := ""
-	for _, sp := range a.state.Spaces {
-		if sp == nil || sp.IsExternal() || sp.Root == "" {
-			continue
-		}
-		r, err := filepath.Rel(sp.Root, full)
-		if err != nil || r == "." || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
-			continue
-		}
-		cleanRoot := filepath.Clean(sp.Root)
-		if best == nil || len(cleanRoot) > len(bestRoot) {
-			best = sp
-			bestRoot = cleanRoot
-			bestRel = filepath.ToSlash(r)
-		}
-	}
-	return best, bestRel
-}
-
-// spaceRelFor converts a repository-relative path into sp's relative path.
-func (a *App) spaceRelFor(sp *space.Space, rel string) string {
-	if sp == nil {
-		return rel
-	}
-	root := a.gitRepoRoot()
-	if root == "" {
-		return rel
-	}
-	full := filepath.Join(root, filepath.FromSlash(rel))
-	r, err := filepath.Rel(sp.Root, full)
-	if err != nil {
-		return rel
-	}
-	return filepath.ToSlash(r)
-}
-
-// reloadOpenDocsForGit reloads every resident document from disk after a Git
-// operation changed the working tree.
-func (a *App) reloadOpenDocsForGit() {
-	for _, d := range a.residentDocuments() {
-		a.withDocument(d, a.checkDisk)
-	}
-}
-
-// refreshTreesAfterGit invalidates cached trees of all spaces and refreshes
-// the active one.
-func (a *App) refreshTreesAfterGit() {
-	clear(a.pageTrees)
-	a.refreshTree()
-}
-
-// syncGitSpace refreshes the shared repository status summary (even when the
-// panel is closed) and resets transient UI only if the repository root moved.
-func (a *App) syncGitSpace() {
-	root := a.gitRepoRoot()
-	if a.gitPanel.repoRoot != root {
-		if a.gitPanel.cancelOp != nil {
-			a.gitPanel.cancelOp()
-			a.gitPanel.cancelOp = nil
-		}
-		a.gitPanel.opID++
-		a.gitPanel.repoRoot = root
-		a.gitPanel.snap = spacegit.RepoSnapshot{}
-		a.gitPanel.timeline = spacegit.Timeline{}
-		a.gitPanel.loadErr = ""
-		a.gitPanel.lastErr = ""
-		a.gitPanel.rewindPending = ""
-		a.gitPanel.expandedHash = ""
-		a.gitPanel.newBranchOpen = false
-		a.gitPanel.newBranchName = ""
-		a.gitPanel.lastHeadShown = ""
-		a.gitPanel.anim = gitAnimState{}
-		a.gitPanel.remote.stopTest()
-		a.requestGitScrollToBottom()
-	}
-	if root == "" {
-		a.gitPanel.snap = spacegit.RepoSnapshot{}
-		a.gitPanel.timeline = spacegit.Timeline{}
-		a.gitPanel.loadErr = ""
-		a.gitPanel.lastErr = ""
-		a.gitPanel.revision++
-		a.modelChanged()
 		return
+	}
+	a.inBackground(func() func() {
+		v := work()
+		return func() {
+			if a.gitRoot() == root {
+				done(v)
+				a.modelChanged()
+			}
+		}
+	})
+}
+
+// gitData is what a repository holds at one moment. A limit of 0 reads only
+// what the cards tell.
+type gitData struct {
+	snap     spacegit.RepoSnapshot
+	edited   map[string]time.Time
+	timeline spacegit.Timeline
+	pending  *gitPending
+	log      []spacegit.Activity
+	author   string
+	whole    bool
+	err      error
+}
+
+func readGit(root string, limit int) gitData {
+	var d gitData
+	d.snap, d.err = spacegit.Status(root)
+	if d.err != nil || !d.snap.IsRepo || limit == 0 {
+		return d
+	}
+	d.edited = map[string]time.Time{}
+	for _, ch := range d.snap.Changes {
+		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(ch.Path))); err == nil {
+			d.edited[ch.Path] = info.ModTime()
+		}
+	}
+	// What was written last is what the user is at.
+	slices.SortStableFunc(d.snap.Changes, func(a, b spacegit.FileChange) int { return d.edited[b.Path].Compare(d.edited[a.Path]) })
+	if pm := d.snap.PendingMerge; pm != nil {
+		d.pending = &gitPending{PendingMerge: pm, Since: spacegit.MergeSince(root)}
+		d.pending.Count, _ = spacegit.CommitsAfter(root, pm.LocalHash, pm.RemoteHash)
+		d.pending.Places, d.pending.Gone = countPlaces(pm.Conflicts), map[string]bool{}
+		for _, cf := range pm.Conflicts {
+			if full, err := vault.Resolve(root, cf.Path); err == nil {
+				_, err = os.Lstat(full)
+				d.pending.Gone[cf.Path] = fsutil.IsMissingFile(full, err)
+			}
+		}
+	}
+	d.author, _ = spacegit.Author(root)
+	d.log = spacegit.ReadActivity(root)
+	d.timeline, d.err = spacegit.BuildTimeline(root, limit)
+	d.whole = true
+	return d
+}
+
+// ensure makes what the panel keeps while the app runs.
+func (p *gitPanelState) ensure() {
+	if p.commits == nil {
+		p.commits, p.events = newGitList(false), newGitList(true)
+		p.limit = gitPage
+	}
+	if p.sides == nil {
+		p.sides = map[string]gitSide{}
+	}
+	if p.drafts == nil {
+		p.drafts, p.checked = map[string]gitDraft{}, map[string]time.Time{}
+		p.running, p.missed, p.awayPins = map[string]int{}, map[string][]string{}, map[string]string{}
+		p.away = map[string]gitAway{}
+	}
+}
+
+// gitShow has the panel tell what d holds, the rows moving as cue says.
+func (a *App) gitShow(d gitData, cue gitCue) {
+	a.gitShowRows(d, cue)
+	a.gitShowCards(d)
+}
+
+// gitShowCards has the cards tell what d holds. Where it could not be read
+// whole, what was read before is better.
+func (a *App) gitShowCards(d gitData) {
+	p := &a.gitPanel
+	p.loadErr = ""
+	if d.err != nil {
+		p.loadErr = gitWhy(d.err)
+		if !d.whole && (p.snap.IsRepo || !d.snap.IsRepo) && !errors.Is(d.err, spacegit.ErrFilters) {
+			a.modelChanged()
+			return
+		}
+	}
+	p.snap, p.edited = d.snap, d.edited
+	if p.snap.PendingMerge == nil && p.failed != nil && p.failed.kind == gitCommitting {
+		p.failed = nil // another program has ended the merge
+	}
+	p.changeAt = make(map[string]int, len(p.snap.Changes))
+	for i, ch := range p.snap.Changes {
+		p.changeAt[ch.Path] = i
+	}
+	if n := len(p.snap.Changes); n <= gitFewFiles {
+		p.allFiles = false
+	}
+	a.modelChanged()
+	a.refreshMerges()
+	a.refreshReviews(false)
+}
+
+func (a *App) gitShowRows(d gitData, cue gitCue) {
+	p := &a.gitPanel
+	if !d.whole || d.err != nil {
+		return
+	}
+	was := p.pending
+	p.timeline, p.branch, p.origin, p.log, p.author, p.pending = d.timeline, d.snap.Branch, d.snap.RemoteName, d.log, d.author, d.pending
+	p.brought = nil
+	if p.pending != nil {
+		p.brought = map[string]int{}
+		for i, n := range p.timeline.Nodes {
+			if n.Incoming {
+				for _, ch := range n.Files {
+					p.brought[ch.Path] = i
+				}
+			}
+		}
+	}
+	if was != nil && p.pending != nil && was.RemoteHash == p.pending.RemoteHash && was.LocalHash == p.pending.LocalHash {
+		p.pending.Since = was.Since
+	}
+	a.gitRows(cue)
+}
+
+// gitRows brings the rows of both timelines up to date with the state.
+func (a *App) gitRows(cue gitCue) {
+	p := &a.gitPanel
+	p.ensure()
+	hidden := gitCue{quiet: true}
+	if p.activity {
+		p.commits.update(p.fx, a.gitCommitRows(), hidden)
+		p.events.update(p.fx, a.gitEventRows(), cue)
+	} else {
+		p.commits.update(p.fx, a.gitCommitRows(), cue)
+		p.events.update(p.fx, a.gitEventRows(), hidden)
+	}
+	a.modelChanged()
+}
+
+// leaveGitRoot forgets the repository that the panel has shown. A push or a pull
+// goes on, and shows again when the user comes back.
+func (a *App) leaveGitRoot(next string) {
+	p := &a.gitPanel
+	p.ensure()
+	switch {
+	case p.cancelOp == nil:
+	case p.repoRoot != next:
+		p.away[p.repoRoot] = gitAway{p.busy, p.op, p.cancelOp}
+	default:
+		p.cancelOp()
+	}
+	if p.stopCheck != nil {
+		p.stopCheck()
+	}
+	if p.repoRoot != "" {
+		p.drafts[p.repoRoot] = gitDraft{p.commitMsg, p.commitBody, p.noteOpen}
+	}
+	var leaving []func()
+	if p.repoRoot != next {
+		a.closeGitToast() // its button is about what was left
+		leaving = p.leaving
+	}
+	p.leaving = nil
+	draft := p.drafts[next]
+	p.repoRoot = next
+	p.commitMsg, p.commitBody, p.noteOpen = draft.msg, draft.body, draft.note
+	p.snap, p.edited, p.changeAt, p.loadErr = spacegit.RepoSnapshot{}, nil, nil, ""
+	p.timeline, p.branch, p.pending, p.brought, p.log = spacegit.Timeline{}, "", nil, nil, nil
+	p.commits, p.events = newGitList(false), newGitList(true)
+	p.sides, p.limit, p.expanded, p.allFiles, p.allMerged = map[string]gitSide{}, gitPage, "", false, false
+	p.busy, p.op, p.failed, p.cancelOp, p.canceled, p.stopCheck = gitIdle, nil, nil, nil, false, nil
+	if p.left = p.running[next] > 0; p.left {
+		p.busy = gitWorking
+		if w, ok := p.away[next]; ok {
+			p.busy, p.op, p.cancelOp = w.busy, w.op, w.cancel
+		}
+	}
+	delete(p.away, next)
+	p.opID++
+	p.reading, p.again, p.whole = 0, false, false
+	p.stale, p.look, p.after = time.Time{}, p.open, nil
+	p.branchOpen, p.branchName, p.question = false, "", nil
+	for _, fn := range leaving {
+		fn()
+	}
+	a.modelChanged()
+}
+
+// syncGitSpace has the panel show the repository of the current space. The
+// toolbar tells about it even while the panel is closed.
+func (a *App) syncGitSpace() {
+	clear(a.gitPanel.folders)
+	root := a.gitRoot()
+	if a.gitPanel.repoRoot != root || a.gitPanel.commits == nil {
+		a.leaveGitRoot(root)
 	}
 	a.refreshGitState(a.gitPanel.open)
 }
 
-func (a *App) gitPreferredHeight() float32 {
-	if a.gitPanel.height > 0 {
-		return prefs.NormalizeGitPanelHeight(a.gitPanel.height)
-	}
-	if a.prefs != nil {
-		return a.prefs.EffectiveGitPanelHeight()
-	}
-	return prefs.DefaultGitPanelHeight
-}
-
-func (a *App) gitHeightBounds(winH float32) (minH, maxH float32) {
-	avail := max(0, winH-46-gitMinDocHeight)
-	maxH = min(prefs.MaxGitPanelHeight, max(prefs.MinGitPanelHeight, avail))
-	if maxH > avail && avail > 120 {
-		maxH = avail
-	}
-	minH = min(prefs.MinGitPanelHeight, maxH)
-	return minH, maxH
-}
-
-func (a *App) gitPanelTargetHeight(winH float32) float32 {
-	minH, maxH := a.gitHeightBounds(winH)
-	return min(maxH, max(minH, a.gitPreferredHeight()))
-}
-
-func (a *App) setGitPanelPrefsHeight(height float32) {
-	h := prefs.NormalizeGitPanelHeight(height)
-	a.gitPanel.height = h
-	if a.prefs == nil {
-		return
-	}
-	stored := h
-	if stored == prefs.DefaultGitPanelHeight {
-		stored = 0
-	}
-	if a.prefs.GitPanelHeight == stored {
-		return
-	}
-	a.prefs.GitPanelHeight = stored
-	a.savePrefs()
-}
-
 func (a *App) gitPanelConflictCount() int {
-	if a.gitPanel.snap.PendingMerge == nil {
-		return 0
+	if pm := a.gitPanel.snap.PendingMerge; pm != nil {
+		return len(pm.Conflicts)
 	}
-	return len(a.gitPanel.snap.PendingMerge.Conflicts)
+	return 0
 }
 
 func (a *App) toggleGitPanel() {
-	if a.state.ActiveSpace() == nil {
-		return
-	}
-	if a.focus || a.library.open {
-		a.focus = false
-		a.clearLibraryState()
-		a.moreMenuOpen = false
-		a.peek = false
-		a.peekLeave = time.Time{}
+	switch {
+	case a.gitRoot() == "" && a.state.ActiveSpace() == nil:
+	case a.gitPanel.open && !a.focus && !a.library.open:
+		a.closeGitPanel()
+	default:
 		a.openGitPanel()
-		return
 	}
-	if a.gitPanel.open {
-		a.gitPanel.open = false
-		a.gitPanel.conflictPop = false
-		a.gitPanel.branchMenuOpen = false
-		a.gitPanel.newBranchOpen = false
-		a.modelChanged()
-		return
-	}
-	a.openGitPanel()
 }
 
 func (a *App) openGitPanel() {
-	if a.state.ActiveSpace() == nil {
+	if a.gitRoot() == "" && a.state.ActiveSpace() == nil {
 		return
 	}
-	a.gitPanel.open = true
-	a.requestGitScrollToBottom()
+	a.leaveToSidePanel()
+	if a.cloud.open {
+		a.closeCloudPanel()
+	}
+	p := &a.gitPanel
+	p.ensure()
+	if !p.open {
+		p.sides, p.limit, p.expanded, p.allFiles, p.allMerged = map[string]gitSide{}, gitPage, "", false, false
+		p.commits.placed, p.events.placed = false, false
+	}
+	p.open, p.look = true, true
+	a.makeRoomBeside()
 	a.refreshGitPanel()
 	a.modelChanged()
 }
 
-func (a *App) onGitSpaceChanged(spaceID string) {
-	sp := a.state.ActiveSpace()
-	if sp == nil {
-		return
-	}
-	changed := a.state.Get(spaceID)
-	root := a.gitRepoRoot()
-	if changed == nil || changed.IsExternal() || changed.Root == "" || root == "" {
-		return
-	}
-	if rel, err := filepath.Rel(root, changed.Root); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return
-	}
-	if a.gitPanel.refreshQueued {
-		return
-	}
-	a.gitPanel.refreshQueued = true
-	if c := a.mainCtx; c != nil {
-		c.After(180*time.Millisecond, func() {
-			a.gitPanel.refreshQueued = false
-			a.refreshGitState(a.gitPanel.open)
-		})
-	} else {
-		a.gitPanel.refreshQueued = false
-		a.refreshGitState(a.gitPanel.open)
+// showGitPanel opens version control where it does not show.
+func (a *App) showGitPanel() {
+	if a.sideShows() != sideGit {
+		a.openGitPanel()
 	}
 }
 
-func (a *App) refreshGitPanel() {
-	a.refreshGitState(true)
+func (a *App) closeGitPanel() {
+	p := &a.gitPanel
+	p.open, p.branchOpen, p.question, p.after = false, false, nil, nil
+	a.modelChanged()
 }
 
-func (a *App) refreshGitState(withTimeline bool) {
-	root := a.gitRepoRoot()
-	if root == "" {
-		a.gitPanel.repoRoot = ""
-		a.gitPanel.snap = spacegit.RepoSnapshot{}
-		a.gitPanel.timeline = spacegit.Timeline{}
-		a.gitPanel.loadErr = ""
-		a.gitPanel.revision++
-		a.modelChanged()
+// gitCommand opens the panel and runs do once it knows the repository.
+func (a *App) gitCommand(do func()) {
+	p := &a.gitPanel
+	if a.focus || a.library.open {
+		a.openGitPanel()
+	}
+	if p.open && p.commits != nil && p.commits.filled {
+		do()
 		return
 	}
-	// Fast-path non-Git repository roots synchronously via stat(.git) without spawning goroutines.
-	if !spacegit.IsRepo(root) {
-		a.gitPanel.repoRoot = root
-		a.gitPanel.loadErr = ""
-		a.gitPanel.snap = spacegit.RepoSnapshot{}
-		a.gitPanel.timeline = spacegit.Timeline{}
-		if a.gitPanel.anim.phase == gitAnimConflict || a.gitPanel.anim.phase == gitAnimReady {
-			a.gitPanel.anim.phase = gitAnimIdle
-		}
-		a.gitPanel.revision++
-		a.modelChanged()
-		return
+	p.after = do
+	a.openGitPanel()
+	// Right after another space came, its repository is still being read.
+	if p.after != nil && (p.commits.filled || !p.snap.IsRepo && p.reading == 0) {
+		p.after = nil
+		do()
 	}
-	run := func() (spacegit.RepoSnapshot, spacegit.Timeline, error) {
-		snap, err := spacegit.Status(root)
-		if err != nil {
-			return snap, spacegit.Timeline{}, err
+}
+
+// gitWriteMessage opens the panel with the caret in the message of the next
+// commit.
+func (a *App) gitWriteMessage() {
+	a.gitCommand(func() {
+		focus := func() {
+			if a.gitPanel.message.Valid() {
+				a.gitPanel.message.Focus(ui.FocusOptions{PreventScroll: true})
+			}
 		}
-		var tl spacegit.Timeline
-		if snap.IsRepo && withTimeline {
-			tl, err = spacegit.BuildTimeline(root, 60)
-		}
-		return snap, tl, err
-	}
-	apply := func(snap spacegit.RepoSnapshot, tl spacegit.Timeline, err error) {
-		if a.gitRepoRoot() != root {
+		if a.mainCtx == nil {
+			focus()
 			return
 		}
-		a.gitPanel.repoRoot = root
-		if err != nil {
-			a.gitPanel.loadErr = err.Error()
-		} else {
-			prevHead := a.gitPanel.lastHeadShown
-			a.gitPanel.loadErr = ""
-			a.gitPanel.snap = snap
-			if withTimeline || !snap.IsRepo {
-				a.gitPanel.timeline = tl
-			}
-			if snap.HeadHash != "" && snap.HeadHash != prevHead {
-				a.gitPanel.lastHeadShown = snap.HeadHash
-				a.requestGitScrollToBottom()
-			}
-			if snap.PendingMerge != nil && len(snap.PendingMerge.Conflicts) > 0 && !a.gitPanel.anim.busy() {
-				if a.gitPanel.anim.phase != gitAnimConflict {
-					a.requestGitScrollToBottom()
-				}
-				a.gitPanel.anim.phase = gitAnimConflict
-				a.gitPanel.anim.totalCnt = len(snap.PendingMerge.Conflicts)
-			} else if snap.PendingMerge != nil && len(snap.PendingMerge.Conflicts) == 0 && a.gitPanel.anim.phase == gitAnimConflict {
-				a.gitPanel.anim.phase = gitAnimReady
-			} else if snap.PendingMerge == nil && (a.gitPanel.anim.phase == gitAnimConflict || a.gitPanel.anim.phase == gitAnimReady) {
-				a.gitPanel.anim.phase = gitAnimIdle
-			}
-		}
-		a.gitPanel.revision++
-		a.modelChanged()
-	}
-
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			snap, tl, err := run()
-			post(func() { apply(snap, tl, err) })
-		}()
-		return
-	}
-	snap, tl, err := run()
-	apply(snap, tl, err)
+		// The command bar gives the focus back first, and a panel that
+		// opens has no message yet.
+		a.mainCtx.After(200*time.Millisecond, focus)
+	})
 }
 
-func (a *App) triggerGitWave(hash string, isMerge bool) {
-	now := a.now
+// onGitSpaceChanged is told that files of a space changed.
+func (a *App) onGitSpaceChanged(spaceID string) {
+	p := &a.gitPanel
+	if p.refreshQueued || a.gitRoot() == "" {
+		return
+	}
+	if spaceID != "" && !a.gitManagedSpace(a.state.Get(spaceID)) {
+		return
+	}
+	run := func() {
+		p.refreshQueued = false
+		a.refreshGitState(p.open)
+	}
+	if a.mainCtx == nil {
+		run()
+		return
+	}
+	p.refreshQueued = true
+	a.mainCtx.After(180*time.Millisecond, run)
+}
+
+func (a *App) refreshGitPanel() { a.refreshGitState(true) }
+
+// refreshGitState reads the repository again. During an operation it waits:
+// the operation reads what it leaves.
+func (a *App) refreshGitState(whole bool) {
+	p := &a.gitPanel
+	p.ensure()
+	root := a.gitRoot()
+	if p.repoRoot != root {
+		a.leaveGitRoot(root)
+	}
+	if root == "" || !spacegit.IsRepo(root) {
+		if p.snap.IsRepo {
+			a.leaveGitRoot(root)
+		}
+		p.loadErr, p.planned = "", a.gitPlannedRemote(root)
+		a.modelChanged()
+		return
+	}
+	if p.busy != gitIdle && p.busy != gitReading && !p.left {
+		p.stale = time.Now()
+		return
+	}
+	if p.reading != 0 {
+		// Files may change faster than a large repository can be read.
+		p.again, p.whole = true, p.whole || whole
+		return
+	}
+	limit := 0
+	if whole {
+		limit = p.limit
+	}
+	p.reads++
+	n := p.reads
+	p.reading = n
+	gitDo(a, func() gitData { return readGit(root, limit) }, func(d gitData) {
+		if p.reading != n {
+			return // an operation changed the repository since
+		}
+		p.reading = 0
+		if p.again {
+			whole := p.whole
+			p.again, p.whole = false, false
+			defer a.refreshGitState(whole)
+		}
+		if d.err == nil {
+			a.applyGitSpacesManifest(root)
+		}
+		if d.whole && !p.commits.filled {
+			a.side.layout.ease(sideTimeline, 170*time.Millisecond)
+		}
+		a.gitShow(d, gitCue{})
+		if d.err != nil {
+			p.after = nil // it would come as a surprise later
+		}
+		if !d.whole {
+			return
+		}
+		if do := p.after; do != nil {
+			p.after = nil
+			do()
+		}
+		if p.look {
+			p.look = false
+			a.gitCheckRemote()
+		}
+	})
+}
+
+// gitReload reads the repository again because the user asked for it, and
+// says so.
+func (a *App) gitReload() {
+	p := &a.gitPanel
+	if p.busy != gitIdle {
+		return
+	}
+	p.busy, p.failed = gitReading, nil
+	p.look = true
+	delete(p.checked, p.repoRoot)
+	a.refreshGitPanel()
+	a.gitLater(650, func() {
+		if p.busy == gitReading {
+			a.gitFree()
+		}
+	})
+}
+
+// gitCheckRemote asks the remote for news in the background. It says nothing
+// when that fails: pushing and pulling do.
+func (a *App) gitCheckRemote() {
+	p := &a.gitPanel
+	root := a.gitRoot()
+	if root == "" || p.snap.RemoteURL == "" || p.busy != gitIdle && p.busy != gitReading ||
+		a.win == nil && p.background == nil {
+		return
+	}
+	now := a.gitNow()
+	if now.Sub(p.checked[root]) < gitCheckGap {
+		return
+	}
+	p.checked[root] = now
+	cfg := a.loadGitRemoteConfig()
+	ctx, cancel := context.WithCancel(context.Background())
+	p.stopCheck = cancel
+	gitDo(a, func() bool {
+		defer cancel()
+		soon, late := context.WithTimeout(ctx, gitNetworkTimeout)
+		defer late()
+		moved, err := spacegit.RemoteMoved(soon, root, cfg)
+		return err == nil && moved && spacegit.Fetch(ctx, root, cfg) == nil
+	}, func(moved bool) {
+		if moved {
+			a.refreshGitPanel()
+		}
+	})
+}
+
+// gitReady reports whether an operation can begin.
+func (a *App) gitReady() bool {
+	p := &a.gitPanel
+	root := a.gitRoot()
+	return root != "" && root == p.repoRoot && p.snap.IsRepo && (p.busy == gitIdle || p.busy == gitReading) && p.rested == nil
+}
+
+// gitRun changes the repository in the background. The panel is busy with
+// kind until finish has called gitFree; finish takes what work returned and
+// what the repository holds then, so that the panel changes once. When another
+// one shows by then only the documents follow, and away, if there is one, takes
+// what work returned.
+func gitRun[T any](a *App, kind gitBusy, work func(ctx context.Context, root string) T, finish func(res T, d gitData), away ...func(res T)) {
+	p := &a.gitPanel
+	root := a.gitRoot()
+	keys := a.sideHasFocus() || p.question != nil
+	if p.stopCheck != nil {
+		p.stopCheck()
+		p.stopCheck = nil
+	}
+	a.closeGitToast() // its button is about what was there before
+	p.busy, p.begun, p.canceled, p.failed, p.question, p.leaving = kind, a.gitClockNow(), false, nil, nil, nil
+	p.opID++
+	p.reading, p.again, p.whole = 0, false, false
+	id, limit := p.opID, max(p.limit, gitPage)
+	ctx, cancel := context.WithCancel(context.Background())
+	if kind == gitPushing || kind == gitPulling {
+		p.cancelOp = cancel
+	}
+	p.running[root]++
 	if a.mainCtx != nil {
-		now = a.mainCtx.Now()
+		a.mainCtx.After(gitSoon, a.modelChanged)
 	}
-	a.gitPanel.anim = gitAnimState{
-		phase:        gitAnimMergedWave,
-		startedAt:    now,
-		targetHash:   hash,
-		waveDoneHash: hash,
-		isMerge:      isMerge,
-	}
-	a.requestGitScrollToBottom()
-	a.gitPanel.revision++
 	a.modelChanged()
-	if c := a.mainCtx; c != nil && !a.reduceMotion {
-		var tick func()
-		tick = func() {
-			if a.gitPanel.anim.phase != gitAnimMergedWave || a.gitPanel.anim.targetHash != hash {
-				return
-			}
-			now := c.Now()
-			if now.Sub(a.gitPanel.anim.startedAt) >= gitWaveDuration {
-				a.gitPanel.anim.phase = gitAnimIdle
-				a.gitPanel.revision++
-				a.modelChanged()
-				return
-			}
-			if now.Sub(a.gitPanel.anim.startedAt) < gitScrambleDuration+45*time.Millisecond {
-				a.gitPanel.revision++
-				a.modelChanged()
-				c.After(45*time.Millisecond, tick)
+	a.inBackground(func() func() {
+		defer cancel()
+		res := work(ctx, root)
+		read := time.Now()
+		data := readGit(root, limit)
+		return func() {
+			a.gitEnded(root)
+			a.applyGitSpacesManifest(root)
+			a.reloadOpenDocsForGitSpaces(root)
+			if p.opID == id {
+				if p.cancelOp, p.canceled = nil, false; p.stale.Before(read) {
+					p.stale = time.Time{}
+				}
+				finish(res, data)
+				if keys {
+					a.sideRefocus(kind)
+				}
 			} else {
-				remaining := gitWaveDuration - now.Sub(a.gitPanel.anim.startedAt) + 16*time.Millisecond
-				c.After(remaining, func() {
-					if a.gitPanel.anim.phase == gitAnimMergedWave && a.gitPanel.anim.targetHash == hash {
-						a.gitPanel.anim.phase = gitAnimIdle
-						a.gitPanel.revision++
-						a.modelChanged()
-					}
-				})
+				a.gitBack(root)
+				for _, tell := range away {
+					tell(res)
+				}
+			}
+			a.gitRest()
+		}
+	})
+}
+
+// gitBack has the panel show the repository at root again after an operation that
+// began before it was left, in case the user is back.
+func (a *App) gitBack(root string) {
+	p := &a.gitPanel
+	if p.repoRoot == root {
+		a.refreshTree()
+		p.busy, p.op, p.cancelOp, p.canceled, p.left = gitIdle, nil, nil, false, false
+		a.refreshGitState(p.open)
+	}
+}
+
+// gitRest runs what waits for the end of all operations when none is left.
+func (a *App) gitRest() {
+	a.modelChanged()
+	p := &a.gitPanel
+	if then := p.rested; then != nil && len(p.running) == 0 {
+		p.rested = nil
+		then()
+	}
+}
+
+// sideHasFocus reports whether something in the side panel takes the keys.
+func (a *App) sideHasFocus() bool {
+	l := a.side.layout
+	return l != nil && l.layer.Valid() && ui.Untrack(l.layer.FocusWithin)
+}
+
+// sideRefocus gives the keyboard back to the panel when an operation took the
+// button away that had it. A push and a pull keep theirs.
+func (a *App) sideRefocus(kind gitBusy) {
+	if a.mainCtx == nil || kind == gitPushing || kind == gitPulling {
+		return
+	}
+	p := &a.gitPanel
+	a.mainCtx.After(gitFrame, func() {
+		l := a.side.layout
+		if l == nil || a.sideShows() != sideGit || a.sideHasFocus() || a.mainCtx.FocusTakesText() || a.mainCtx.FocusInOverlay() {
+			return
+		}
+		current := ui.Element{}
+		for k, r := range p.commits.rows {
+			if el, ok := p.commits.at[k]; ok && r.dot == gitDotCurrent && !p.activity {
+				current = el
 			}
 		}
-		c.After(45*time.Millisecond, tick)
+		next := []ui.Element{p.message, l.footBtn, current}
+		if kind == gitWorking {
+			next = []ui.Element{current, p.message, l.footBtn}
+		}
+		for _, el := range next {
+			if el.Valid() && el.Bounds().W > 0 {
+				el.Focus(ui.FocusOptions{PreventScroll: true})
+				return
+			}
+		}
+	})
+}
+
+// gitSoonAfter reports whether an operation or a question began a moment ago:
+// a click then may be the second half of a double click on what began it.
+func (a *App) gitSoonAfter() bool {
+	return a.gitClockNow().Sub(a.gitPanel.begun) < gitTwice
+}
+
+// gitEnded counts an operation on the repository at root as over.
+func (a *App) gitEnded(root string) {
+	p := &a.gitPanel
+	if p.running[root]--; p.running[root] > 0 {
+		return
+	}
+	delete(p.running, root)
+	delete(p.away, root)
+	clear(p.awayPins)
+	missed := maps.Clone(p.missed)
+	clear(p.missed)
+	for spID, rels := range missed {
+		if sp := a.state.Get(spID); sp != nil {
+			a.forgetMissing(sp, rels)
+		}
+	}
+}
+
+// waitForGit has then wait for the operations that run, and reports whether
+// any does. The app must not end while one writes files: they would be partly
+// of one version and partly of another. A push or a pull stops where it can,
+// and is left alone when the network keeps it.
+func (a *App) waitForGit(then func()) bool {
+	p := &a.gitPanel
+	if len(p.running) == 0 {
+		return false
+	}
+	a.cancelGitOp()
+	for _, w := range p.away {
+		w.cancel()
+	}
+	p.rested = then
+	if a.mainCtx != nil {
+		var leave func()
+		leave = func() {
+			switch then := p.rested; {
+			case then == nil:
+			case a.gitWritesFiles():
+				a.mainCtx.After(time.Second, leave)
+			default:
+				p.rested, p.running = nil, map[string]int{}
+				then()
+			}
+		}
+		a.mainCtx.After(gitPatience, leave)
+	}
+	return true
+}
+
+// gitWritesFiles reports whether an operation that runs may be at files, in
+// contrast to one that waits for the network.
+func (a *App) gitWritesFiles() bool {
+	p := &a.gitPanel
+	for root := range p.running {
+		busy := p.busy
+		if p.repoRoot != root {
+			busy = p.away[root].busy
+		}
+		if busy != gitPushing && busy != gitPulling || root != "" && spacegit.Working(root) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitFree ends an operation, and reads what changed during it.
+func (a *App) gitFree() {
+	p := &a.gitPanel
+	p.busy, p.op, p.cancelOp = gitIdle, nil, nil
+	if !p.stale.IsZero() {
+		p.stale = time.Time{}
+		a.refreshGitPanel()
+	}
+	a.modelChanged()
+}
+
+// gitEnd ends an operation and has the panel show d, what it left.
+func (a *App) gitEnd(d gitData, cue gitCue) {
+	a.gitPanel.busy, a.gitPanel.op = gitIdle, nil
+	a.gitShow(d, cue)
+	a.gitFree()
+}
+
+// gitLater runs fn after a part of a motion took ms, or at once when nothing
+// moves. Another operation or another space drops it. A step that must not be
+// lost has left, which runs when the space is left first.
+func (a *App) gitLater(ms float32, fn func(), left ...func()) {
+	p := &a.gitPanel
+	if ms <= 0 || p.fx.still() || a.mainCtx == nil {
+		fn()
+		return
+	}
+	id := p.opID
+	if left != nil {
+		p.leaving = left
+	}
+	a.mainCtx.After(millis(ms), func() {
+		if p.opID == id {
+			if left != nil {
+				p.leaving = nil
+			}
+			fn()
+			a.modelChanged()
+		}
+	})
+}
+
+// gitShownFor is how long what the panel does still has to show for.
+func (a *App) gitShownFor(start time.Time) float32 {
+	if a.mainCtx == nil {
+		return 0
+	}
+	return gitWorkShown - float32(a.mainCtx.Now().Sub(start).Milliseconds())
+}
+
+// gitStop is the button that stops a push or a pull. It takes the place of the
+// one that began it, where a double click would press it too.
+func (a *App) gitStop() {
+	if !a.gitSoonAfter() {
+		a.cancelGitOp()
+	}
+}
+
+// cancelGitOp has a push or a pull stop, unless all that is left of it is on
+// this machine. How it ended tells which.
+func (a *App) cancelGitOp() {
+	p := &a.gitPanel
+	if p.cancelOp == nil {
+		return
+	}
+	p.cancelOp()
+	p.cancelOp, p.canceled = nil, true
+	a.modelChanged()
+}
+
+// gitToast says what was done. A new one takes the place of the last.
+func (a *App) gitToast(title, sub, action string, run func()) {
+	a.undos = append(a.undos, ui.Toast{
+		ID: gitToastID, Title: title, Description: sub, Timeout: gitToastTime, Action: action, OnAction: run,
+	})
+	a.modelChanged()
+}
+
+func (a *App) closeGitToast() { a.closeToast(gitToastID) }
+
+func (a *App) closeToast(id string) {
+	a.undos = slices.DeleteFunc(a.undos, func(t ui.Toast) bool { return t.ID == id })
+	if a.mainCtx != nil {
+		a.mainCtx.CloseToast(id)
+	}
+}
+
+// gitAsk asks q at from, or at the last line of the panel.
+func (a *App) gitAsk(q gitQuestion, from ui.Element) {
+	a.showGitPanel()
+	p := &a.gitPanel
+	p.question, p.from, p.asker, p.begun = &q, from, "", a.gitClockNow()
+	a.modelChanged()
+}
+
+// gitAskCommit offers to commit n changes before what would overwrite them. An
+// open merge comes first, and the foot of the panel tells how it goes on.
+func (a *App) gitAskCommit(n int, text, action string, from ui.Element, then func()) {
+	if a.gitPanel.snap.PendingMerge != nil {
+		return
+	}
+	a.gitAsk(gitQuestion{
+		title: gitPlural("先提交现在的 %d 个改动？", n), text: text, action: action,
+		run: func() { a.gitCommitFirst(then) },
+	}, from)
+}
+
+// gitCommitFirst commits everything and then goes on.
+func (a *App) gitCommitFirst(then func()) {
+	if a.flushGitSpaces() {
+		a.gitCommitDraft(func() { a.gitLater(320, then) })
+	}
+}
+
+// gitCommitDraft commits with the message in the panel. One that is written
+// while the commit is made stays for the next.
+func (a *App) gitCommitDraft(done func(), left ...func(node spacegit.CommitNode)) {
+	p := &a.gitPanel
+	root, title, body := p.repoRoot, p.commitMsg, p.commitBody
+	used := func() {
+		if d := p.drafts[root]; d.msg == title && d.body == body {
+			delete(p.drafts, root)
+		}
+		if p.repoRoot == root && p.commitMsg == title && p.commitBody == body {
+			p.commitMsg, p.commitBody, p.noteOpen = "", "", false
+		}
+	}
+	a.gitCommit(strings.TrimSpace(title), strings.TrimSpace(body), func(node spacegit.CommitNode) {
+		used()
+		if n := len(node.Renumbered); n > 0 {
+			a.notify("%s", renumberedNotice(n))
+		}
+		done()
+	}, func(node spacegit.CommitNode) {
+		used()
+		for _, fn := range left {
+			fn(node)
+		}
+	})
+}
+
+// gitWhy says why Git did not do something here, in plain words when it knows
+// some.
+func gitWhy(err error) string {
+	if why := gitKnown(err); why != "" {
+		return why
+	}
+	return err.Error()
+}
+
+func gitKnown(err error) string {
+	way, name := new(spacegit.InTheWayError), new(spacegit.NameError)
+	taken, open := new(spacegit.BranchTakenError), new(spacegit.BranchOpenError)
+	keep := new(gitKeepError)
+	switch {
+	case errors.As(err, &keep) && trashbin.TooLarge(err):
+		return fmt.Sprintf(i18n.T("「%s」超过 200 MB，「最近删除」不保留这么大的副本。"), gitFileName(keep.rel))
+	case errors.As(err, &way):
+		text := i18n.T("文件夹里已经有「%s」，而且它不在任何提交里。请先给它改名或移走，免得被覆盖。")
+		switch way.Is {
+		case spacegit.IsFolder:
+			text = i18n.T("「%s」在这里是文件夹，在那个版本里是文件。请先给它改名或移走，再试一次。")
+		case spacegit.IsNoFolder:
+			text = i18n.T("「%s」在那个版本里是文件夹，在这里不是。请先给它改名或移走，再试一次。")
+		}
+		return fmt.Sprintf(text, way.Path)
+	case errors.As(err, &open):
+		return fmt.Sprintf(i18n.T("分支「%s」正在另一个文件夹里使用：%s。请先在那边切换到别的分支。"), open.Name, open.Folder)
+	case errors.As(err, &name):
+		return fmt.Sprintf(i18n.T("那个版本里有一个文件叫「%s」，这台电脑不能用这样的名字。请先在别的电脑上给它改名。"), name.Path)
+	case errors.As(err, &taken):
+		return fmt.Sprintf(i18n.T("已经有分支「%s」，不能再用这个名字。"), taken.Name)
+	case errors.Is(err, spacegit.ErrUnfinished):
+		return i18n.T("另一个 Git 程序在这个文件夹里还有没做完的操作，例如合并。请先在那个程序里完成或取消。")
+	case errors.Is(err, spacegit.ErrBranchMoved):
+		return i18n.T("另一个 Git 程序刚刚在这个分支上提交过。请再试一次。")
+	case errors.Is(err, spacegit.ErrDirtyWorktree):
+		return i18n.T("文件夹里的内容刚刚又变了，还没有提交。请再试一次。")
+	case errors.Is(err, spacegit.ErrMergeHeadMoved):
+		return i18n.T("合并开始以后，另一个 Git 程序换了版本，这次合并接不上了。请放弃合并，再拉取一次。")
+	case errors.Is(err, spacegit.ErrShallow):
+		return i18n.T("这个文件夹里只有最近的提交，找不到两边共同的版本，所以不能合并。请先用别的 Git 程序取回全部提交。")
+	case errors.Is(err, spacegit.ErrDetached):
+		return i18n.T("现在不在任何分支上。请先新建一个分支，再推送或拉取。")
+	case errors.Is(err, spacegit.ErrFilters):
+		return i18n.T("这个仓库的文件要经过 Git LFS 这样的附加程序，ArcMD 还不支持。请改用别的 Git 程序。")
+	case errors.Is(err, spacegit.ErrNotSupported):
+		return i18n.T("这个仓库用了 ArcMD 还不支持的 Git 功能，例如只取回一部分文件。请改用别的 Git 程序。")
+	case errors.Is(err, spacegit.ErrSparse):
+		return i18n.T("这个文件夹里只取出了一部分文件，ArcMD 还不能在这里换版本或拉取。请改用别的 Git 程序。")
+	case errors.Is(err, spacegit.ErrBrokenBranch):
+		return i18n.T("有一个分支的记录损坏了，读不出它停在哪个提交，可能是断电造成的。请先用别的 Git 程序修复。")
+	}
+	if at := gitHeldFile(err); at != "" {
+		return fmt.Sprintf(i18n.T("不能改写「%s」，它可能正被别的程序使用。请关掉那个程序，再试一次。"), at)
+	}
+	return ""
+}
+
+// gitHeldFile returns the file that could not be written or removed because of
+// another program, or because of what it allows, if that is what err tells.
+func gitHeldFile(err error) string {
+	file, move := new(fs.PathError), new(os.LinkError)
+	at, why := "", error(nil)
+	switch {
+	case errors.As(err, &file):
+		at, why = file.Path, file.Err
+	case errors.As(err, &move):
+		at, why = move.New, move.Err
+	}
+	const sharing, locked = syscall.Errno(32), syscall.Errno(33) // on Windows
+	if errors.Is(why, fs.ErrPermission) || runtime.GOOS == "windows" && (why == sharing || why == locked) {
+		return filepath.Base(at)
+	}
+	return ""
+}
+
+// gitReason says in plain words why a push or a pull did not work, and whether
+// the settings of the remote may help.
+func gitReason(err error, cfg spacegit.RemoteConfig) (why string, remote bool) {
+	switch {
+	case errors.Is(err, spacegit.ErrRemoteOfSpaces):
+		return i18n.T("这个远端里是所有空间的共用仓库，不能连到单个空间。"), true
+	case errors.Is(err, spacegit.ErrRemoteOfSpace):
+		return i18n.T("这个远端里只有一个空间，共用仓库要用另一个空的远端。"), true
+	}
+	if why := gitKnown(err); why != "" {
+		return why, false
+	}
+	switch spacegit.ProblemOf(err) {
+	case spacegit.ProblemLogin:
+		switch cfg.AuthType {
+		case spacegit.AuthHTTPSToken:
+			return i18n.T("登录没有通过。访问令牌可能已经过期，换一个新的令牌再试一次。"), true
+		case spacegit.AuthSSHKey:
+			return i18n.T("登录没有通过。请检查这把密钥的公钥有没有加到远端的账号里。"), true
+		}
+		return i18n.T("这个仓库需要登录。请在远端设置里填写访问令牌或 SSH 密钥。"), true
+	case spacegit.ProblemSSHKey:
+		return i18n.T("私钥用不了。请检查私钥文件的位置和私钥密码。"), true
+	case spacegit.ProblemHostKey:
+		return i18n.T("这台电脑还不认识这个服务器。请先在终端里用 ssh 连接一次，再回来重试。"), false
+	case spacegit.ProblemNotFound:
+		return i18n.T("没有找到这个仓库，请检查地址有没有写错。"), true
+	case spacegit.ProblemTimeout:
+		return i18n.T("远端没有回应，请检查网络，稍后再试一次。"), false
+	case spacegit.ProblemUnreachable:
+		return i18n.T("连接不上远端，请检查网络和仓库地址。"), true
+	case spacegit.ProblemBehind:
+		return i18n.T("远端有这台电脑还没有的提交，先拉取，再推送。"), false
+	}
+	file := new(fs.PathError)
+	return err.Error(), !errors.As(err, &file)
+}
+
+func gitMisfit(err error) bool {
+	return errors.Is(err, spacegit.ErrRemoteOfSpaces) || errors.Is(err, spacegit.ErrRemoteOfSpace)
+}
+
+// gitFailureOf tells why a push or a pull failed.
+func gitFailureOf(kind gitBusy, err error, cfg spacegit.RemoteConfig) *gitFailure {
+	why, remote := gitReason(err, cfg)
+	return &gitFailure{
+		kind: kind, why: why, remote: remote, misfit: gitMisfit(err),
+		behind: kind == gitPushing && spacegit.ProblemOf(err) == spacegit.ProblemBehind,
+	}
+}
+
+// gitFailedAway tells that a push or a pull failed whose repository was left
+// before.
+func (a *App) gitFailedAway(root string, kind gitBusy, err error, cfg spacegit.RemoteConfig) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	f := gitFailureOf(kind, err, cfg)
+	if errors.Is(err, spacegit.ErrDirtyWorktree) {
+		f.why = i18n.T("拉取会更新文件夹里的文档，要先把现在的内容提交下来。")
+	}
+	switch {
+	case a.gitPanel.repoRoot == root:
+		a.gitPanel.failed = f
+	case kind == gitPulling:
+		a.notify("「%s」拉取失败。%v", a.gitNameOf(root), f.why)
+	default:
+		a.notify("「%s」推送失败。%v", a.gitNameOf(root), f.why)
 	}
 }
 
 func (a *App) gitInitRepo() {
-	root := a.gitRepoRoot()
-	if root == "" {
+	root, sp := a.gitRoot(), a.state.ActiveSpace()
+	a.gitInit(func(back bool) {
+		if a.gitRoot() != root {
+			return
+		}
+		title, sub := i18n.T("主目录里的空间都开启了 Git"), ""
+		if !a.gitShares(root) {
+			title = fmt.Sprintf(i18n.T("「%s」开启了 Git"), sp.Name)
+		}
+		if back {
+			sub = i18n.T("升级前的版本也找回来了")
+		}
+		a.gitToast(title, sub, "", nil)
+	})
+}
+
+// gitInit turns Git on, and runs then after that unless it fails. back says that
+// the repository from before is there again.
+func (a *App) gitInit(then func(back bool)) {
+	p := &a.gitPanel
+	root := a.gitRoot()
+	if root == "" || p.busy != gitIdle || !a.flushGitSpaces() {
 		return
 	}
-	remCfg := a.loadGitRemoteConfig(root)
-	finish := func(err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			a.gitPanel.lastErr = err.Error()
-			a.notify(i18n.T("初始化 Git 仓库失败：%v"), err)
-			a.gitPanel.revision++
-			a.modelChanged()
-			return
-		}
-		a.gitPanel.lastErr = ""
-		a.notify(i18n.T("已初始化 Git 仓库"))
-		a.requestGitScrollToBottom()
+	if spacegit.IsRepo(root) { // another program was faster
 		a.refreshGitPanel()
-		a.refreshTree()
+		return
 	}
-	run := func() error {
+	p.chosen = true
+	a.storeGitWay()
+	cfg, old := a.loadGitRemoteConfig(), ""
+	if sp := a.state.ActiveSpace(); !a.gitShares(root) && a.gitFolderOf(sp) != "" {
+		old = a.gitPutAway(sp)
+	}
+	if a.gitShares(root) {
+		if _, err := a.writeGitSpacesManifest(); err != nil {
+			a.notify("开启 Git 失败。%v", gitWhy(err))
+			return
+		}
+	}
+	start, act := a.gitClockNow(), spacegit.Activity{Kind: spacegit.ActivityInit, When: a.gitNow()}
+	failed := func(err error) {
+		if err != nil {
+			a.notify("开启 Git 失败。%v", gitWhy(err))
+		}
+	}
+	gitRun(a, gitStarting, func(_ context.Context, root string) error {
+		if old != "" { // its versions are there again
+			return gitPutBack(old, root)
+		}
 		if err := spacegit.Init(root); err != nil {
 			return err
 		}
-		if strings.TrimSpace(remCfg.URL) != "" {
-			_ = spacegit.SetRemote(root, remCfg.Name, remCfg.URL)
+		if strings.TrimSpace(cfg.URL) != "" {
+			_ = spacegit.SetRemote(root, cfg.Name, cfg.URL)
 		}
+		if tl, err := spacegit.BuildTimeline(root, 1); err == nil && len(tl.Nodes) > 0 {
+			act.Commit = tl.Nodes[0].Hash
+		}
+		_ = spacegit.LogActivity(root, act)
 		return nil
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			err := run()
-			post(func() { finish(err) })
-		}()
-		return
-	}
-	finish(run())
-}
-
-func (a *App) gitSubmitCommit() {
-	root := a.gitRepoRoot()
-	if root == "" || !a.gitPanel.snap.IsRepo {
-		return
-	}
-	if a.gitPanel.anim.busy() {
-		return
-	}
-	if a.gitPanel.snap.PendingMerge != nil && len(a.gitPanel.snap.PendingMerge.Conflicts) > 0 {
-		a.gitOpenNextConflict()
-		return
-	}
-	if a.gitPanel.syncTarget == 1 && strings.TrimSpace(a.gitPanel.snap.RemoteURL) == "" {
-		a.notify(i18n.T("请先配置远端仓库地址"))
-		a.openGitRemoteModal()
-		return
-	}
-
-	title := strings.TrimSpace(a.gitPanel.commitMsg)
-	body := strings.TrimSpace(a.gitPanel.commitBody)
-	if title == "" {
-		if a.gitPanel.snap.PendingMerge != nil {
-			title = fmt.Sprintf(i18n.T("合并 %s"), a.gitPanel.snap.PendingMerge.RemoteBranch)
-		} else if len(a.gitPanel.snap.Changes) > 0 {
-			title = fmt.Sprintf(i18n.T("更新 %d 个文件"), len(a.gitPanel.snap.Changes))
-		} else {
+	}, func(err error, d gitData) {
+		if failed(err); err != nil {
+			a.gitFree()
 			return
 		}
-	} else if len(a.gitPanel.snap.Changes) == 0 && a.gitPanel.snap.PendingMerge == nil {
+		a.gitLater(a.gitShownFor(start), func() {
+			a.refreshTree()
+			a.gitShowCards(d)
+			p.commits.filled, p.events.filled = true, true
+			a.gitLater(260, func() {
+				a.gitEnd(d, gitCue{})
+				if then != nil {
+					then(old != "")
+				}
+			})
+		})
+	}, failed)
+}
+
+// gitClockNow is the time motions go by.
+func (a *App) gitClockNow() time.Time {
+	if a.mainCtx != nil {
+		return a.mainCtx.Now()
+	}
+	return a.now
+}
+
+// gitCommit commits everything, a merge whose files are all decided too, and
+// runs done when that worked, or left when the repository was left meanwhile. An
+// empty title is one that counts the files.
+func (a *App) gitCommit(title, body string, done, left func(node spacegit.CommitNode)) {
+	p := &a.gitPanel
+	if !a.gitReady() {
 		return
 	}
-
-	a.flush()
-	pushAfter := a.gitPanel.syncTarget == 1 && a.gitPanel.snap.RemoteURL != ""
-	isMerge := a.gitPanel.snap.PendingMerge != nil
-
-	now := a.now
-	if a.mainCtx != nil {
-		now = a.mainCtx.Now()
-	}
-	a.gitPanel.lastErr = ""
-	a.gitPanel.rewindPending = ""
-	a.gitPanel.anim = gitAnimState{
-		phase:        gitAnimCommitting,
-		startedAt:    now,
-		pendingTitle: title,
-		isMerge:      isMerge,
-	}
-	a.requestGitScrollToBottom()
-	a.gitPanel.revision++
-	a.modelChanged()
-
-	remCfg := a.loadGitRemoteConfig(root)
-	ctx, opID := a.startGitCancelableOp()
-	run := func() (spacegit.CommitNode, bool, error) {
-		node, err := spacegit.CommitAll(root, title, body, "", "")
-		if err != nil {
-			return node, false, err
+	root := a.gitRoot()
+	if p.pending == nil && a.gitShares(root) {
+		if _, err := os.Stat(filepath.Join(root, spacegit.SpacesManifestFile)); err == nil {
+			_, _ = a.writeGitSpacesManifest()
 		}
-		if pushAfter {
-			if _, perr := spacegit.Push(ctx, root, remCfg); perr != nil {
-				return node, false, perr
+	}
+	begun, merging, locked := a.gitBegun(), p.pending, slices.Collect(maps.Keys(a.gitLockedRepoPaths()))
+	type result struct {
+		node spacegit.CommitNode
+		err  error
+	}
+	why := func(err error) string {
+		if name := new(spacegit.NameError); errors.As(err, &name) {
+			return fmt.Sprintf(i18n.T("Git 不能保存叫「%s」的文件，请先给它改名。"), name.Path)
+		}
+		return gitWhy(err)
+	}
+	merged := i18n.T("合并 %s")
+	titled := func(func() int) string { return title }
+	gitRun(a, gitCommitting, func(_ context.Context, root string) result {
+		if title == "" {
+			snap, err := spacegit.Status(root)
+			switch {
+			case err != nil:
+				return result{err: err}
+			case snap.PendingMerge != nil:
+				title = fmt.Sprintf(merged, snap.PendingMerge.RemoteBranch)
+			case len(snap.Changes) == 0:
+				return result{err: spacegit.ErrNothingToCommit}
+			default:
+				titled = func(files func() int) string {
+					n := files()
+					if n == 0 {
+						n = len(snap.Changes)
+					}
+					return gitPlural("更新 %d 个文件", n)
+				}
 			}
 		}
-		return node, pushAfter, nil
-	}
-	finish := func(node spacegit.CommitNode, pushed bool, err error) {
-		if a.gitPanel.opID != opID {
-			return
+		node, err := spacegit.CommitAllTitled(root, titled, body, "", "", locked...)
+		return result{node, err}
+	}, func(r result, d gitData) {
+		switch key := gitCommitKey(r.node.Hash); {
+		case r.err != nil:
+		case merging != nil:
+			p.commits.alias[key], p.events.alias[key] = gitMergeKey(merging), gitMergeKey(merging)
+		case begun != nil:
+			p.commits.alias[key] = gitStartKey(begun)
 		}
-		if a.gitPanel.cancelOp != nil {
-			a.gitPanel.cancelOp()
-			a.gitPanel.cancelOp = nil
-		}
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			// If local commit succeeded before push failed, clear composer and show push error.
-			if node.Hash != "" {
-				a.gitPanel.commitMsg = ""
-				a.gitPanel.commitBody = ""
-				a.gitPanel.showNoteInput = false
-				a.gitPanel.diffExpanded = false
+		if r.err == nil {
+			p.expanded, p.allFiles = "", false
+			if merging != nil {
+				a.reloadOpenDocsForGitSpaces(root) // the tables of databases were written anew
 			}
-			a.gitPanel.anim.phase = gitAnimIdle
-			a.gitPanel.lastErr = err.Error()
-			a.notify(i18n.T("Git 操作失败：%v"), err)
-			a.refreshGitPanel()
-			return
 		}
-		a.gitPanel.commitMsg = ""
-		a.gitPanel.commitBody = ""
-		a.gitPanel.showNoteInput = false
-		a.gitPanel.diffExpanded = false
-		a.refreshGitPanel()
-		a.triggerGitWave(node.Hash, isMerge)
-		if pushed && a.gitPanel.snap.RemoteName != "" {
-			a.notify(i18n.T("已推送到 %s"), a.gitPanel.snap.RemoteName)
-		}
-	}
-
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			node, pushed, err := run()
-			post(func() { finish(node, pushed, err) })
-		}()
-		return
-	}
-	node, pushed, err := run()
-	finish(node, pushed, err)
-}
-
-func (a *App) finalizeGitMergeCommit(mergedRel string) {
-	root := a.gitRepoRoot()
-	if root == "" {
-		return
-	}
-	now := a.now
-	if a.mainCtx != nil {
-		now = a.mainCtx.Now()
-	}
-	a.gitPanel.anim = gitAnimState{
-		phase:     gitAnimResolving,
-		startedAt: now,
-		isMerge:   true,
-	}
-	a.gitPanel.revision++
-	a.modelChanged()
-
-	finish := func(node spacegit.CommitNode, err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err == nil {
-			a.refreshGitPanel()
-			a.triggerGitWave(node.Hash, true)
-			a.notify(i18n.T("已合并"))
-		} else {
-			a.gitPanel.anim.phase = gitAnimReady
-			a.gitPanel.lastErr = err.Error()
-			a.refreshGitPanel()
-			a.notify(i18n.T("已完成「%s」的三栏合并并保存。"), vault.Title(mergedRel))
-		}
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			node, err := spacegit.CommitAll(root, "", "", "", "")
-			post(func() { finish(node, err) })
-		}()
-		return
-	}
-	node, err := spacegit.CommitAll(root, "", "", "", "")
-	finish(node, err)
-}
-
-func (a *App) gitPush() {
-	root := a.gitRepoRoot()
-	if root == "" || !a.gitPanel.snap.IsRepo {
-		return
-	}
-	if a.gitPanel.anim.busy() {
-		return
-	}
-	if a.gitPanel.snap.RemoteURL == "" {
-		a.openGitRemoteModal()
-		return
-	}
-	now := a.now
-	if a.mainCtx != nil {
-		now = a.mainCtx.Now()
-	}
-	a.gitPanel.anim = gitAnimState{phase: gitAnimPushing, startedAt: now}
-	a.gitPanel.lastErr = ""
-	a.requestGitScrollToBottom()
-	a.gitPanel.revision++
-	a.modelChanged()
-
-	remCfg := a.loadGitRemoteConfig(root)
-	ctx, opID := a.startGitCancelableOp()
-	finish := func(res spacegit.PushResult, err error) {
-		if a.gitPanel.opID != opID {
-			return
-		}
-		if a.gitPanel.cancelOp != nil {
-			a.gitPanel.cancelOp()
-			a.gitPanel.cancelOp = nil
-		}
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			a.gitPanel.anim.phase = gitAnimIdle
-			a.gitPanel.lastErr = err.Error()
-			a.notify(i18n.T("推送失败：%v"), err)
-			a.refreshGitPanel()
-			return
-		}
-		a.refreshGitPanel()
-		if res.UpToDate {
-			a.gitPanel.anim.phase = gitAnimIdle
-			a.notify(i18n.T("已是最新"))
-		} else {
-			a.triggerGitWave(a.gitPanel.snap.HeadHash, false)
-			a.notify(i18n.T("已推送到 %s"), res.Branch)
-		}
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			res, err := spacegit.Push(ctx, root, remCfg)
-			post(func() { finish(res, err) })
-		}()
-		return
-	}
-	res, err := spacegit.Push(ctx, root, remCfg)
-	finish(res, err)
-}
-
-func (a *App) gitPull() {
-	root := a.gitRepoRoot()
-	if root == "" || !a.gitPanel.snap.IsRepo {
-		return
-	}
-	if a.gitPanel.anim.busy() {
-		return
-	}
-	if a.gitPanel.snap.RemoteURL == "" {
-		a.openGitRemoteModal()
-		return
-	}
-	a.flush()
-	now := a.now
-	if a.mainCtx != nil {
-		now = a.mainCtx.Now()
-	}
-	a.gitPanel.anim = gitAnimState{phase: gitAnimPulling, startedAt: now}
-	a.gitPanel.lastErr = ""
-	a.requestGitScrollToBottom()
-	a.gitPanel.revision++
-	a.modelChanged()
-
-	remCfg := a.loadGitRemoteConfig(root)
-	ctx, opID := a.startGitCancelableOp()
-	finish := func(res spacegit.PullResult, err error) {
-		if a.gitPanel.opID != opID {
-			return
-		}
-		if a.gitPanel.cancelOp != nil {
-			a.gitPanel.cancelOp()
-			a.gitPanel.cancelOp = nil
-		}
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			a.gitPanel.anim.phase = gitAnimIdle
-			if errors.Is(err, spacegit.ErrDirtyWorktree) {
-				a.gitPanel.lastErr = i18n.T("请先提交或清理未提交的修改后再拉取。")
-				a.notify("%s", a.gitPanel.lastErr)
-			} else {
-				a.gitPanel.lastErr = err.Error()
-				a.notify(i18n.T("拉取失败：%v"), err)
-			}
-			a.refreshGitPanel()
-			return
-		}
-		a.reloadOpenDocsForGit()
-		a.refreshTreesAfterGit()
-		a.refreshGitPanel()
+		a.gitEnd(d, gitCue{})
 		switch {
-		case len(res.Conflicts) > 0:
-			a.gitPanel.anim = gitAnimState{
-				phase:    gitAnimConflict,
-				totalCnt: len(res.Conflicts),
-			}
-			a.requestGitScrollToBottom()
-			a.notify(i18n.T("发现 %d 处冲突，请解决后完成合并"), len(res.Conflicts))
-		case res.AutoMerged:
-			a.triggerGitWave(res.CommitHash, true)
-			a.notify(i18n.T("已自动合并远端变更"))
-		case res.FastForwarded:
-			a.triggerGitWave(res.CommitHash, false)
-			a.notify(i18n.T("已拉取最新变更"))
+		case r.err == nil:
+			done(r.node)
+		case errors.Is(r.err, spacegit.ErrNothingToCommit):
+			a.gitToast(i18n.T("没有要提交的改动"), "", "", nil)
+		case merging != nil:
+			p.failed = &gitFailure{kind: gitCommitting, why: gitWhy(r.err), final: errors.Is(r.err, spacegit.ErrMergeHeadMoved)}
 		default:
-			a.gitPanel.anim.phase = gitAnimIdle
-			a.notify(i18n.T("已是最新"))
+			a.notify("提交失败。%v", why(r.err))
 		}
-		a.gitPanel.revision++
-		a.modelChanged()
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			res, err := spacegit.Pull(ctx, root, remCfg)
-			post(func() { finish(res, err) })
-		}()
-		return
-	}
-	res, err := spacegit.Pull(ctx, root, remCfg)
-	finish(res, err)
+	}, func(r result) {
+		switch {
+		case r.err == nil:
+			left(r.node)
+		case !errors.Is(r.err, spacegit.ErrNothingToCommit):
+			a.notify("「%s」提交失败。%v", a.gitNameOf(root), why(r.err))
+		}
+	})
 }
 
-func (a *App) gitAbortMerge() {
-	root := a.gitRepoRoot()
-	if root == "" {
+// gitSubmitCommit is the button below the message.
+func (a *App) gitSubmitCommit() {
+	p := &a.gitPanel
+	if !a.gitReady() {
 		return
 	}
-	finish := func(err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			a.gitPanel.lastErr = err.Error()
-			a.notify(i18n.T("放弃合并失败：%v"), err)
-			a.gitPanel.revision++
-			a.modelChanged()
-			return
-		}
-		a.gitPanel.anim.phase = gitAnimIdle
-		a.gitPanel.conflictPop = false
-		a.reloadOpenDocsForGit()
-		a.refreshTreesAfterGit()
-		a.refreshGitPanel()
-		a.notify(i18n.T("已放弃合并"))
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			err := spacegit.AbortMerge(root)
-			post(func() { finish(err) })
-		}()
+	if a.gitPanelConflictCount() > 0 {
+		a.settleNext(mergeGit)
 		return
 	}
-	finish(spacegit.AbortMerge(root))
+	if p.pushAfter && p.snap.RemoteURL == "" {
+		a.notify("请先设置远端，再提交并推送。")
+		a.openGitRemoteModal()
+		return
+	}
+	if !a.flushGitSpaces() {
+		return
+	}
+	if !p.pushAfter {
+		a.gitCommitDraft(func() {})
+		return
+	}
+	root, act := a.gitRoot(), a.gitPushAct()
+	a.gitCommitDraft(func() {
+		act := a.gitPushAct()
+		a.gitLater(160, func() { a.gitStartPush(true) }, func() { a.gitPushLeft(root, act) })
+	}, func(node spacegit.CommitNode) {
+		act.Count, act.Head = act.Count+1, node.Hash
+		a.gitPushLeft(root, act)
+	})
 }
 
-func (a *App) gitResolveBinaryConflict(rel string, chooseRemote bool) {
-	root := a.gitRepoRoot()
-	if root == "" {
+// gitFinishMerge commits a merge once nothing of it is left to decide.
+func (a *App) gitFinishMerge() {
+	p := &a.gitPanel
+	if !a.gitReady() || a.gitPanelConflictCount() > 0 || p.snap.PendingMerge == nil {
 		return
 	}
-	finish := func(remaining []spacegit.MergeConflict, err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			a.gitPanel.lastErr = err.Error()
-			a.notify(i18n.T("保存合并结果失败：%v"), err)
-			a.gitPanel.revision++
-			a.modelChanged()
-			return
-		}
-		if a.gitPanel.snap.PendingMerge != nil {
-			a.gitPanel.snap.PendingMerge.Conflicts = remaining
-		}
-		a.reloadOpenDocsForGit()
-		a.refreshTreesAfterGit()
-		if len(remaining) > 0 {
-			a.refreshGitPanel()
-			a.notify(i18n.T("已解决「%s」，剩余 %d 处冲突"), path.Base(rel), len(remaining))
-			return
-		}
-		a.finalizeGitMergeCommit(rel)
+	n, by := 0, ""
+	if p.pending != nil {
+		n, by = p.pending.Count, p.pending.RemoteAuthor
 	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			rem, err := spacegit.ResolveBinaryConflict(root, rel, chooseRemote)
-			post(func() { finish(rem, err) })
-		}()
-		return
-	}
-	rem, err := spacegit.ResolveBinaryConflict(root, rel, chooseRemote)
-	finish(rem, err)
+	a.gitCommit("", "", func(node spacegit.CommitNode) {
+		a.gitLater(420, func() { a.gitMergedToast(n, by, len(node.Renumbered)) })
+	}, func(spacegit.CommitNode) {})
 }
 
-func (a *App) gitDiscardFile(rel string) {
-	root := a.gitRepoRoot()
-	if root == "" {
-		return
+func (a *App) gitMergedToast(n int, by string, renumbered int) {
+	sub := ""
+	if n > 0 && by != "" {
+		sub = gitPlural("来自 %s 的 %d 个提交", by, n)
 	}
-	finish := func(err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			a.gitPanel.lastErr = err.Error()
-			a.notify(i18n.T("放弃修改失败：%v"), err)
-			a.gitPanel.revision++
-			a.modelChanged()
-			return
-		}
-		// Reload open buffers from restored disk state or retire deleted untracked docs.
-		a.reloadOpenDocsForGit()
-		a.refreshTreesAfterGit()
-		a.refreshGitPanel()
-		a.notify(i18n.T("已放弃「%s」的未提交修改"), path.Base(rel))
+	if renumbered > 0 {
+		sub = renumberedNotice(renumbered)
 	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			err := spacegit.DiscardFile(root, rel)
-			post(func() { finish(err) })
-		}()
-		return
-	}
-	finish(spacegit.DiscardFile(root, rel))
+	a.gitToast(i18n.T("合并完成，已经自动提交"), sub, i18n.T("推送"), a.gitPush)
 }
 
-func (a *App) gitRewind(commitHash string, commitFirst bool) {
-	root := a.gitRepoRoot()
-	if root == "" {
-		return
+// gitNeedsBranch has the user start a branch when the open version is on none:
+// a push or a pull would not know where to.
+func (a *App) gitNeedsBranch() bool {
+	if !a.gitPanel.snap.Detached {
+		return false
 	}
-	if a.gitPanelConflictCount() > 0 || a.gitPanel.anim.busy() {
-		return
+	a.showGitPanel()
+	a.openBranchCard()
+	a.gitToast(i18n.T("现在不在任何分支上"), i18n.T("新建一个分支，就可以推送和拉取了"), "", nil)
+	return true
+}
+
+func (a *App) gitPush() { a.gitStartPush(false) }
+
+// gitPushAct is what the activity tells of a push that begins now.
+func (a *App) gitPushAct() spacegit.Activity {
+	p := &a.gitPanel
+	return spacegit.Activity{
+		Kind: spacegit.ActivityPush, When: a.gitNow(), Branch: p.snap.Branch, Remote: p.snap.RemoteName,
+		Count: p.timeline.Ahead, Head: p.snap.HeadHash, Author: p.author,
 	}
-	a.flush()
-	if !commitFirst && len(a.gitPanel.snap.Changes) > 0 {
-		a.gitPanel.rewindPending = commitHash
-		a.gitPanel.revision++
-		a.modelChanged()
-		return
+}
+
+func gitPushNow(ctx context.Context, root string, cfg spacegit.RemoteConfig, act spacegit.Activity) (spacegit.PushResult, error) {
+	res, err := spacegit.Push(ctx, root, cfg)
+	switch {
+	case err == nil:
+	case errors.Is(err, context.Canceled):
+		act.Result = spacegit.ActivityCanceled
+	default:
+		act.Result = spacegit.ActivityFailed
 	}
-	a.gitPanel.rewindPending = ""
-	run := func() (string, error) {
-		if commitFirst {
-			if _, err := spacegit.CommitAll(root, i18n.T("回退前自动检查点"), "", "", ""); err != nil && !errors.Is(err, spacegit.ErrNothingToCommit) {
-				return "", err
-			}
+	_ = spacegit.LogActivity(root, act)
+	return res, err
+}
+
+// gitPushLeft pushes what was committed for that in a repository that was left
+// before the push began.
+func (a *App) gitPushLeft(root string, act spacegit.Activity) {
+	p := &a.gitPanel
+	if p.rested != nil {
+		return // the app is closing
+	}
+	cfg := a.loadGitRemoteConfigForRoot(root)
+	ctx, cancel := context.WithCancel(context.Background())
+	p.running[root]++
+	if p.repoRoot == root {
+		p.busy, p.op, p.cancelOp, p.left = gitPushing, &gitOp{act}, cancel, true
+	} else {
+		p.away[root] = gitAway{gitPushing, &gitOp{act}, cancel}
+	}
+	a.inBackground(func() func() {
+		defer cancel()
+		_, err := gitPushNow(ctx, root, cfg, act)
+		return func() {
+			a.gitEnded(root)
+			a.gitBack(root)
+			a.gitFailedAway(root, gitPushing, err, cfg)
+			a.gitRest()
 		}
-		return spacegit.RewindToCommit(root, commitHash)
+	})
+}
+
+// gitStartPush pushes the current branch. The activity tells it from the
+// start, and then how it ended.
+func (a *App) gitStartPush(committed bool) {
+	p := &a.gitPanel
+	root := a.gitRoot()
+	if !a.gitReady() || !p.snap.HasHead || p.snap.PendingMerge != nil || a.gitNeedsBranch() {
+		return
 	}
-	finish := func(newBranch string, err error) {
-		if a.gitRepoRoot() != root {
+	if p.snap.RemoteURL == "" {
+		a.openGitRemoteModal()
+		return
+	}
+	cfg, start, act := a.loadGitRemoteConfig(), a.gitClockNow(), a.gitPushAct()
+	p.op = &gitOp{act}
+	a.gitRows(gitCue{})
+	away := func(err error) { a.gitFailedAway(root, gitPushing, err, cfg) }
+	var res spacegit.PushResult
+	gitRun(a, gitPushing, func(ctx context.Context, root string) (err error) {
+		res, err = gitPushNow(ctx, root, cfg, act)
+		return err
+	}, func(err error, d gitData) {
+		if errors.Is(err, context.Canceled) {
+			a.gitEnd(d, gitCue{})
 			return
 		}
-		if err != nil {
-			if errors.Is(err, spacegit.ErrDirtyWorktree) {
-				a.gitPanel.rewindPending = commitHash
-				a.gitPanel.revision++
-				a.modelChanged()
+		a.gitLater(a.gitShownFor(start), func() {
+			if err != nil {
+				p.failed = gitFailureOf(gitPushing, err, cfg)
+				a.gitEnd(d, gitCue{})
 				return
 			}
-			a.gitPanel.lastErr = err.Error()
-			a.notify(i18n.T("回退失败：%v"), err)
-			a.gitPanel.revision++
-			a.modelChanged()
-			return
-		}
-		a.reloadOpenDocsForGit()
-		a.refreshTreesAfterGit()
-		a.refreshGitPanel()
-		a.triggerGitWave(commitHash, false)
-		a.notify(i18n.T("已切换到新分支 %s"), newBranch)
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			nb, err := run()
-			post(func() { finish(nb, err) })
-		}()
-		return
-	}
-	nb, err := run()
-	finish(nb, err)
+			n := float32(p.commits.ups())
+			drop := min(200, 1200/max(1, n))
+			a.gitShowRows(d, gitCue{drop: drop})
+			a.gitLater(n*drop+200, func() {
+				a.gitEnd(d, gitCue{})
+				switch {
+				case committed:
+					a.gitToast(fmt.Sprintf(i18n.T("已提交并推送到 %s"), act.Remote), "", "", nil)
+				case res.UpToDate:
+					a.gitToast(i18n.T("没有要推送的提交"), "", "", nil)
+				}
+			})
+		}, func() { away(err) })
+	}, away)
 }
 
-func (a *App) gitSwitchBranch(name string) {
-	root := a.gitRepoRoot()
-	if root == "" {
+// gitPull brings in what the remote has: its commits come in one after
+// another, then the merge when this machine has commits of its own.
+func (a *App) gitPull() {
+	p := &a.gitPanel
+	root := a.gitRoot()
+	if !a.gitReady() || p.snap.PendingMerge != nil || a.gitNeedsBranch() {
 		return
 	}
-	a.flush()
-	finish := func(err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			if errors.Is(err, spacegit.ErrDirtyWorktree) {
-				a.notify(i18n.T("请先提交或清理未提交的修改后再切换分支。"))
-			} else {
-				a.notify(i18n.T("切换分支失败：%v"), err)
+	if p.snap.RemoteURL == "" {
+		a.openGitRemoteModal()
+		return
+	}
+	if !a.flushGitSpaces() {
+		return
+	}
+	ask := func(n int) {
+		a.gitAskCommit(n, i18n.T("拉取会更新文件夹里的文档，要先把现在的内容提交下来。"), i18n.T("提交并拉取"), ui.Element{}, a.gitPull)
+	}
+	if n := len(p.snap.Changes); n > 0 {
+		ask(n)
+		return
+	}
+	cfg, start := a.loadGitRemoteConfig(), a.gitClockNow()
+	head, locked := p.snap.HeadHash, slices.Collect(maps.Keys(a.gitLockedRepoPaths()))
+	type result struct {
+		spacegit.PullResult
+		count int
+		by    string
+		err   error
+	}
+	cfg.MergeTitle = i18n.T("合并 %s")
+	away := func(r result) { a.gitFailedAway(root, gitPulling, r.err, cfg) }
+	gitRun(a, gitPulling, func(ctx context.Context, root string) result {
+		res, err := spacegit.Pull(ctx, root, cfg, locked...)
+		r := result{PullResult: res, err: err}
+		if err == nil && res.CommitHash != "" {
+			r.count, _ = spacegit.CommitsAfter(root, head, res.CommitHash)
+			if res.AutoMerged {
+				r.count-- // the merge itself
 			}
+		}
+		return r
+	}, func(r result, d gitData) {
+		if errors.Is(r.err, context.Canceled) {
+			a.gitEnd(d, gitCue{})
 			return
 		}
-		a.requestGitScrollToBottom()
-		a.reloadOpenDocsForGit()
-		a.refreshTreesAfterGit()
-		a.refreshGitPanel()
-		a.notify(i18n.T("已切换到分支 %s"), name)
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			err := spacegit.SwitchBranch(root, name)
-			post(func() { finish(err) })
-		}()
-		return
-	}
-	finish(spacegit.SwitchBranch(root, name))
+		a.gitLater(a.gitShownFor(start), func() {
+			switch {
+			case errors.Is(r.err, spacegit.ErrDirtyWorktree):
+				a.gitEnd(d, gitCue{})
+				ask(len(d.snap.Changes))
+				return
+			case r.err != nil:
+				p.failed = gitFailureOf(gitPulling, r.err, cfg)
+				a.gitEnd(d, gitCue{})
+				return
+			case r.NoBranch:
+				a.gitEnd(d, gitCue{})
+				a.gitNoBranchToast(r.Others)
+				return
+			case r.AlreadyUpToDate:
+				a.gitEnd(d, gitCue{})
+				a.gitToast(i18n.T("远端没有新提交"), "", "", nil)
+				return
+			}
+			a.refreshTree()
+			known := map[string]bool{}
+			for _, n := range p.timeline.Nodes {
+				known[n.Hash] = true
+			}
+			fresh, people := 0, []string{}
+			for _, n := range d.timeline.Nodes {
+				if known[n.Hash] {
+					continue
+				}
+				fresh++
+				if n.Hash != r.CommitHash || r.FastForwarded {
+					people = append(people, n.Author)
+				}
+			}
+			if d.pending != nil {
+				fresh++
+			}
+			gap := min(620, 1900/max(1, float32(fresh)))
+			a.gitShowRows(d, gitCue{gap: gap})
+			a.gitLater(gap*float32(fresh), func() {
+				a.gitEnd(d, gitCue{})
+				by := gitPeople(people)
+				switch {
+				case r.AutoMerged:
+					a.gitMergedToast(r.count, by, len(r.Renumbered))
+				case r.FastForwarded:
+					sub := ""
+					if by != "" {
+						sub = fmt.Sprintf(i18n.T("来自 %s"), by)
+					}
+					a.gitToast(gitPlural("已拉取 %d 个新提交", r.count), sub, "", nil)
+				case len(r.Renumbered) > 0:
+					a.gitToast(renumberedNotice(len(r.Renumbered)), "", "", nil)
+				}
+			})
+		}, func() { away(r) })
+	}, away)
 }
 
-func (a *App) gitCreateBranch() {
-	root := a.gitRepoRoot()
-	if root == "" {
+// gitNoBranchToast tells that the remote has nothing for the current branch,
+// only others.
+func (a *App) gitNoBranchToast(others []string) {
+	p := &a.gitPanel
+	title, sub, action := i18n.T("远端还没有内容"), "", ""
+	if len(others) > 0 {
+		title = fmt.Sprintf(i18n.T("远端还没有 %s 分支"), p.snap.Branch)
+		sub = fmt.Sprintf(i18n.T("那里有：%s"), strings.Join(others[:min(3, len(others))], i18n.T("、")))
+		if len(others) > 3 {
+			sub = gitPlural("那里有：%s 等 %d 个分支", strings.Join(others[:3], i18n.T("、")), len(others))
+		}
+	}
+	if p.snap.HasHead {
+		action = i18n.T("推送")
+	}
+	a.gitToast(title, sub, action, a.gitPush)
+}
+
+// gitPeople names those who made commits, each once.
+func gitPeople(authors []string) string {
+	var names []string
+	for _, n := range authors {
+		if n != "" && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	if len(names) > 3 {
+		return gitPlural("%s 等 %d 人", names[0], len(names))
+	}
+	return strings.Join(names, i18n.T("、"))
+}
+
+// gitAbortMerge takes the files back to what they were before the pull. What
+// was changed since, the decided conflicts too, is kept in 最近删除 first.
+func (a *App) gitAbortMerge() {
+	p := &a.gitPanel
+	if !a.gitReady() || p.snap.PendingMerge == nil || !a.flushGitSpaces() {
 		return
 	}
-	name := strings.TrimSpace(a.gitPanel.newBranchName)
-	if name == "" {
-		return
+	kept, keep := a.gitKeepsGlobal()
+	gone := func() string {
+		if len(kept) == 0 {
+			return i18n.T("文档回到了拉取之前的样子")
+		}
+		return gitPlural("文档回到了拉取之前的样子，合并时改过的 %d 篇在「最近删除」里", len(kept))
 	}
-	finish := func(err error) {
-		if a.gitRepoRoot() != root {
+	gitRun(a, gitWorking, func(_ context.Context, root string) error {
+		return spacegit.AbortMerge(root, keep)
+	}, func(err error, d gitData) {
+		a.refreshTree()
+		a.gitEnd(d, gitCue{drop: 45})
+		if err != nil {
+			a.notify("放弃合并失败。%v", gitWhy(err))
 			return
+		}
+		a.gitToast(i18n.T("已放弃合并"), gone(), "", nil)
+	}, func(err error) {
+		switch {
+		case err != nil:
+			a.notify("放弃合并失败。%v", gitWhy(err))
+		case len(kept) > 0:
+			a.notify("%s", gone())
+		}
+	})
+}
+
+// gitKeepError tells which file could not be copied to 最近删除.
+type gitKeepError struct {
+	rel string
+	err error
+}
+
+func (e *gitKeepError) Error() string { return e.rel + ": " + e.err.Error() }
+func (e *gitKeepError) Unwrap() error { return e.err }
+
+// gitKeeps returns what copies a file of sp to 最近删除 before Git replaces it,
+// and the files it copied.
+func (a *App) gitKeeps(sp *space.Space) (kept map[string]bool, keep func(rel string) error) {
+	bin, id, name, root := a.bin, sp.ID, sp.Name, sp.Root
+	kept = map[string]bool{}
+	return kept, func(rel string) error {
+		if _, err := bin.AddFile(id, name, root, rel, time.Now()); err != nil {
+			return &gitKeepError{rel, err}
+		}
+		kept[rel] = true
+		return nil
+	}
+}
+
+// gitAskDiscard asks before the changes of a file are thrown away. The answer
+// is about what the file holds when it is asked, and not about what is written
+// while the question is open.
+func (a *App) gitAskDiscard(rel string, from ui.Element) {
+	repoRel := a.gitNormalizeRepoRel(rel)
+	ch, ok := a.gitChange(repoRel)
+	if !ok || !a.gitReady() {
+		return
+	}
+	sp, docRel, inSpace := a.gitResolveRepoPath(repoRel)
+	if inSpace && sp != nil {
+		if d := a.residentDocument(sp.ID, docRel); d != nil && a.autosaveEnabled() && (!a.flushDocs([]*document{d}) || d.rel != docRel) {
+			return
+		}
+	}
+	asked := a.gitRepoStamp(repoRel)
+	text := i18n.T("文档会变回上次提交的样子。现在的内容会放进「最近删除」，30 天内可以找回。")
+	switch ch.Status {
+	case spacegit.StatusAdded, spacegit.StatusUntracked:
+		text = i18n.T("这个文件还没有提交过，放弃后会移到废纸篓，30 天内也可以在「最近删除」里找回。")
+	case spacegit.StatusDeleted:
+		text = i18n.T("文件会恢复成上次提交的样子。")
+	}
+	a.gitAsk(gitQuestion{
+		title: fmt.Sprintf(i18n.T("放弃「%s」的改动？"), gitFileName(repoRel)), text: text,
+		action: i18n.T("放弃改动"), danger: true, run: func() {
+			if a.gitRepoStamp(repoRel) != asked {
+				a.gitNotDiscarded(repoRel, spacegit.ErrDirtyWorktree)
+				return
+			}
+			a.gitDiscardFile(repoRel)
+		},
+	}, from)
+}
+
+func (a *App) gitRepoStamp(repoRel string) string {
+	if sp, docRel, ok := a.gitResolveRepoPath(repoRel); ok && sp != nil {
+		return a.gitStamp(sp, docRel)
+	}
+	full, _ := vault.Resolve(a.gitRoot(), repoRel)
+	return fileStamp(full)
+}
+
+// fileStamp is another one after each change of the file at full, and empty when
+// there is none.
+func fileStamp(full string) string {
+	info, err := os.Lstat(full)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprint(info.Size(), info.ModTime().UnixNano())
+}
+
+// gitStamp is another one after each change of a file, also after what is typed
+// in its document and not saved. It is empty when there is no file.
+func (a *App) gitStamp(sp *space.Space, rel string) string {
+	stamp := ""
+	if full, err := vault.Resolve(sp.Root, rel); err == nil {
+		if info, err := os.Lstat(full); err == nil {
+			stamp = fmt.Sprint(info.Size(), info.ModTime().UnixNano())
+		}
+	}
+	if d := a.residentDocument(sp.ID, rel); d != nil && d.hasUnsavedChanges() {
+		stamp += fmt.Sprint(" ", d.mdzRevision(), d.ed.Revision(), d.text())
+	}
+	return stamp
+}
+
+func (a *App) gitChange(rel string) (spacegit.FileChange, bool) {
+	i, ok := a.gitPanel.changeAt[a.gitNormalizeRepoRel(rel)]
+	if !ok {
+		return spacegit.FileChange{}, false
+	}
+	return a.gitPanel.snap.Changes[i], true
+}
+
+// gitNotDiscarded says why the changes of a file are still there.
+func (a *App) gitNotDiscarded(rel string, err error) {
+	if errors.Is(err, spacegit.ErrDirtyWorktree) {
+		a.notify("「%s」刚刚又改过，没有放弃它的改动。", gitFileName(rel))
+		return
+	}
+	a.notify("放弃「%s」的改动失败。%v", gitFileName(rel), gitWhy(err))
+}
+
+// gitDiscardFile takes a file back to the last commit. What it held is copied
+// to 最近删除 first, and 撤销 puts it back. A document that waits for its title
+// is not named by it now.
+func (a *App) gitDiscardFile(rel string) {
+	repoRoot := a.gitRoot()
+	repoRel := a.gitNormalizeRepoRel(rel)
+	if !a.gitReady() || repoRoot == "" || repoRel == "" || a.gitPanel.snap.PendingMerge != nil {
+		return
+	}
+	sp, docRel, inSpace := a.gitResolveRepoPath(repoRel)
+	if inSpace && sp != nil && !a.saveEach([]*document{a.residentDocument(sp.ID, docRel)}, a.saveCurrent) {
+		return
+	}
+	ch, ok := a.gitChange(repoRel)
+	var full string
+	var err error
+	if inSpace && sp != nil {
+		full, err = vault.Resolve(sp.Root, docRel)
+	} else {
+		full, err = vault.Resolve(repoRoot, repoRel)
+	}
+	if !ok || err != nil {
+		return
+	}
+	var was []byte
+	var kept trashbin.Item
+	switch ch.Status {
+	case spacegit.StatusAdded, spacegit.StatusUntracked:
+		if inSpace && sp != nil {
+			a.gitDiscardNew(sp, repoRel, docRel, full)
+			return
+		}
+		a.gitDiscardNewRootFile(repoRel, full)
+		return
+	case spacegit.StatusDeleted:
+		if inSpace && sp != nil {
+			if is := vault.Spelling(sp.Root, docRel); is != docRel {
+				a.notify("「%s」没有被删除，它现在叫「%s」。", docRel, is)
+				return
+			}
+		} else if is := vault.Spelling(repoRoot, repoRel); is != repoRel {
+			a.notify("「%s」没有被删除，它现在叫「%s」。", repoRel, is)
+			return
+		}
+		if info, err := os.Lstat(full); err == nil && !info.IsDir() { // only Git leaves it out
+			a.notify("「%s」还在文件夹里，不需要恢复。", gitFileName(repoRel))
+			return
+		}
+	default:
+		if was, err = spacegit.ReadFile(full); err == nil && inSpace && sp != nil {
+			kept, err = a.bin.AddFile(sp.ID, sp.Name, sp.Root, docRel, time.Now())
 		}
 		if err != nil {
-			a.gitPanel.lastErr = err.Error()
-			a.notify(i18n.T("新建分支失败：%v"), err)
-			a.gitPanel.revision++
-			a.modelChanged()
+			a.notify("没有放弃「%s」的改动，因为现在的内容留不下副本。%v", gitFileName(repoRel), gitWhy(&gitKeepError{repoRel, err}))
 			return
 		}
-		a.gitPanel.newBranchOpen = false
-		a.gitPanel.newBranchName = ""
-		a.refreshGitPanel()
-		a.notify(i18n.T("已创建并切换到分支 %s"), name)
 	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			err := spacegit.CreateBranch(root, name)
-			post(func() { finish(err) })
-		}()
+	type result struct {
+		undo  func() error
+		clean []byte // what the file holds once its changes are gone
+		err   error
+	}
+	failed := func(r result) {
+		if r.err != nil {
+			a.gitNotDiscarded(repoRel, r.err)
+		}
+	}
+	gitRun(a, gitWorking, func(_ context.Context, root string) result {
+		undo, err := spacegit.DiscardFile(root, repoRel, was)
+		if err != nil {
+			return result{err: err}
+		}
+		clean, _ := os.ReadFile(full)
+		return result{undo: undo, clean: clean}
+	}, func(r result, d gitData) {
+		if inSpace && sp != nil {
+			a.gitFileChanged(sp, docRel)
+		} else {
+			a.refreshTree()
+		}
+		a.gitEnd(d, gitCue{})
+		if r.err != nil {
+			failed(r)
+			return
+		}
+		a.gitToast(fmt.Sprintf(i18n.T("已放弃「%s」的改动"), gitFileName(repoRel)), "", i18n.T("撤销"), func() {
+			if ch.Status != spacegit.StatusDeleted {
+				a.gitTakeBack(sp, repoRel, docRel, r.undo, kept)
+				return
+			}
+			if now, err := os.ReadFile(full); err != nil || (inSpace && sp != nil && a.gitTyped(sp, docRel)) || !bytes.Equal(now, r.clean) {
+				a.notify("「%s」又改过了，没有撤销。", gitFileName(repoRel))
+				return
+			}
+			if err := a.trashItem(full); err != nil {
+				a.notify("撤销失败。%v", err)
+				return
+			}
+			if inSpace && sp != nil {
+				a.forgetRemovedFile(sp, docRel)
+				a.gitFileChanged(sp, docRel)
+			}
+			a.refreshGitPanel()
+		})
+	}, failed)
+}
+
+func (a *App) gitDiscardNewRootFile(repoRel, full string) {
+	was := fileStamp(full)
+	discard := func(err error) bool {
+		if err == nil && fileStamp(full) != was {
+			err = spacegit.ErrDirtyWorktree
+		}
+		if err != nil {
+			a.gitNotDiscarded(repoRel, err)
+			return false
+		}
+		if err := a.trashItem(full); err != nil {
+			a.notify("将 %s 移到废纸篓失败。%v", path.Base(repoRel), saveProblem(err))
+			return false
+		}
+		return true
+	}
+	gitRun(a, gitWorking, func(_ context.Context, root string) error { return spacegit.Unlist(root, repoRel) }, func(err error, d gitData) {
+		gone := discard(err)
+		if gone {
+			d.dropGone(a.gitRoot())
+		}
+		a.gitEnd(d, gitCue{})
+		if gone {
+			a.gitToast(fmt.Sprintf(i18n.T("已放弃「%s」的改动"), gitFileName(repoRel)), i18n.T("文件在系统的废纸篓里"), "", nil)
+		}
+	}, func(err error) { _ = discard(err) })
+}
+
+// gitTyped reports whether something was typed in a file that it does not hold
+// yet.
+func (a *App) gitTyped(sp *space.Space, rel string) bool {
+	if sp == nil {
+		return false
+	}
+	d := a.residentDocument(sp.ID, rel)
+	return d != nil && d.hasUnsavedChanges()
+}
+
+// gitTakeBack puts the discarded changes of a file back with undo.
+func (a *App) gitTakeBack(sp *space.Space, repoRel, docRel string, undo func() error, kept trashbin.Item) {
+	if !a.gitReady() {
 		return
 	}
-	finish(spacegit.CreateBranch(root, name))
+	if sp != nil && a.gitTyped(sp, docRel) {
+		undo = func() error { return spacegit.ErrDirtyWorktree }
+	}
+	told := func(err error) {
+		switch {
+		case errors.Is(err, spacegit.ErrDirtyWorktree):
+			a.notify("「%s」又改过了，没有撤销。放弃的内容在「最近删除」里。", gitFileName(repoRel))
+		case err != nil:
+			a.notify("撤销失败。%v", gitWhy(err))
+		case kept.ID != "":
+			_ = a.bin.Forget(kept)
+		}
+	}
+	gitRun(a, gitWorking, func(context.Context, string) error { return undo() }, func(err error, d gitData) {
+		if sp != nil {
+			a.gitFileChanged(sp, docRel)
+		}
+		a.gitEnd(d, gitCue{})
+		told(err)
+	}, told)
+}
+
+// gitDiscardNew moves a file that was never committed to the trash. Git goes
+// first: when it cannot let go of the file, or has committed it meanwhile, the
+// file stays, with its pins, its lock and its comments.
+func (a *App) gitDiscardNew(sp *space.Space, repoRel, docRel, full string) {
+	repoRoot, was := a.gitRoot(), a.gitStamp(sp, docRel)
+	var kept trashbin.Item
+	discard := func(err error) bool {
+		if err == nil && a.gitStamp(sp, docRel) != was {
+			err = spacegit.ErrDirtyWorktree
+		}
+		if err != nil {
+			a.gitNotDiscarded(repoRel, err)
+			return false
+		}
+		var ok bool
+		kept, ok = a.gitTrashFile(sp, docRel, full)
+		return ok
+	}
+	gitRun(a, gitWorking, func(_ context.Context, root string) error { return spacegit.Unlist(root, repoRel) }, func(err error, d gitData) {
+		gone := discard(err)
+		if gone {
+			d.dropGone(a.gitRoot())
+		}
+		a.gitFileChanged(sp, docRel)
+		a.gitEnd(d, gitCue{})
+		if !gone {
+			return
+		}
+		done := fmt.Sprintf(i18n.T("已放弃「%s」的改动"), gitFileName(repoRel))
+		if kept.ID == "" {
+			a.gitToast(done, i18n.T("文件在系统的废纸篓里"), "", nil)
+			return
+		}
+		a.gitToast(done, "", i18n.T("撤销"), func() {
+			if at, err := a.restoreTrashItem(sp, kept); at == "" {
+				a.notify("恢复「%s」失败。%v", gitFileName(repoRel), err)
+				return
+			}
+			a.gitFileChanged(sp, docRel)
+			a.refreshGitPanel()
+		})
+	}, func(err error) {
+		if discard(err) {
+			a.gitFileChanged(sp, docRel)
+			a.gitBack(repoRoot)
+		}
+	})
+}
+
+// dropGone takes the new files out of d that went after it was read, such as a
+// document with its pictures.
+func (d *gitData) dropGone(root string) {
+	snap := &d.snap
+	snap.TotalAdded, snap.TotalRemoved = 0, 0
+	snap.Changes = slices.DeleteFunc(snap.Changes, func(ch spacegit.FileChange) bool {
+		if ch.Status == spacegit.StatusAdded || ch.Status == spacegit.StatusUntracked {
+			if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(ch.Path))); errors.Is(err, fs.ErrNotExist) {
+				return true
+			}
+		}
+		snap.TotalAdded, snap.TotalRemoved = snap.TotalAdded+ch.Added, snap.TotalRemoved+ch.Removed
+		return false
+	})
+}
+
+// gitTrashFile moves a file that was never committed to the system's trash,
+// with a copy for 最近删除 unless it is too large.
+func (a *App) gitTrashFile(sp *space.Space, rel, full string) (trashbin.Item, bool) {
+	kept, ok, comment, err := a.keepDeletedChecked(sp.ID, sp.Name, sp.Root, rel)
+	if err != nil {
+		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
+		return kept, false
+	}
+	a.releasePDFHandles(sp, rel)
+	item, assets, err := a.trashDocOrItemResult(sp, rel, full)
+	if err != nil {
+		a.reopenResidentPDFs(sp, rel)
+		if ok {
+			_ = a.bin.Forget(kept)
+		}
+		if comment != "" {
+			comments.DiscardTrashBackup(sp.Root, comment)
+		}
+		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
+		return kept, false
+	}
+	a.recordOSTrashPaths(&kept, ok, item, assets)
+	a.forgetRemovedFile(sp, rel)
+	return kept, true
+}
+
+// gitFileChanged has the app follow a file that an operation wrote.
+func (a *App) gitFileChanged(sp *space.Space, rel string) {
+	for _, d := range a.residentDocuments() {
+		if d.space == sp && d.rel == rel {
+			a.withDocument(d, a.checkDisk)
+		}
+	}
+	a.invalidateConflictsCache()
+	a.saveState()
+	a.refreshTree()
+	a.refreshSearch()
+}
+
+func (p *gitPanelState) node(hash string) *spacegit.CommitNode {
+	for i := range p.timeline.Nodes {
+		if p.timeline.Nodes[i].Hash == hash {
+			return &p.timeline.Nodes[i]
+		}
+	}
+	return nil
+}
+
+// gitLeaveBegun deletes a branch that going back started when it is left
+// without a commit of its own: nobody made it, and nothing is lost with it.
+func gitLeaveBegun(root string, begun *spacegit.Activity) bool {
+	if begun == nil {
+		return false
+	}
+	n, err := spacegit.BranchOnlyCommits(root, begun.Branch)
+	return err == nil && n == 0 && spacegit.DeleteBranch(root, begun.Branch) == nil
+}
+
+// gitRewind goes back to an older version on a branch of its own, so that
+// what came after it stays.
+func (a *App) gitRewind(hash string, from ui.Element) {
+	if node := a.gitPanel.node(hash); node != nil {
+		a.gitRewindTo(*node, from)
+	}
+}
+
+// gitRewindTo also takes a version that the list has no room for any more. With
+// other spaces in the repository it asks first, because they go back too.
+func (a *App) gitRewindTo(node spacegit.CommitNode, from ui.Element) {
+	p := &a.gitPanel
+	root, head := a.gitRoot(), p.snap.HeadHash
+	if len(a.gitSpacesIn(root)) < 2 || !a.gitReady() || node.Hash == head || p.snap.PendingMerge != nil {
+		a.gitRewindNow(node, from)
+		return
+	}
+	gitDo(a, func() []string {
+		files, _ := spacegit.FilesBetween(root, head, node.Hash)
+		return files
+	}, func(files []string) {
+		if !a.gitReady() || p.snap.HeadHash != head || !a.flushGitSpaces() {
+			return
+		}
+		all, spaces := map[string]bool{}, map[*space.Space]bool{}
+		for _, c := range p.snap.Changes {
+			files = append(files, c.Path)
+		}
+		for _, f := range files {
+			if sp, _, ok := a.gitResolveIn(root, f); ok {
+				all[f], spaces[sp] = true, true
+			}
+		}
+		here := a.state.ActiveSpace()
+		if len(spaces) == 0 || len(spaces) == 1 && spaces[here] {
+			a.gitRewindNow(node, from)
+			return
+		}
+		text := gitPlural("会更新 %d 个空间里的 %d 个文件。", len(spaces), len(all))
+		if spaces[here] {
+			text = gitPlural("会更新 %d 个空间里的 %d 个文件，不只是「%s」。", len(spaces), len(all), here.Name)
+		}
+		q := gitQuestion{
+			title: gitFill(i18n.T("回到%s的版本？"), gitWhen(node.When, a.gitNow())), action: i18n.T("回到这个版本"),
+			text: text + i18n.T("后面的版本都会保留。"),
+			run:  func() { a.gitRewindNow(node, ui.Element{}) },
+		}
+		if len(p.snap.Changes) > 0 {
+			q.text, q.action = text+i18n.T("现在的内容会先自动提交一次，不会丢。"), i18n.T("提交并回到这个版本")
+			q.run = func() { a.gitCommitFirst(func() { a.gitRewindNow(node, ui.Element{}) }) }
+		}
+		a.gitAsk(q, from)
+	})
+}
+
+func (a *App) gitRewindNow(node spacegit.CommitNode, from ui.Element) {
+	p := &a.gitPanel
+	root, hash := a.gitRoot(), node.Hash
+	if !a.gitReady() || hash == p.snap.HeadHash || p.snap.PendingMerge != nil || !a.flushGitSpaces() {
+		return
+	}
+	when := gitWhen(node.When, a.gitNow())
+	ask := func(n int) {
+		a.gitAskCommit(n, gitFill(i18n.T("会先自动提交一次，再回到%s的版本，现在的内容不会丢。"), when),
+			i18n.T("提交并回到这个版本"), from, func() { a.gitRewindNow(node, ui.Element{}) })
+	}
+	if n := len(p.snap.Changes); n > 0 {
+		ask(n)
+		return
+	}
+	begun := a.gitBegun()
+	old, head := a.gitCurrentBranch(), p.snap.HeadHash
+	if begun != nil && begun.From != "" {
+		old = begun.From
+	}
+	act := spacegit.Activity{
+		Kind: spacegit.ActivityRewind, When: a.gitNow(), From: old, Head: head, Commit: hash, CommitTime: node.When,
+	}
+	type result struct {
+		kept  string
+		after int
+		err   error
+	}
+	failed := func(r result) {
+		if r.err != nil {
+			a.notify("回到旧版本失败。%v", gitWhy(r.err))
+		}
+	}
+	gitRun(a, gitWorking, func(_ context.Context, root string) result {
+		tip := head
+		if infos, err := spacegit.ListBranches(root); err == nil {
+			for _, b := range infos {
+				if b.Name == old {
+					tip = b.Hash
+				}
+			}
+		}
+		branch, kept, err := spacegit.RewindToCommit(root, hash)
+		if err != nil {
+			return result{err: err}
+		}
+		if act.Branch = branch; kept != "" {
+			act.From = kept
+		}
+		gitLeaveBegun(root, begun)
+		_ = spacegit.LogActivity(root, act)
+		n, _ := spacegit.CommitsAfter(root, hash, tip)
+		return result{kept: kept, after: n}
+	}, func(r result, d gitData) {
+		if errors.Is(r.err, spacegit.ErrDirtyWorktree) {
+			a.gitEnd(d, gitCue{})
+			ask(len(d.snap.Changes))
+			return
+		}
+		a.refreshTree()
+		if r.err != nil {
+			a.gitEnd(d, gitCue{})
+			failed(r)
+			return
+		}
+		a.closeGitReviews(root)
+		a.gitTab(false)
+		p.expanded = ""
+		if r.kept != "" {
+			old = r.kept
+		}
+		sub, back := "", ""
+		if old != "" {
+			if begun == nil {
+				p.sides[old] = gitSideLeft
+			}
+			if back = fmt.Sprintf(i18n.T("切回 %s"), old); r.after > 0 {
+				sub = gitPlural("%s 后面的 %d 个提交还在", old, r.after)
+			}
+		}
+		a.gitEnd(d, gitCue{})
+		a.gitLater(260, func() {
+			a.gitToast(gitFill(i18n.T("已回到%s的版本"), when), sub, back, func() { a.gitSwitchBranch(old) })
+		})
+	}, failed)
+}
+
+// gitCurrentBranch is the branch the open version is on, empty for none.
+func (a *App) gitCurrentBranch() string {
+	if p := &a.gitPanel; !p.snap.Detached {
+		return p.snap.Branch
+	}
+	return ""
+}
+
+// gitSwitchBranch goes to the newest version of another branch.
+func (a *App) gitSwitchBranch(name string) { a.gitSwitchBranchAnd(name, func() {}) }
+
+// gitSwitchBranchAnd runs then after that, unless it fails.
+func (a *App) gitSwitchBranchAnd(name string, then func()) {
+	p := &a.gitPanel
+	if !a.gitReady() || name == p.snap.Branch || p.snap.PendingMerge != nil || !a.flushGitSpaces() {
+		return
+	}
+	a.closeGitToast()
+	ask := func(n int) {
+		a.gitAskCommit(n, i18n.T("切换分支会更新文件夹里的文档，要先把现在的内容提交下来。"),
+			i18n.T("提交并切换"), p.branchBtn, func() { a.gitSwitchBranchAnd(name, then) })
+	}
+	if n := len(p.snap.Changes); n > 0 {
+		ask(n)
+		return
+	}
+	begun := a.gitBegun()
+	old := a.gitCurrentBranch()
+	act := spacegit.Activity{Kind: spacegit.ActivitySwitch, When: a.gitNow(), Branch: name, From: old, Head: p.snap.HeadHash}
+	type result struct {
+		kept string
+		err  error
+	}
+	failed := func(r result) {
+		if r.err != nil {
+			a.notify("切换分支失败。%v", gitWhy(r.err))
+		}
+	}
+	run := func() {
+		if !a.gitReady() {
+			return
+		}
+		gitRun(a, gitWorking, func(_ context.Context, root string) result {
+			kept, err := spacegit.SwitchBranch(root, name)
+			if err != nil {
+				return result{err: err}
+			}
+			if kept != "" {
+				act.From = kept
+			}
+			gitLeaveBegun(root, begun)
+			_ = spacegit.LogActivity(root, act)
+			return result{kept: kept}
+		}, func(r result, d gitData) {
+			if errors.Is(r.err, spacegit.ErrDirtyWorktree) {
+				a.gitEnd(d, gitCue{})
+				ask(len(d.snap.Changes))
+				return
+			}
+			a.refreshTree()
+			if r.err != nil {
+				a.gitEnd(d, gitCue{})
+				failed(r)
+				return
+			}
+			p.expanded = ""
+			delete(p.sides, name)
+			for _, left := range []string{old, r.kept} {
+				if left != "" {
+					p.sides[left] = gitSideLeft
+				}
+			}
+			a.gitEnd(d, gitCue{})
+			if r.kept != "" {
+				a.gitToast(fmt.Sprintf(i18n.T("已切换到 %s"), name), fmt.Sprintf(i18n.T("刚才的提交不在任何分支上，已经放进新分支 %s"), r.kept), "", nil)
+			}
+			a.gitLater(420, a.gitRevealHead)
+			then()
+		}, failed)
+	}
+	a.gitTab(false)
+	if p.commits.rows[gitFoldKey(name)] == nil {
+		run()
+		return
+	}
+	// The commits of the branch unfold before the line reaches them.
+	p.sides[name] = gitSideLeft
+	a.gitRows(gitCue{})
+	a.gitLater(190, run)
+}
+
+// gitRevealHead scrolls to the current version when it is out of sight.
+func (a *App) gitRevealHead() {
+	p := &a.gitPanel
+	reveal := func(how *ui.Animation) {
+		for _, k := range p.commits.order {
+			if el, ok := p.commits.at[k]; ok && el.Valid() && p.commits.rows[k].dot == gitDotCurrent {
+				el.ScrollIntoView(ui.ScrollIntoViewOptions{NearestContainer: true, Animation: how})
+			}
+		}
+	}
+	switch {
+	case !p.fx.still():
+		reveal(&ui.Animation{Duration: 240 * time.Millisecond, Ease: sideEase})
+	case a.mainCtx != nil:
+		a.mainCtx.After(gitFrame, func() { reveal(nil) }) // the rows are not there yet
+	}
+}
+
+// gitCreateBranch starts the branch named in the card at the current version.
+// Uncommitted changes go along.
+func (a *App) gitCreateBranch() {
+	p := &a.gitPanel
+	name := strings.Join(strings.Fields(p.branchName), "-")
+	if !a.gitReady() || p.snap.PendingMerge != nil {
+		return
+	}
+	if name == "" {
+		a.notify("先填写分支名。")
+		return
+	}
+	begun := a.gitBegun()
+	act := spacegit.Activity{Kind: spacegit.ActivityCreate, When: a.gitNow(), Branch: name, From: a.gitCurrentBranch(), Head: p.snap.HeadHash}
+	failed := func(err error) {
+		switch {
+		case err == nil:
+		case strings.Contains(err.Error(), "invalid branch name"):
+			// Git keeps some names to itself, and Windows others, such as con.
+			if !strings.ContainsAny(name, "~^:?*[\\") && !strings.Contains(name, "..") && strings.Trim(name, "./") == name {
+				a.notify("不能用「%s」作为分支名，请换一个名字。", name)
+				return
+			}
+			a.notify("分支名里不能有 ~ ^ : ? * [ \\ 和连续的点，也不能以点或斜杠开头或结尾。")
+		default:
+			a.notify("新建分支失败。%v", gitWhy(err))
+		}
+	}
+	gitRun(a, gitWorking, func(_ context.Context, root string) error {
+		if err := spacegit.CreateBranch(root, name); err != nil {
+			return err
+		}
+		gitLeaveBegun(root, begun)
+		_ = spacegit.LogActivity(root, act)
+		return nil
+	}, func(err error, d gitData) {
+		if err != nil {
+			a.gitEnd(d, gitCue{})
+			failed(err)
+			return
+		}
+		a.closeBranchCard()
+		a.gitTab(false)
+		a.gitEnd(d, gitCue{})
+		p.commits.greet(p.fx, p.commits.keyOf(gitCommitKey(d.snap.HeadHash)))
+	}, failed)
+}
+
+func (a *App) openBranchCard() {
+	p := &a.gitPanel
+	p.branchOpen, p.branchFocus, p.branchName = true, true, ""
+	a.modelChanged()
+}
+
+func (a *App) closeBranchCard() {
+	p := &a.gitPanel
+	p.branchOpen, p.branchName = false, ""
+	if p.branchBtn.Valid() && a.sideHasFocus() {
+		p.branchBtn.Focus(ui.FocusOptions{PreventScroll: true})
+	}
+	a.modelChanged()
+}
+
+// gitAskDelete asks before a branch is deleted, saying what is lost with it.
+func (a *App) gitAskDelete(name string) {
+	root := a.gitRoot()
+	if !a.gitReady() || root == "" || name == a.gitPanel.snap.Branch {
+		return
+	}
+	gitDo(a, func() int {
+		n, err := spacegit.BranchOnlyCommits(root, name)
+		if err != nil {
+			return -1
+		}
+		return n
+	}, func(n int) {
+		if p := &a.gitPanel; !a.sideOpen() || p.question != nil || !a.gitReady() || name == p.snap.Branch {
+			return // something else came up meanwhile
+		}
+		text := i18n.T("这个分支上的提交在别的分支上也有，删除以后不会丢内容。")
+		if n > 0 {
+			text = gitPlural("有 %d 个提交只在这个分支上，删除以后就找不回来了。", n)
+		} else if n < 0 {
+			text = i18n.T("只在这个分支上的提交，删除以后就找不回来了。")
+		}
+		a.gitAsk(gitQuestion{
+			title: fmt.Sprintf(i18n.T("删除分支 %s？"), name), text: text, action: i18n.T("删除"),
+			danger: true, left: true, run: func() { a.gitDeleteBranch(name) },
+		}, a.gitPanel.branchBtn)
+	})
 }
 
 func (a *App) gitDeleteBranch(name string) {
-	root := a.gitRepoRoot()
-	if root == "" {
+	p := &a.gitPanel
+	if !a.gitReady() {
 		return
 	}
-	finish := func(err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
+	root, act := a.gitRoot(), spacegit.Activity{Kind: spacegit.ActivityDelete, When: a.gitNow(), Branch: name, Head: p.snap.HeadHash}
+	ended := func(err error) {
 		if err != nil {
-			a.notify(i18n.T("删除分支失败：%v"), err)
+			a.notify("删除分支失败。%v", gitWhy(err))
 			return
 		}
-		a.refreshGitPanel()
-		a.notify(i18n.T("已删除分支 %s"), name)
+		for _, sp := range a.gitSpacesIn(root) {
+			a.forgetGone(sp)
+		}
 	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			err := spacegit.DeleteBranch(root, name)
-			post(func() { finish(err) })
-		}()
-		return
-	}
-	finish(spacegit.DeleteBranch(root, name))
+	gitRun(a, gitWorking, func(_ context.Context, root string) error {
+		if err := spacegit.DeleteBranch(root, name); err != nil {
+			return err
+		}
+		_ = spacegit.LogActivity(root, act)
+		return nil
+	}, func(err error, d gitData) {
+		a.gitEnd(d, gitCue{})
+		if ended(err); err != nil {
+			return
+		}
+		delete(p.sides, name)
+		a.gitLater(gitLeave, func() { a.gitToast(fmt.Sprintf(i18n.T("已删除分支 %s"), name), "", "", nil) })
+	}, ended)
 }
 
-func (a *App) gitOpenNextConflict() {
-	if a.gitPanel.snap.PendingMerge == nil || len(a.gitPanel.snap.PendingMerge.Conflicts) == 0 {
+// gitTab shows the versions, or what happened.
+func (a *App) gitTab(activity bool) {
+	p := &a.gitPanel
+	if p.activity == activity {
 		return
 	}
-	for _, cf := range a.gitPanel.snap.PendingMerge.Conflicts {
-		if cf.Binary {
+	p.activity = activity
+	l := p.commits
+	if activity {
+		l = p.events
+	}
+	l.placed = false
+	l.settle()
+	l.rev.Set(l.rev.Peek() + 1)
+	a.side.layout.ease(sideTimeline, 170*time.Millisecond)
+	l.arrive(p.fx)
+	a.modelChanged()
+}
+
+// gitFold shows or hides the commits of a branch left behind.
+func (a *App) gitFold(name string) {
+	p := &a.gitPanel
+	if p.sides[name] == gitSideOpen {
+		delete(p.sides, name)
+	} else {
+		p.sides[name] = gitSideOpen
+	}
+	p.commits.hold(p.fx, 170)
+	a.gitRows(gitCue{})
+}
+
+// gitMore reads older versions and what happened before.
+func (a *App) gitMore() {
+	p := &a.gitPanel
+	if p.busy != gitIdle {
+		return
+	}
+	p.limit += gitPage
+	p.commits.older, p.events.older = !p.activity, p.activity
+	a.refreshGitPanel()
+}
+
+// gitResolve has the user decide about a file that both sides changed.
+func (a *App) gitResolve(rel string) {
+	if c, ok := a.gitConflictAt(rel); ok && a.gitReady() {
+		a.openConflict(c)
+	}
+}
+
+// followNames has the open documents of sp go by the names they have on the
+// disk now. Another version may spell one or its folder in another case, which
+// saving it under the old name would take back.
+func (a *App) followNames(sp *space.Space) {
+	for _, d := range a.residentDocuments() {
+		if d.space != sp || sp.IsExternal() {
 			continue
 		}
-		if sp, _ := a.spaceForRepoPath(cf.Path); sp != nil {
-			a.openMergeForGitConflict(sp, cf)
-			return
+		for i, name := range strings.Split(vault.Spelling(sp.Root, d.rel), "/") {
+			was := strings.Split(d.rel, "/")
+			if was[i] != name {
+				a.moved(sp, path.Join(was[:i+1]...), path.Join(path.Join(was[:i]...), name))
+			}
 		}
-	}
-	for _, cf := range a.gitPanel.snap.PendingMerge.Conflicts {
-		if cf.Binary {
-			a.notify(i18n.T("二进制文件冲突请在版本控制面板中选择保留本地或采用远端"))
-			return
-		}
-	}
-	a.notify(i18n.T("冲突文件不在任何空间文件夹内，请手动处理。"))
-}
-
-func mapGitFileStatus(st spacegit.FileStatus) merge.FileStatus {
-	switch st {
-	case spacegit.StatusAdded, spacegit.StatusUntracked:
-		return merge.StatusAdded
-	case spacegit.StatusDeleted:
-		return merge.StatusDeleted
-	case spacegit.StatusConflicted:
-		return merge.StatusConflict
-	default:
-		return merge.StatusModified
 	}
 }
 
-func (a *App) gitOpenWorkingDiff(rel string) {
-	root := a.gitRepoRoot()
-	if root == "" {
+// gitNameConflicts has what a pull left in sp go by the names the files have on
+// the disk now, before the panel reads them again. Only their case can differ.
+func (a *App) gitNameConflicts(sp *space.Space) {
+	p := &a.gitPanel
+	folder, ok := a.gitSpacePrefix(sp)
+	if p.pending == nil || !ok {
 		return
 	}
-	st := merge.StatusModified
-	for _, ch := range a.gitPanel.snap.Changes {
-		if ch.Path == rel {
-			st = mapGitFileStatus(ch.Status)
-			break
+	for i, cf := range p.pending.Conflicts {
+		in, ok := gitPathIn(folder, cf.Path)
+		if !ok {
+			continue
 		}
+		name := gitPath(folder, vault.Spelling(sp.Root, in))
+		p.pending.Conflicts[i].Path = name
+		p.pending.Places[name], p.pending.Gone[name] = p.pending.Places[cf.Path], p.pending.Gone[cf.Path]
 	}
-	finish := func(oldText, newText string, err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			a.notify(i18n.T("无法读取差异：%v"), err)
-			return
-		}
-		sp, spaceRel := a.spaceForRepoPath(rel)
-		if sp == nil {
-			spaceRel = rel
-		}
-		a.openGitFileDiff(sp, rel, spaceRel, oldText, newText, st)
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			oldText, newText, _, err := spacegit.WorkingFileDiff(root, rel)
-			post(func() { finish(oldText, newText, err) })
-		}()
+}
+
+func (a *App) reloadOpenDocsForSpace(sp *space.Space) {
+	if sp == nil {
 		return
 	}
-	oldText, newText, _, err := spacegit.WorkingFileDiff(root, rel)
-	finish(oldText, newText, err)
-}
-
-func (a *App) gitOpenAllWorkingDiffs() {
-	root := a.gitRepoRoot()
-	if root == "" || len(a.gitPanel.snap.Changes) == 0 {
-		return
-	}
-	changes := append([]spacegit.FileChange(nil), a.gitPanel.snap.Changes...)
-	run := func() []gitChangeEntry {
-		var out []gitChangeEntry
-		for _, ch := range changes {
-			if ch.Binary {
-				continue
-			}
-			oldText, newText, diff, err := spacegit.WorkingFileDiff(root, ch.Path)
-			if err != nil {
-				continue
-			}
-			sp, spaceRel := a.spaceForRepoPath(ch.Path)
-			spaceID, spName := "", ""
-			if sp != nil {
-				spaceID, spName = sp.ID, sp.Name
-			} else {
-				spName = filepath.Base(root)
-				spaceRel = ch.Path
-			}
-			out = append(out, gitChangeEntry{
-				Key:           spaceID + ":wt:" + ch.Path,
-				SpaceID:       spaceID,
-				SpaceName:     spName,
-				Path:          spaceRel,
-				Status:        mapGitFileStatus(ch.Status),
-				OldText:       oldText,
-				NewText:       newText,
-				Diff:          diff,
-				ExpandedSkips: map[int]bool{},
-			})
+	for _, d := range a.residentDocuments() {
+		if d.space == sp {
+			a.withDocument(d, a.checkDisk)
 		}
-		return out
-	}
-	finish := func(entries []gitChangeEntry) {
-		if a.gitRepoRoot() != root || len(entries) == 0 {
-			return
-		}
-		a.openGitWorkingChangesModal(entries)
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			entries := run()
-			post(func() { finish(entries) })
-		}()
-		return
-	}
-	finish(run())
-}
-
-func (a *App) gitOpenCommitDiff(commitHash, rel string) {
-	root := a.gitRepoRoot()
-	if root == "" {
-		return
-	}
-	short := commitHash
-	if len(short) > 7 {
-		short = short[:7]
-	}
-	finish := func(oldText, newText string, err error) {
-		if a.gitRepoRoot() != root {
-			return
-		}
-		if err != nil {
-			a.notify(i18n.T("无法读取差异：%v"), err)
-			return
-		}
-		sp, spaceRel := a.spaceForRepoPath(rel)
-		if sp == nil {
-			spaceRel = rel
-		}
-		a.openGitFileDiff(sp, rel+" · "+short, spaceRel, oldText, newText, merge.StatusModified)
-	}
-	if post := a.gitAsyncPost(); post != nil {
-		go func() {
-			oldText, newText, _, err := spacegit.CommitFileDiff(root, commitHash, rel)
-			post(func() { finish(oldText, newText, err) })
-		}()
-		return
-	}
-	oldText, newText, _, err := spacegit.CommitFileDiff(root, commitHash, rel)
-	finish(oldText, newText, err)
-}
-
-func (a *App) gitToolbarTooltip() string {
-	tip := a.withKey(i18n.T("版本控制"), "git")
-	conflicts := a.gitPanelConflictCount()
-	dirty := len(a.gitPanel.snap.Changes)
-	if conflicts > 0 {
-		tip = fmt.Sprintf(i18n.T("%d 处冲突"), conflicts) + " · " + tip
-	} else if dirty > 0 && a.gitPanel.snap.IsRepo {
-		tip = fmt.Sprintf(i18n.T("%d 个文件"), dirty) + " · " + tip
-	}
-	return tip
-}
-
-func (a *App) paintGitToolbarBadges(pal gitPanelPalette) {
-	dirty := len(a.gitPanel.snap.Changes)
-	conflicts := a.gitPanelConflictCount()
-	if conflicts > 0 {
-		ui.Box().Key("git-toolbar-dot").Style(
-			s.Position(s.Absolute), s.Top(3), s.Right(3),
-			s.Width(7), s.Height(7), s.Radius(4),
-			s.Background(pal.conflict),
-		).PassThrough(true)
-	} else if dirty > 0 && a.gitPanel.snap.IsRepo {
-		ui.Box().Key("git-toolbar-count").Style(
-			s.Position(s.Absolute), s.Top(2), s.Right(1),
-			s.MinWidth(14), s.Height(13), s.Padding(0, 3), s.Radius(7),
-			s.Background(accentFill(a.look)), s.Align(s.Center), s.Justify(s.Center),
-		).PassThrough(true).Children(func() {
-			lbl := fmt.Sprintf("%d", dirty)
-			if dirty > 99 {
-				lbl = "99+"
-			}
-			ui.Text(lbl).Style(s.FontSize(8.5), s.FontWeight(700), s.TextColor(white), s.SingleLine(true))
-		})
-	}
-}
-
-func (a *App) gitPanelToolbarButton(t *ui.Theme) {
-	sp := a.state.ActiveSpace()
-	pal := gitPanelColors(t.Dark, a.look)
-	wrap := ui.Box().Key("git-panel-toolbar-btn-wrap").Style(s.Width(30), s.Height(30), s.Align(s.Center), s.Justify(s.Center))
-	wrap.Children(func() {
-		btn := iconButtonWithTheme(t, "git-panel", iconGitBranch, i18n.T("版本控制"), a.gitToolbarTooltip(), sp == nil)
-		if a.gitPanel.open {
-			btn.Style(s.Background(glass(t)))
-		}
-		btn.OnClick(a.toggleGitPanel)
-		a.paintGitToolbarBadges(pal)
-	})
-}
-
-func (a *App) topGitToolbarButton(sp *space.Space) {
-	pal := gitPanelColors(a.paperLook.Dark, a.look)
-	wrap := ui.Box().Key("top-git-toolbar-btn-wrap").Style(s.Width(30), s.Height(30), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true))
-	wrap.Children(func() {
-		btn := a.navIconButton("top-git-panel", iconGitBranch, i18n.T("版本控制"), a.gitToolbarTooltip(), sp == nil)
-		if a.gitPanel.open {
-			btn.Style(s.Background(a.navColor(glass)))
-		}
-		btn.OnClick(a.toggleGitPanel)
-		a.paintGitToolbarBadges(pal)
-	})
-}
-
-func (a *App) shouldShowGitSummon() bool {
-	sp := a.state.ActiveSpace()
-	return !a.gitPanel.open && !a.focus && !a.library.open &&
-		!a.updates.whatsNewOpen &&
-		!(a.spaceForm.open && a.spaceForm.id == "") &&
-		sp != nil
-}
-
-// gitEditorCornerAddonFor returns the inline bottom-right summon pill callback
-// placed inside the editor's word-corner-row so it sits cleanly to the left of
-// the word count regardless of selection or goal text width, and respects minimap insets.
-func (a *App) gitEditorCornerAddonFor(d *document) func() {
-	if d == nil || a.inWindow(d) {
-		return nil
-	}
-	if a.split != nil && len(a.split.panes) > 1 && a.doc != d {
-		return nil
-	}
-	return func() {
-		ui.Show(func() bool {
-			a.watchModel()
-			return a.shouldShowGitSummon()
-		}, func() {
-			a.gitSummonPillContent(false)
-		})
-	}
-}
-
-// gitDeskSummonButton renders the bottom-right summon pill on Space Home (when no document is open),
-// avoiding non-editor views (Whiteboard, Database, PDF, Source) where bottom-right zoom/status bars live.
-func (a *App) gitDeskSummonButton() {
-	ui.Show(func() bool {
-		a.watchModel()
-		return a.doc == nil && a.shouldShowGitSummon()
-	}, func() {
-		a.gitSummonPillContent(true)
-	})
-}
-
-func (a *App) gitSummonPillContent(absolute bool) {
-	ui.DynamicOn(func() string {
-		a.watchModel()
-		conflicts := a.gitPanelConflictCount()
-		dirty := len(a.gitPanel.snap.Changes)
-		return fmt.Sprintf("%v|%v|%s|%d|%d|%d|%d",
-			a.paperDark || a.look.Dark,
-			a.gitPanel.snap.IsRepo,
-			a.gitPanel.snap.Branch,
-			dirty,
-			conflicts,
-			a.gitPanel.snap.Ahead,
-			a.gitPanel.snap.Behind,
-		)
-	}, func(string) {
-		pal := gitPanelColors(a.paperDark || a.look.Dark, a.look)
-		conflicts := a.gitPanelConflictCount()
-		dirty := len(a.gitPanel.snap.Changes)
-		btn := ui.Row().Key("git-bottom-summon").Style(
-			s.Height(24), s.Padding(0, 9), s.Radius(12), s.Gap(5),
-			s.Align(s.Center), s.Cursor(s.CursorPointer),
-			s.Background(pal.pillBg.Alpha(0.92)),
-			s.BorderWidth(1), s.BorderColor(pal.pillBorder),
-			s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: pal.popoverShadow.Alpha(0.24)}),
-			s.Hover(s.Background(pal.rowHover.Over(pal.pillBg))),
-		).Role(ui.RoleButton).Label(i18n.T("版本控制")).Tooltip(a.gitToolbarTooltip())
-		if absolute {
-			btn.Style(s.Position(s.Absolute), s.Right(16), s.Bottom(10))
-		}
-		btn.Children(func() {
-			ui.Icon(iconGitBranch).Style(s.FontSize(11.5), s.TextColor(pal.accent), s.NoShrink(true))
-			ui.Text(i18n.T("版本控制")).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.text), s.NoWrap(true))
-			if a.gitPanel.snap.IsRepo && a.gitPanel.snap.Branch != "" {
-				ui.Text(a.gitPanel.snap.Branch).Style(s.FontSize(10.5), s.TextColor(pal.muted), s.SingleLine(true), s.MaxWidth(110))
-			}
-			if conflicts > 0 {
-				ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(pal.conflict))
-			} else if dirty > 0 && a.gitPanel.snap.IsRepo {
-				ui.Box().Style(s.MinWidth(14), s.Height(14), s.Padding(0, 4), s.Radius(7), s.Background(pal.branchBadgeBg), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Textf("%d", dirty).Style(s.FontSize(9), s.FontWeight(600), s.TextColor(pal.branchBadgeInk), s.NoWrap(true))
-				})
-			}
-		})
-		btn.OnClick(a.toggleGitPanel)
-	})
-}
-
-// gitBottomDock renders the OpenIDEA-style bottom tool window spanning the
-// document area width with a resizable top edge and a spacious 2-column layout.
-// Its composer inputs stay permanently mounted across background Git refreshes
-// so typing and IME preedit composition are never interrupted.
-func (a *App) gitBottomDock() {
-	c := ui.Current()
-	a.ensureGitScrollStates()
-	isOpen := func() bool {
-		a.watchModel()
-		return a.gitPanel.open && a.state.ActiveSpace() != nil && !a.focus && !a.library.open &&
-			!(a.spaceForm.open && a.spaceForm.id == "")
-	}
-	progress := ui.AnimateTo(func() float32 { return b2f(isOpen()) }, ui.Animation{Duration: slide, Ease: ui.EaseOut})
-	targetH := func() float32 {
-		a.watchModel()
-		return a.gitPanelTargetHeight(c.Size().Get().Height)
-	}
-	shownH := func() float32 { return targetH() * progress.Get() }
-
-	wrap := ui.Column().Key("git-bottom-dock").Style(
-		s.NoShrink(true), s.Overflow(s.Clip), s.Height(shownH),
-	).Hidden(func() bool { return shownH() < 0.5 })
-
-	wrap.Children(func() {
-		ui.DynamicOn(func() string {
-			a.watchModel()
-			sp := a.state.ActiveSpace()
-			if progress.Get() <= 0.001 || sp == nil {
-				return ""
-			}
-			return fmt.Sprintf("%s|%v", a.gitRepoRoot(), a.paperDark || a.look.Dark)
-		}, func(mountKey string) {
-			if mountKey == "" {
-				return
-			}
-			sp := a.state.ActiveSpace()
-			if sp == nil {
-				return
-			}
-			if a.gitPanel.repoRoot != a.gitRepoRoot() || (len(a.gitPanel.timeline.Nodes) == 0 && a.gitPanel.snap.HasHead) {
-				a.refreshGitPanel()
-			}
-			a.gitBottomResizeBar(targetH)
-			pal := gitPanelColors(a.paperDark || a.look.Dark, a.look)
-
-			ui.Column().Key("git-card").Style(
-				s.Grow(1), s.MinHeight(0), s.Radius(10),
-				s.Background(pal.cardBg),
-				s.BorderWidth(1), s.BorderColor(pal.cardBorder),
-				s.Overflow(s.Clip),
-			).Children(func() {
-				ui.DynamicOn(func() uint64 {
-					a.watchModel()
-					return a.gitPanel.revision
-				}, func(uint64) {
-					a.gitBottomHeader(pal)
-				})
-
-				ui.Show(func() bool {
-					a.watchModel()
-					return a.gitPanel.newBranchOpen && a.gitPanel.snap.IsRepo
-				}, func() {
-					a.gitNewBranchBar(pal)
-				})
-
-				ui.Show(func() bool {
-					a.watchModel()
-					return !a.gitPanel.snap.IsRepo
-				}, func() {
-					a.gitEmptyRepoView(pal)
-				})
-
-				ui.Show(func() bool {
-					a.watchModel()
-					return a.gitPanel.snap.IsRepo
-				}, func() {
-					ui.Row().Key("git-bottom-body").Style(s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
-						ui.Column().Key("git-timeline-pane").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
-							ui.DynamicOn(func() uint64 {
-								a.watchModel()
-								return a.gitPanel.revision
-							}, func(uint64) {
-								if a.gitPanel.rewindPending != "" {
-									a.gitRewindConfirmBanner(pal)
-								}
-								if a.gitPanel.lastErr != "" {
-									a.gitErrorBanner(pal)
-								}
-								if a.gitPanel.loadErr != "" && a.gitPanel.lastErr == "" {
-									a.gitLoadErrorBanner(pal)
-								}
-								if a.gitPanel.tab == gitTabCheckpoints {
-									a.gitCheckpointsView(pal)
-								} else {
-									a.gitActivityView(pal)
-								}
-							})
-						})
-						a.gitCommitConsolePane(pal)
-					})
-				})
-			})
-		})
-	})
-}
-
-func (a *App) gitBottomResizeBar(targetH func() float32) {
-	c := ui.Current()
-	handle := ui.Box().Key("git-bottom-resize-handle").Style(
-		s.Height(8), s.NoShrink(true), s.Cursor(s.CursorResizeNS),
-	).Focusable().Role(ui.RoleSplitter).
-		Label(i18n.T("调整版本控制面板高度")).
-		Tooltip(i18n.T("拖动调整版本控制面板高度；双击恢复默认"))
-
-	handle.OnPointer(func(ev ui.PointerEvent) {
-		if ev.Button != 0 && ev.Kind != ui.PointerCancel {
-			return
-		}
-		switch ev.Kind {
-		case ui.PointerPress:
-			if ev.Clicks == 2 {
-				a.setGitPanelPrefsHeight(prefs.DefaultGitPanelHeight)
-				a.modelChanged()
-				return
-			}
-			a.gitPanel.dragStartH = targetH()
-			a.gitPanel.dragStartY = ev.Window.Y
-			a.gitPanel.dragging = true
-			a.modelChanged()
-		case ui.PointerMove:
-			if !a.gitPanel.dragging {
-				return
-			}
-			minH, maxH := a.gitHeightBounds(c.Size().Get().Height)
-			next := a.gitPanel.dragStartH + (a.gitPanel.dragStartY - ev.Window.Y)
-			a.gitPanel.height = min(maxH, max(minH, next))
-			a.modelChanged()
-		case ui.PointerRelease, ui.PointerCancel:
-			if a.gitPanel.dragging {
-				a.gitPanel.dragging = false
-				if ev.Kind == ui.PointerRelease {
-					a.setGitPanelPrefsHeight(a.gitPanel.height)
-				} else {
-					a.gitPanel.height = a.gitPanel.dragStartH
-				}
-				a.modelChanged()
-			}
-		}
-	})
-	handle.DrawOver(func(p *ui.Painter, r ui.Rect) {
-		if !(a.gitPanel.dragging || p.Hovered() || handle.FocusVisible()) {
-			return
-		}
-		acc := accentFill(a.look)
-		cy := r.Y + r.H/2
-		pillW := min(float32(44), max(0, r.W-24))
-		if pillW > 0 {
-			p.Fill(ui.Rect{X: r.X + (r.W-pillW)/2, Y: cy - 1.5, W: pillW, H: 3}, acc.Alpha(0.65), 1.5)
-		}
-	})
-}
-
-func (a *App) gitBottomHeader(pal gitPanelPalette) {
-	snap := a.gitPanel.snap
-	busy := a.gitPanel.anim.busy()
-
-	ui.Row().Key("git-bottom-head").Style(
-		s.Height(38), s.NoShrink(true),
-		s.Padding(0, 8, 0, 12), s.Gap(8), s.Align(s.Center),
-		s.BorderWidth(0, 0, 1, 0), s.BorderColor(pal.line),
-	).Children(func() {
-		ui.Icon(iconGitBranch).Style(s.FontSize(14), s.TextColor(pal.accent), s.NoShrink(true))
-		ui.Text(i18n.T("版本控制")).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(pal.text), s.NoWrap(true))
-
-		if snap.IsRepo && snap.Branch != "" {
-			a.gitBranchMenuButton(snap.Branch)
-			ui.Row().Key("git-tab-seg").Style(
-				s.Padding(2), s.Radius(7), s.Gap(2),
-				s.Background(pal.segTrack), s.BorderWidth(1), s.BorderColor(pal.segTrackBorder),
-			).Children(func() {
-				mkTab := func(id string, tab uint8, label string) {
-					active := a.gitPanel.tab == tab
-					pill := ui.Row().Key(id).Style(
-						s.Height(22), s.Padding(0, 10), s.Radius(5),
-						s.Align(s.Center), s.Cursor(s.CursorPointer),
-					).Role(ui.RoleTab).AccessSelected(func() bool { return active })
-					if active {
-						pill.Style(s.Background(pal.segActiveBg), s.BorderWidth(1), s.BorderColor(pal.segActiveRim))
-					}
-					pill.Children(func() {
-						col := pal.muted
-						w := 500
-						if active {
-							col = pal.text
-							w = 600
-						}
-						ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(w), s.TextColor(col), s.NoWrap(true))
-					})
-					pill.OnClick(func() {
-						a.gitPanel.tab = tab
-						a.requestGitScrollToBottom()
-						a.gitPanel.revision++
-						a.modelChanged()
-					})
-				}
-				mkTab("git-tab-checkpoints", gitTabCheckpoints, i18n.T("检查点"))
-				mkTab("git-tab-activity", gitTabActivity, i18n.T("动态"))
-			})
-		}
-
-		ui.Spacer()
-		if snap.IsRepo {
-			a.gitHeaderStatus(pal)
-		}
-		if busy && a.gitPanel.cancelOp != nil {
-			a.button("git-cancel-op", i18n.T("取消"), sbtnGhost, false).Style(s.Height(24), s.Padding(0, 8)).OnClick(a.cancelGitOp)
-		}
-
-		pullTip := i18n.T("拉取 (Pull)")
-		if snap.Behind > 0 {
-			pullTip = fmt.Sprintf(i18n.T("拉取 (Pull) · 远端领先 %d 个提交"), snap.Behind)
-		}
-		a.gitSyncIconButton("git-pull", iconDownload, i18n.T("拉取 (Pull)"), pullTip, snap.Behind, pal, !snap.IsRepo || busy, a.gitPull)
-
-		pushTip := i18n.T("推送 (Push)")
-		if snap.Ahead > 0 {
-			pushTip = fmt.Sprintf(i18n.T("推送 (Push) · 本地领先 %d 个提交"), snap.Ahead)
-		}
-		a.gitSyncIconButton("git-push", iconUpload, i18n.T("推送 (Push)"), pushTip, snap.Ahead, pal, !snap.IsRepo || busy, a.gitPush)
-
-		iconButton("git-remote", iconSettings, i18n.T("远端设置…"), i18n.T("远端与作者设置"), false).Style(s.Width(26), s.Height(26)).OnClick(a.openGitRemoteModal)
-		iconButton("git-refresh", iconRefresh, i18n.T("刷新 Git 状态"), i18n.T("刷新 Git 状态"), false).Style(s.Width(26), s.Height(26)).OnClick(a.refreshGitPanel)
-		iconButton("git-close", iconChevronDown, i18n.T("收起版本控制面板"), a.withKey(i18n.T("收起版本控制面板"), "git"), false).Style(s.Width(26), s.Height(26)).OnClick(func() {
-			a.gitPanel.open = false
-			a.modelChanged()
-		})
-	})
-}
-
-func (a *App) gitSyncIconButton(key string, ico *ui.SVG, label, tip string, count int, pal gitPanelPalette, disabled bool, onClick func()) {
-	if count <= 0 {
-		iconButton(key, ico, label, tip, disabled).Style(s.Width(26), s.Height(26)).OnClick(onClick)
-		return
-	}
-	btn := ui.Row().Key(key).Style(
-		s.Height(24), s.Padding(0, 7), s.Radius(6), s.Gap(3),
-		s.Align(s.Center), s.Background(pal.branchBadgeBg),
-		s.Cursor(s.CursorPointer),
-	).Role(ui.RoleButton).Label(label).Tooltip(tip)
-	if disabled {
-		btn.Style(s.Opacity(0.45))
-	} else {
-		btn.OnClick(onClick)
-	}
-	btn.Children(func() {
-		ui.Icon(ico).Style(s.FontSize(12.5), s.TextColor(pal.branchBadgeInk))
-		ui.Textf("%d", count).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.branchBadgeInk), s.NoWrap(true))
-	})
-}
-
-func (a *App) gitBranchMenuButton(branch string) {
-	t := ui.Current().Theme()
-	btn := a.menuButton(func(m *editor.PopupMenu) {
-		var inactive []string
-		for _, br := range a.gitPanel.snap.Branches {
-			name := br.Name
-			active := br.IsCurrent
-			if !active {
-				inactive = append(inactive, name)
-			}
-			editor.GlassCheckMenuItem(m, iconGitBranch, name, active).OnClick(func() {
-				if !active {
-					a.gitSwitchBranch(name)
-				}
-			})
-		}
-		m.Separator()
-		editor.GlassMenuItem(m, iconPlus, i18n.T("新建分支…")).OnClick(func() {
-			a.gitPanel.newBranchOpen = true
-			a.gitPanel.newBranchName = ""
-			a.modelChanged()
-		})
-		if len(inactive) > 0 {
-			editor.GlassSubmenuItem(m, iconTrash, i18n.T("删除分支"), func(sub *editor.PopupMenu) {
-				for _, name := range inactive {
-					brName := name
-					editor.GlassMenuItem(sub, iconTrash, brName).OnClick(func() {
-						a.gitDeleteBranch(brName)
-					})
-				}
-			})
-		}
-	}).Key("git-branch-btn").Style(
-		s.Height(24), s.Padding(0, 7), s.Radius(6), s.Gap(4),
-		s.Align(s.Center), s.Background(hoverFill(t).Alpha(0.7)), s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(hoverFill(t))),
-	).Role(ui.RoleButton).Label(i18n.T("切换分支")).Tooltip(i18n.T("切换分支"))
-	btn.Children(func() {
-		ui.Text(branch).Style(s.FontSize(11.5), s.FontWeight(500), s.SingleLine(true), s.MaxWidth(120))
-		ui.Icon(iconChevronDown).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-	})
-}
-
-func (a *App) gitNewBranchBar(pal gitPanelPalette) {
-	ui.Row().Key("git-new-branch-bar").Style(
-		s.Height(36), s.NoShrink(true), s.Padding(0, 12), s.Gap(8), s.Align(s.Center),
-		s.Background(pal.noteBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(pal.line),
-	).Children(func() {
-		ui.Icon(iconGitBranch).Style(s.FontSize(13), s.TextColor(pal.accent), s.NoShrink(true))
-		ui.Text(i18n.T("新分支名称")).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(pal.muted), s.NoWrap(true))
-		in := a.textInput(&a.gitPanel.newBranchName).Placeholder("feature/notes").OnSubmit(a.gitCreateBranch)
-		in.Key("git-new-branch-input").AutoFocus().
-			Style(
-				s.Width(200), s.Height(26), s.Padding(0, 8), s.Radius(6),
-				s.FontSize(12), s.TextColor(pal.text), s.Background(pal.composerBg),
-				s.BorderWidth(1), s.BorderColor(pal.composerBorder),
-			)
-		in.OnShortcut(0, ui.KeyEscape, func() {
-			a.gitPanel.newBranchOpen = false
-			a.gitPanel.newBranchName = ""
-			a.modelChanged()
-		})
-		a.button("git-new-branch-ok", i18n.T("创建并切换"), sbtnPrimary, false).Style(s.Height(24), s.Padding(0, 10)).OnClick(a.gitCreateBranch)
-		a.button("git-new-branch-cancel", i18n.T("取消"), sbtnGhost, false).Style(s.Height(24), s.Padding(0, 8)).OnClick(func() {
-			a.gitPanel.newBranchOpen = false
-			a.gitPanel.newBranchName = ""
-			a.modelChanged()
-		})
-	})
-}
-
-func (a *App) gitEmptyRepoView(pal gitPanelPalette) {
-	ui.Column().Key("git-empty").Style(s.Grow(1), s.Padding(20), s.Gap(10), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		ui.Box().Style(s.Width(40), s.Height(40), s.Radius(11), s.Background(pal.branchBadgeBg), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Icon(iconGitBranch).Style(s.FontSize(20), s.TextColor(pal.accent))
-		})
-		ui.Text(i18n.T("spaces 文件夹")).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(pal.text))
-		ui.Text(i18n.T("将整个 spaces 文件夹纳入 Git 版本控制，覆盖其中的全部空间；自动忽略各空间的 .arcmd/、.git/ 与系统临时文件，支持分支时间线回退与远端同步。")).
-			Style(s.FontSize(12), s.TextColor(pal.muted), s.TextAlign(s.Center), s.MaxWidth(420))
-		ui.Row().Style(s.Gap(8), s.MarginTop(2)).Children(func() {
-			a.button("git-init-btn", i18n.T("初始化 Git 仓库"), sbtnPrimary, false).OnClick(a.gitInitRepo)
-			a.button("git-empty-remote", i18n.T("远端设置…"), sbtnSecondary, false).OnClick(a.openGitRemoteModal)
-		})
-	})
-}
-
-func (a *App) gitHeaderStatus(pal gitPanelPalette) {
-	anim := a.gitPanel.anim
-	snap := a.gitPanel.snap
-	conflicts := a.gitPanelConflictCount()
-	dotCol := pal.muted
-	label := fmt.Sprintf(i18n.T("%d 个提交"), len(a.gitPanel.timeline.Nodes))
-	if a.gitPanel.timeline.BranchCount > 1 {
-		label += " · " + fmt.Sprintf(i18n.T("%d 个分支"), a.gitPanel.timeline.BranchCount)
-	}
-	if snap.Ahead > 0 || snap.Behind > 0 {
-		if snap.Ahead > 0 {
-			label += fmt.Sprintf(" · ↑%d", snap.Ahead)
-		}
-		if snap.Behind > 0 {
-			label += fmt.Sprintf(" · ↓%d", snap.Behind)
-		}
-	}
-	switch {
-	case anim.phase == gitAnimMergedWave:
-		dotCol = pal.merged
-		if anim.isMerge {
-			label = i18n.T("已合并")
-		} else {
-			label = i18n.T("已提交")
-		}
-	case anim.phase == gitAnimConflict || conflicts > 0:
-		dotCol = pal.conflict
-		label = fmt.Sprintf(i18n.T("%d 处冲突"), conflicts)
-	case anim.phase == gitAnimReady:
-		dotCol = pal.ready
-		label = i18n.T("准备合并")
-	case anim.busy():
-		dotCol = pal.accent
-		label = i18n.T("同步中…")
-	}
-	ui.Row().Style(s.Gap(5), s.Align(s.Center), s.PaddingEnd(4)).Children(func() {
-		ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(dotCol))
-		ui.Text(label).Style(s.FontSize(11), s.TextColor(pal.muted), s.NoWrap(true))
-	})
-}
-
-func (a *App) gitRewindConfirmBanner(pal gitPanelPalette) {
-	hash := a.gitPanel.rewindPending
-	ui.Row().Key("git-rewind-guard").Style(
-		s.Margin(8, 10, 0, 10), s.Padding(7, 10), s.Radius(8), s.Gap(8),
-		s.Align(s.Center), s.Background(pal.conflictBg), s.BorderWidth(1), s.BorderColor(pal.conflictBorder),
-	).Children(func() {
-		ui.Icon(iconAlert).Style(s.FontSize(14), s.TextColor(pal.conflict), s.NoShrink(true))
-		ui.Textf(i18n.T("有 %d 个未提交修改，是否先提交检查点再回退？"), len(a.gitPanel.snap.Changes)).
-			Style(s.FontSize(11.5), s.TextColor(pal.text), s.Grow(1), s.SingleLine(true))
-		a.button("git-rewind-commit-go", i18n.T("提交并回退"), sbtnPrimary, false).Style(s.Height(24), s.Padding(0, 10), s.NoShrink(true)).OnClick(func() {
-			a.gitRewind(hash, true)
-		})
-		a.button("git-rewind-cancel", i18n.T("取消"), sbtnGhost, false).Style(s.Height(24), s.Padding(0, 8), s.NoShrink(true)).OnClick(func() {
-			a.gitPanel.rewindPending = ""
-			a.gitPanel.revision++
-			a.modelChanged()
-		})
-	})
-}
-
-func (a *App) gitErrorBanner(pal gitPanelPalette) {
-	ui.Row().Key("git-error-bar").Style(
-		s.Margin(8, 10, 0, 10), s.Padding(7, 10), s.Radius(8), s.Gap(6),
-		s.Align(s.Center), s.Background(pal.conflictBg), s.BorderWidth(1), s.BorderColor(pal.conflictBorder),
-	).Children(func() {
-		ui.Icon(iconAlert).Style(s.FontSize(13), s.TextColor(pal.conflict), s.NoShrink(true))
-		ui.Text(a.gitPanel.lastErr).Style(s.FontSize(11), s.TextColor(pal.text), s.Grow(1), s.SingleLine(true))
-		iconButton("git-err-close", iconX, i18n.T("关闭"), "", false).Style(s.Width(20), s.Height(20)).OnClick(func() {
-			a.gitPanel.lastErr = ""
-			a.gitPanel.revision++
-			a.modelChanged()
-		})
-	})
-}
-
-func (a *App) gitLoadErrorBanner(pal gitPanelPalette) {
-	ui.Row().Key("git-load-error-bar").Style(
-		s.Margin(8, 10, 0, 10), s.Padding(7, 10), s.Radius(8), s.Gap(6),
-		s.Align(s.Center), s.Background(pal.conflictBg), s.BorderWidth(1), s.BorderColor(pal.conflictBorder),
-	).Children(func() {
-		ui.Icon(iconAlert).Style(s.FontSize(13), s.TextColor(pal.conflict), s.NoShrink(true))
-		ui.Text(a.gitPanel.loadErr).Style(s.FontSize(11), s.TextColor(pal.text), s.Grow(1), s.SingleLine(true))
-	})
-}
-
-func (a *App) bindGitAutoScrollBottom(sc *ui.ScrollState) {
-	if sc == nil {
-		return
-	}
-	ui.Watch(sc.MaxY, func(maxY, _ float32) {
-		if a.gitPanel.scrollToEnd && maxY > 0 {
-			sc.ScrollTo(0, maxY)
-			a.gitPanel.scrollToEnd = false
-		}
-	})
-	if a.gitPanel.scrollToEnd && sc.MaxY() > 0 {
-		sc.ScrollTo(0, sc.MaxY())
-		a.gitPanel.scrollToEnd = false
-	}
-}
-
-// gitCheckpointsView renders the wide OpenIDEA-friendly timeline with vector
-// branch rails, branch badges, click-to-expand commit details, and guarded hover-to-Rewind.
-func (a *App) gitCheckpointsView(pal gitPanelPalette) {
-	c := ui.Current()
-	a.ensureGitScrollStates()
-	tl := a.gitPanel.timeline
-	anim := a.gitPanel.anim
-	now := c.Now()
-	spin := anim.spinAngle(now)
-	conflicts := a.gitPanelConflictCount()
-	showPending := anim.busy() || conflicts > 0 || anim.phase == gitAnimReady
-	railW := gitRailWidth(tl.MaxLane)
-
-	scroll := ui.ScrollView().Key("git-checkpoints-scroll").TrackScroll(a.gitPanel.cpScroll).Style(s.Grow(1), s.MinHeight(0))
-	a.bindGitAutoScrollBottom(a.gitPanel.cpScroll)
-	scroll.Children(func() {
-		ui.Column().Style(s.Padding(6, 10, 8, 6), s.Gap(0)).Children(func() {
-			for i, node := range tl.Nodes {
-				rowIdx := i
-				nd := node
-				expanded := a.gitPanel.expandedHash == nd.Hash
-				row := ui.Row().Key("git-cp-"+nd.Hash).Style(
-					s.Height(36), s.Radius(7), s.Align(s.Center), s.Gap(6), s.PaddingEnd(10),
-					s.Cursor(s.CursorPointer),
-				)
-				hovered := hoverState(row)
-				row.Style(s.Dynamic(func() s.Attr {
-					if expanded || hovered.Get() || a.gitPanel.hoveredHash == nd.Hash {
-						return s.Background(pal.rowHover)
-					}
-					return s.Of()
-				}))
-				row.Draw(func(p *ui.Painter, r ui.Rect) {
-					liveAnim := a.gitPanel.anim
-					liveNow := p.Now()
-					if liveAnim.busy() || liveAnim.phase == gitAnimMergedWave {
-						p.AnimationFrame()
-					}
-					paintGitRailRow(p, r, tl, rowIdx, nd, pal, liveAnim, false, showPending, liveAnim.waveProgress(liveNow, a.reduceMotion), liveAnim.spinAngle(liveNow))
-				})
-				canRewind := !nd.IsHead && conflicts == 0 && !anim.busy()
-				row.Children(func() {
-					ui.Box().Style(s.Width(railW), s.NoShrink(true))
-					titleText := nd.Title
-					if nd.Hash == anim.waveDoneHash && anim.phase == gitAnimMergedWave {
-						titleText = scrambleText(nd.Title, anim.scrambleProgress(now, a.reduceMotion))
-					}
-					titleCol := pal.text
-					if !nd.OnActiveBranch {
-						titleCol = pal.muted
-					}
-					ui.Icon(iconGitCommit).Style(s.FontSize(13), s.TextColor(titleCol.Alpha(0.75)), s.NoShrink(true))
-					ui.Text(titleText).Style(s.FontSize(12.5), s.FontWeight(500), s.TextColor(titleCol), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
-					for _, br := range nd.Branches {
-						bg, ink := pal.branchBadgeSide, pal.muted
-						if nd.OnActiveBranch {
-							bg, ink = pal.branchBadgeBg, pal.branchBadgeInk
-						}
-						ui.Box().Style(s.Padding(1, 6), s.Radius(5), s.Background(bg), s.NoShrink(true)).Children(func() {
-							ui.Text(br).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(ink), s.NoWrap(true))
-						})
-					}
-					ui.Spacer()
-					ui.Show(func() bool {
-						return canRewind && (hovered.Get() || a.gitPanel.hoveredHash == nd.Hash)
-					}, func() {
-						rew := ui.Row().Key("git-rewind-"+nd.ShortHash).Style(
-							s.Height(24), s.Padding(0, 10), s.Radius(6), s.Gap(4),
-							s.Align(s.Center), s.Background(pal.rewindBg),
-							s.BorderWidth(1), s.BorderColor(pal.rewindBorder),
-							s.Cursor(s.CursorPointer), s.NoShrink(true),
-						).Role(ui.RoleButton).Label(i18n.T("回退"))
-						rew.Children(func() {
-							ui.Icon(iconRotateCcw).Style(s.FontSize(11.5), s.TextColor(pal.rewindInk))
-							ui.Text(i18n.T("回退")).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(pal.rewindInk), s.NoWrap(true))
-						})
-						rew.OnClick(func() {
-							a.gitRewind(nd.Hash, false)
-						})
-					})
-					ui.Show(func() bool {
-						return !canRewind || !(hovered.Get() || a.gitPanel.hoveredHash == nd.Hash)
-					}, func() {
-						ui.Row().Style(s.Gap(10), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-							ui.Text(nd.ShortHash).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(pal.muted.Alpha(0.85)), s.NoWrap(true))
-							if nd.FileCount > 0 {
-								ui.Textf(i18n.T("%d 个文件"), nd.FileCount).Style(s.FontSize(11), s.TextColor(pal.muted), s.NoWrap(true))
-							}
-							ui.Text(nd.Author).Style(s.FontSize(11), s.TextColor(pal.muted), s.NoWrap(true))
-							ui.Text(gitRelativeTime(nd.When, now)).Style(s.FontSize(11), s.TextColor(pal.muted), s.NoWrap(true))
-						})
-					})
-				})
-				row.OnClick(func() {
-					if a.gitPanel.expandedHash == nd.Hash {
-						a.gitPanel.expandedHash = ""
-					} else {
-						a.gitPanel.expandedHash = nd.Hash
-					}
-					a.gitPanel.revision++
-					a.modelChanged()
-				})
-				row.OnHover(func(in bool) {
-					if in {
-						a.gitPanel.hoveredHash = nd.Hash
-					} else if a.gitPanel.hoveredHash == nd.Hash {
-						a.gitPanel.hoveredHash = ""
-					}
-					a.modelChanged()
-				})
-
-				if expanded && (nd.Body != "" || len(nd.Files) > 0) {
-					detail := ui.Row().Key("git-cp-detail-"+nd.Hash).Style(s.Align(s.Stretch), s.Gap(6), s.PaddingEnd(10))
-					detail.Draw(func(p *ui.Painter, r ui.Rect) {
-						liveAnim := a.gitPanel.anim
-						liveNow := p.Now()
-						if liveAnim.busy() || liveAnim.phase == gitAnimMergedWave {
-							p.AnimationFrame()
-						}
-						paintGitRailPassThrough(p, r, tl, rowIdx+1, pal, liveAnim, false, showPending, liveAnim.waveProgress(liveNow, a.reduceMotion))
-					})
-					detail.Children(func() {
-						ui.Box().Style(s.Width(railW), s.NoShrink(true))
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(4, 0, 8, 2), s.Gap(5)).Children(func() {
-							if nd.Body != "" {
-								ui.Box().Style(
-									s.Padding(6, 9), s.Radius(7),
-									s.Background(pal.noteBg),
-									s.BorderWidth(1), s.BorderColor(pal.noteBorder),
-								).Children(func() {
-									ui.Text(nd.Body).Style(s.FontSize(11.5), s.TextColor(pal.subtle))
-								})
-							}
-							if len(nd.Files) > 0 {
-								ui.Row().Style(s.Wrap(true), s.Gap(4)).Children(func() {
-									for _, f := range nd.Files {
-										fc := f
-										a.gitFileChip(fc, pal, func() { a.gitOpenCommitDiff(nd.Hash, fc.Path) })
-									}
-								})
-							}
-						})
-					})
-				}
-			}
-
-			if showPending {
-				a.gitPendingRow(len(tl.Nodes) > 0, railW, pal, anim, spin, conflicts, now)
-			}
-			if len(tl.Nodes) == 0 && !showPending {
-				ui.Box().Style(s.Padding(28, 12), s.Align(s.Center)).Children(func() {
-					ui.Text(i18n.T("工作区干净，无未提交变更")).Style(s.FontSize(12.5), s.TextColor(pal.muted))
-				})
-			}
-		})
-	})
-}
-
-func (a *App) gitPendingRow(hasHistory bool, railW float32, pal gitPanelPalette, anim gitAnimState, spin float32, conflicts int, now time.Time) {
-	_ = spin
-	_ = now
-	pRow := ui.Row().Key("git-pending-row").Style(
-		s.MinHeight(38), s.Radius(7), s.Align(s.Center), s.Gap(6), s.PaddingEnd(10),
-	)
-	pRow.Draw(func(p *ui.Painter, r ui.Rect) {
-		liveAnim := a.gitPanel.anim
-		liveNow := p.Now()
-		if liveAnim.busy() || liveAnim.phase == gitAnimMergedWave {
-			p.AnimationFrame()
-		}
-		paintGitPendingRailRow(p, r, hasHistory, pal, liveAnim, liveAnim.spinAngle(liveNow), conflicts)
-		if liveAnim.busy() {
-			paintRowProgressBar(p, r, liveAnim.pendingProgress(liveNow), pal.progressBar)
-		}
-	})
-	pRow.Children(func() {
-		ui.Box().Style(s.Width(railW), s.NoShrink(true))
-		label := anim.pendingTitle
-		col := pal.text
-		switch {
-		case anim.phase == gitAnimConflict || conflicts > 0:
-			label = fmt.Sprintf(i18n.T("待合并冲突 · %d 处冲突"), conflicts)
-			col = pal.conflict
-		case anim.phase == gitAnimReady:
-			label = i18n.T("变更已就绪")
-			col = pal.ready
-		case anim.phase == gitAnimPulling:
-			label = i18n.T("正在拉取…")
-		case anim.phase == gitAnimPushing:
-			label = i18n.T("正在推送…")
-		case anim.phase == gitAnimResolving:
-			label = i18n.T("正在合并…")
-		case anim.phase == gitAnimCommitting:
-			if label == "" {
-				label = i18n.T("正在提交…")
-			}
-		}
-		ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(500), s.TextColor(col), s.SingleLine(true), s.Grow(1))
-		if conflicts > 0 {
-			a.button("git-pending-abort", i18n.T("放弃合并"), sbtnGhost, false).Style(s.Height(24), s.Padding(0, 8), s.NoShrink(true)).OnClick(a.gitAbortMerge)
-			a.button("git-pending-resolve", i18n.T("解决冲突"), sbtnPrimary, false).Style(s.Height(24), s.Padding(0, 10), s.NoShrink(true)).OnClick(a.gitOpenNextConflict)
-		}
-	})
-}
-
-// gitActivityView renders the grouped activity stream with continuous colored
-// vector rails across day headers, clickable file chips (+N -M), and multiline commit notes.
-func (a *App) gitActivityView(pal gitPanelPalette) {
-	c := ui.Current()
-	a.ensureGitScrollStates()
-	tl := a.gitPanel.timeline
-	anim := a.gitPanel.anim
-	now := c.Now()
-	spin := anim.spinAngle(now)
-	conflicts := a.gitPanelConflictCount()
-	showPending := anim.busy() || conflicts > 0 || anim.phase == gitAnimReady
-	railW := gitRailWidth(tl.MaxLane)
-
-	scroll := ui.ScrollView().Key("git-activity-scroll").TrackScroll(a.gitPanel.actScroll).Style(s.Grow(1), s.MinHeight(0))
-	a.bindGitAutoScrollBottom(a.gitPanel.actScroll)
-	scroll.Children(func() {
-		ui.Column().Style(s.Padding(6, 12, 10, 6), s.Gap(0)).Children(func() {
-			if conflicts > 0 && a.gitPanel.snap.PendingMerge != nil {
-				a.gitGroupHeading(i18n.T("待合并冲突"), pal)
-				for _, cf := range a.gitPanel.snap.PendingMerge.Conflicts {
-					conflict := cf
-					ui.Row().Key("git-cf-"+conflict.Path).Style(
-						s.Margin(0, 0, 4, railW+6), s.Padding(6, 10), s.Radius(8), s.Gap(8), s.Align(s.Center),
-						s.Background(pal.conflictBg), s.BorderWidth(1), s.BorderColor(pal.conflictBorder),
-						s.Cursor(s.CursorPointer),
-					).Children(func() {
-						ui.Icon(iconAlert).Style(s.FontSize(13), s.TextColor(pal.conflict), s.NoShrink(true))
-						ui.Text(conflict.Path).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(pal.text), s.Grow(1), s.SingleLine(true))
-						if conflict.Binary {
-							a.button("git-act-bin-local-"+conflict.Path, i18n.T("保留本地"), sbtnSecondary, false).Style(s.Height(22), s.Padding(0, 8)).OnClick(func() {
-								a.gitResolveBinaryConflict(conflict.Path, false)
-							})
-							a.button("git-act-bin-rem-"+conflict.Path, i18n.T("采用远端"), sbtnPrimary, false).Style(s.Height(22), s.Padding(0, 8)).OnClick(func() {
-								a.gitResolveBinaryConflict(conflict.Path, true)
-							})
-						} else {
-							ui.Text(i18n.T("解决冲突")).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(pal.conflict), s.NoWrap(true))
-						}
-					}).OnClick(func() {
-						if !conflict.Binary {
-							if sp, _ := a.spaceForRepoPath(conflict.Path); sp != nil {
-								a.openMergeForGitConflict(sp, conflict)
-							}
-						}
-					})
-				}
-			}
-
-			lastGroup := ""
-			for i, node := range tl.Nodes {
-				rowIdx := i
-				grp := gitDayGroup(node.When, now)
-				if grp != lastGroup {
-					lastGroup = grp
-					a.gitActivityDayHeader(grp, rowIdx, railW, tl, pal, showPending)
-				}
-				nd := node
-				item := ui.Row().Key("git-act-"+nd.Hash).Style(
-					s.Align(s.Stretch), s.Gap(6), s.PaddingEnd(4),
-				)
-				item.Draw(func(p *ui.Painter, r ui.Rect) {
-					liveAnim := a.gitPanel.anim
-					liveNow := p.Now()
-					if liveAnim.busy() || liveAnim.phase == gitAnimMergedWave {
-						p.AnimationFrame()
-					}
-					paintGitRailRow(p, r, tl, rowIdx, nd, pal, liveAnim, true, showPending, liveAnim.waveProgress(liveNow, a.reduceMotion), liveAnim.spinAngle(liveNow))
-				})
-				item.Children(func() {
-					ui.Box().Style(s.Width(railW), s.NoShrink(true))
-					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(7, 0, 9, 0), s.Gap(5)).Children(func() {
-						ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-							ui.Text(nd.Author).Style(s.FontSize(12), s.FontWeight(600), s.TextColor(pal.text), s.NoWrap(true))
-							ui.Text(nd.Title).Style(s.FontSize(12), s.TextColor(pal.subtle), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
-							ui.Spacer()
-							ui.Text(nd.ShortHash).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(pal.muted), s.NoWrap(true))
-							ui.Text(gitClockTime(nd.When)).Style(s.FontSize(10.5), s.TextColor(pal.muted), s.NoWrap(true))
-						})
-						if len(nd.Files) > 0 {
-							ui.Row().Style(s.Wrap(true), s.Gap(4)).Children(func() {
-								limit := min(8, len(nd.Files))
-								for _, f := range nd.Files[:limit] {
-									fc := f
-									a.gitFileChip(fc, pal, func() { a.gitOpenCommitDiff(nd.Hash, fc.Path) })
-								}
-								if len(nd.Files) > limit {
-									ui.Textf("+%d", len(nd.Files)-limit).Style(s.FontSize(10.5), s.TextColor(pal.muted), s.Padding(2, 4))
-								}
-							})
-						}
-						if nd.Body != "" {
-							ui.Box().Style(
-								s.Padding(7, 10), s.Radius(8),
-								s.Background(pal.noteBg),
-								s.BorderWidth(1), s.BorderColor(pal.noteBorder),
-							).Children(func() {
-								ui.Text(nd.Body).Style(s.FontSize(11.5), s.TextColor(pal.subtle))
-							})
-						}
-					})
-				})
-			}
-
-			if showPending {
-				a.gitPendingRow(len(tl.Nodes) > 0, railW, pal, anim, spin, conflicts, now)
-			}
-		})
-	})
-}
-
-func (a *App) gitActivityDayHeader(label string, beforeRow int, railW float32, tl spacegit.Timeline, pal gitPanelPalette, hasPendingBelow bool) {
-	hdr := ui.Row().Style(s.Align(s.Center), s.Gap(6))
-	if beforeRow > 0 {
-		hdr.Draw(func(p *ui.Painter, r ui.Rect) {
-			liveAnim := a.gitPanel.anim
-			liveNow := p.Now()
-			if liveAnim.busy() || liveAnim.phase == gitAnimMergedWave {
-				p.AnimationFrame()
-			}
-			paintGitRailPassThrough(p, r, tl, beforeRow, pal, liveAnim, true, hasPendingBelow, liveAnim.waveProgress(liveNow, a.reduceMotion))
-		})
-	}
-	hdr.Children(func() {
-		if beforeRow > 0 {
-			ui.Box().Style(s.Width(railW), s.NoShrink(true))
-			ui.Text(label).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(pal.muted), s.Padding(6, 8, 3, 0))
-		} else {
-			ui.Text(label).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(pal.muted), s.Padding(6, 8, 3, 8))
-		}
-	})
-}
-
-func (a *App) gitGroupHeading(label string, pal gitPanelPalette) {
-	ui.Text(label).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(pal.muted), s.Padding(6, 8, 3, 8))
-}
-
-func (a *App) gitFileChip(fc spacegit.FileChange, pal gitPanelPalette, onClick func()) {
-	chip := ui.Row().Key("git-chip-"+fc.Path).Style(
-		s.Height(22), s.Padding(0, 6), s.Radius(6), s.Gap(5),
-		s.Align(s.Center), s.Background(pal.chipBg),
-		s.BorderWidth(1), s.BorderColor(pal.chipBorder),
-		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(pal.rowHover)),
-	).Role(ui.RoleButton).Label(fc.Path).Tooltip(fc.Path)
-	chip.Children(func() {
-		ui.Icon(iconFileDiff).Style(s.FontSize(11), s.TextColor(pal.muted), s.NoShrink(true))
-		ui.Text(fc.Path).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.text), s.SingleLine(true), s.MaxWidth(180))
-		if fc.Added > 0 {
-			ui.Textf("+%d", fc.Added).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.addInk))
-		}
-		if fc.Removed > 0 {
-			ui.Textf("−%d", fc.Removed).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.delInk))
-		}
-	})
-	chip.OnClick(onClick)
-}
-
-func (a *App) gitWorkingFileChip(fc spacegit.FileChange, pal gitPanelPalette) {
-	chip := ui.Row().Key("git-wt-chip-"+fc.Path).Style(
-		s.Height(22), s.Padding(0, 6), s.Radius(6), s.Gap(5),
-		s.Align(s.Center), s.Background(pal.chipBg),
-		s.BorderWidth(1), s.BorderColor(pal.chipBorder),
-		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(pal.rowHover)),
-	).Role(ui.RoleButton).Label(fc.Path).Tooltip(fc.Path)
-	chip.Children(func() {
-		ui.Icon(iconFileDiff).Style(s.FontSize(11), s.TextColor(pal.muted), s.NoShrink(true))
-		ui.Text(fc.Path).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.text), s.SingleLine(true), s.MaxWidth(180))
-		if fc.Added > 0 {
-			ui.Textf("+%d", fc.Added).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.addInk))
-		}
-		if fc.Removed > 0 {
-			ui.Textf("−%d", fc.Removed).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.delInk))
-		}
-	})
-	chip.OnClick(func() { a.gitOpenWorkingDiff(fc.Path) })
-	a.contextMenu(chip, func(m *editor.PopupMenu) {
-		if !fc.Binary {
-			editor.GlassMenuItem(m, iconFileDiff, i18n.T("查看文件差异")).OnClick(func() {
-				a.gitOpenWorkingDiff(fc.Path)
-			})
-		}
-		editor.GlassMenuItem(m, iconRotateCcw, i18n.T("放弃未提交修改")).OnClick(func() {
-			a.gitDiscardFile(fc.Path)
-		})
-	})
-}
-
-func (a *App) gitWorkingFileRow(fc spacegit.FileChange, pal gitPanelPalette) {
-	row := ui.Row().Key("git-wt-row-"+fc.Path).Style(
-		s.MinHeight(26), s.Padding(2, 6), s.Radius(6), s.Gap(6),
-		s.Align(s.Center), s.Background(pal.chipBg),
-		s.BorderWidth(1), s.BorderColor(pal.chipBorder),
-		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(pal.rowHover)),
-	)
-	row.Children(func() {
-		stCol := pal.accent
-		switch fc.Status {
-		case spacegit.StatusAdded, spacegit.StatusUntracked:
-			stCol = pal.addInk
-		case spacegit.StatusDeleted:
-			stCol = pal.delInk
-		case spacegit.StatusConflicted:
-			stCol = pal.conflict
-		}
-		ui.Text(fc.Status.String()).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(700), s.TextColor(stCol), s.Width(12), s.NoShrink(true))
-		ui.Text(fc.Path).Style(s.FontSize(11), s.TextColor(pal.text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-		if fc.Added > 0 {
-			ui.Textf("+%d", fc.Added).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.addInk), s.NoShrink(true))
-		}
-		if fc.Removed > 0 {
-			ui.Textf("−%d", fc.Removed).Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.delInk), s.NoShrink(true))
-		}
-		iconButton("git-discard-"+fc.Path, iconRotateCcw, i18n.T("放弃未提交修改"), i18n.T("放弃未提交修改"), false).
-			Style(s.Width(20), s.Height(20), s.NoShrink(true)).
-			OnClick(func() { a.gitDiscardFile(fc.Path) })
-	})
-	row.OnClick(func() {
-		if !fc.Binary {
-			a.gitOpenWorkingDiff(fc.Path)
-		}
-	})
-}
-
-// gitConflictSnippetCard renders the inline conflict preview card showing
-// remote vs local conflicting lines with amber/blue vertical bars, binary
-// conflict resolution buttons, and an Abort Merge escape hatch.
-func (a *App) gitConflictSnippetCard(pal gitPanelPalette) {
-	pm := a.gitPanel.snap.PendingMerge
-	if pm == nil {
-		return
-	}
-	remoteAuthor := pm.RemoteAuthor
-	if remoteAuthor == "" {
-		remoteAuthor = i18n.T("远端")
-	}
-	ui.Column().Key("git-conflict-popover").Style(
-		s.Padding(9, 10), s.Radius(9), s.Gap(7),
-		s.Background(pal.popoverBg),
-		s.BorderWidth(1), s.BorderColor(pal.conflictBorder),
-	).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.Icon(iconAlert).Style(s.FontSize(13), s.TextColor(pal.conflict))
-			ui.Text(i18n.T("冲突详情")).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(pal.text), s.Grow(1))
-			ui.Textf(i18n.T("%d 处冲突"), len(pm.Conflicts)).Style(s.FontSize(10.5), s.TextColor(pal.conflict))
-			a.button("git-card-abort-merge", i18n.T("放弃合并"), sbtnGhost, false).Style(s.Height(22), s.Padding(0, 7)).OnClick(a.gitAbortMerge)
-		})
-		for _, cf := range pm.Conflicts[:min(4, len(pm.Conflicts))] {
-			conflict := cf
-			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text(conflict.Path).Style(s.Font("monospace"), s.FontSize(11), s.FontWeight(600), s.TextColor(pal.text), s.Grow(1), s.SingleLine(true))
-					if conflict.Binary {
-						a.button("git-bin-local-"+conflict.Path, i18n.T("保留本地"), sbtnSecondary, false).Style(s.Height(21), s.Padding(0, 7)).OnClick(func() {
-							a.gitResolveBinaryConflict(conflict.Path, false)
-						})
-						a.button("git-bin-remote-"+conflict.Path, i18n.T("采用远端"), sbtnPrimary, false).Style(s.Height(21), s.Padding(0, 7)).OnClick(func() {
-							a.gitResolveBinaryConflict(conflict.Path, true)
-						})
-					} else {
-						a.button("git-open-cf-"+conflict.Path, i18n.T("合并"), sbtnSecondary, false).Style(s.Height(21), s.Padding(0, 7)).OnClick(func() {
-							if sp, _ := a.spaceForRepoPath(conflict.Path); sp != nil {
-								a.openMergeForGitConflict(sp, conflict)
-							}
-						})
-					}
-				})
-				if conflict.Binary || len(conflict.Snippets) == 0 {
-					ui.Text(i18n.T("二进制或整文件冲突")).Style(s.FontSize(10.5), s.TextColor(pal.muted))
-				}
-				for _, sn := range conflict.Snippets[:min(2, len(conflict.Snippets))] {
-					ui.Row().Style(s.Gap(6), s.Align(s.Stretch)).Children(func() {
-						ui.Box().Style(s.Width(2), s.Radius(1), s.Background(pal.conflict))
-						ui.Text(remoteAuthor).Style(s.FontSize(10.5), s.TextColor(pal.conflict), s.Width(44), s.SingleLine(true))
-						ui.Text(sn.RemoteLine).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(pal.subtle), s.Grow(1), s.SingleLine(true))
-					})
-					ui.Row().Style(s.Gap(6), s.Align(s.Stretch)).Children(func() {
-						ui.Box().Style(s.Width(2), s.Radius(1), s.Background(pal.accent))
-						ui.Text(i18n.T("本地")).Style(s.FontSize(10.5), s.TextColor(pal.accent), s.Width(44), s.SingleLine(true))
-						ui.Text(sn.LocalLine).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(pal.subtle), s.Grow(1), s.SingleLine(true))
-					})
-				}
-			})
-		}
-	})
-}
-
-// gitCommitConsolePane is the right-hand column of the OpenIDEA bottom dock.
-// Upper status pills & file list react to gitPanel.revision, while the bottom
-// composer card remains stably mounted to preserve focus and IME preedit state.
-func (a *App) gitCommitConsolePane(pal gitPanelPalette) {
-	ui.Column().Key("git-composer-wrap").Style(
-		s.Width(gitSidePaneWidth), s.NoShrink(true), s.MinHeight(0),
-		s.Padding(10, 10, 10, 10), s.Gap(8),
-		s.BorderWidth(0, 0, 0, 1), s.BorderColor(pal.line),
-	).Children(func() {
-		// Upper reactive area: status pills + middle scrollable file tray / conflict details.
-		ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
-			ui.DynamicOn(func() uint64 {
-				a.watchModel()
-				return a.gitPanel.revision
-			}, func(uint64) {
-				anim := a.gitPanel.anim
-				snap := a.gitPanel.snap
-				conflicts := a.gitPanelConflictCount()
-				canCommitNow := !anim.busy() && conflicts == 0 && (len(snap.Changes) > 0 || snap.PendingMerge != nil)
-
-				// Top floating status pill + diff count pill strip.
-				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
-					pill := ui.Row().Key("git-action-pill").Style(
-						s.Height(25), s.Padding(0, 9), s.Radius(13), s.Gap(6),
-						s.Align(s.Center), s.Background(pal.pillBg),
-						s.BorderWidth(1), s.BorderColor(pal.pillBorder),
-					).Role(ui.RoleButton)
-
-					pillLabel := i18n.T("提交变更")
-					pillInk := pal.text
-					pillInteractive := canCommitNow || conflicts > 0
-					switch {
-					case anim.busy():
-						pillInteractive = false
-						pillLabel = i18n.T("正在提交…")
-						if anim.phase == gitAnimPushing {
-							pillLabel = i18n.T("正在推送…")
-						} else if anim.phase == gitAnimPulling {
-							pillLabel = i18n.T("正在拉取…")
-						} else if anim.phase == gitAnimResolving {
-							pillLabel = i18n.T("正在合并…")
-						}
-					case anim.phase == gitAnimMergedWave:
-						pillInteractive = false
-						pillInk = pal.merged
-						pill.Style(s.Background(pal.mergedBg), s.BorderColor(pal.mergedBorder))
-						if anim.isMerge {
-							pillLabel = i18n.T("已合并")
-						} else {
-							pillLabel = i18n.T("已提交")
-						}
-					case conflicts > 0:
-						pillInk = pal.conflict
-						pill.Style(s.Background(pal.conflictBg), s.BorderColor(pal.conflictBorder))
-						pillLabel = fmt.Sprintf(i18n.T("%d 处冲突"), conflicts)
-					case anim.phase == gitAnimReady:
-						pillInk = pal.ready
-						pill.Style(s.Background(pal.readyBg), s.BorderColor(pal.readyBorder))
-						pillLabel = i18n.T("准备合并")
-					case a.gitPanel.syncTarget == 1:
-						pillLabel = i18n.T("提交并推送")
-						if !canCommitNow {
-							pillInk = pal.muted
-						}
-					default:
-						if !canCommitNow {
-							pillInk = pal.muted
-						}
-					}
-					if pillInteractive {
-						pill.Style(s.Cursor(s.CursorPointer))
-					}
-
-					pill.Children(func() {
-						if anim.busy() {
-							spin := ui.Box().Style(s.Width(12), s.Height(12))
-							spin.Draw(func(p *ui.Painter, r ui.Rect) {
-								liveAnim := a.gitPanel.anim
-								p.AnimationFrame()
-								paintSpinnerRing(p, r.X+r.W/2, r.Y+r.H/2, 4.6, liveAnim.spinAngle(p.Now()), pal.accent)
-							})
-						} else if conflicts > 0 || anim.phase == gitAnimMergedWave {
-							ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(pillInk))
-						} else if anim.phase == gitAnimReady {
-							ui.Icon(iconCheck).Style(s.FontSize(11.5), s.TextColor(pillInk))
-						}
-						ui.Text(pillLabel).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(pillInk), s.NoWrap(true))
-					})
-					if pillInteractive {
-						pill.OnClick(func() {
-							if conflicts > 0 {
-								a.gitOpenNextConflict()
-								return
-							}
-							a.gitSubmitCommit()
-						})
-					}
-
-					// Diff summary pill: +482 −37 ■■■■■ (toggles compact chips vs detailed per-file list with discard action).
-					hasChanges := len(snap.Changes) > 0
-					diffPill := ui.Row().Key("git-diff-pill").Style(
-						s.Height(25), s.Padding(0, 9), s.Radius(13), s.Gap(6),
-						s.Align(s.Center), s.Background(pal.pillBg),
-						s.BorderWidth(1), s.BorderColor(pal.pillBorder),
-					).Role(ui.RoleButton).Tooltip(i18n.T("切换文件列表视图"))
-					if a.gitPanel.diffExpanded && hasChanges {
-						diffPill.Style(s.BorderColor(pal.accent.Alpha(0.55)))
-					}
-					if hasChanges {
-						diffPill.Style(s.Cursor(s.CursorPointer))
-						diffPill.OnClick(func() {
-							a.gitPanel.diffExpanded = !a.gitPanel.diffExpanded
-							a.gitPanel.revision++
-							a.modelChanged()
-						})
-					}
-					diffPill.Children(func() {
-						ui.Textf("+%d", snap.TotalAdded).Style(s.Font("monospace"), s.FontSize(11), s.FontWeight(600), s.TextColor(pal.addInk))
-						ui.Textf("−%d", snap.TotalRemoved).Style(s.Font("monospace"), s.FontSize(11), s.FontWeight(600), s.TextColor(pal.delInk))
-						sq := ui.Box().Style(s.Width(diffSquaresWidth()), s.Height(10), s.NoShrink(true))
-						sq.Draw(func(p *ui.Painter, r ui.Rect) {
-							paintDiffSquares(p, r.X, r.Y+r.H/2, snap.TotalAdded, snap.TotalRemoved, pal)
-						})
-					})
-
-					ui.Spacer()
-					if conflicts > 0 {
-						a.button("git-resolve-btn", i18n.T("解决冲突"), sbtnPrimary, false).Style(s.Height(25), s.Padding(0, 10)).OnClick(a.gitOpenNextConflict)
-					}
-				})
-
-				// Middle scrollable area: inline conflict snippet card or changed files list.
-				mid := ui.ScrollView().Key("git-console-mid").Style(s.Grow(1), s.MinHeight(0))
-				mid.Children(func() {
-					ui.Column().Style(s.Gap(6), s.PaddingEnd(2)).Children(func() {
-						if conflicts > 0 && snap.PendingMerge != nil {
-							a.gitConflictSnippetCard(pal)
-						} else if len(snap.Changes) > 0 {
-							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-								ui.Textf(i18n.T("待提交文件")+" (%d)", len(snap.Changes)).Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.muted), s.Grow(1))
-								diffAll := ui.Text(i18n.T("全部差异")).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(pal.accent), s.Cursor(s.CursorPointer))
-								diffAll.OnClick(a.gitOpenAllWorkingDiffs)
-							})
-							if a.gitPanel.diffExpanded {
-								ui.Column().Key("git-diff-list").Style(s.Gap(4)).Children(func() {
-									for _, ch := range snap.Changes {
-										a.gitWorkingFileRow(ch, pal)
-									}
-								})
-							} else {
-								ui.Row().Key("git-diff-tray").Style(s.Wrap(true), s.Gap(4)).Children(func() {
-									for _, ch := range snap.Changes {
-										a.gitWorkingFileChip(ch, pal)
-									}
-								})
-							}
-						} else {
-							ui.Box().Style(s.Padding(12, 4), s.Align(s.Center)).Children(func() {
-								ui.Text(i18n.T("工作区干净，无未提交变更")).Style(s.FontSize(11.5), s.TextColor(pal.muted))
-							})
-						}
-					})
-				})
-			})
-		})
-
-		// Stably mounted bottom rounded composer card: never recreated on gitPanel.revision!
-		ui.Column().Key("git-composer-card").Style(
-			s.Padding(9, 10, 8, 10), s.Radius(11), s.Gap(7), s.NoShrink(true),
-			s.Background(pal.composerBg),
-			s.BorderWidth(1), s.BorderColor(pal.composerBorder),
-		).Children(func() {
-			inp := a.textInput(&a.gitPanel.commitMsg).
-				Placeholder(i18n.T("输入提交说明…")).
-				OnSubmit(a.gitSubmitCommit)
-			inp.Key("git-commit-input").
-				Label(i18n.T("输入提交说明…")).
-				Style(s.FontSize(12.5), s.TextColor(pal.text), s.Background(s.Transparent), s.BorderWidth(0), s.Height(24), s.Padding(0))
-			inp.OnShortcut(ctrlCmd(), ui.KeyEnter, a.gitSubmitCommit)
-
-			ui.Show(func() bool {
-				a.watchModel()
-				return a.gitPanel.showNoteInput
-			}, func() {
-				bodyArea := a.textArea(&a.gitPanel.commitBody).
-					Lines(2, 4).
-					Placeholder(i18n.T("可选备注…"))
-				bodyArea.Key("git-commit-body").
-					Label(i18n.T("可选备注…")).
-					Style(s.FontSize(11.5), s.TextColor(pal.subtle), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(2, 0))
-				bodyArea.OnShortcut(ctrlCmd(), ui.KeyEnter, a.gitSubmitCommit)
-			})
-
-			ui.DynamicOn(func() [4]bool {
-				a.watchModel()
-				conflicts := a.gitPanelConflictCount()
-				canSend := !a.gitPanel.anim.busy() && conflicts == 0 && (len(a.gitPanel.snap.Changes) > 0 || a.gitPanel.snap.PendingMerge != nil)
-				return [4]bool{a.gitPanel.showNoteInput, a.gitPanel.syncTarget == 1, canSend, a.gitPanel.snap.RemoteURL != ""}
-			}, func(state [4]bool) {
-				noteOpen, isRemoteTarget, canSend, _ := state[0], state[1], state[2], state[3]
-				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-					noteTip := i18n.T("添加备注")
-					noteIco := iconPlus
-					if noteOpen {
-						noteTip = i18n.T("隐藏备注")
-						noteIco = iconMinus
-					}
-					noteBtn := ui.Box().Key("git-note-toggle").Style(
-						s.Width(24), s.Height(24), s.Radius(12),
-						s.Background(pal.chipBg), s.BorderWidth(1), s.BorderColor(pal.chipBorder),
-						s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
-					).Role(ui.RoleButton).Label(noteTip).Tooltip(noteTip)
-					noteBtn.Children(func() {
-						ui.Icon(noteIco).Style(s.FontSize(12), s.TextColor(pal.subtle))
-					})
-					noteBtn.OnClick(func() {
-						a.gitPanel.showNoteInput = !a.gitPanel.showNoteInput
-						a.modelChanged()
-					})
-
-					ui.Row().Style(
-						s.Height(24), s.Padding(0, 7), s.Radius(12), s.Gap(4),
-						s.Align(s.Center), s.Background(pal.chipBg),
-						s.BorderWidth(1), s.BorderColor(pal.chipBorder),
-					).Children(func() {
-						ui.Icon(iconFolder).Style(s.FontSize(11), s.TextColor(pal.muted))
-						ui.Text(i18n.T("全部空间")).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(pal.subtle), s.SingleLine(true), s.MaxWidth(76))
-					})
-
-					ui.Row().Key("git-target-seg").Style(
-						s.Padding(2), s.Radius(12), s.Gap(1),
-						s.Background(pal.segTrack), s.BorderWidth(1), s.BorderColor(pal.segTrackBorder),
-					).Children(func() {
-						mkTarget := func(id string, target uint8, active bool, ico *ui.SVG, label string) {
-							seg := ui.Row().Key(id).Style(
-								s.Height(20), s.Padding(0, 7), s.Radius(10), s.Gap(4),
-								s.Align(s.Center), s.Cursor(s.CursorPointer),
-							).Role(ui.RoleButton).Label(label)
-							if active {
-								seg.Style(s.Background(pal.segActiveBg), s.BorderWidth(1), s.BorderColor(pal.segActiveRim))
-							}
-							seg.Children(func() {
-								col := pal.muted
-								if active {
-									col = pal.text
-								}
-								ui.Icon(ico).Style(s.FontSize(10.5), s.TextColor(col))
-								ui.Text(label).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(col), s.NoWrap(true))
-							})
-							seg.OnClick(func() {
-								a.gitPanel.syncTarget = target
-								a.gitPanel.revision++
-								a.modelChanged()
-							})
-						}
-						mkTarget("git-target-local", 0, !isRemoteTarget, iconMonitor, i18n.T("本地"))
-						mkTarget("git-target-remote", 1, isRemoteTarget, iconCloud, i18n.T("远端"))
-					})
-
-					ui.Spacer()
-
-					sendBg := pal.sendMutedBg
-					sendInk := pal.sendMutedInk
-					if canSend {
-						sendBg = pal.accent
-						sendInk = pal.onAccent
-					}
-					sendLabel := i18n.T("提交变更")
-					if isRemoteTarget {
-						sendLabel = i18n.T("提交并推送")
-					}
-					send := ui.Box().Key("git-send-btn").Style(
-						s.Width(28), s.Height(28), s.Radius(14),
-						s.Background(sendBg), s.Align(s.Center), s.Justify(s.Center),
-					).Role(ui.RoleButton).Label(sendLabel).Tooltip(sendLabel)
-					send.Children(func() {
-						ui.Icon(iconArrowUp).Style(s.FontSize(14), s.TextColor(sendInk))
-					})
-					if canSend {
-						send.Style(s.Cursor(s.CursorPointer))
-						send.OnClick(a.gitSubmitCommit)
-					}
-				})
-			})
-		})
-	})
-}
-
-func gitDayGroup(t, now time.Time) string {
-	ny, nm, nd := now.Date()
-	ty, tm, td := t.Date()
-	if ty == ny && tm == nm && td == nd {
-		return i18n.T("今天")
-	}
-	yest := now.AddDate(0, 0, -1)
-	yy, ym, yd := yest.Date()
-	if ty == yy && tm == ym && td == yd {
-		return i18n.T("昨天")
-	}
-	return i18n.T("更早")
-}
-
-func gitClockTime(t time.Time) string {
-	return t.Format("15:04")
-}
-
-func gitRelativeTime(t, now time.Time) string {
-	d := now.Sub(t)
-	if d < 0 {
-		d = 0
-	}
-	switch {
-	case d < time.Minute:
-		return i18n.T("刚刚")
-	case d < time.Hour:
-		return fmt.Sprintf(i18n.T("%d 分钟前"), int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf(i18n.T("%d 小时前"), int(d.Hours()))
-	default:
-		return fmt.Sprintf(i18n.T("%d 天前"), int(d.Hours()/24))
 	}
 }

@@ -68,6 +68,7 @@ type bookmarkState struct {
 	locateTargetY float32
 	locateFlash   bool
 	flash         string
+	flashPlace    Place
 	flashAt       time.Time
 	// renaming is the outline entry whose label is being typed.
 	renaming, name string
@@ -411,10 +412,7 @@ func (e *Editor) BlockBand(id string) (top, bottom float32, ok bool) {
 		return 0, 0, false
 	}
 	h := e.indexedHandle(hi)
-	bottom = e.contentEnd
-	if hi+1 < len(e.handles) {
-		bottom = e.indexedHandle(hi + 1).top
-	}
+	bottom = e.handleBottom(hi)
 	if bottom < h.top {
 		bottom = h.top
 	}
@@ -517,7 +515,7 @@ func (e *Editor) SetScrollYImmediate(y float32) {
 	if e.viewport > 0 && y > e.outlineState.scrollMax {
 		y = e.outlineState.scrollMax
 	}
-	e.scrollGlide = scrollGlideState{}
+	e.stopScrollGlide()
 	e.outlineState.jump = outlineJump{}
 	e.bookmarks.reveal = ""
 	e.bookmarks.locate = false
@@ -626,7 +624,7 @@ func (e *Editor) SourceAnchor() SourceAnchor {
 	if e.scrollGlide.active {
 		viewY = e.scrollGlide.to
 	}
-	if e.outlineState.jump.id != "" {
+	if e.outlineState.jump.active() {
 		viewY = e.outlineState.jump.to
 	}
 	if e.bookmarks.reveal != "" {
@@ -703,10 +701,7 @@ func (e *Editor) SourceAnchor() SourceAnchor {
 	}
 	for j := range e.handles {
 		h := *e.indexedHandle(j)
-		bottom := e.contentEnd
-		if j+1 < len(e.handles) {
-			bottom = e.indexedHandle(j + 1).top
-		}
+		bottom := e.handleBottom(j)
 		if bottom >= viewY+16 {
 			return SourceAnchor{BlockID: h.id}
 		}
@@ -732,7 +727,7 @@ func (e *Editor) revealPending() {
 	b.reveal, b.quiet, b.locate, b.locateAnchor, b.locateFrac, b.locateTargetY, b.locateFlash = "", false, false, SourceAnchor{}, 0, -1, false
 	if id == frontmatterFlashID {
 		if e.Scroll.Y() > 24 {
-			e.scrollGlide = scrollGlideState{}
+			e.stopScrollGlide()
 			e.outlineState.jump = outlineJump{}
 			e.Scroll.SetY(0)
 			e.updateAfter(0)
@@ -759,10 +754,7 @@ func (e *Editor) revealPending() {
 	if ok {
 		h := *e.indexedHandle(hi)
 		if locate {
-			bottom := e.contentEnd
-			if hi+1 < len(e.handles) {
-				bottom = e.indexedHandle(hi + 1).top
-			}
+			bottom := e.handleBottom(hi)
 			bh := max(24, bottom-h.top)
 			vp := e.viewport
 			if locateTargetY >= 0 && vp > 96 {
@@ -777,20 +769,20 @@ func (e *Editor) revealPending() {
 				clampedTarget := min(max(locateTargetY, 0), vp-32)
 				want := min(e.outlineState.scrollMax, max(0, targetY-clampedTarget))
 				if abs32(e.Scroll.Y()-want) > 1.5 {
-					e.scrollGlide = scrollGlideState{}
+					e.stopScrollGlide()
 					e.outlineState.jump = outlineJump{}
 					e.Scroll.SetY(want)
 					e.updateAfter(0)
 				}
 			} else if vp <= 96 {
-				e.scrollGlide = scrollGlideState{}
+				e.stopScrollGlide()
 				e.outlineState.jump = outlineJump{}
 				e.Scroll.SetY(max(0, h.top-48))
 				e.updateAfter(0)
 			} else if bh <= vp-48 {
 				if h.top < e.Scroll.Y()+24 || bottom > e.Scroll.Y()+vp-24 {
 					pad := min(120, vp*0.24)
-					e.scrollGlide = scrollGlideState{}
+					e.stopScrollGlide()
 					e.outlineState.jump = outlineJump{}
 					e.Scroll.SetY(min(e.outlineState.scrollMax, max(0, h.top-pad)))
 					e.updateAfter(0)
@@ -798,7 +790,7 @@ func (e *Editor) revealPending() {
 			} else {
 				targetY := h.top + locateFrac*bh
 				if targetY < e.Scroll.Y()+32 || targetY > e.Scroll.Y()+vp-48 {
-					e.scrollGlide = scrollGlideState{}
+					e.stopScrollGlide()
 					e.outlineState.jump = outlineJump{}
 					e.Scroll.SetY(min(e.outlineState.scrollMax, max(0, targetY-vp*0.28)))
 					e.updateAfter(0)
@@ -811,7 +803,7 @@ func (e *Editor) revealPending() {
 			return
 		}
 		if quiet {
-			e.scrollGlide = scrollGlideState{}
+			e.stopScrollGlide()
 			e.outlineState.jump = outlineJump{}
 			e.Scroll.SetY(max(0, h.top-48))
 			e.updateAfter(0)
@@ -831,10 +823,7 @@ func (e *Editor) blockSpan(id string) (ui.Rect, bool) {
 		if e.Doc.Frontmatter == "" || e.hideFrontmatter {
 			return ui.Rect{}, false
 		}
-		bottom := e.contentEnd
-		if len(e.handles) > 0 {
-			bottom = e.indexedHandle(0).top
-		}
+		bottom := e.firstBodyTop()
 		if bottom <= 16 {
 			return ui.Rect{}, false
 		}
@@ -842,10 +831,7 @@ func (e *Editor) blockSpan(id string) (ui.Rect, bool) {
 	}
 	if j, ok := e.handleIDs[id]; ok {
 		h := *e.indexedHandle(j)
-		bottom := e.contentEnd
-		if j+1 < len(e.handles) {
-			bottom = e.indexedHandle(j + 1).top
-		}
+		bottom := e.handleBottom(j)
 		bx, bw := e.padding, e.bodyWidth()
 		if d, ok := e.tableDecoration(id); ok {
 			bx = min(bx, d.rect.X)
@@ -878,7 +864,7 @@ func (e *Editor) flashBlock(id string) {
 // then lets it fade.
 func (e *Editor) paintFlash(p *ui.Painter, bounds ui.Rect) {
 	b := &e.bookmarks
-	if b.flash == "" {
+	if b.flash == "" && b.flashPlace.empty() {
 		return
 	}
 	if b.flashAt.IsZero() {
@@ -886,10 +872,13 @@ func (e *Editor) paintFlash(p *ui.Painter, bounds ui.Rect) {
 	}
 	since := p.Now().Sub(b.flashAt)
 	if since >= flashHold+flashFade {
-		b.flash = ""
+		b.flash, b.flashPlace = "", Place{}
 		return
 	}
 	r, ok := e.blockSpan(b.flash)
+	if b.flash == "" {
+		r, ok = e.placeFlashRect(b.flashPlace)
+	}
 	if !ok {
 		return
 	}

@@ -17,10 +17,13 @@ const (
 	InkEdge
 	InkCard
 	InkCardLine
-	// The colors of one tone: a light fill, a line, and one that text can use.
+	// The colors of one tone: a light fill, a line, text ink, and a balanced solid fill.
 	InkToneFill
 	InkToneLine
 	InkToneText
+	InkToneSolid
+	// InkOnSolid is crisp high-contrast ink drawn over InkToneSolid surfaces.
+	InkOnSolid
 )
 
 // Ink is one color. Tone numbers the palette's tones from 1.
@@ -30,7 +33,18 @@ type Ink struct {
 }
 
 // FlowTones is how many tones a palette has to offer.
-const FlowTones = 6
+const FlowTones = 9
+
+// chartToneOrder puts the 8 chromatic tones ahead of neutral gray so data
+// charts stay colorful and well-separated before cycling.
+var chartToneOrder = [FlowTones]uint8{
+	toneBlue, tonePurple, toneGreen, toneOrange, toneTeal,
+	tonePink, toneYellow, toneRed, toneGray,
+}
+
+func chartToneAt(i int) uint8 {
+	return chartToneOrder[i%len(chartToneOrder)]
+}
 
 // PathVerb is a step of an outline: M and L take one point, C three.
 type PathVerb struct {
@@ -45,6 +59,8 @@ type DrawOp struct {
 	Verbs              []PathVerb
 	Fill, Stroke       Ink
 	Width              float32
+	Alpha              float32 // Optional opacity in (0, 1); zero means opaque (1).
+	Dash               bool    // Optional dashed stroke pattern.
 	Shadow             bool
 	// Shape or Path is the 1-based index of what the figure belongs to.
 	Shape, Path int

@@ -10,16 +10,17 @@ import (
 )
 
 // DiagramStyle colors Mermaid flowcharts: neutral cards and edges, and one tone
-// for each top-level subgraph in turn.
+// for each top-level subgraph in turn. Cards outside subgraphs take the tones
+// that are left, one for each branch.
 type DiagramStyle struct {
 	Card, CardLine, CardShadow style.Color
 	Edge                       style.Color
 	Tones                      [mermaid.FlowTones]DiagramTone
 }
 
-// DiagramTone is a light fill, the line around cards on it, and the color of
-// the title.
-type DiagramTone struct{ Fill, Line, Ink style.Color }
+// DiagramTone is a light fill, the line around cards on it, the color of
+// the title, and a balanced solid fill for data charts.
+type DiagramTone struct{ Fill, Line, Ink, Solid style.Color }
 
 func (d *DiagramStyle) fillDefaults(p *Page, t *ui.Theme) {
 	set := func(c *style.Color, v style.Color) {
@@ -31,11 +32,15 @@ func (d *DiagramStyle) fillDefaults(p *Page, t *ui.Theme) {
 	set(&d.CardLine, p.MathBorder)
 	set(&d.CardShadow, p.MathShadow.Alpha(.5))
 	set(&d.Edge, p.Caption.Mix(t.Background, .25))
-	hues := [mermaid.FlowTones]style.Color{t.Accent, p.Callouts["purple"].Icon, t.Success, t.Warning, p.Callouts["green"].Icon, t.TextMuted}
+	hues := [mermaid.FlowTones]style.Color{
+		t.Accent, p.Callouts["purple"].Icon, t.Success, t.Warning, p.Callouts["green"].Icon, t.TextMuted,
+		p.Callouts["purple"].Icon.Mix(t.Danger, .5), t.Warning.Mix(t.Success, .3), t.Danger,
+	}
 	for i := range d.Tones {
 		set(&d.Tones[i].Fill, t.Background.Mix(hues[i], .07))
 		set(&d.Tones[i].Line, t.Background.Mix(hues[i], .35))
 		set(&d.Tones[i].Ink, hues[i])
+		set(&d.Tones[i].Solid, hues[i])
 	}
 }
 
@@ -64,6 +69,10 @@ func flowInk(ink mermaid.Ink, t *ui.Theme, pg *Page) style.Color {
 		return tone.Line
 	case mermaid.InkToneText:
 		return tone.Ink
+	case mermaid.InkToneSolid:
+		return tone.Solid
+	case mermaid.InkOnSolid:
+		return style.Hex("#FFFFFF")
 	}
 	return style.Color{}
 }
@@ -124,6 +133,10 @@ func PaintFlowchart(p *ui.Painter, diag *mermaid.Diagram, ox, oy float32, t *ui.
 	paintFlowchartOps(p, diag, ox, oy, t, pg, flowFocus{})
 	for i := range diag.Labels {
 		lb := &diag.Labels[i]
+		if lb.Pill {
+			pill := ui.Rect{X: ox + lb.X - 4, Y: oy + lb.Y - 1, W: lb.W + 8, H: lb.H + 2}
+			p.Fill(pill, t.Background.Alpha(0.90), 4)
+		}
 		PaintMermaidLabel(p, *lb, ox, oy, flowInk(lb.Ink, t, pg), t.Danger)
 	}
 }
@@ -133,14 +146,30 @@ func (e *Editor) paintFlowchart(p *ui.Painter, diag *mermaid.Diagram, ox, oy flo
 	near := flowNeighbours(diag, focus.node)
 	for i := range diag.Labels {
 		lb := &diag.Labels[i]
+		if lb.Pill {
+			pillAlpha := float32(0.90)
+			if focus.node > 0 && focus.amount > 0 && lb.Shape > 0 && !near[lb.Shape] {
+				pillAlpha *= 1 - .62*focus.amount
+			}
+			pill := ui.Rect{X: ox + lb.X - 4, Y: oy + lb.Y - 1, W: lb.W + 8, H: lb.H + 2}
+			p.Fill(pill, t.Background.Alpha(pillAlpha), 4)
+		}
 		ml := e.mermaidLabelLayout(lb.Text, lb.Size, lb.Bold, lb.Align, max(8, lb.W))
 		paintMermaidLabelLayout(p, ml, ox+lb.X, oy+lb.Y, lb.H, flowLabelInk(diag, lb, t, &e.page, focus, near), t.Danger, e.glyphs)
 	}
 }
 
+func applyDrawOpAlpha(c style.Color, alpha float32) style.Color {
+	if c.A == 0 || alpha <= 0 || alpha >= 1 {
+		return c
+	}
+	return c.Alpha(alpha)
+}
+
 func paintFlowchartOps(p *ui.Painter, diag *mermaid.Diagram, ox, oy float32, t *ui.Theme, pg *Page, focus flowFocus) {
 	paint := func(op *mermaid.DrawOp, recolor func(style.Color) style.Color) {
-		fill, stroke := recolor(flowInk(op.Fill, t, pg)), recolor(flowInk(op.Stroke, t, pg))
+		fill := recolor(applyDrawOpAlpha(flowInk(op.Fill, t, pg), op.Alpha))
+		stroke := recolor(applyDrawOpAlpha(flowInk(op.Stroke, t, pg), op.Alpha))
 		if op.Path > 0 && op.Fill.Kind == mermaid.InkPaper {
 			// A hollow marker shows the paper, whatever color its line takes.
 			fill = flowInk(op.Fill, t, pg)
@@ -155,9 +184,36 @@ func paintFlowchartOps(p *ui.Painter, diag *mermaid.Diagram, ox, oy float32, t *
 			if op.Shadow && fill.A == 255 {
 				p.Shadow(r, op.Radius, 0, 1, 3, 0, pg.Diagram.CardShadow)
 			}
-			p.Fill(r, fill, op.Radius)
+			if fill.A > 0 {
+				p.Fill(r, fill, op.Radius)
+			}
 			if width > 0 && stroke.A > 0 {
-				p.Border(r, stroke, width, op.Radius)
+				if op.Dash {
+					var path ui.Path
+					rad := min(op.Radius, min(r.W/2, r.H/2))
+					path.MoveTo(r.X+rad, r.Y)
+					path.LineTo(r.X+r.W-rad, r.Y)
+					if rad > 0 {
+						path.QuadTo(r.X+r.W, r.Y, r.X+r.W, r.Y+rad)
+					}
+					path.LineTo(r.X+r.W, r.Y+r.H-rad)
+					if rad > 0 {
+						path.QuadTo(r.X+r.W, r.Y+r.H, r.X+r.W-rad, r.Y+r.H)
+					}
+					path.LineTo(r.X+rad, r.Y+r.H)
+					if rad > 0 {
+						path.QuadTo(r.X, r.Y+r.H, r.X, r.Y+r.H-rad)
+					}
+					path.LineTo(r.X, r.Y+rad)
+					if rad > 0 {
+						path.QuadTo(r.X, r.Y, r.X+rad, r.Y)
+					}
+					path.Close()
+					path.Dash(0, 4, 3)
+					p.StrokePath(&path, width, stroke)
+				} else {
+					p.Border(r, stroke, width, op.Radius)
+				}
 			}
 			return
 		}
@@ -179,6 +235,9 @@ func paintFlowchartOps(p *ui.Painter, diag *mermaid.Diagram, ox, oy float32, t *
 			p.FillPath(&path, fill)
 		}
 		if width > 0 && stroke.A > 0 {
+			if op.Dash {
+				path.Dash(0, 4, 3)
+			}
 			p.StrokePath(&path, width, stroke)
 		}
 	}
@@ -208,6 +267,38 @@ func paintFlowchartOps(p *ui.Painter, diag *mermaid.Diagram, ox, oy float32, t *
 		return c.Mix(t.Background, .8*focus.amount)
 	}
 	fade := func(c style.Color) style.Color { return c.Alpha(1 - .62*focus.amount) }
+	if diag.Kind == "sankey" {
+		// Sankey ribbons preserve their source tone on hover while boosting opacity.
+		ribbonFaint := func(c style.Color) style.Color { return c.Alpha(1 - .74*focus.amount) }
+		for i := range diag.Ops {
+			if op := &diag.Ops[i]; op.Path > 0 && !op.Repeat {
+				if !flowTouches(diag, op.Path, focus.node) {
+					paint(op, ribbonFaint)
+				}
+			}
+		}
+		for i := range diag.Ops {
+			if op := &diag.Ops[i]; op.Path > 0 && flowTouches(diag, op.Path, focus.node) {
+				boosted := *op
+				base := boosted.Alpha
+				if base <= 0 {
+					base = 0.28
+				}
+				boosted.Alpha = base + (min(0.58, base*2.1)-base)*focus.amount
+				paint(&boosted, keep)
+			}
+		}
+		for i := range diag.Ops {
+			if op := &diag.Ops[i]; op.Shape > 0 {
+				if near[op.Shape] {
+					paint(op, keep)
+				} else {
+					paint(op, fade)
+				}
+			}
+		}
+		return
+	}
 	for i := range diag.Ops {
 		if op := &diag.Ops[i]; op.Path > 0 && !op.Repeat || op.Shape > 0 && diag.Shapes[op.Shape-1].Role == mermaid.RoleSubgraph {
 			if op.Path > 0 {
@@ -256,7 +347,7 @@ func flowNeighbours(diag *mermaid.Diagram, node int) map[int]bool {
 func flowLabelInk(diag *mermaid.Diagram, lb *mermaid.LabelOp, t *ui.Theme, pg *Page, focus flowFocus, near map[int]bool) style.Color {
 	ink := flowInk(lb.Ink, t, pg)
 	switch {
-	case focus.node == 0 || focus.amount <= 0 || lb.Role == mermaid.RoleSubgraph:
+	case focus.node == 0 || focus.amount <= 0 || lb.Role == mermaid.RoleSubgraph || (lb.Shape == 0 && lb.Path == 0):
 		return ink
 	case lb.Path > 0 && flowTouches(diag, lb.Path, focus.node):
 		return ink.Mix(t.Accent, focus.amount)
@@ -274,14 +365,15 @@ func exportFlowchart(vp *pdf.VectorPage, diag *mermaid.Diagram, px, py func(floa
 		if op.Repeat {
 			continue
 		}
-		fill, stroke := pdfRGBA(flowInk(op.Fill, t, pg)), pdfRGBA(flowInk(op.Stroke, t, pg))
+		fill := pdfRGBA(applyDrawOpAlpha(flowInk(op.Fill, t, pg), op.Alpha))
+		stroke := pdfRGBA(applyDrawOpAlpha(flowInk(op.Stroke, t, pg), op.Alpha))
 		width := float64(op.Width) * sc
 		if op.Verbs == nil {
 			x, y := px(op.X), py(op.Y)
 			w, h, radius := px(op.X+op.W)-x, py(op.Y+op.H)-y, float64(op.Radius)*sc
 			vp.FillRect(x, y, w, h, radius, fill)
 			if width > 0 {
-				vp.StrokeRect(x, y, w, h, radius, width, stroke, false)
+				vp.StrokeRect(x, y, w, h, radius, width, stroke, op.Dash)
 			}
 			continue
 		}
@@ -299,6 +391,6 @@ func exportFlowchart(vp *pdf.VectorPage, diag *mermaid.Diagram, px, py func(floa
 			}
 			segs = append(segs, seg)
 		}
-		vp.DrawPath(segs, fill, stroke, width, false)
+		vp.DrawPath(segs, fill, stroke, width, op.Dash)
 	}
 }

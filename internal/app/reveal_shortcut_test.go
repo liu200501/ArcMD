@@ -237,6 +237,9 @@ func TestRevealShortcutSpaceHomeLibraryAndModals(t *testing.T) {
 	if !tt.HasText(i18n.RevealDocumentInFileManager()) || !tt.HasText(a.firstKey("reveal")) {
 		t.Fatalf("更多 menu missing reveal label %q or shortcut %q; texts=%q", i18n.RevealDocumentInFileManager(), a.firstKey("reveal"), tt.Texts())
 	}
+	if a.keyLabel("comments") == "" && tt.HasText("命令栏「添加书签」") {
+		t.Fatalf("更多 menu gives the comments the key of the bookmarks: %q", tt.Texts())
+	}
 	if err := tt.Click(i18n.RevealDocumentInFileManager()); err != nil {
 		t.Fatalf("click reveal in 更多 menu: %v", err)
 	}
@@ -440,5 +443,27 @@ func TestRevealShortcutDetachedWindowAndSettingsRebind(t *testing.T) {
 	settle(tt)
 	if len(revealedFiles) != 0 {
 		t.Fatalf("unbound reveal still fired: %v", revealedFiles)
+	}
+}
+
+// F7 goes through changes unless the user has given it to something else.
+func TestChangeKeysKeepExistingBindings(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.prefs.Keys = map[string]string{"bold": "F7"}
+	a.bindingsChanged()
+	a.savePrefs()
+	caretAtEnd(a, tt)
+	tt.Type("x")
+	ed := a.doc.ed
+	ed.SetSelection(ed.Len()-1, ed.Len())
+	tt.Frame()
+	tt.Key(0, ui.KeyF7)
+	tt.Frame()
+	if !ed.CurrentStyle().Bold || a.keyLabel("change-next") != "" || a.keyLabel("change-prev") == "" {
+		t.Fatalf("bold %v, next %q, previous %q", ed.CurrentStyle().Bold, a.keyLabel("change-next"), a.keyLabel("change-prev"))
+	}
+	a.resetKeys("bold")
+	if a.keyLabel("change-next") == "" {
+		t.Fatal("expected F7 to go through changes again")
 	}
 }

@@ -163,6 +163,124 @@ func TestWheelKeepsDistanceThroughVirtualReflow(t *testing.T) {
 	}
 }
 
+func TestWheelWarmupOnlyCachesUpcomingParagraphs(t *testing.T) {
+	e, tt := newTester(strings.Repeat("下一段有公式 $x^2$，以及一些正文。\n\n", virtualizeLeafThreshold+500))
+	defer tt.Close()
+	for _, direction := range []float32{1, -1} {
+		e.services.Post(func() {
+			// Move to a cold region without running the next layout pass.
+			e.Scroll.SetY(e.indexedRow(len(e.rows) / 2).rect.Y)
+			y := e.Scroll.Y()
+			e.scrollGlide.to = y + direction*600
+			top := y + e.viewport
+			if direction < 0 {
+				top = y - 400
+			}
+			targets := e.collectUnshapedRows(top, top+400, false)
+			if len(targets) < 4 {
+				t.Fatalf("need a cold scroll region, got %d targets", len(targets))
+			}
+			i := targets[0]
+			if direction < 0 {
+				i = targets[len(targets)-1]
+			}
+			r := e.indexedRow(i)
+			id := r.leaf.Block.ID
+			before, height, rect := len(e.cache), e.height, r.rect
+			e.resizePending = true
+			e.warmWheelParagraphs()
+			e.resizePending = false
+			if len(e.cache) != before {
+				t.Fatal("warmed stale widths during resize")
+			}
+			e.warmWheelParagraphs()
+			cached := e.cache[id]
+			if n := len(e.cache) - before; n < 1 || n > 3 || cached.layout == nil {
+				t.Fatalf("direction %v: cached %d rows, nearest cached=%v", direction, n, cached.layout != nil)
+			}
+			if r.layout != nil || r.rect != rect || e.height != height || e.Scroll.Y() != y {
+				t.Fatal("speculative shaping changed the visible layout")
+			}
+			e.materializeRows([]int{i}, &e.cacheTheme)
+			if e.indexedRow(i).layout != cached.layout {
+				t.Fatal("visible pass did not reuse warmed layout")
+			}
+		})
+		tt.Frame()
+	}
+}
+
+func TestWheelWarmupRunsBetweenFramesAndStopsForOutline(t *testing.T) {
+	e, tt := newTester(strings.Repeat("滚动到下一段 $x^2$。\n\n", virtualizeLeafThreshold+500))
+	defer tt.Close()
+	e.services.Post(func() {
+		if !e.scrollVirtualPage(canvasinput.Event{Kind: canvasinput.Scroll, DY: 4000}) {
+			t.Fatal("mouse wheel did not start a virtual glide")
+		}
+	})
+	tt.Frame()
+	if e.mount.cancelWarm == nil {
+		t.Fatal("wheel frame did not schedule warmup")
+	}
+	top := e.Scroll.Y() + e.viewport
+	targets := e.collectUnshapedRows(top, top+400, false)
+	if len(targets) == 0 {
+		t.Fatal("expected cold paragraphs ahead of the viewport")
+	}
+	i := targets[0]
+	id := e.indexedRow(i).leaf.Block.ID
+	if _, ok := e.cache[id]; ok {
+		t.Fatal("expected an uncached paragraph before the timer")
+	}
+	// Check after warmup but before paint can fill the cache.
+	checked := false
+	e.services.Post(func() {
+		ui.Current().After(0, func() {
+			checked = true
+			if e.cache[id].layout == nil || e.indexedRow(i).layout != nil {
+				t.Fatal("wheel timer did not warm the upcoming paragraph independently of layout")
+			}
+			e.jumpTo(e.Doc.Blocks[0].ID, 0)
+		})
+	})
+	tt.Frame()
+	if !checked || !e.outlineState.jump.active() || e.scrollGlide.active || e.scrollGlide.wheel {
+		t.Fatal("outline jump did not take over from the wheel glide")
+	}
+	for range 3 {
+		if e.mount.cancelWarm != nil {
+			t.Fatal("outline jump scheduled a wheel warmup")
+		}
+		tt.Frame()
+	}
+}
+
+func TestWheelWarmupCancelledBeforeTimer(t *testing.T) {
+	e, tt := newTester(strings.Repeat("滚动测试。\n\n", virtualizeLeafThreshold+500))
+	defer tt.Close()
+	e.services.Post(func() {
+		e.scrollVirtualPage(canvasinput.Event{Kind: canvasinput.Scroll, DY: 4000})
+	})
+	tt.Frame()
+	m := e.mount
+	if m.cancelWarm == nil {
+		t.Fatal("expected pending wheel warmup")
+	}
+	cancelled := false
+	cancel := m.cancelWarm
+	m.cancelWarm = func() {
+		cancelled = true
+		cancel()
+	}
+	e.services.Post(func() {
+		e.jumpTo(e.Doc.Blocks[0].ID, 0)
+		if !cancelled || m.cancelWarm != nil || e.scrollGlide != (scrollGlideState{}) {
+			t.Fatal("outline jump did not immediately cancel wheel warmup and reset the glide")
+		}
+	})
+	tt.Frame()
+}
+
 func TestVirtualWheelGlideStaysOnPureScroll(t *testing.T) {
 	doc := document.New()
 	doc.Blocks = nil
@@ -190,6 +308,9 @@ func TestVirtualWheelGlideStaysOnPureScroll(t *testing.T) {
 	}
 	tt.Advance(time.Second)
 	tt.Frame()
+	if e.scrollGlide.active || e.scrollGlide.wheel || e.mount.cancelWarm != nil {
+		t.Fatal("completed wheel glide left warmup active")
+	}
 	if e.Scroll.Y() <= 0 {
 		t.Fatalf("expected scroll offset > 0 after wheel glide, got %v", e.Scroll.Y())
 	}

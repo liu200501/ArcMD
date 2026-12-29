@@ -339,13 +339,14 @@ func (b *Board) linkedDocsPopover(anchor ui.Element, wb WhiteboardStyle, t *ui.T
 
 func (b *Board) paintEmptyPrompt(p *ui.Painter, rect ui.Rect, wb WhiteboardStyle, t *ui.Theme) {
 	msg := i18n.T("从工具栏选择图形或直接拖拽绘制，双击任意处输入文字，支持 [[文档]] 双链")
+	width := max(120, rect.W-64)
 	tl := textlayout.ShapeRichTextWith(
 		[]ui.Span{{Text: msg, Style: s.FontSize(13)}},
 		s.Of(s.Font("system-ui"), s.FontSize(13)),
-		ui.TextShape{Width: max(120, rect.W-64), Align: s.Center},
+		ui.TextShape{Width: width, Align: s.Center},
 	)
-	tw, th := tl.Size()
-	tl.Draw(p, rect.X+(rect.W-tw)/2, rect.Y+(rect.H-th)/2, t.TextMuted.Alpha(0.75))
+	_, th := tl.Size()
+	tl.Draw(p, rect.X+(rect.W-width)/2, rect.Y+(rect.H-th)/2, t.TextMuted.Alpha(0.75))
 }
 
 func (b *Board) readOnlyChip(wb WhiteboardStyle, o BoardOptions) {
@@ -629,7 +630,7 @@ func (b *Board) bottomZoomBar(wb WhiteboardStyle, o BoardOptions) {
 		if !b.ReadOnly {
 			histBox := ui.Row().Key("hist-capsule").Style(s.Height(32), s.Padding(0, 4, 0, 4), s.Gap(2), s.Radius(10), s.Align(s.Center), s.Background(wb.IslandFill), s.BorderWidth(1), s.BorderColor(wb.IslandBorder), s.Shadow(s.BoxShadow{X: 0, Y: 3, Blur: 12, Spread: 0, Color: wb.IslandShadow}))
 			histBox.Children(func() {
-				uBtn := b.islandIconBtn("board-undo", iconUndo, i18n.T("撤销")+" (⌘Z)", false, wb, t)
+				uBtn := b.islandIconBtn("board-undo", iconUndo, i18n.T("撤销")+i18n.Keys(" (⌘Z)"), false, wb, t)
 				if !b.History.CanUndo() {
 					uBtn.Style(ui.LiveOpacity(0.35)).Disabled(true)
 				}
@@ -638,7 +639,7 @@ func (b *Board) bottomZoomBar(wb WhiteboardStyle, o BoardOptions) {
 						o.OnChange()
 					}
 				})
-				rBtn := b.islandIconBtn("board-redo", iconRedo, i18n.T("重做")+" (⇧⌘Z)", false, wb, t)
+				rBtn := b.islandIconBtn("board-redo", iconRedo, i18n.T("重做")+i18n.Keys(" (⇧⌘Z)"), false, wb, t)
 				if !b.History.CanRedo() {
 					rBtn.Style(ui.LiveOpacity(0.35)).Disabled(true)
 				}

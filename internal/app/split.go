@@ -430,12 +430,15 @@ func (a *App) visibleDocuments() []*document {
 			out = append(out, d)
 		}
 	}
-	if a.split == nil {
-		add(a.doc)
-	} else {
+	switch {
+	case a.split != nil:
 		for _, p := range a.split.panes {
 			add(p.doc)
 		}
+	case a.documentContext > 0:
+		add(a.selectedDoc)
+	default:
+		add(a.doc)
 	}
 	if a.dbPeek.open {
 		add(a.dbPeek.doc)
@@ -448,6 +451,9 @@ func (a *App) visibleDocuments() []*document {
 func (a *App) withDocument(d *document, fn func()) {
 	a.syncSplit()
 	selected := a.doc
+	if a.documentContext == 0 {
+		a.selectedDoc = selected
+	}
 	a.doc = d
 	a.documentContext++
 	fn()
@@ -590,6 +596,9 @@ func (a *App) replaceReferences(old, replacement *document) {
 		a.doc = replacement
 	}
 	if old != nil {
+		if a.underModal == old {
+			a.underModal, a.underModalNew = replacement, true
+		}
 		if replacement == nil {
 			if a.dbPeek.doc == old || a.dbPeek.dbDoc == old {
 				a.closeRecordPeek()
@@ -656,6 +665,7 @@ func (a *App) followSplitPaths(fromID, from, toID, to string) {
 			}
 		}
 	}
+	a.followMerges(fromID, from, toID, to)
 }
 
 // Ordinary documents belong to their group's segmented sidebar row. Pins
@@ -688,13 +698,22 @@ func (a *App) grouped(sp *space.Space, rel string) bool {
 // A suspended group's conflict must be reachable even when it prevents
 // navigation. Reveal it directly, without re-entering the save guard.
 func (a *App) showSaveFailure(d *document) {
+	if d.conflict || d.missing {
+		// What shows about another file would hide the question about d.
+		if m := a.openMerge(d); m != nil && !m.own() {
+			m.close()
+		}
+		if d.review != nil {
+			a.setReview(d, nil)
+		}
+	}
 	// A detached editor already has a window for its conflict. Installing it
 	// as the main document as well would replace an unrelated draft.
 	if w := a.windowOf(d.space.ID, d.rel); w != nil && w.doc == d {
 		w.win.Focus()
 		return
 	}
-	if a.activateDocument(d) {
+	if a.activateDocument(d) || a.showPeekOf(d) {
 		d.ed.Focus()
 		return
 	}
@@ -703,7 +722,13 @@ func (a *App) showSaveFailure(d *document) {
 	}
 	if sp := a.state.ActiveSpace(); sp != nil {
 		session := a.session(sp.ID)
+		if draft := a.draftIn(sp); draft != nil {
+			a.stayOpen(draft)
+		}
 		session.doc, session.splitShown = a.doc, a.split != nil
+		if draft := a.draftIn(sp); draft != nil {
+			a.stayOpen(draft)
+		}
 	}
 	a.suspendSplit()
 	for id, session := range a.sessions {

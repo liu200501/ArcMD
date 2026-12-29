@@ -357,3 +357,41 @@ func TestPaletteFromMissingImageDoesNotLeakInputToAlt(t *testing.T) {
 		t.Fatalf("missing image alt was corrupted by palette input: got %q, want 缺失图", got)
 	}
 }
+
+func TestImageSourceRepairAutosaveAndReopen(t *testing.T) {
+	a, tt := newTestApp(t)
+	const md = "# 图片引用\n\n![[missing.png|示意图|360]]\n\n![[missing.png|180]]\n"
+	writeElsewhere(t, a, "Photo.md", md)
+	writeElsewhere(t, a, "Other.md", "")
+	writeElsewhere(t, a, "新图.png", string(encodeTestPNG(t, 320, 180)))
+	a.refreshTree()
+	a.open("Photo.md")
+	settle(tt)
+	if err := tt.Click("编辑图片源码"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Type("新图.png")
+	check := func(want string) {
+		t.Helper()
+		tt.Frame()
+		tt.Advance(autosaveDelay + time.Second)
+		tt.Frame()
+		got, err := os.ReadFile(filepath.Join(root(a), "Photo.md"))
+		if err != nil || string(got) != want {
+			t.Fatalf("saved %q, want %q: %v", got, want, err)
+		}
+	}
+	check(md)
+	if !tt.Focused("图片源码") {
+		t.Fatal("preview lost focus")
+	}
+	tt.Key(0, ui.KeyEnter)
+	check(strings.Replace(md, "missing.png", "新图.png", 1))
+	a.open("Other.md")
+	a.open("Photo.md")
+	b := a.doc.ed.Doc.Blocks[1]
+	if b.URL != "新图.png" || b.Text() != "示意图" || b.ImageWidth != 360 || a.doc.loadImage(b.URL) == nil {
+		t.Fatalf("reopened image: %+v", b)
+	}
+}

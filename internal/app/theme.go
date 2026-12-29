@@ -500,11 +500,54 @@ func pick(t *ui.Theme, light, dark style.Color) style.Color {
 	return mixColor(light, dark, darknessOf(t))
 }
 
+// These are the chrome's tones as a light and a dark color in one, of which
+// the theme around an element shows one as it paints. Views stay mounted
+// when the desktop turns dark or their space gets another theme, so they
+// style with these: a color read from the theme while a view is built stays
+// as it was. What the pager mixes between two spaces binds glass, hoverFill
+// and the like instead (navColor).
+var (
+	glassTone     = style.LightDark(white.Alpha(0.74), white.Alpha(0.13))
+	hoverTone     = style.LightDark(black.Alpha(0.045), white.Alpha(0.07))
+	separatorTone = style.LightDark(black.Alpha(0.09), white.Alpha(0.12))
+	fieldTone     = style.LightDark(white.Alpha(0.45), white.Alpha(0.08))
+	docIconTone   = style.LightDark(style.Palette.Text.Alpha(0.62), white.Alpha(0.68))
+
+	glassHoverTone    = style.LightDark(white.Alpha(0.90), white.Alpha(0.20))
+	fieldHoverTone    = toneMix(fieldTone, hoverTone, 0.6)
+	pillHoverTone     = toneMix(hoverTone, style.LightDark(black, white), 0.08)
+	librarySearchTone = style.LightDark(black.Alpha(0.05), white.Alpha(0.07))
+	cardShadowTone    = style.LightDark(black.Alpha(0.10), black.Alpha(0.35))
+)
+
+// shade tells one set of the window's colors from another. A view that takes
+// colors while it is built and then stays mounted, as the assistant's
+// answers do, is built anew when the window comes to rest in another shade:
+// not on the way while paging between spaces, nor for the accent of a Sun
+// Cycle theme, which moves every minute.
+type shade struct {
+	dark, paperDark bool
+	accent          style.Color
+}
+
+func (a *App) currentShade() shade { return a.shade }
+
+// toneMix is the tone f of the way from x to y.
+func toneMix(x, y style.Color, f float32) style.Color {
+	xl, xd, _ := x.Pair()
+	yl, yd, _ := y.Pair()
+	return style.LightDark(xl.Mix(yl, f), xd.Mix(yd, f))
+}
+
+// toneIn is a tone as t shows it, mixed by how dark t is.
+func toneIn(t *ui.Theme, tone style.Color) style.Color {
+	light, dark, _ := tone.Pair()
+	return pick(t, t.Resolve(light), t.Resolve(dark))
+}
+
 // glass is the fill of what is chosen on the chrome: the document shown,
 // as Arc's current tab (Cra's selectedFill).
-func glass(t *ui.Theme) style.Color {
-	return pick(t, white.Alpha(0.74), white.Alpha(0.13))
-}
+func glass(t *ui.Theme) style.Color { return toneIn(t, glassTone) }
 
 // accentFill is the one accent of menus, primary buttons, switches and
 // badges: the space's accent, darkened until white text on it reads at
@@ -520,6 +563,13 @@ func accentFill(l spaceLook) style.Color {
 		c = c.Mix(black, 0.06)
 	}
 	return c
+}
+
+// accentNow is the accentFill of the window as it looks now, for what stays
+// mounted while the look changes.
+func (a *App) accentNow() style.Color {
+	a.watchModel()
+	return accentFill(a.look)
 }
 
 // accentInk derives a high-contrast foreground text/icon accent from t.Accent
@@ -563,19 +613,13 @@ func relLuminance(c style.Color) float64 {
 }
 
 // glassHover is the brighter chrome button fill under the pointer.
-func glassHover(t *ui.Theme) style.Color {
-	return pick(t, white.Alpha(0.90), white.Alpha(0.20))
-}
+func glassHover(t *ui.Theme) style.Color { return toneIn(t, glassHoverTone) }
 
 // separator is the hairline between the list's pinned and the rest.
-func separator(t *ui.Theme) style.Color {
-	return pick(t, black.Alpha(0.09), white.Alpha(0.12))
-}
+func separator(t *ui.Theme) style.Color { return toneIn(t, separatorTone) }
 
 // hoverFill is the fill of a row under the pointer on the chrome.
-func hoverFill(t *ui.Theme) style.Color {
-	return pick(t, black.Alpha(0.045), white.Alpha(0.07))
-}
+func hoverFill(t *ui.Theme) style.Color { return toneIn(t, hoverTone) }
 
 // captionCloseColors returns the hover/pressed fill and glyph ink for a
 // client-drawn window close button.
@@ -617,9 +661,7 @@ var docPalette = []style.Color{
 
 // docIconInk is the quiet monochrome tone of file-type icons in the sidebar,
 // toolbar, and cards, following the chrome's ink without noisy badge fills.
-func docIconInk(t *ui.Theme) style.Color {
-	return pick(t, t.Text.Alpha(0.62), white.Alpha(0.68))
-}
+func docIconInk(t *ui.Theme) style.Color { return toneIn(t, docIconTone) }
 
 // previewLook are the colors of the card a folder or a document shows
 // under the pointer (preview.go).
@@ -705,9 +747,7 @@ func scaleAlpha(c style.Color, f float32) style.Color {
 }
 
 // field is the fill of the address field.
-func field(t *ui.Theme) style.Color {
-	return pick(t, white.Alpha(0.45), white.Alpha(0.08))
-}
+func field(t *ui.Theme) style.Color { return toneIn(t, fieldTone) }
 
 // rightbarLook is the flat palette of the right-hand search panel, taken
 // from the 1:1 search prototype instead of the space's glass chrome.
@@ -783,9 +823,7 @@ func rightbarColors(t *ui.Theme) rightbarLook {
 
 // librarySearch is the fill of the library's search field: a faint shade
 // of the chrome's ink.
-func librarySearch(t *ui.Theme) style.Color {
-	return pick(t, black.Alpha(0.05), white.Alpha(0.07))
-}
+func librarySearch(t *ui.Theme) style.Color { return toneIn(t, librarySearchTone) }
 
 // pluginGlassSheen, pluginCardRimGradient and paintPluginGlassCard paint a
 // translucent frosted glass card in the library: an angled white frost sheen
@@ -887,7 +925,7 @@ func pluginButtonRimGradient(t *ui.Theme) ui.LinearGradient {
 
 // cardShadow is the shadow under the content card.
 func cardShadow(t *ui.Theme) style.Color {
-	return pick(t, black.Alpha(0.10), black.Alpha(0.35))
+	return toneIn(t, cardShadowTone)
 }
 
 // documentTheme is the writing surface: white paper, or, while the system
@@ -976,11 +1014,33 @@ func pageStyleWith(dark bool, cfg *prefs.StyleConfig) editor.Page {
 	if cfg == nil {
 		return p
 	}
+	if cfg.BodyWeight > 0 {
+		p.BodyWeight = cfg.BodyWeight
+	}
 	if cfg.BoldWeight > 0 {
 		p.BoldWeight = cfg.BoldWeight
 	}
 	if cfg.HeadingWeight > 0 {
 		p.HeadingWeight = cfg.HeadingWeight
+	}
+	if cfg.LatinWeight > 0 {
+		p.LatinWeight = cfg.LatinWeight
+	}
+	if cfg.LetterSpacing != 0 {
+		p.LetterSpacing = cfg.LetterSpacing
+	}
+	if cfg.HeadingLetterSpacing != 0 {
+		p.HeadingLetterSpacing = cfg.HeadingLetterSpacing
+	}
+	if cfg.LatinScale > 0 {
+		p.LatinScale = cfg.LatinScale
+	}
+	if cfg.InlineCodeScale > 0 {
+		p.InlineCodeScale = cfg.InlineCodeScale
+	}
+	if cfg.ParagraphIndent != nil {
+		v := *cfg.ParagraphIndent
+		p.ParagraphIndent = &v
 	}
 	if cfg.TableAlign != "" {
 		p.TableAlign = cfg.TableAlign
@@ -1189,6 +1249,16 @@ func pageStyle(dark bool) editor.Page {
 			BadgeInk:        style.Hex("#1F2329").Alpha(0.55),
 			BadgeActiveInk:  style.Hex("#B45309"),
 		},
+		Changes: editor.ChangeStyle{
+			AddedSpan:    style.RGBA(22, 163, 74, 0.18),
+			AddedBlock:   style.RGBA(22, 163, 74, 0.10),
+			AddedBar:     style.Hex("#15803D"),
+			RemovedSpan:  style.RGBA(220, 38, 38, 0.12),
+			RemovedBlock: style.RGBA(220, 38, 38, 0.075),
+			RemovedBar:   style.Hex("#C2410C"),
+			RemovedText:  style.Hex("#8A5A55"),
+			PendingBar:   style.Hex("#D97706"),
+		},
 		// Text colors and highlights, by document.TextColors and
 		// document.TextHighlights name.
 		TextColors: map[string]style.Color{
@@ -1228,19 +1298,23 @@ func pageStyle(dark bool) editor.Page {
 			"yellow": {Fill: style.Hex("#FFF5EB"), Border: style.Hex("#FED4A4"), Icon: style.Hex("#DE7802")},
 			"red":    {Fill: style.Hex("#FEF1F1"), Border: style.Hex("#FBBFBC"), Icon: style.Hex("#D83931")},
 		},
-		// A flowchart gives its subgraphs these tones in turn.
+		// A flowchart gives its subgraphs the first six of these tones in turn,
+		// and the branches of its other cards the ones that are left.
 		Diagram: editor.DiagramStyle{
 			Card:       style.Hex("#FFFFFF"),
 			CardLine:   style.Hex("#DADDE2"),
 			CardShadow: style.Hex("#1F232912"),
 			Edge:       style.Hex("#8A919C"),
 			Tones: [...]editor.DiagramTone{
-				{Fill: style.Hex("#F0F4FF"), Line: style.Hex("#BACEFD"), Ink: style.Hex("#245BDB")},
-				{Fill: style.Hex("#F6F1FE"), Line: style.Hex("#CDB2FA"), Ink: style.Hex("#6425D0")},
-				{Fill: style.Hex("#F0FBEF"), Line: style.Hex("#B7EDB1"), Ink: style.Hex("#23801A")},
-				{Fill: style.Hex("#FFF5EB"), Line: style.Hex("#FED4A4"), Ink: style.Hex("#B26206")},
-				{Fill: style.Hex("#EAF8F7"), Line: style.Hex("#A9E3DD"), Ink: style.Hex("#0F7A70")},
-				{Fill: style.Hex("#F5F6F7"), Line: style.Hex("#DEE0E3"), Ink: style.Hex("#646A73")},
+				{Fill: style.Hex("#F0F4FF"), Line: style.Hex("#BACEFD"), Ink: style.Hex("#245BDB"), Solid: style.Hex("#2F63D8")},
+				{Fill: style.Hex("#F6F1FE"), Line: style.Hex("#CDB2FA"), Ink: style.Hex("#6425D0"), Solid: style.Hex("#6F42C1")},
+				{Fill: style.Hex("#F0FBEF"), Line: style.Hex("#B7EDB1"), Ink: style.Hex("#23801A"), Solid: style.Hex("#267D39")},
+				{Fill: style.Hex("#FFF5EB"), Line: style.Hex("#FED4A4"), Ink: style.Hex("#B26206"), Solid: style.Hex("#B85A0A")},
+				{Fill: style.Hex("#EAF8F7"), Line: style.Hex("#A9E3DD"), Ink: style.Hex("#0F7A70"), Solid: style.Hex("#127A70")},
+				{Fill: style.Hex("#F5F6F7"), Line: style.Hex("#DEE0E3"), Ink: style.Hex("#646A73"), Solid: style.Hex("#5B6370")},
+				{Fill: style.Hex("#FDF0F8"), Line: style.Hex("#F3B8DA"), Ink: style.Hex("#B02A7C"), Solid: style.Hex("#B02A7C")},
+				{Fill: style.Hex("#FCF8E0"), Line: style.Hex("#EBD987"), Ink: style.Hex("#856700"), Solid: style.Hex("#856700")},
+				{Fill: style.Hex("#FEF1F1"), Line: style.Hex("#FBBFBC"), Ink: style.Hex("#C02A22"), Solid: style.Hex("#C02A22")},
 			},
 		},
 		Whiteboard: editor.WhiteboardStyle{
@@ -1371,6 +1445,16 @@ func darkPageStyle() editor.Page {
 			BadgeInk:        white.Alpha(0.62),
 			BadgeActiveInk:  style.Hex("#FCD34D"),
 		},
+		Changes: editor.ChangeStyle{
+			AddedSpan:    style.RGBA(74, 222, 128, 0.24),
+			AddedBlock:   style.RGBA(74, 222, 128, 0.12),
+			AddedBar:     style.Hex("#4ADE80"),
+			RemovedSpan:  style.RGBA(248, 113, 113, 0.20),
+			RemovedBlock: style.RGBA(248, 113, 113, 0.11),
+			RemovedBar:   style.Hex("#FB923C"),
+			RemovedText:  style.Hex("#C9A3A1"),
+			PendingBar:   style.Hex("#F59E0B"),
+		},
 		TextColors: map[string]style.Color{
 			"gray": style.Hex("#8F959E"), "red": style.Hex("#F76964"), "orange": style.Hex("#FF9A2E"), "yellow": style.Hex("#FFC60A"),
 			"green": style.Hex("#51C443"), "blue": style.Hex("#5B93FF"), "purple": style.Hex("#A57CF5"),
@@ -1411,12 +1495,15 @@ func darkPageStyle() editor.Page {
 			CardShadow: style.Hex("#00000047"),
 			Edge:       style.Hex("#7C818A"),
 			Tones: [...]editor.DiagramTone{
-				{Fill: style.Hex("#232B3F"), Line: style.Hex("#36476F"), Ink: style.Hex("#8FB4FF")},
-				{Fill: style.Hex("#2C2740"), Line: style.Hex("#4B3F70"), Ink: style.Hex("#BFA3FA")},
-				{Fill: style.Hex("#233029"), Line: style.Hex("#38533F"), Ink: style.Hex("#8BD48A")},
-				{Fill: style.Hex("#352B22"), Line: style.Hex("#5E4830"), Ink: style.Hex("#F2B26B")},
-				{Fill: style.Hex("#20302F"), Line: style.Hex("#33524F"), Ink: style.Hex("#76D0C6")},
-				{Fill: style.Hex("#27282C"), Line: style.Hex("#3A3C42"), Ink: style.Hex("#A2A5AB")},
+				{Fill: style.Hex("#232B3F"), Line: style.Hex("#36476F"), Ink: style.Hex("#8FB4FF"), Solid: style.Hex("#3568DC")},
+				{Fill: style.Hex("#2C2740"), Line: style.Hex("#4B3F70"), Ink: style.Hex("#BFA3FA"), Solid: style.Hex("#7A4FD0")},
+				{Fill: style.Hex("#233029"), Line: style.Hex("#38533F"), Ink: style.Hex("#8BD48A"), Solid: style.Hex("#29823E")},
+				{Fill: style.Hex("#352B22"), Line: style.Hex("#5E4830"), Ink: style.Hex("#F2B26B"), Solid: style.Hex("#B85A0A")},
+				{Fill: style.Hex("#20302F"), Line: style.Hex("#33524F"), Ink: style.Hex("#76D0C6"), Solid: style.Hex("#157E74")},
+				{Fill: style.Hex("#27282C"), Line: style.Hex("#3A3C42"), Ink: style.Hex("#A2A5AB"), Solid: style.Hex("#636B78")},
+				{Fill: style.Hex("#362636"), Line: style.Hex("#623E5B"), Ink: style.Hex("#F09ACB"), Solid: style.Hex("#BA3486")},
+				{Fill: style.Hex("#333021"), Line: style.Hex("#5B532E"), Ink: style.Hex("#E3CB6B"), Solid: style.Hex("#8E6E04")},
+				{Fill: style.Hex("#382628"), Line: style.Hex("#663A3C"), Ink: style.Hex("#FF9490"), Solid: style.Hex("#C8352D")},
 			},
 		},
 		Whiteboard: editor.WhiteboardStyle{
@@ -1723,10 +1810,24 @@ func spaceModalTheme(base *ui.Theme, l spaceLook) *ui.Theme {
 // the Space's own gradient stops gently frosted (never pure white or pure black),
 // diagonal specular glass sheen, and Arc's fine grain texture.
 func paintSpaceModal(p *ui.Painter, r ui.Rect, radius float32, t *ui.Theme, l spaceLook) {
-	n := len(l.stops)
-	if n == 0 {
+	stops := spaceModalStops(t, l)
+	if len(stops) == 0 {
 		p.Fill(r, t.Background.Alpha(0.88), radius)
 		return
+	}
+	p.FillGradient(r, ui.LinearGradient{Angle: 168, Stops: stops}, radius)
+	p.FillGradient(r, pluginGlassSheen(t), radius)
+	paintGrain(p, r, radius, spaceModalGrain(l), l.darkness)
+}
+
+func spaceModalGrain(l spaceLook) float64 { return max(l.Noise, 0.18) }
+
+// spaceModalStops are the colors down the panel of a dialog, none where the
+// space has no color.
+func spaceModalStops(t *ui.Theme, l spaceLook) []ui.GradientStop {
+	n := len(l.stops)
+	if n == 0 {
+		return nil
 	}
 	stops := make([]ui.GradientStop, max(n, 2))
 	if n == 1 {
@@ -1759,106 +1860,7 @@ func paintSpaceModal(p *ui.Painter, r ui.Rect, radius float32, t *ui.Theme, l sp
 			stops[i] = ui.GradientStop{Color: col, At: float32(i) / float32(n-1)}
 		}
 	}
-	p.FillGradient(r, ui.LinearGradient{Angle: 168, Stops: stops}, radius)
-	p.FillGradient(r, pluginGlassSheen(t), radius)
-	paintGrain(p, r, radius, max(l.Noise, 0.18), l.darkness)
-}
-
-// gitDiffLook holds the color tokens for the Git-style collapsible diff cards
-// (modeled after fredrikalindh/ui's DiffViewer & CollapsibleCard, tinted to the Space theme).
-type gitDiffLook struct {
-	cardBg, cardBorder, headerHover style.Color
-	skipBg, skipHover, skipText     style.Color
-	lineNum, codeText               style.Color
-	addBar, addRow, addWord, addInk style.Color
-	delBar, delRow, delWord, delInk style.Color
-	modBadgeBg, modBadgeInk         style.Color
-	conflictBadgeBg, conflictInk    style.Color
-}
-
-func gitDiffColors(t *ui.Theme, l spaceLook) gitDiffLook {
-	face := l.opaqueTop()
-	added := style.Hex("#22C55E")
-	removed := style.Hex("#EA580C")
-	return gitDiffLook{
-		cardBg:          pick(t, face.Mix(white, 0.72).Alpha(0.68), face.Over(style.Hex("#26222E")).Mix(white, 0.04).Alpha(0.66)),
-		cardBorder:      pick(t, l.text.Alpha(0.11), white.Alpha(0.12)),
-		headerHover:     pick(t, white.Alpha(0.32), white.Alpha(0.06)),
-		skipBg:          pick(t, face.Mix(black, 0.03).Alpha(0.32), black.Alpha(0.22)),
-		skipHover:       pick(t, face.Mix(black, 0.07).Alpha(0.44), white.Alpha(0.08)),
-		skipText:        t.TextMuted,
-		lineNum:         t.Text.Alpha(0.45),
-		codeText:        t.Text,
-		addBar:          added.Alpha(0.75),
-		addRow:          pick(t, added.Alpha(0.12), added.Alpha(0.16)),
-		addWord:         pick(t, added.Alpha(0.26), added.Alpha(0.34)),
-		addInk:          pick(t, style.Hex("#15803D"), style.Hex("#4ADE80")),
-		delBar:          removed.Alpha(0.84),
-		delRow:          pick(t, removed.Alpha(0.11), removed.Alpha(0.17)),
-		delWord:         pick(t, removed.Alpha(0.25), removed.Alpha(0.34)),
-		delInk:          pick(t, style.Hex("#C2410C"), style.Hex("#FB923C")),
-		modBadgeBg:      pick(t, t.Accent.Alpha(0.14), t.Accent.Alpha(0.22)),
-		modBadgeInk:     t.Accent,
-		conflictBadgeBg: pick(t, style.Hex("#EF4444").Alpha(0.15), style.Hex("#F87171").Alpha(0.22)),
-		conflictInk:     pick(t, style.Hex("#DC2626"), style.Hex("#FCA5A5")),
-	}
-}
-
-// mergeLook holds the color tokens for the IntelliJ IDEA-style 3-way merge view,
-// layered translucently over the active Space's theme.
-type mergeLook struct {
-	paneBg, centerBg, headerBg, gutterBg, border style.Color
-	lineNum, text, muted                         style.Color
-
-	conflictRow, conflictWord, conflictRibbon, conflictStroke, conflictInk style.Color
-	modRow, modWord, modRibbon, modStroke                                  style.Color
-	insRow, insWord, insRibbon, insStroke, insInk                          style.Color
-	delRow, delRibbon, delStroke                                           style.Color
-	actionBg, actionHover, actionInk                                       style.Color
-}
-
-func ideaMergeColors(t *ui.Theme, l spaceLook) mergeLook {
-	face := l.opaqueTop()
-	red := style.Hex("#EF4444")
-	blue := style.Hex("#3B82F6")
-	green := style.Hex("#22C55E")
-	slate := style.Hex("#64748B")
-
-	return mergeLook{
-		paneBg:   pick(t, face.Mix(white, 0.62).Alpha(0.46), white.Alpha(0.035)),
-		centerBg: pick(t, face.Mix(white, 0.80).Alpha(0.64), white.Alpha(0.075)),
-		headerBg: pick(t, face.Mix(white, 0.34).Alpha(0.55), white.Alpha(0.06)),
-		gutterBg: pick(t, face.Mix(black, 0.04).Alpha(0.34), black.Alpha(0.20)),
-		border:   pick(t, l.text.Alpha(0.12), white.Alpha(0.12)),
-		lineNum:  t.Text.Alpha(0.42),
-		text:     t.Text,
-		muted:    t.TextMuted,
-
-		conflictRow:    pick(t, red.Alpha(0.14), red.Alpha(0.22)),
-		conflictWord:   pick(t, red.Alpha(0.28), red.Alpha(0.38)),
-		conflictRibbon: pick(t, red.Alpha(0.24), red.Alpha(0.30)),
-		conflictStroke: pick(t, red.Alpha(0.66), style.Hex("#F87171").Alpha(0.72)),
-		conflictInk:    pick(t, style.Hex("#DC2626"), style.Hex("#FCA5A5")),
-
-		modRow:    pick(t, blue.Alpha(0.13), blue.Alpha(0.20)),
-		modWord:   pick(t, blue.Alpha(0.26), blue.Alpha(0.36)),
-		modRibbon: pick(t, blue.Alpha(0.20), blue.Alpha(0.26)),
-		modStroke: pick(t, blue.Alpha(0.56), style.Hex("#60A5FA").Alpha(0.64)),
-
-		insRow:    pick(t, green.Alpha(0.13), green.Alpha(0.19)),
-		insWord:   pick(t, green.Alpha(0.26), green.Alpha(0.35)),
-		insRibbon: pick(t, green.Alpha(0.21), green.Alpha(0.26)),
-		insStroke: pick(t, green.Alpha(0.58), style.Hex("#4ADE80").Alpha(0.64)),
-		insInk:    pick(t, style.Hex("#15803D"), style.Hex("#4ADE80")),
-
-		delRow:    pick(t, slate.Alpha(0.13), slate.Alpha(0.22)),
-		delRibbon: pick(t, slate.Alpha(0.19), slate.Alpha(0.26)),
-		delStroke: pick(t, slate.Alpha(0.48), slate.Alpha(0.56)),
-
-		actionBg:    pick(t, white.Alpha(0.72), white.Alpha(0.14)),
-		actionHover: pick(t, white.Alpha(0.92), white.Alpha(0.24)),
-		actionInk:   t.Text,
-	}
+	return stops
 }
 
 // moreMenuLook holds the color tokens for the top-right "More" quick-control
@@ -2268,7 +2270,6 @@ func settingsContentTheme(base *ui.Theme, pal settingsLook) *ui.Theme {
 // accent so every Space tints its desk, badges, and ink calendar harmoniously.
 type spaceDeskPalette struct {
 	dark             bool
-	deskBg           style.Color
 	glassTop         style.Color
 	glassBot         style.Color
 	glassSheenTop    style.Color
@@ -2376,7 +2377,6 @@ func spaceDeskColors(dark bool, l spaceLook) spaceDeskPalette {
 		heat, heatBorder := spaceDeskHeatPalette(rawHex, l.Intensity, true, style.Hex("#ECEEF2"))
 		return spaceDeskPalette{
 			dark:          true,
-			deskBg:        style.Transparent,
 			glassTop:      style.RGBA(20, 20, 26, 0.30),
 			glassBot:      style.RGBA(14, 15, 20, 0.42),
 			glassSheenTop: white.Alpha(0.08),
@@ -2444,7 +2444,6 @@ func spaceDeskColors(dark bool, l spaceLook) spaceDeskPalette {
 	heat, heatBorder := spaceDeskHeatPalette(rawHex, l.Intensity, false, ink)
 	return spaceDeskPalette{
 		dark:          false,
-		deskBg:        style.Transparent,
 		glassTop:      white.Alpha(0.48),
 		glassBot:      white.Alpha(0.34),
 		glassSheenTop: white.Alpha(0.30),
@@ -3191,176 +3190,136 @@ func commentColors(dark bool, look spaceLook) commentPalette {
 	}
 }
 
-// gitPanelPalette defines the color tokens for the built-in Git right drawer
-// (Checkpoints timeline, Activity stream, diff squares, conflict preview, and
-// the commit/merge animation waves).
-type gitPanelPalette struct {
-	cardBg, cardBorder        style.Color
-	rowHover                  style.Color
-	chipBg, chipBorder        style.Color
-	noteBg, noteBorder        style.Color
-	rewindBg, rewindBorder    style.Color
-	rewindInk                 style.Color
-	composerBg                style.Color
-	composerBorder            style.Color
-	composerFocusRim          style.Color
-	pillBg, pillBorder        style.Color
-	segTrack, segTrackBorder  style.Color
-	segActiveBg, segActiveRim style.Color
-	segShadow                 style.Color
-	text, muted, subtle, line style.Color
-
-	railActive      style.Color
-	railActiveHalo  style.Color
-	railInactive    style.Color
-	railBranches    [4]style.Color
-	accent          style.Color
-	onAccent        style.Color
-	sendMutedBg     style.Color
-	sendMutedInk    style.Color
-	addInk, delInk  style.Color
-	sqAdd, sqDel    style.Color
-	sqEmpty         style.Color
-	conflict        style.Color
-	conflictBg      style.Color
-	conflictBorder  style.Color
-	ready           style.Color
-	readyBg         style.Color
-	readyBorder     style.Color
-	merged          style.Color
-	mergedBg        style.Color
-	mergedBorder    style.Color
-	progressBar     style.Color
-	popoverBg       style.Color
-	popoverBorder   style.Color
-	popoverShadow   style.Color
-	branchBadgeBg   style.Color
-	branchBadgeInk  style.Color
-	branchBadgeSide style.Color
+// stripTones color the strip over a document's page. Each is a light and a
+// dark color in one, of which the page shows its own as it paints: what a
+// binding reads from the theme is the desktop's, and the paper of a space can
+// be dark while the desktop is light.
+var stripTones = struct {
+	warn, warnFill     style.Color
+	failed, failedFill style.Color
+	ok                 style.Color
+	added, removed     style.Color
+}{
+	warn:       style.LightDark(style.Hex("#D97706"), style.Hex("#F59E0B")),
+	warnFill:   style.LightDark(style.Hex("#FBF1E6"), style.Hex("#3A3124")),
+	failed:     style.LightDark(style.Hex("#DC2626"), style.Hex("#EF4444")),
+	failedFill: style.LightDark(style.Hex("#FCEBEB"), style.Hex("#3B2629")),
+	ok:         style.LightDark(style.Hex("#15803D"), style.Hex("#4ADE80")),
+	added:      style.LightDark(style.Hex("#15803D"), style.Hex("#4ADE80")),
+	removed:    style.LightDark(style.Hex("#C2410C"), style.Hex("#FB923C")),
 }
 
-func gitPanelColors(dark bool, look spaceLook) gitPanelPalette {
-	acc := accentFill(look)
+// gitPalette holds the colors of the side panel's cards, which are paper as
+// the document is: they follow the paper's lightness and not the space's hue,
+// so that what is added, removed or in conflict reads the same everywhere.
+type gitPalette struct {
+	card, rim, line      style.Color
+	ink, dim             style.Color
+	hover, chip          style.Color
+	pill, note           style.Color
+	added, removed       style.Color
+	warn, warnDot        style.Color
+	warnBg, warnLine     style.Color
+	badge, badgeInk      style.Color // of the conflicts on the toolbar's button
+	ok, okBg, okLine     style.Color
+	err                  style.Color
+	failed               style.Color
+	failedBg, failedInk  style.Color
+	button, buttonLine   style.Color
+	field, fieldLine     style.Color
+	track, thumb         style.Color // of a segmented control
+	rail, current, left  style.Color
+	tint, link           style.Color
+	people               [6]style.Color
+	homes                [3]style.Color // of the spaces in a small picture
+	shadow, flyingShadow style.Color
+}
+
+var gitHomes = [3]style.Color{style.Hex("#7FB8CF"), style.Hex("#D9BE9A"), style.Hex("#A9C9A4")}
+
+func gitColors(dark bool) gitPalette {
 	if dark {
-		return gitPanelPalette{
-			cardBg:           style.Hex("#18191C"),
-			cardBorder:       white.Alpha(0.08),
-			rowHover:         white.Alpha(0.065),
-			chipBg:           white.Alpha(0.065),
-			chipBorder:       white.Alpha(0.09),
-			noteBg:           style.Hex("#141518"),
-			noteBorder:       white.Alpha(0.085),
-			rewindBg:         style.Hex("#26272B"),
-			rewindBorder:     white.Alpha(0.14),
-			rewindInk:        style.Hex("#F3F4F6"),
-			composerBg:       style.Hex("#1C1D20"),
-			composerBorder:   white.Alpha(0.10),
-			composerFocusRim: acc.Alpha(0.65),
-			pillBg:           style.Hex("#232428"),
-			pillBorder:       white.Alpha(0.11),
-			segTrack:         white.Alpha(0.05),
-			segTrackBorder:   white.Alpha(0.08),
-			segActiveBg:      white.Alpha(0.14),
-			segActiveRim:     white.Alpha(0.16),
-			segShadow:        black.Alpha(0.24),
-			text:             style.Hex("#ECEEF2"),
-			muted:            style.Hex("#8B909B"),
-			subtle:           style.Hex("#B3B8C2"),
-			line:             white.Alpha(0.075),
-			railActive:       style.Hex("#3B82F6"),
-			railActiveHalo:   style.Hex("#3B82F6").Alpha(0.28),
-			railInactive:     style.Hex("#4B505A"),
-			railBranches: [4]style.Color{
-				style.Hex("#3B82F6"),
-				style.Hex("#14B8A6"),
-				style.Hex("#8B5CF6"),
-				style.Hex("#F59E0B"),
+		return gitPalette{
+			card: style.Hex("#1F2023"), rim: white.Alpha(0.075), line: white.Alpha(0.085),
+			ink: style.Hex("#ECEDEF"), dim: style.Hex("#96989E"),
+			hover: style.Hex("#2A2B2F"), chip: style.Hex("#303136"),
+			pill: style.Hex("#33343A"), note: style.Hex("#292A2E"),
+			added: style.Hex("#4ADE80"), removed: style.Hex("#FB923C"),
+			warn: style.Hex("#FBBF24"), warnDot: style.Hex("#F59E0B"),
+			warnBg: style.Hex("#3A3124"), warnLine: style.Hex("#F59E0B").Alpha(0.45),
+			badge: style.Hex("#F59E0B"), badgeInk: style.Hex("#1B1406"),
+			ok: style.Hex("#4ADE80"), okBg: style.Hex("#22362B"), okLine: style.Hex("#4ADE80").Alpha(0.36),
+			err:    style.Hex("#FCA5A5"),
+			failed: style.Hex("#FF6259"), failedBg: style.Hex("#42272A"), failedInk: style.Hex("#FF8B84"),
+			button: style.Hex("#33343A"), buttonLine: white.Alpha(0.13),
+			field: black.Alpha(0.22), fieldLine: white.Alpha(0.13),
+			track: white.Alpha(0.065), thumb: white.Alpha(0.17),
+			rail: style.Hex("#2F7FE3"), current: style.Hex("#6DB0FF"), left: style.Hex("#43454B"),
+			tint: style.Hex("#336DF4"), link: style.Hex("#4C88FF"),
+			people: [6]style.Color{
+				style.Hex("#336DF4"), style.Hex("#8A5CF5"), style.Hex("#E0487A"),
+				style.Hex("#0EA5A0"), style.Hex("#E07A1F"), style.Hex("#3FA34D"),
 			},
-			accent:          style.Hex("#3B82F6"),
-			onAccent:        white,
-			sendMutedBg:     white.Alpha(0.10),
-			sendMutedInk:    white.Alpha(0.38),
-			addInk:          style.Hex("#4ADE80"),
-			delInk:          style.Hex("#F87171"),
-			sqAdd:           style.Hex("#22C55E"),
-			sqDel:           style.Hex("#EF4444"),
-			sqEmpty:         white.Alpha(0.16),
-			conflict:        style.Hex("#F59E0B"),
-			conflictBg:      style.Hex("#F59E0B").Alpha(0.14),
-			conflictBorder:  style.Hex("#F59E0B").Alpha(0.34),
-			ready:           style.Hex("#22C55E"),
-			readyBg:         style.Hex("#22C55E").Alpha(0.14),
-			readyBorder:     style.Hex("#22C55E").Alpha(0.32),
-			merged:          style.Hex("#A855F7"),
-			mergedBg:        style.Hex("#A855F7").Alpha(0.16),
-			mergedBorder:    style.Hex("#A855F7").Alpha(0.36),
-			progressBar:     style.Hex("#22C55E"),
-			popoverBg:       style.Hex("#202126"),
-			popoverBorder:   white.Alpha(0.12),
-			popoverShadow:   black.Alpha(0.45),
-			branchBadgeBg:   style.Hex("#3B82F6").Alpha(0.18),
-			branchBadgeInk:  style.Hex("#93C5FD"),
-			branchBadgeSide: white.Alpha(0.08),
+			homes:  gitHomes,
+			shadow: black.Alpha(0.07), flyingShadow: black.Alpha(0.28),
 		}
 	}
-	return gitPanelPalette{
-		cardBg:           white.Alpha(0.95),
-		cardBorder:       black.Alpha(0.08),
-		rowHover:         black.Alpha(0.045),
-		chipBg:           style.Hex("#F4F5F7"),
-		chipBorder:       black.Alpha(0.08),
-		noteBg:           style.Hex("#F8F9FB"),
-		noteBorder:       black.Alpha(0.08),
-		rewindBg:         white,
-		rewindBorder:     black.Alpha(0.12),
-		rewindInk:        style.Hex("#18181B"),
-		composerBg:       white,
-		composerBorder:   black.Alpha(0.10),
-		composerFocusRim: acc.Alpha(0.60),
-		pillBg:           white,
-		pillBorder:       black.Alpha(0.10),
-		segTrack:         black.Alpha(0.045),
-		segTrackBorder:   black.Alpha(0.06),
-		segActiveBg:      white,
-		segActiveRim:     black.Alpha(0.07),
-		segShadow:        style.RGBA(15, 23, 42, 0.08),
-		text:             style.Hex("#18181B"),
-		muted:            style.Hex("#71717A"),
-		subtle:           style.Hex("#52525B"),
-		line:             black.Alpha(0.065),
-		railActive:       style.Hex("#2563EB"),
-		railActiveHalo:   style.Hex("#2563EB").Alpha(0.20),
-		railInactive:     style.Hex("#CBD5E1"),
-		railBranches: [4]style.Color{
-			style.Hex("#2563EB"),
-			style.Hex("#0D9488"),
-			style.Hex("#7C3AED"),
-			style.Hex("#D97706"),
+	return gitPalette{
+		card: white, rim: black.Alpha(0.075), line: black.Alpha(0.065),
+		ink: style.Hex("#1C1D20"), dim: style.Hex("#74777D"),
+		hover: style.Hex("#F5F5F6"), chip: style.Hex("#EFEFF0"),
+		pill: style.Hex("#EDEDEF"), note: style.Hex("#F4F4F5"),
+		added: style.Hex("#15803D"), removed: style.Hex("#C2410C"),
+		warn: style.Hex("#B45309"), warnDot: style.Hex("#D97706"),
+		warnBg: style.Hex("#FBF1E6"), warnLine: style.Hex("#D97706").Alpha(0.42),
+		badge: style.Hex("#B45309"), badgeInk: white,
+		ok: style.Hex("#15803D"), okBg: style.Hex("#EAF6EE"), okLine: style.Hex("#15803D").Alpha(0.36),
+		err:    style.Hex("#C81E1E"),
+		failed: style.Hex("#E5484D"), failedBg: style.Hex("#FDEBEB"), failedInk: style.Hex("#C62A2F"),
+		button: white, buttonLine: style.RGBA(28, 25, 23, 0.14),
+		field: white.Alpha(0.75), fieldLine: black.Alpha(0.10),
+		track: black.Alpha(0.05), thumb: white,
+		rail: style.Hex("#78B7FF"), current: style.Hex("#0A58DA"), left: style.Hex("#DBDCDF"),
+		tint: style.Hex("#336DF4"), link: style.Hex("#336DF4"),
+		people: [6]style.Color{
+			style.Hex("#336DF4"), style.Hex("#8A5CF5"), style.Hex("#E0487A"),
+			style.Hex("#0D9488"), style.Hex("#D9730D"), style.Hex("#2F9E44"),
 		},
-		accent:          style.Hex("#2563EB"),
-		onAccent:        white,
-		sendMutedBg:     black.Alpha(0.08),
-		sendMutedInk:    black.Alpha(0.35),
-		addInk:          style.Hex("#15803D"),
-		delInk:          style.Hex("#DC2626"),
-		sqAdd:           style.Hex("#16A34A"),
-		sqDel:           style.Hex("#DC2626"),
-		sqEmpty:         black.Alpha(0.13),
-		conflict:        style.Hex("#D97706"),
-		conflictBg:      style.Hex("#D97706").Alpha(0.12),
-		conflictBorder:  style.Hex("#D97706").Alpha(0.30),
-		ready:           style.Hex("#16A34A"),
-		readyBg:         style.Hex("#16A34A").Alpha(0.11),
-		readyBorder:     style.Hex("#16A34A").Alpha(0.28),
-		merged:          style.Hex("#9333EA"),
-		mergedBg:        style.Hex("#9333EA").Alpha(0.12),
-		mergedBorder:    style.Hex("#9333EA").Alpha(0.28),
-		progressBar:     style.Hex("#16A34A"),
-		popoverBg:       white,
-		popoverBorder:   black.Alpha(0.10),
-		popoverShadow:   style.RGBA(15, 23, 42, 0.16),
-		branchBadgeBg:   style.Hex("#2563EB").Alpha(0.11),
-		branchBadgeInk:  style.Hex("#1D4ED8"),
-		branchBadgeSide: black.Alpha(0.06),
+		homes:  gitHomes,
+		shadow: black.Alpha(0.07), flyingShadow: black.Alpha(0.28),
 	}
+}
+
+// gitDialogColors are for a dialog with the color of the space l: small text
+// has a contrast of 4.5:1 there too.
+func gitDialogColors(t *ui.Theme, l spaceLook) gitPalette {
+	pal := gitColors(t.Dark)
+	// The dimmed window shows through, and the sheen and the grain lie on top.
+	noise := float32(spaceModalGrain(l))
+	behind, ink, specks := style.Hex("#B4B4B4"), black, black.Alpha(noise*0.045)
+	if t.Dark {
+		behind, ink, specks = style.Hex("#303030"), white, white.Alpha(noise*0.05)
+	}
+	panels := []style.Color{t.Background}
+	for _, stop := range spaceModalStops(t, l) {
+		for _, shine := range pluginGlassSheen(t).Stops {
+			panel := specks.Over(shine.Color.Over(stop.Color.Over(behind)))
+			panels = append(panels, panel, pal.track.Over(panel))
+		}
+	}
+	for _, c := range []*style.Color{&pal.dim, &pal.link, &pal.err, &pal.ok, &pal.warn} {
+		reads := func() bool {
+			for _, panel := range panels {
+				a, b := relLuminance(*c), relLuminance(panel)
+				if (max(a, b)+0.05)/(min(a, b)+0.05) < 4.7 {
+					return false
+				}
+			}
+			return true
+		}
+		for i := 0; i < 20 && !reads(); i++ {
+			*c = c.Mix(ink, 0.07)
+		}
+	}
+	return pal
 }

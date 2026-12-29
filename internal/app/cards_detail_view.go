@@ -138,11 +138,11 @@ func (a *App) libraryCardDetailContent(t *ui.Theme, c cards.Card, width float32)
 		// Cover stage stays completely fixed in place across read-only and quick-edit modes.
 		coverShown := false
 		if c.CoverImage != "" {
-			res := a.cardImageResource(c, c.CoverImage, true)
-			if res.Bitmap != nil {
+			res := a.mountedCardImage(c, c.CoverImage)
+			if res.Bitmap != nil || res.Loading {
 				coverShown = true
 				contain := c.IsCoverContain() && !coverMoving
-				coverH := cardCoverDisplayHeight(res.Bitmap, max(180, width-32), 180, contain)
+				coverH := cardCoverDisplayHeight(res, max(180, width-32), 180, contain)
 				ui.Column().Key("card-detail-cover-wrap").Style(style.Gap(6), style.NoShrink(true)).Children(func() {
 					imgBox := ui.Box().Key("card-detail-cover").
 						Style(style.Height(coverH), style.AlignSelf(style.Stretch), style.Radius(10), style.Overflow(style.Clip), style.Background(ink.Alpha(0.05)))
@@ -173,7 +173,7 @@ func (a *App) libraryCardDetailContent(t *ui.Theme, c cards.Card, width float32)
 											idx := i
 											u := imgURL
 											active := c.CoverImage == u
-											ires := a.cardImageResource(c, u, true)
+											ires := a.mountedCardImage(c, u)
 											th := ui.ButtonBase().Key(fmt.Sprintf("card-detail-cover-pick:%d", idx)).
 												Style(style.Width(42), style.Height(28), style.Radius(5), style.Overflow(style.Clip), style.Background(ink.Alpha(0.06)), style.BorderWidth(1.5), style.BorderColor(cardSurfaceBorder(t, active)), style.Cursor(style.CursorPointer), style.NoShrink(true)).
 												FocusRingOffset(-1.5).
@@ -408,8 +408,8 @@ func (a *App) cardPickerDetailPanel(t *ui.Theme, c cards.Card, width float32) {
 		coverShown := false
 		var coverRes editor.ImageResource
 		if c.CoverImage != "" {
-			coverRes = a.cardImageResource(c, c.CoverImage, true)
-			coverShown = coverRes.Bitmap != nil
+			coverRes = a.mountedCardImage(c, c.CoverImage)
+			coverShown = coverRes.Bitmap != nil || coverRes.Loading
 		}
 
 		// Unified scrollable interactive rich-text view: Header (title + cover) +
@@ -443,8 +443,8 @@ func (a *App) cardPickerDetailPanel(t *ui.Theme, c cards.Card, width float32) {
 							ui.Text(c.Title).Style(style.FontSize(16), style.FontWeight(style.Semibold), style.TextColor(ink.Alpha(0.95)), style.LineHeight(1.38), style.Padding(2, 0)).Selectable()
 						}
 					})
-					if coverShown && coverRes.Bitmap != nil {
-						coverH := cardCoverDisplayHeight(coverRes.Bitmap, max(180, width-32-uiscroll.Gutter), 160, c.IsCoverContain())
+					if coverShown {
+						coverH := cardCoverDisplayHeight(coverRes, max(180, width-32-uiscroll.Gutter), 160, c.IsCoverContain())
 						pickerCover := ui.Box().Key("card-picker-cover:"+key).
 							Style(style.Height(coverH), style.NoShrink(true), style.AlignSelf(style.Stretch), style.Radius(10), style.Overflow(style.Clip), style.Background(ink.Alpha(0.05)))
 						pickerCoverHover := hoverState(pickerCover)
@@ -452,7 +452,7 @@ func (a *App) cardPickerDetailPanel(t *ui.Theme, c cards.Card, width float32) {
 							editor.PaintCardCover(p, coverRes.Bitmap, r, 10, c.IsCoverContain(), c.CoverX, c.CoverY)
 						})
 						pickerCover.Children(func() {
-							if quickEditing {
+							if quickEditing || coverRes.Bitmap == nil {
 								return
 							}
 							hudLook := a.cardCoverHUDLook(t)
@@ -506,6 +506,9 @@ func (a *App) cardCoverHUDLook(t *ui.Theme) editor.ImageHUDLook {
 // The document already paints the saved cover. Its overlay only paints the
 // live preview during a drag. The library uses the same gestures and actions.
 func (a *App) cardCoverStage(imgBox ui.Element, bitmap *ui.Bitmap, c cards.Card, coverMoving, embedded bool, x, y *float64, setMoving func(bool)) {
+	if bitmap == nil {
+		return
+	}
 	hudLook := a.cardCoverHUDLook(ui.Current().Theme())
 	if coverMoving {
 		imgBox.Style(style.Cursor(style.CursorGrab), style.Pressed(style.Cursor(style.CursorGrabbing)), style.BorderWidth(1.5), style.BorderColor(hudLook.Accent.Alpha(0.85)))

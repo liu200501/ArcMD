@@ -132,18 +132,19 @@ func (l *flowLayout) solve() Diagram {
 		rounds = 1
 	}
 	var last Diagram
+	lastBlocked := math.MaxInt
 	for round := 0; ; round++ {
 		r := newFlowRouter(l)
 		r.routeAll()
 		crowded := r.nudge()
 		d, blocked := l.draw(r)
-		if round > 1 && d.W > flowTargetW && last.W <= flowTargetW {
+		if round > 1 && d.W > flowTargetW && last.W <= flowTargetW && len(blocked) >= lastBlocked {
 			return last
 		}
 		if round == rounds || !l.widen(crowded, blocked) {
 			return d
 		}
-		last = d
+		last, lastBlocked = d, len(blocked)
 		l.place()
 	}
 }

@@ -166,7 +166,7 @@ func TestAmphibiousSVGMarkdownEmbedInlineEdit(t *testing.T) {
 		LoadWhiteboard: func(url string) (*whiteboard.Scene, uint64, error) {
 			return stored[url], revs[url], nil
 		},
-		SaveWhiteboard: func(url string, scene *whiteboard.Scene) uint64 {
+		SaveWhiteboard: func(url string, scene *whiteboard.Scene, _ uint64) uint64 {
 			stored[url] = scene.Clone()
 			revs[url]++
 			return revs[url]
@@ -220,7 +220,7 @@ func TestMathBlockPreservedAfterInsertWhiteboardAndSlashFocus(t *testing.T) {
 		LoadWhiteboard: func(url string) (*whiteboard.Scene, uint64, error) {
 			return stored[url], 1, nil
 		},
-		SaveWhiteboard: func(url string, scene *whiteboard.Scene) uint64 {
+		SaveWhiteboard: func(url string, scene *whiteboard.Scene, _ uint64) uint64 {
 			stored[url] = scene.Clone()
 			return 2
 		},
@@ -364,7 +364,7 @@ func TestBoardModalAndLargeCanvasDrawingCoordinates(t *testing.T) {
 			LoadWhiteboard: func(url string) (*whiteboard.Scene, uint64, error) {
 				return stored[url], 1, nil
 			},
-			SaveWhiteboard: func(url string, scene *whiteboard.Scene) uint64 {
+			SaveWhiteboard: func(url string, scene *whiteboard.Scene, _ uint64) uint64 {
 				stored[url] = scene.Clone()
 				return 2
 			},
@@ -501,6 +501,29 @@ func TestConvertMermaidToWhiteboard(t *testing.T) {
 		if kinds[want] == 0 {
 			t.Fatalf("expected %q elements in converted scene, got kinds=%+v", want, kinds)
 		}
+	}
+}
+
+func TestEmptyBoardHintIsCentered(t *testing.T) {
+	board := NewBoard(whiteboard.NewScene())
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		BoardView(board, BoardOptions{Theme: c.Theme()})
+	}, 1100, 760)
+	tt.Frame()
+	tt.Frame()
+	img := tt.Image()
+	size := img.Bounds()
+	left, right := size.Max.X, 0
+	for y := size.Dy()/2 - 8; y < size.Dy()/2+8; y++ {
+		for x := range size.Dx() {
+			if r, _, _, _ := img.At(x, y).RGBA(); r>>8 < 180 {
+				left, right = min(left, x), max(right, x)
+			}
+		}
+	}
+	if right == 0 || max(left-(size.Dx()-1-right), size.Dx()-1-right-left) > 8 {
+		t.Fatalf("the hint goes from %d to %d of %d", left, right, size.Dx())
 	}
 }
 
@@ -1150,7 +1173,7 @@ func makeWhiteboardDocTester(t *testing.T, md string, stored map[string]*whitebo
 			}
 			return nil, 0, os.ErrNotExist
 		},
-		SaveWhiteboard: func(url string, scene *whiteboard.Scene) uint64 {
+		SaveWhiteboard: func(url string, scene *whiteboard.Scene, _ uint64) uint64 {
 			stored[url] = scene.Clone()
 			return 2
 		},
@@ -1473,6 +1496,21 @@ func TestWhiteboardBrokenSVGRegularSVGColumnsReadOnlyAndMenu(t *testing.T) {
 	ttCtx.Frame()
 	if len(eCtx.Doc.Blocks) != 2 || eCtx.Doc.Blocks[0].Text() != "Before" || eCtx.Doc.Blocks[1].Text() != "After" {
 		t.Fatalf("context menu 删除 did not delete whiteboard embed: %+v", eCtx.Doc.Blocks)
+	}
+}
+
+// A board in a code block that cannot be read stays as it is, for the first
+// stroke on an empty canvas would replace it.
+func TestUnreadableBoardBlockDoesNotOpen(t *testing.T) {
+	const src = `{"type": "excalidraw", "version": 99, "elements": []}`
+	e, tt := makeWhiteboardDocTester(t, "```excalidraw\n"+src+"\n```\n", nil, nil, nil)
+	id := e.Doc.Blocks[0].ID
+	e.startBoardEditing(id)
+	tt.Frame()
+	e.openBoardModal(id)
+	tt.Frame()
+	if e.boardEditing != "" || e.boardModalID != "" || e.Doc.Blocks[0].Text() != src {
+		t.Fatalf("the board opened: %q %q, its source is %q", e.boardEditing, e.boardModalID, e.Doc.Blocks[0].Text())
 	}
 }
 

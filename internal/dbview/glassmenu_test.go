@@ -9,6 +9,8 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/dbview"
+	"github.com/Ciao1019/ArcMD/internal/uitest"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -181,5 +183,164 @@ func TestGlassMenuDatabaseOpaqueUnderReduceTransparency(t *testing.T) {
 			t.Fatalf("dbview column menu leaked underlying table at (%d,%d): rgba(%d,%d,%d,%d), want opaque white",
 				x, gapY, px.R, px.G, px.B, px.A)
 		}
+	}
+}
+
+// The menu of types highlights its rows in gray like the menu of a column, not
+// in the color of the theme.
+func TestNewPropertyTypeMenuIsGray(t *testing.T) {
+	for name, theme := range map[string]func() *ui.Theme{"light": ui.LightTheme, "dark": ui.DarkTheme} {
+		t.Run(name, func(t *testing.T) {
+			store := buildTestStore(t)
+			rec := store.RecordByPath("产品路线图/plan.md")
+			tt := ui.NewTester(func() {
+				ui.Current().SetTheme(theme())
+				dbview.PagePropertiesView(store, rec.ID, nil, dbview.Options{})
+			}, 560, 800)
+			tt.SetLocale("zh-Hans")
+			tt.Frame()
+			for _, label := range []string{"添加属性", "属性类型"} {
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				tt.Advance(300 * time.Millisecond)
+			}
+			r, ok := tt.Find("邮箱")
+			if !ok {
+				t.Fatalf("no menu of types in %q", tt.Texts())
+			}
+			before := tt.Image()
+			at := r.Center()
+			tt.MoveTo(at)
+			tt.Advance(400 * time.Millisecond)
+			tt.Frame()
+			img, changed := tt.Image(), 0
+			for y := int(r.Y); y < int(r.Y+r.H); y++ {
+				// The half without the text, whose edges have colors on Windows.
+				for x := int(at.X); x < int(r.X+r.W); x++ {
+					c := img.RGBAAt(x, y)
+					if c != before.RGBAAt(x, y) {
+						changed++
+					}
+					if low, high := min(c.R, c.G, c.B), max(c.R, c.G, c.B); high-low > 30 {
+						t.Fatalf("the row under the pointer is %v at %d, %d", c, x, y)
+					}
+				}
+			}
+			if changed < 100 {
+				t.Fatalf("nothing is highlighted: %d pixels changed", changed)
+			}
+			if err := uitest.ChooseMenuItem(tt, "邮箱"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Advance(300 * time.Millisecond)
+			if err := tt.Click("创建"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			db := store.Database()
+			if p := db.Properties[len(db.Properties)-1]; p.Type != database.PropEmail {
+				t.Fatalf("made a property of the type %s", p.Type)
+			}
+		})
+	}
+}
+
+// So do the menu of a record, that of a view with what opens from it, and those
+// of the buttons in a popover. What deletes something turns red.
+func TestDatabaseMenusAreGray(t *testing.T) {
+	const red = "red"
+	for name, theme := range map[string]func() *ui.Theme{"light": ui.LightTheme, "dark": ui.DarkTheme} {
+		t.Run(name, func(t *testing.T) {
+			store := buildTestStore(t)
+			if err := store.AddView(dbview.NewViewConfig(database.ViewBoard, "看板", store.Database()), false); err != nil {
+				t.Fatal(err)
+			}
+			state := dbview.NewState(store)
+			tt := ui.NewTester(func() {
+				ui.Current().SetTheme(theme())
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { dbview.View(state, dbview.Options{}) })
+			}, 1160, 740)
+			tt.SetLocale("zh-Hans")
+			tt.Frame()
+			at := func(label string) ui.Rect {
+				t.Helper()
+				r, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("no %q in %q", label, tt.Texts())
+				}
+				return r
+			}
+			hover := func(label, want string) {
+				t.Helper()
+				r := at(label)
+				before := tt.Image()
+				tt.MoveTo(r.Center())
+				tt.Advance(400 * time.Millisecond)
+				tt.Frame()
+				img, changed := tt.Image(), 0
+				// The end of the row, where there is no text.
+				for y := int(r.Y) + 6; y < int(r.Y+r.H)-6; y++ {
+					for x := int(r.X+r.W) - 5; x < int(r.X+r.W)-1; x++ {
+						c := img.RGBAAt(x, y)
+						if c != before.RGBAAt(x, y) {
+							changed++
+						}
+						if colored := max(c.R, c.G, c.B)-min(c.R, c.G, c.B) > 30; colored != (want == red) || colored && c.R < 180 {
+							t.Fatalf("%s is %v under the pointer", label, c)
+						}
+					}
+				}
+				if changed < 40 {
+					t.Fatalf("%s is not highlighted: %d pixels changed", label, changed)
+				}
+			}
+
+			tt.RightClickAt(at("界面设计").Center())
+			tt.Advance(300 * time.Millisecond)
+			hover("复制标题", "")
+			hover("删除行", red)
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(300 * time.Millisecond)
+
+			tt.RightClickAt(at("看板").Center())
+			tt.Advance(300 * time.Millisecond)
+			hover("默认打开方式", "")
+			hover("居中弹窗", "")
+			tt.Key(0, ui.KeyEscape)
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(300 * time.Millisecond)
+
+			for _, label := range []string{"分组", "不分组"} {
+				if err := tt.Click(label); err != nil {
+					t.Fatalf("%v in %q", err, tt.Texts())
+				}
+				tt.Advance(300 * time.Millisecond)
+			}
+			hover("状态", "")
+		})
+	}
+}
+
+// The menu of types is worked with the keys alone as well.
+func TestNewPropertyTypeMenuWithTheKeyboard(t *testing.T) {
+	store := buildTestStore(t)
+	rec := store.RecordByPath("产品路线图/plan.md")
+	tt := ui.NewTester(func() {
+		dbview.PagePropertiesView(store, rec.ID, nil, dbview.Options{})
+	}, 560, 800)
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+	if err := tt.Click("添加属性"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	for _, key := range []ui.Key{ui.KeyTab, ui.KeyEnter, ui.KeyDown, ui.KeyEnter, ui.KeyTab, ui.KeyTab, ui.KeyEnter} {
+		tt.Key(0, key)
+		tt.Advance(300 * time.Millisecond)
+	}
+	db := store.Database()
+	if p := db.Properties[len(db.Properties)-1]; p.Type != database.PropNumber || p.ID == "prop_owner" {
+		t.Fatalf("the keys made %+v", p)
 	}
 }

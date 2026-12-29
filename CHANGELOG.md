@@ -1,5 +1,209 @@
 # Changelog
 
+## 2.2.0
+<!-- arcmd-release: icon=🎉 cover=gradient:sea -->
+
+> [!IMPORTANT]
+> <span data-emoji="🎉"></span>**ArcMD 2.2.0** 合并上游 1.0.2，保留本地 2.1.9 增强：Git 仓库模式可选、Mermaid 四类新图表、正文图片路径原地编辑、长文滚动优化，以及右侧栏搜索、本地路径链接和代码块命名等功能。
+
+- **Git 更灵活**：可选「每个空间独立仓库」或「所有空间共享一个仓库」，保留原有 Git 配置，支持随时切换，远端设置继续支持代理。
+- **图表更完整**：Mermaid 新增桑基图、饼图、四象限图和 XY 柱状/折线图。
+- **编辑更顺手**：图片路径可原地查看、复制、修改并实时预览；本地路径可点击打开；支持单实例复用窗口、F2 重命名、`@` 日期精确到秒，以及代码块命名和自定义高度。
+- **阅读更流畅**：优化长中文与公式混排文档的滚动，修复窗口缩放后光标失效和后台 CPU 占用问题。
+- **搜索与辅助功能**：保留右侧栏的全文搜索、文档大纲和反向链接，并同步 Obsidian 风格的搜索面板、行号、自定义字体和便携模式等本地增强。
+- **兼容性改进**：局域网本地 AI 服务支持 HTTP 且可免 API Key；数据库 CSV 支持欧洲小数逗号；PDF 导出避开极端展示字体；Linux AppImage 支持增量更新元数据。
+- **测试工作流**：仅在 Windows AMD64 运行并复用 Go 缓存；测试失败时可进入 upterm 会话远程排查。
+
+完整说明见仓库中的 `更新报告/【2.2.0】功能更新.md`。
+
+## 1.0.2
+<!-- arcmd-release: icon=🌊 cover=gradient:sea -->
+
+> [!IMPORTANT]
+> <span data-emoji="🌊"></span>**ArcMD 1.0.2** 支持自由选择 <mark>单空间独立 Git 仓库或全空间共享仓库</mark>，新增 <mark>Mermaid 四大原生数据图表</mark>（桑基图、饼图、四象限图、XY 柱状/折线图）与 <mark>正文图片路径原地查看和修复预览</mark>，并显著优化长中文与公式混排文档的滚动流畅度，同时补齐局域网本地 AI 服务、macOS 单字重字体合成加粗、⌘/Ctrl 滚轮缩放开关与 Linux AppImage 增量更新支持。
+
+<div class="arcmd-columns" data-widths="50,50" style="display:flex;gap:24px">
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### Git 仓库模式自由选择（单空间 / 全空间）
+
+兼顾「多空间打包迁移」与「工作/私人空间分库推送」两种习惯：升级后自动保留你原有的 Git 配置不变（1.0.1 全空间共享仓库与 1.0.0 单空间独立仓库均不受影响）；首次启用 Git 时由面板引导选择（默认单空间独立仓库），后续可随时在面板「⋯」菜单、设置 → 空间或命令栏切换。切换前会清晰说明受影响仓库与未提交改动，不迁移历史也不改动文档，另一套仓库原样保留以便随时切回；切回单空间模式时自动将 1.0.1 归档在 `git-backups/` 中的旧 `.git` 目录还原到各空间。同时防止单空间与共享远端混用、按仓库隔离登录凭据，并在面板标题清晰标示当前所属仓库。[#565](https://github.com/Ciao1019/ArcMD/pull/565)
+
+</div>
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 原生 Mermaid 四大类数据图表与流程图增强
+
+原生渲染引擎新增四大类常用数据图表：**桑基图**（`sankey` / `sankey-beta`，支持 RFC-4180 CSV 流向解析、环路检测与悬停节点/流向高亮）、**饼图**（`pie`，支持 `showData`、智能百分比格式与首尾切片防撞色）、**四象限图**（`quadrantChart`，四色象限与 8 方向防重叠点标签避让）与 **XY 柱状/折线图**（`xychart` / `xychart-beta`，支持垂直与水平方向、自动类目扩展与多行换行、坐标轴自动防溢出）。已同步集成至 `/` 菜单、格式工具栏图表子菜单与命令栏，支持屏幕绘制、矢量 PDF、PNG 与 HTML SVG 导出；语法报错精确对应原始行号。流程图同步扩展至 9 套色板并支持按分支自动着色，平行带标签连线不再重叠。[#552](https://github.com/Ciao1019/ArcMD/pull/552) [#548](https://github.com/Ciao1019/ArcMD/pull/548)
+
+</div>
+
+</div>
+
+<div class="arcmd-columns" data-widths="50,50" style="display:flex;gap:24px">
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 正文图片路径原地查看、复制与修复预览
+
+点击正文图片右上角的 `</>` 按钮（小图可通过右键菜单进入，失效图片可直接从错误卡片进入），即可在图片上方展开路径源码输入框并自动选中地址，方便一键查看、复制或修改。编辑路径时原地实时预览图片加载效果，按 <kbd>Enter</kbd> 或勾选应用、按 <kbd>Esc</kbd> 或点外部取消；草稿不会触发自动保存，仅更新当前引用而不改动原图文件，确认修改仅记一次撤销记录。[#559](https://github.com/Ciao1019/ArcMD/pull/559)
+
+</div>
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 长中文与公式混排文档滚动性能优化
+
+针对超长虚拟化文档中混合中文正文与行内 LaTeX 公式的渲染路径完成深度优化：消除 `Pretty` 智能断行在纯中文与行内公式段落上触发的无效重复排版搜索（混合段落排版微基准耗时降低 82.3% / 提速 5.66×，内存分配减少 65.9%），同时在滚轮平滑滚动期间引入有界帧间预排版（按滚动方向提前预热 400 DIP、单次上限 3 段 / 750 μs 预算，切换导航或调整窗口时即时取消），在 120 Hz 实测中将普通与快速滚动掉帧率分别降低 77.0% 与 67.6%。[#551](https://github.com/Ciao1019/ArcMD/pull/551)
+
+</div>
+
+</div>
+
+### 体验增强、字体排版与稳定性修复
+
+- **支持关闭 ⌘ / Ctrl + 滚轮（或触控板）页面缩放**　在「设置 → 快捷键 → 视图与分屏」的「批注栏」下方新增「按住 ⌘ 滚动缩放」（Windows / Linux 显示 Ctrl）开关，默认开启以保持兼容；关闭后按住修饰键滚动鼠标滚轮或触控板双指滚动仅正常滚屏，不再误触页面缩放，双指捏合、快捷键、比例按钮与菜单缩放仍保持可用，即时应用于已打开的正文、书籍阅读器与更新日志。[#531](https://github.com/Ciao1019/ArcMD/pull/531)
+- **局域网私有 IP 本地 AI 服务支持 HTTP 并免填 API Key**　内置空间问答 AI 服务地址校验放宽至本地与局域网私有 IP（IPv4 / IPv6 私有地址及 `localhost` / 回环地址），可直接通过 `http://192.168.x.x` 等局域网地址连接 Ollama、vLLM、LM Studio 等自部署模型服务且无需填写 API Key；公网域名与公网 IP 仍强制要求 HTTPS 与 API Key；界面文案同步统一为「本地服务」。[#560](https://github.com/Ciao1019/ArcMD/pull/560)
+- **macOS 单字重字体合成加粗与本地字体字重名修正**　修复 macOS 下仅安装常规字重的字体（如霞鹜文楷 Regular、华文仿宋、华文楷体等）加粗后与普通文字外观无异的问题：按中文与拉丁字形分别检测是否解析到同一字形面，仅在缺失独立粗体时自动施加轻量合成加粗描边，原生粗体/Medium 字体渲染保持像素一致；同时「设置 → 外观 → 本地字体」优先读取 OpenType 排版子族名（name ID 17），修复如霞鹜文楷 Medium 误显示为 Regular 的问题（已有导入字体重启即自动修正）。[#562](https://github.com/Ciao1019/ArcMD/pull/562) [#564](https://github.com/Ciao1019/ArcMD/pull/564)
+- **修复窗口缩放后平滑光标失效与后台 CPU 占用**　修复虚拟化长文档在拖拽调整窗口、最大化或半屏后批量补排循环误判缓存导致 `resizing` 状态卡死的问题，恢复平滑光标移动并消除空载 CPU 占用；同步补全 AI 问答侧栏滑动与侧边栏拖拽释放后的编辑器状态通知。[#555](https://github.com/Ciao1019/ArcMD/pull/555)
+- **数据库 CSV 欧洲小数逗号识别与 PDF 展示体字重过滤**　CSV 导入数据库时按整列智能推断逗号语义，自动正确读取 `1,5`、`0,125`、`1.234,56` 等逗号小数而不丢失小数点，同时完整保留 `$1,200`、`12%`、`1,234` 等传统格式（覆盖新建数据库、追加导入与 Notion 导出）；PDF 导出发现系统字体时自动跳过 `Black` / `Heavy` / `Condensed` / `Outline` / `Rounded` / `-Blk` / `-Cn` 等极端展示体字重并结合 OpenType `name` 表校验，防止装饰或极粗字重劫持正文默认无衬线体。[#558](https://github.com/Ciao1019/ArcMD/pull/558) [#548](https://github.com/Ciao1019/ArcMD/pull/548)
+- **Linux AppImage 内嵌更新元数据与 `.zsync` 增量更新**　为 AppImage 内嵌 `X-AppImage-*` 桌面元数据与 `gh-releases-zsync` 更新标识，并随 Release 同步发布 `.AppImage.zsync` 校验文件与 SHA-256 清单，支持通过 `AppImageUpdate` 进行增量更新。[#550](https://github.com/Ciao1019/ArcMD/pull/550)
+
+> [!TIP]
+> <span data-emoji="💛"></span>感谢 `@tajiaoyezi`、`@zhoustack`、`@M3tar`、`@DevilGenius`、`@Fullzoon` 和 `@flaviomartil` 为 1.0.2 正式版贡献代码与修复！
+
+<details>
+<summary>下载、安装与升级说明</summary>
+
+可在应用内点击「检查更新…」，通过 Homebrew（桌面版 `brew upgrade --cask arcmd` 或 `brew install --cask ciao1019/tap/arcmd`，独立命令行 `brew upgrade arcmd-cli` 或 `brew install ciao1019/tap/arcmd-cli`）升级，或前往 [GitHub Releases](https://github.com/Ciao1019/ArcMD/releases/tag/v1.0.2) 下载 macOS、Windows、Linux（含支持 `.zsync` 增量更新的 `.AppImage`）和 Android 正式版安装包。
+
+</details>
+
+## 1.0.1
+<!-- arcmd-release: icon=🌿 cover=gradient:forest -->
+
+> [!IMPORTANT]
+> <span data-emoji="🌿"></span>**ArcMD 1.0.1** 将内置 Git 升级为 <mark>全空间统一单仓库</mark>——开启一次即可跨空间协同提交、同步各空间的主题与图标元数据；同时带来 <mark>跨版本更新日志聚合与历史版本切换</mark>。
+
+<div class="arcmd-columns" data-widths="50,50" style="display:flex;gap:24px">
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 全空间统一 Git 仓库与空间元数据同步
+
+内置 Git 版本控制从「单空间单仓库」升级为「主空间目录全局单仓库」（默认 `~/.arcmd/spaces`）：开启一次即可统一管理 ArcMD 内的全部空间，切换空间时时间线、未提交改动、提交草稿与后台拉取推送始终保持连续。点击其他空间中的变更文件或冲突卡片会自动切换至对应空间并在页内展示结构化差异或合并界面。
+
+仓库根目录新增 `.arcmd-spaces.json` 清单，自动记录并按字段三路合并各空间的名称、Emoji / 图标、主题配色、置顶、手动文档排序与附件目录设置；在新设备上连接同一远端拉取后即可自动还原全部空间与个性化外观。
+
+</div>
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 跨版本更新日志聚合与历史版本切换
+
+应用内重启升级时会自动记录升级前版本：若跨越了多个版本升级（例如从 `v0.9.5` 直接升级至 `v1.0.1`），升级提示卡中的「新功能」会自动聚合展示期间全部版本的更新内容，不再遗漏中间版本的改动。
+
+内置更新日志页面右上角新增版本切换下拉菜单，可随时在「本次更新（`vX → vY`）」与任意历史版本之间切换查阅，并在窄窗口下自动紧凑排布控件。
+
+</div>
+
+</div>
+
+### 迁移与稳定性修复
+
+- **旧版单空间 `.git` 无损归档与外部空间一键迁入**　开启全局 Git 时若检测到子空间内残留旧版 `.git` 目录，会自动无损归档至配置目录 `git-backups/`，并自动迁移原有的远端地址、认证凭据与提交署名，避免被 Git 跳过为子模块；位于主目录外的空间支持在版本控制面板内一键「迁入主目录」。
+- **仓库级根文件页内差异与多空间数据库合并**　支持直接在页内查看 `.arcmd-spaces.json` 等仓库根目录文件的变更差异，修复顶部与分屏地址栏处理无所属空间文件时的空指针问题；多空间仓库合并与记录重编号严格限定在各自空间目录作用域内，完整保留数据库的手动排序与记录路径。
+
+<details>
+<summary>下载、安装与升级说明</summary>
+
+可在应用内点击「检查更新…」，通过 Homebrew（桌面版 `brew upgrade --cask arcmd` 或 `brew install --cask ciao1019/tap/arcmd`，独立命令行 `brew upgrade arcmd-cli` 或 `brew install ciao1019/tap/arcmd-cli`）升级，或前往 [GitHub Releases](https://github.com/Ciao1019/ArcMD/releases/tag/v1.0.1) 下载 macOS、Windows、Linux 和 Android 正式版安装包。
+
+</details>
+
+## 1.0.0
+<!-- arcmd-release: icon=🎉 cover=gradient:dawn -->
+
+> [!IMPORTANT]
+> <span data-emoji="🎉"></span>**ArcMD 1.0.0 正式版发布！** 带来内置 <mark>Git 版本控制与云同步侧栏</mark>（直接在正文页内查看差异、解决合并冲突）、无损 <mark>中西文光学排版</mark>、原生图片批注查看器与全面升级的表格系统，并深度打磨了路径级双链跟随、多维数据库稳定性、移动端触控滚动与跨平台实时主题响应。
+
+<div class="arcmd-columns" data-widths="50,50" style="display:flex;gap:24px">
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### Git 版本控制、云同步侧栏与页内合并
+
+按 <kbd>⇧⌘G</kbd>（Windows / Linux 用 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd>）打开版本控制与云端变更共享侧栏，可停靠于正文右侧或下方：支持查看分支线与按日活动、提交、推送、拉取、切换分支与无损回退检查点，Token 与 SSH 密钥隔离存于凭据目录。点击文件即可在页内查看结构化差异（覆盖文字、表格、代码、图片、公式、图表、封面与数据库，按 <kbd>F7</kbd> / <kbd>⇧F7</kbd> 跳转）；Git、云同步与外部修改冲突均直接在页内逐处解决，支持「稍后继续」断点保存。[#547](https://github.com/Ciao1019/ArcMD/pull/547)
+
+</div>
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 无损中西文混排、智能断行与光学字重
+
+新增「中英文之间自动留白」三档模式（默认**视觉留白**，不改动 `.md` 原文即可自动拉开汉字与英文字母、数字间距，也可切为写入空格或关闭）、「智能断行优化」（标题自动均衡行长、正文消除末行孤字，正在输入的段落保持稳定不跳行）、「正文首行缩进」与两端对齐；西文字体按 x-height 自动光学缩放，并支持在 `style.json` 自定义正文字重与字距。
+
+</div>
+
+</div>
+
+<div class="arcmd-columns" data-widths="50,50" style="display:flex;gap:24px">
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 原生图片批注查看器、知识卡片与 `.mdz` 编辑
+
+文档与知识卡片共用全新的原生图片查看器，支持裁剪、旋转、翻转与手绘涂鸦批注，写回前自动检测跨文档共享引用并确认覆盖策略。知识卡片支持封面裁剪构图、摘要提炼、配对关联、瀑布流与相册虚拟化加载及后台无损索引刷新。`.mdz` 单文件归档现支持直接在 ArcMD 内原地编辑并按 MDZip v1.2.0 规范原子无损保存。[#461](https://github.com/Ciao1019/ArcMD/pull/461) [#447](https://github.com/Ciao1019/ArcMD/pull/447) [#456](https://github.com/Ciao1019/ArcMD/pull/456) [#532](https://github.com/Ciao1019/ArcMD/pull/532) [#533](https://github.com/Ciao1019/ArcMD/pull/533) [#445](https://github.com/Ciao1019/ArcMD/pull/445)
+
+</div>
+
+<div class="arcmd-column" style="flex:50;min-width:0">
+
+### 专业级表格样式、吸顶表头与批量操控
+
+新增三线表、横线表等表格视觉样式，支持首行「标题行」与首列「标题列」独立开关（右键菜单按首行/首列位置智能呈现）以及长表滚动时表头与列操作柄自动吸顶；支持单格、多行、多列（含间隔选择）批量操作与像素级列宽调节，按 <kbd>Tab</kbd> / <kbd>⇧Tab</kbd> 流畅切换单元格并自动选中文本而不遮挡视线，矩形区域粘贴固定以左上角对齐，删行列后保持原位焦点与滚动位置。[#443](https://github.com/Ciao1019/ArcMD/pull/443) [#463](https://github.com/Ciao1019/ArcMD/pull/463) [#495](https://github.com/Ciao1019/ArcMD/pull/495) [#496](https://github.com/Ciao1019/ArcMD/pull/496) [#497](https://github.com/Ciao1019/ArcMD/pull/497) [#503](https://github.com/Ciao1019/ArcMD/pull/503) [#518](https://github.com/Ciao1019/ArcMD/pull/518) [#525](https://github.com/Ciao1019/ArcMD/pull/525)
+
+</div>
+
+</div>
+
+### 写作、排版与图表
+
+- **网页链接三视图与代理剪藏**　粘贴或悬停网页链接可在「网址 / 标题 / 链接卡片」三种视图间一键切换，按需抓取页面标题与摘要并在离线时优雅降级为紧凑卡片；链接编辑器同步支持 Unicode 链接文字解码；网页剪藏兼容返回 Fake-IP 的透明代理环境。[#480](https://github.com/Ciao1019/ArcMD/pull/480) [#364](https://github.com/Ciao1019/ArcMD/pull/364) [#489](https://github.com/Ciao1019/ArcMD/pull/489)
+- **路径级 `[[双链]]` 与文件重命名全局跟随**　`[[wiki 链接]]` 支持相对路径语法以消歧不同目录下的同名文档，并与反向链接精准对应；重命名或移动文档与文件夹时，双链、嵌入内容、数据库关联（Relation）记录、书签与历史版本全部自动同步跟随，覆盖写入前自动保留旧版历史。[#527](https://github.com/Ciao1019/ArcMD/pull/527) [#546](https://github.com/Ciao1019/ArcMD/pull/546)
+- **多段落整体转块、大纲按层级折叠与自定义色值**　选中多个段落或列表可整体转换为同一个高亮块（Callout）、引用块或代码块；文档大纲面板支持按标题层级折叠与展开子章节；文字颜色与背景底色新增自定义 `HEX` / `RGB` 色值输入。[#498](https://github.com/Ciao1019/ArcMD/pull/498) [#545](https://github.com/Ciao1019/ArcMD/pull/545) [#468](https://github.com/Ciao1019/ArcMD/pull/468)
+- **原生 Mermaid 重绘与公式渲染**　全新设计 Mermaid 流程图的卡片节点与正交路由连线，支持将 `erDiagram` 实体关系图绘制为带鸦爪连线的表结构卡片；支持在 Mermaid 节点与连线标签中直接渲染行内与块级 LaTeX 公式，修复深色系统搭配浅色纸面时的放大灯箱配色，并支持粘贴表格内的行内公式解析。[#467](https://github.com/Ciao1019/ArcMD/pull/467) [#475](https://github.com/Ciao1019/ArcMD/pull/475) [#450](https://github.com/Ciao1019/ArcMD/pull/450) [#460](https://github.com/Ciao1019/ArcMD/pull/460)
+- **思维导图键盘编辑与节点搜索**　思维导图新增 XMind 风格键盘操作（<kbd>Tab</kbd> 新增子节点、<kbd>Enter</kbd> 新增同级节点、<kbd>Delete</kbd> / <kbd>Backspace</kbd> 删除分支、<kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> 调整同级顺序、<kbd>F2</kbd> 编辑文字及撤销重做）与 <kbd>⌘F</kbd>（<kbd>Ctrl</kbd>+<kbd>F</kbd>）节点全文搜索（自动展开折叠分支并滚动至视野内），折叠与移动节点时保持画布稳定不跳动。[#472](https://github.com/Ciao1019/ArcMD/pull/472) [#484](https://github.com/Ciao1019/ArcMD/pull/484)
+- **Markdown 实时转义与无损导出**　输入反斜杠转义符即时生效，退格还原后按空格或回车可重新触发转义，完整保留字面反引号、竖线、插入符、反斜杠与 UNC 网络路径，消除导出 Markdown 时的冗余反斜杠。[#448](https://github.com/Ciao1019/ArcMD/pull/448) [#529](https://github.com/Ciao1019/ArcMD/pull/529)
+
+### 工作台、导航、数据库与 AI 助手
+
+- **侧边栏收起顶部标签栏与目录快捷管理**　收起左侧边栏时平滑过渡为顶部标签栏（完整保留文档、文件夹、收藏与空间切换入口，动画途中可随时反向切换，也可在设置中保留经典边缘悬停唤出）；支持一键收起当前空间的全部文件夹；命令栏（<kbd>⌘K</kbd> / <kbd>Ctrl</kbd>+<kbd>K</kbd>）支持直接浏览与检索全部可用命令。[#465](https://github.com/Ciao1019/ArcMD/pull/465) [#464](https://github.com/Ciao1019/ArcMD/pull/464) [#488](https://github.com/Ciao1019/ArcMD/pull/488)
+- **空间问答原生支持 Anthropic Messages 协议**　内置 AI 空间助手新增 Anthropic Messages 流式协议适配（可直接配置 Claude 系列模型及兼容服务，并限制跨源重定向以保护 API 密钥）；同时在 `arcmd docs format` 与 Agent Skill 格式指南中明确了 Callout 可包含的段落与列表规范。[#424](https://github.com/Ciao1019/ArcMD/pull/424) [#457](https://github.com/Ciao1019/ArcMD/pull/457) [#534](https://github.com/Ciao1019/ArcMD/pull/534)
+- **多维数据库交互一致性与公式精度**　修复分栏（Side Peek）编辑子页面时左侧数据库视图上下跳动、日期选择器翻月误写入日期以及内嵌数据库空日期首次点击「今天」无响应的问题；切换视图或保存报错时完整保留表单已输入内容，统一全视图菜单高亮、本地时区时间展示与 CSV 含逗号文本识别；`dateBetween` 公式按完整经过的整年与整月精确计数。[#515](https://github.com/Ciao1019/ArcMD/pull/515) [#514](https://github.com/Ciao1019/ArcMD/pull/514) [#544](https://github.com/Ciao1019/ArcMD/pull/544) [#499](https://github.com/Ciao1019/ArcMD/pull/499)
+
+### 跨平台体验、PDF 导出与稳定性
+
+- **移动端 / Android 触控滑动与选词分离**　彻底分离触控滚动、轻点定位唤醒输入法与长按选词手势，在手机与平板上滑动浏览长文档顺滑跟手，不再误选文字或误弹软键盘；完善选区拖拽手柄命中、跨 Emoji / 组合字素边界夹紧、惯性滚动轻点即停与光标粘贴菜单。[#538](https://github.com/Ciao1019/ArcMD/pull/538)
+- **运行期深浅色与空间主题实时响应**　系统切换深浅色外观、切换空间或调整空间主题颜色时，已打开的窗口外壳、侧边栏图标、AI 回答、批注、资料库、设置、大纲及独立文档子窗口均即时重绘生效，且不打断正在输入文本框的焦点、光标、选区与滚动位置。[#543](https://github.com/Ciao1019/ArcMD/pull/543) [#546](https://github.com/Ciao1019/ArcMD/pull/546)
+- **输入法（IME）与表格多选稳定性**　修复 macOS 取消中文输入法预编辑后候选状态残留、点击他处或触发菜单/保存/导出时拼音字母重复上屏，以及方向键选中表格单元格后输入漏掉首字母的问题；修复普通表格跨行拖选编辑误清空未选中单元格与撤销重做后残留旧文本选区的问题。[#523](https://github.com/Ciao1019/ArcMD/pull/523) [#442](https://github.com/Ciao1019/ArcMD/pull/442) [#457](https://github.com/Ciao1019/ArcMD/pull/457) [#504](https://github.com/Ciao1019/ArcMD/pull/504) [#509](https://github.com/Ciao1019/ArcMD/pull/509) [#543](https://github.com/Ciao1019/ArcMD/pull/543)
+- **矢量 PDF 导出排版与字体识别**　修复相邻加粗片段间「】【」等全角标点与后文重叠、Windows 平台导出 PDF 丢失粗体与斜体，以及思源黑体 / 思源宋体（Source Han）与 MiSans 字体识别及细体字重排序优先级问题；导出 PDF 时自动展开文档中折叠的标题、列表与折叠块。[#494](https://github.com/Ciao1019/ArcMD/pull/494) [#475](https://github.com/Ciao1019/ArcMD/pull/475) [#528](https://github.com/Ciao1019/ArcMD/pull/528) [#543](https://github.com/Ciao1019/ArcMD/pull/543)
+- **滚动条、快捷键提示与超长文档内存预算**　虚拟滚轮、PDF 阅读与键盘翻页均可正常唤出悬浮滚动条，侧边栏滚动条不再遮挡选中行高亮与阴影，切换空间立即收起侧边栏预览，修复新建空间主题强度滑块拖动卡顿；Windows 与 Linux 快捷键提示统一按当前系统键名（如 `Ctrl+Shift+X`）展示；修复外部更新文档时源码分栏空指针崩溃，百万字级超长文档严格控制在内存上限之内。[#474](https://github.com/Ciao1019/ArcMD/pull/474) [#506](https://github.com/Ciao1019/ArcMD/pull/506) [#507](https://github.com/Ciao1019/ArcMD/pull/507) [#459](https://github.com/Ciao1019/ArcMD/pull/459) [#543](https://github.com/Ciao1019/ArcMD/pull/543) [#471](https://github.com/Ciao1019/ArcMD/pull/471) [#540](https://github.com/Ciao1019/ArcMD/pull/540)
+
+> [!TIP]
+> <span data-emoji="💛"></span>感谢 `@tajiaoyezi`、`@M3tar`、`@zhoustack`、`@galaxypluto`、`@akiteet`、`@enezmeric`、`@wildalley`、`@PopeYang`、`@Kartikey22196`、`@zzh0u`、`@tuandinh0801`、`@RubberDuck-OpenSourceTeam` 和 `@wdsjxj8451` 为 1.0.0 正式版贡献代码与修复！
+
+<details>
+<summary>下载、安装与升级说明</summary>
+
+可在应用内点击「检查更新…」，通过 Homebrew（桌面版 `brew install --cask ciao1019/tap/arcmd`，独立命令行 `brew install ciao1019/tap/arcmd-cli`）升级，或前往 [GitHub Releases](https://github.com/Ciao1019/ArcMD/releases/tag/v1.0.0) 下载 macOS（Apple Silicon / Intel 公证安装包）、Windows（安装程序 `.exe` / 便携版 `.zip`）、Linux（`.AppImage` / `.deb` / Arch Linux `.pkg.tar.zst` / `.tar.gz`）和 Android（ARM64 `.apk`）正式版安装包。
+
+`1.0.0` 完全兼容 `0.9.x` 的空间文件夹、`spaces.json`、`.db.md` 多维数据库、`.excalidraw.svg` 手绘白板、`.mdz` 归档及已安装的云端同步与图床插件，直接升级即可，无需手动迁移数据。
+
+</details>
+
 ## 0.9.5
 <!-- arcmd-release: icon=📎 cover=gradient:forest -->
 

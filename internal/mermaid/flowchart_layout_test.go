@@ -172,6 +172,122 @@ func TestFlowchartTones(t *testing.T) {
 	}
 }
 
+// Cards outside subgraphs are colored by branch, with tones nothing else has.
+func TestFlowchartLooseCardsTakeATonePerBranch(t *testing.T) {
+	fills := func(src string) map[string]Ink {
+		d := layoutFlow(t, src)
+		out := map[string]Ink{}
+		for _, lb := range d.Labels {
+			for _, op := range d.Ops {
+				if lb.Role == RoleNode && op.Shape == lb.Shape && op.Fill.Kind != InkNone {
+					out[lb.Text] = op.Fill
+				}
+			}
+		}
+		return out
+	}
+	tone := func(tone uint8) Ink { return Ink{InkToneFill, tone} }
+	card := Ink{Kind: InkCard}
+	for _, tc := range []struct {
+		name, src string
+		want      map[string]Ink
+	}{
+		{"one for each branch", "flowchart LR\n  A --> H\n  B --> H\n  H --> C\n  H --> D\n  C --> E\n  E --> F\n  E --> G",
+			map[string]Ink{"A": tone(toneBlue), "B": tone(toneBlue), "H": tone(toneBlue), "C": tone(tonePurple), "D": tone(toneGreen),
+				"E": tone(tonePurple), "F": tone(tonePurple), "G": tone(tonePurple)}},
+		{"the trunk's where branches join", "flowchart TB\n  A --> B\n  A --> C\n  B --> D\n  C --> D\n  D --> E\n  D --> F\n  F --> A",
+			map[string]Ink{"A": tone(toneBlue), "B": tone(tonePurple), "C": tone(toneGreen), "D": tone(toneBlue), "E": tone(toneOrange), "F": tone(toneTeal)}},
+		{"one for each rank without branches", "flowchart LR\n  A --> C\n  B --> C\n  C --> D",
+			map[string]Ink{"A": tone(toneBlue), "B": tone(toneBlue), "C": tone(tonePurple), "D": tone(toneGreen)}},
+		{"not that of a subgraph", "flowchart TB\n  A --> G\n  subgraph S\n    G\n    H\n  end\n  G --> B\n  H --> C",
+			map[string]Ink{"A": tone(tonePurple), "G": card, "H": card, "C": tone(toneGreen), "B": tone(toneOrange)}},
+		{"not those of other shapes", "flowchart TB\n  S([Start]) --> A\n  A --> Q{Ok?}\n  Q --> B\n  Q --> C\n  B --> E([End])\n  C --> E",
+			map[string]Ink{"Start": tone(toneBlue), "A": tone(tonePurple), "Ok?": tone(toneOrange), "B": tone(toneTeal), "C": tone(tonePink), "End": tone(toneGreen)}},
+	} {
+		got := fills(tc.src)
+		for text, want := range tc.want {
+			if got[text] != want {
+				t.Errorf("%s: %q is filled with %+v, want %+v", tc.name, text, got[text], want)
+			}
+		}
+	}
+}
+
+// Seven branches and the trunk all look different.
+func TestFlowchartManyBranchesDiffer(t *testing.T) {
+	src := "flowchart LR"
+	for i := range 7 {
+		src += fmt.Sprintf("\n  Hub --> N%d", i)
+	}
+	d := layoutFlow(t, src)
+	seen := map[Ink]bool{}
+	for _, op := range d.Ops {
+		if op.Shape > 0 {
+			seen[op.Fill] = true
+		}
+	}
+	if len(seen) != 8 {
+		t.Errorf("8 cards have %d colors: %v", len(seen), seen)
+	}
+}
+
+// When a diagram has more branches than non-trunk tones, wrapping skips the
+// trunk's tone so a branch never looks like the trunk.
+func TestFlowchartWrappedBranchesKeepDistinctFromTrunk(t *testing.T) {
+	fillByText := func(d Diagram) map[string]Ink {
+		out := map[string]Ink{}
+		for _, lb := range d.Labels {
+			for _, op := range d.Ops {
+				if lb.Role == RoleNode && op.Shape == lb.Shape && op.Fill.Kind != InkNone {
+					out[lb.Text] = op.Fill
+				}
+			}
+		}
+		return out
+	}
+
+	// 10 branches off one trunk node: none of N0..N9 may take Hub's tone.
+	src := "flowchart LR"
+	for i := range 10 {
+		src += fmt.Sprintf("\n  Hub --> N%d", i)
+	}
+	fills := fillByText(layoutFlow(t, src))
+	trunk := fills["Hub"]
+	if trunk.Kind != InkToneFill {
+		t.Fatalf("Hub fill = %+v, want tinted tone", trunk)
+	}
+	for i := range 10 {
+		name := fmt.Sprintf("N%d", i)
+		if fills[name] == trunk {
+			t.Errorf("branch %s wrapped onto trunk fill %+v", name, trunk)
+		}
+	}
+
+	// Multi-stage graph where a second fork's branch (DeepSeek) is the 8th branch:
+	// DeepSeek must not share the trunk tone of plss-nlp-draft / nlp-cap.
+	arch := `flowchart LR
+  FE[前端 / 业务系统] --> CAP[nlp-cap<br/>业务能力 + 模型调度]
+  CAP -->|写作、总结、润色、排版等| DRAFT[plss-nlp-draft<br/>prompt + /chat 接口]
+  CAP -->|问答、以文搜文| APP[plss-nlp-application<br/>问答、联网搜索、以文搜文、查重]
+  CAP -->|文档入库| OFFLINE[plss-algorithm 离线算法服务]
+  CAP -->|检索词转向量、检索结果重排| ONLINE[plss-algorithm 在线算法服务]
+  CAP -->|生成内容| LLM[百度、阿里的大模型]
+  CAP -->|文档任务| SPECIAL[单独部署的专用模型<br/>知识提取、元数据提取、智能分件等]
+  CAP -->|校对、审核| AUDIT[校对和审核服务<br/>黑马校对、金山内容审核]
+  CAP -->|文件处理| TOOLS[文档工具<br/>格式转换、OCR]
+  APP -->|生成回答| DRAFT
+  APP -->|向量化、重排、意图识别| ONLINE
+  DRAFT --> ADAPTER[plss-model-adapter<br/>青丘推理镜像]
+  DRAFT --> DS[DeepSeek]`
+	archFills := fillByText(layoutFlow(t, arch))
+	if archFills["DeepSeek"] == archFills["plss-nlp-draft"] {
+		t.Errorf("DeepSeek (%+v) should not match trunk plss-nlp-draft (%+v)", archFills["DeepSeek"], archFills["plss-nlp-draft"])
+	}
+	if archFills["DeepSeek"] == archFills["plss-model-adapter"] {
+		t.Errorf("DeepSeek (%+v) should not match sibling branch plss-model-adapter (%+v)", archFills["DeepSeek"], archFills["plss-model-adapter"])
+	}
+}
+
 // Lines that cross must not read as a junction: the horizontal one is open
 // there, and every line is open under its label.
 func TestFlowchartEdgeGaps(t *testing.T) {
@@ -248,6 +364,124 @@ func TestFlowchartRandomLayoutsStayReadable(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestFlowchartParallelLabeledEdgesDoNotOverlap(t *testing.T) {
+	// Architecture graph matching user's diagram: CAP fans out to APP, OFFLINE,
+	// ONLINE, etc., and APP also connects to DRAFT and ONLINE with long labels.
+	archLR1 := `flowchart LR
+  FE[前端 / 业务系统] --> CAP[nlp-cap<br/>业务能力 + 模型调度]
+  CAP -->|写作、总结、润色、排版等| DRAFT[plss-nlp-draft<br/>prompt + /chat 接口]
+  CAP -->|问答、以文搜文| APP[plss-nlp-application<br/>问答、联网搜索、以文搜文、查重]
+  CAP -->|文档入库| OFFLINE[plss-algorithm 离线算法服务]
+  CAP -->|检索词转向量、检索结果重排| ONLINE[plss-algorithm 在线算法服务]
+  CAP -->|生成内容| LLM[百度、阿里的大模型]
+  CAP -->|文档任务| SPECIAL[单独部署的专用模型<br/>知识提取、元数据提取、智能分件等]
+  CAP -->|校对、审核| AUDIT[校对和审核服务<br/>黑马校对、金山内容审核]
+  CAP -->|文件处理| TOOLS[文档工具<br/>格式转换、OCR]
+  APP -->|生成回答| DRAFT
+  APP -->|向量化、重排、意图识别| ONLINE
+  DRAFT --> ADAPTER[plss-model-adapter<br/>青丘推理镜像]
+  DRAFT --> DS[DeepSeek]`
+
+	// Same graph with APP's edges declared before CAP --> ONLINE.
+	archLR2 := `flowchart LR
+  FE[前端 / 业务系统] --> CAP[nlp-cap<br/>业务能力 + 模型调度]
+  CAP -->|写作、总结、润色、排版等| DRAFT[plss-nlp-draft<br/>prompt + /chat 接口]
+  CAP -->|问答、以文搜文| APP[plss-nlp-application<br/>问答、联网搜索、以文搜文、查重]
+  APP -->|生成回答| DRAFT
+  APP -->|向量化、重排、意图识别| ONLINE[plss-algorithm 在线算法服务]
+  CAP -->|文档入库| OFFLINE[plss-algorithm 离线算法服务]
+  CAP -->|检索词转向量、检索结果重排| ONLINE
+  CAP -->|生成内容| LLM[百度、阿里的大模型]
+  CAP -->|文档任务| SPECIAL[单独部署的专用模型<br/>知识提取、元数据提取、智能分件等]
+  CAP -->|校对、审核| AUDIT[校对和审核服务<br/>黑马校对、金山内容审核]
+  CAP -->|文件处理| TOOLS[文档工具<br/>格式转换、OCR]
+  DRAFT --> ADAPTER[plss-model-adapter<br/>青丘推理镜像]
+  DRAFT --> DS[DeepSeek]`
+
+	// Minimal parallel horizontal edges entering one single-line target node.
+	parallelLR := `flowchart LR
+  A[Gateway<br/>line1] -->|long label alpha one two| C[Target]
+  A -->|direct| B[Middle<br/>line1<br/>line2]
+  B -->|long label beta three four| C
+  A -->|lower| D[Below]`
+
+	// Minimal parallel vertical edges in TB entering one narrow target node.
+	parallelTB := `flowchart TB
+  A[Gateway] -->|long label alpha| C[Target]
+  A -->|direct| B[Middle]
+  B -->|long label beta| C
+  A -->|side| D[Beside]`
+
+	// Two parallel horizontal edges between the same two nodes (e.g. different labels).
+	multiEdgeLR := `flowchart LR
+  A[Source] -->|first long label| B[Target]
+  A -->|second long label| B`
+
+	multiEdgeRL := `flowchart RL
+  A[Source] -->|first long label| B[Target]
+  A -->|second long label| B`
+
+	multiEdgeTB := `flowchart TB
+  A[Source] -->|first long label| B[Target]
+  A -->|second long label| B`
+
+	multiEdgeBT := `flowchart BT
+  A[Source] -->|first long label| B[Target]
+  A -->|second long label| B`
+
+	// Three parallel labeled horizontal edges converging into one single-line node
+	// whose port range cannot vertically fit three stacked labels.
+	tripleTargetLR := `flowchart LR
+  A[Source A] -->|first long label text| T[Target]
+  B[Source B] -->|second long label text| T
+  C[Source C] -->|third long label text| T`
+
+	// Two parallel labeled horizontal edges converging into a narrow-port diamond.
+	diamondTargetLR := `flowchart LR
+  A[Source A] -->|first long label text| D{Check}
+  B[Source B] -->|second long label text| D`
+
+	// Three parallel labeled horizontal edges between the same two single-line nodes.
+	tripleSameNodesLR := `flowchart LR
+  A[Source] -->|first long label text| B[Target]
+  A -->|second long label text| B
+  A -->|third long label text| B`
+
+	// Multi-line edge labels on parallel horizontal edges.
+	multilineEdgeLR := `flowchart LR
+  A[Source] -->|line one<br/>line two| B[Target]
+  A -->|line three<br/>line four| B`
+
+	// Parallel horizontal segments carrying labels inside a TB rank channel.
+	horizChannelTB := `flowchart TB
+  A[Left] -->|long cross label one| D[Bottom Right]
+  B[Right] -->|long cross label two| C[Bottom Left]`
+
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"archLR1", archLR1},
+		{"archLR2", archLR2},
+		{"parallelLR", parallelLR},
+		{"parallelTB", parallelTB},
+		{"multiEdgeLR", multiEdgeLR},
+		{"multiEdgeRL", multiEdgeRL},
+		{"multiEdgeTB", multiEdgeTB},
+		{"multiEdgeBT", multiEdgeBT},
+		{"tripleTargetLR", tripleTargetLR},
+		{"tripleSameNodesLR", tripleSameNodesLR},
+		{"diamondTargetLR", diamondTargetLR},
+		{"multilineEdgeLR", multilineEdgeLR},
+		{"horizChannelTB", horizChannelTB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := layoutFlow(t, tc.src)
+			assertFlowchartReadable(t, d)
+		})
 	}
 }
 

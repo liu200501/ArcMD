@@ -1,12 +1,10 @@
 <div align="center">
 
-<img src="docs/images/readme/logo-horizontal.png" width="400" alt="ArcMD logo">
-
-**Arc 风格的本地 Markdown 编辑器 — 纯 Go 原生构建，无 Electron / WebView。**
+<img src="docs/images/readme/intro-zh-CN.svg" width="840" alt="ArcMD — Arc 风格的本地 Markdown 编辑器">
 
 简体中文 · [English](README.en.md) · [官网](https://arcmd.wl.do/) · [CLI 文档](https://arcmd.wl.do/cli/) · [路线图](https://github.com/Ciao1019/ArcMD/issues/80)
 
-<a href="mygo.json"><img src="https://img.shields.io/badge/version-0.9.5-F21158" alt="版本 0.9.5"></a>
+<a href="mygo.json"><img src="https://img.shields.io/badge/version-1.0.2-F21158" alt="版本 1.0.2"></a>
 <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Android-F25F11" alt="支持 macOS、Windows、Linux 与 Android">
 <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/built%20with-Go%20%2B%20MyGo-00ADD8?logo=go&amp;logoColor=white" alt="使用 Go 与 MyGo 原生开发"></a>
 <a href=".github/workflows/build.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088ff?logo=githubactions&amp;logoColor=white" alt="CI 工作流配置"></a>
@@ -23,17 +21,13 @@
 <a href="https://github.com/Ciao1019/ArcMD/releases"><img src="docs/images/download-windows-zh-CN.svg" height="56" alt="下载 ArcMD Windows 版"></a>
 <a href="https://github.com/Ciao1019/ArcMD/releases"><img src="docs/images/download-linux-zh-CN.svg" height="56" alt="下载 ArcMD Linux 版"></a>
 
-<sub>当前版本 0.9.5 · <a href="https://github.com/Ciao1019/ArcMD/releases">全部安装包</a> · <a href="docs/building.md">从源码构建</a> · <a href="docs/plugins.md">插件规范</a> · <a href="docs/architecture.md">架构文档</a></sub>
+<sub>当前版本 1.0.2 · <a href="https://github.com/Ciao1019/ArcMD/releases">全部安装包</a> · <a href="docs/building.md">从源码构建</a> · <a href="docs/plugins.md">插件规范</a> · <a href="docs/architecture.md">架构文档</a></sub>
 
 </div>
 
 <br>
 
 https://github.com/user-attachments/assets/3054c150-eaed-4c51-ad8c-69cd7e30afee
-
-> **致敬与起源**
->
-> The Browser Company 宣布 Arc 步入维护模式的那天，我们不舍得那些竖向侧栏、多彩 Space、全局收藏与安静克制的呼吸感。于是用纯 Go 与 [MyGo](https://github.com/egoist/mygo) Native UI，在本地文档编辑的世界里把它延续下去——献给相信「软件应该有审美与触感」的创作者。
 
 <table>
   <tr>

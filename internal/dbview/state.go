@@ -643,8 +643,50 @@ func (s *State) OpenPropertyConfig(prop database.Property) {
 	s.EditRelationBackName = ""
 }
 
-// StartEditCell opens inline text editing for (recordID, propID).
-func (s *State) StartEditCell(recordID, propID, initial string) {
+// Busy reports whether the user is writing in the view, has a panel or menu of a
+// record open, or is dragging something.
+func (s *State) Busy() bool {
+	return s.Editing.Peek() || s.EditPopoverOpen.Peek() || s.CalendarDetailOpen.Peek() || s.TableRowMenuOpen || s.tableIME.hasSession() ||
+		s.CalendarDragActive || s.TimelineDragActive || s.Motion.drag.active || s.BoardDrag.grab.active
+}
+
+// FollowRecords has what the view keeps by the ID of a record go on with that
+// record when it gets the ID that now returns.
+func (s *State) FollowRecords(now func(id string) string) {
+	for _, id := range []*string{
+		&s.FocusRecordID, &s.PendingFocusRecordID, &s.TableRowMenuRecordID, &s.BoardFocusedCardID,
+		&s.CalendarDetailRecordID, &s.CalendarDragRecordID, &s.TimelineDragRecordID, &s.FormLastRecordID, &s.tableIME.recordID,
+	} {
+		*id = now(*id)
+	}
+	for _, id := range []*ui.Signal[string]{s.EditRecordID, s.ActivePopoverRecordID, s.boardFocusSig} {
+		id.Set(now(id.Peek()))
+	}
+	selected := map[string]bool{}
+	for id := range s.SelectedIDs {
+		selected[now(id)] = true
+	}
+	s.SelectedIDs = selected
+	for id, at := range s.Motion.created {
+		if to := now(id); to != id {
+			delete(s.Motion.created, id)
+			s.Motion.created[to] = at
+		}
+	}
+}
+
+// refuseEdit reports whether the document of recordID is read-only, after
+// telling the user: no field opens whose text could not be saved.
+func (s *State) refuseEdit(recordID string) bool {
+	return s.Store != nil && s.Store.RefuseEdit(recordID)
+}
+
+// StartEditCell opens inline text editing for (recordID, propID). It reports
+// whether that record can be edited.
+func (s *State) StartEditCell(recordID, propID, initial string) bool {
+	if s.refuseEdit(recordID) {
+		return false
+	}
 	s.clearTableIME()
 	s.CloseToolbarPopovers()
 	s.tableFocusPending = false
@@ -659,12 +701,29 @@ func (s *State) StartEditCell(recordID, propID, initial string) {
 	s.EditRecordID.Set(recordID)
 	s.EditPropID.Set(propID)
 	s.Editing.Set(true)
+	return true
+}
+
+// selectEditText selects the whole text of in, the input of the inline edit, when
+// the edit names a new record: what is typed then takes the place of the name it
+// was given. It reports whether it did. The view may be built again before the
+// input shows, so the selection holds until the revision shown is the latest.
+func (s *State) selectEditText(in *ui.TextInputElement) bool {
+	if !s.EditSelectAll {
+		return false
+	}
+	if s.Store == nil || s.Store.Revision() == s.renderedRevision {
+		s.EditSelectAll = false
+	}
+	in.SetTextSelection(0, len([]rune(s.EditText)))
+	return true
 }
 
 // OpenCellPopover opens the anchored property popover for (recordID, propID).
-func (s *State) OpenCellPopover(rec *database.Record, prop database.Property, now time.Time) {
-	if rec == nil {
-		return
+// It reports whether that record can be edited.
+func (s *State) OpenCellPopover(rec *database.Record, prop database.Property, now time.Time) bool {
+	if rec == nil || s.refuseEdit(rec.ID) {
+		return false
 	}
 	s.clearTableIME()
 	s.CloseToolbarPopovers()
@@ -695,6 +754,7 @@ func (s *State) OpenCellPopover(rec *database.Record, prop database.Property, no
 			s.EditDateCursor = now
 		}
 	}
+	return true
 }
 
 // CancelEdit aborts any active inline text edit or cell popover without saving.

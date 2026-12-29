@@ -1,7 +1,9 @@
 package update
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -180,5 +182,125 @@ func TestLinesRichMarkdown(t *testing.T) {
 	}
 	if got := Lines(notes); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Lines rich markdown:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"1.0.0", "1.0.0", 0},
+		{"v1.0.0", "1.0.0+build.1", 0},
+		{" 1.2.0 ", "1.10.0", -1},
+		{"1.10.0", "1.2.0", 1},
+		{"1.0.0-alpha.1", "1.0.0-alpha.2", -1},
+		{"1.0.0-alpha.2", "1.0.0-alpha.10", -1},
+		{"1.0.0-alpha.1", "1.0.0-beta.1", -1},
+		{"1.0.0-beta.1", "1.0.0", -1},
+		{"1.0.0", "1.0.0-rc.1", 1},
+		{"1.0.0-1", "1.0.0-alpha", -1},
+		{"1.0.0-alpha", "1.0.0-alpha.1", -1},
+		{"1.0", "1.0.0", 0},
+		{"1.0", "1.0.1", -1},
+	}
+	for _, tc := range cases {
+		if got := CompareVersions(tc.a, tc.b); got != tc.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestParseChangelogAndReleaseVersions(t *testing.T) {
+	changelog := "# Changelog\r\n\r\n" +
+		"## [Unreleased]\r\n\r\n" +
+		"- Upcoming\r\n\r\n" +
+		"## [1.2.0] - 2026-12-28\r\n\r\n" +
+		"### Added\r\n\r\n" +
+		"- Feature\r\n\r\n" +
+		"```markdown\r\n" +
+		"## 0.0.1\r\n" +
+		"fake heading inside code fence\r\n" +
+		"```\r\n\r\n" +
+		"## v1.1.0\n\n" +
+		"Middle.\n\n" +
+		"## 1.1.0\n\n" +
+		"Duplicate ignored.\n\n" +
+		"## 1.0.0\n\n" +
+		"First.\n"
+
+	got := ParseChangelog(changelog)
+	wantVersions := []string{"1.2.0", "1.1.0", "1.0.0"}
+	if vers := ReleaseVersions(changelog); !reflect.DeepEqual(vers, wantVersions) {
+		t.Fatalf("ReleaseVersions = %v, want %v", vers, wantVersions)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(ParseChangelog) = %d, want 3", len(got))
+	}
+	if !strings.Contains(got[0].Notes, "## 0.0.1") {
+		t.Fatalf("expected fenced heading to stay inside 1.2.0 notes, got %q", got[0].Notes)
+	}
+	if got[1].Notes != "Middle." {
+		t.Fatalf("expected first 1.1.0 occurrence to win, got %q", got[1].Notes)
+	}
+	if got[2].Notes != "First." {
+		t.Fatalf("1.0.0 notes = %q, want %q", got[2].Notes, "First.")
+	}
+}
+
+func TestReleaseNotesRange(t *testing.T) {
+	changelog := "# Changelog\n\n" +
+		"## 1.2.0\n\nTarget 1.2.0\n\n" +
+		"## 1.2.0-beta.1\n\nBeta note\n\n" +
+		"## 1.1.0\n\nSkipped 1.1.0\n\n" +
+		"## 1.0.1\n\nSkipped 1.0.1\n\n" +
+		"## 1.0.0\n\nOld 1.0.0\n"
+
+	entriesVersions := func(entries []ReleaseEntry) []string {
+		out := make([]string, len(entries))
+		for i, e := range entries {
+			out[i] = e.Version
+		}
+		return out
+	}
+
+	// Multi-version skip for stable target excludes intermediate prerelease.
+	if got := entriesVersions(ReleaseNotesRange(changelog, "1.0.0", "1.2.0")); !reflect.DeepEqual(got, []string{"1.2.0", "1.1.0", "1.0.1"}) {
+		t.Fatalf("stable skip range = %v", got)
+	}
+	// Prerelease target keeps intermediate prerelease.
+	preChangelog := "## 1.2.0-beta.2\n\nb2\n\n## 1.2.0-beta.1\n\nb1\n\n## 1.1.0\n\ns1\n"
+	if got := entriesVersions(ReleaseNotesRange(preChangelog, "1.1.0", "1.2.0-beta.2")); !reflect.DeepEqual(got, []string{"1.2.0-beta.2", "1.2.0-beta.1"}) {
+		t.Fatalf("prerelease skip range = %v", got)
+	}
+	// Consecutive single-version upgrade.
+	if got := entriesVersions(ReleaseNotesRange(changelog, "1.1.0", "1.2.0")); !reflect.DeepEqual(got, []string{"1.2.0"}) {
+		t.Fatalf("single upgrade = %v", got)
+	}
+	// Empty, invalid, or newer fromVersion returns only target.
+	for _, from := range []string{"", "not-a-ver", "1.2.0", "2.0.0"} {
+		if got := entriesVersions(ReleaseNotesRange(changelog, from, "1.2.0")); !reflect.DeepEqual(got, []string{"1.2.0"}) {
+			t.Fatalf("from=%q range = %v, want [1.2.0]", from, got)
+		}
+	}
+	// Missing target returns nil.
+	if got := ReleaseNotesRange(changelog, "1.0.0", "9.9.9"); got != nil {
+		t.Fatalf("missing target = %v, want nil", got)
+	}
+
+	// Cap at MaxCombinedReleases keeping newest entries.
+	var big strings.Builder
+	for i := MaxCombinedReleases + 5; i >= 1; i-- {
+		fmt.Fprintf(&big, "## 1.%d.0\n\nnote %d\n\n", i, i)
+	}
+	got := ReleaseNotesRange(big.String(), "1.0.0", fmt.Sprintf("1.%d.0", MaxCombinedReleases+5))
+	if len(got) != MaxCombinedReleases {
+		t.Fatalf("cap len = %d, want %d", len(got), MaxCombinedReleases)
+	}
+	if got[0].Version != fmt.Sprintf("1.%d.0", MaxCombinedReleases+5) {
+		t.Fatalf("newest entry = %q", got[0].Version)
+	}
+	if got[len(got)-1].Version != "1.6.0" {
+		t.Fatalf("oldest kept entry = %q, want 1.6.0", got[len(got)-1].Version)
 	}
 }

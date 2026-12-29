@@ -319,12 +319,8 @@ func (e *Editor) embeddedResourcesStale() bool {
 			}
 		}
 	}
-	if e.loadWhiteboard != nil {
-		for url, cached := range e.embedBoards {
-			if _, revision, err := e.loadWhiteboard(url); err == nil && revision != cached.rev {
-				return true
-			}
-		}
+	if e.boardsStale() {
+		return true
 	}
 	if e.loadPDF != nil {
 		for url, cached := range e.embedPDFs {
@@ -464,7 +460,6 @@ func (e *Editor) noteSectionControls(options *Options, layout, frame *ui.Signal[
 				})
 			return
 		}
-		box.Y += e.ownerVisualDY(item.id)
 		const revealW = float32(104)
 		width := box.W
 		if item.reveal {
@@ -610,6 +605,10 @@ func (e *Editor) UnmarkText() {
 		return
 	}
 	defer e.invalidate()
+	if e.markUntouched {
+		e.Buffer.UnmarkText()
+		return
+	}
 	trackPairs := e.pairRevision == e.Revision()
 	if !e.ReadOnly && !e.noAutoPair && e.markAtCaret {
 		m := *e.mark

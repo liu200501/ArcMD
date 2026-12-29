@@ -1,10 +1,13 @@
 package app
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -305,18 +308,31 @@ func (a *App) spaceIndex(id string) int {
 	return -1
 }
 
-// canEnter reports whether the space's folder can be opened, telling the
-// user why not: a switch leaves the window as it was then.
-func (a *App) canEnter(root string) bool {
-	info, err := os.Stat(root)
+// canEnter reports whether the folder of sp can be opened, telling the user why
+// not: a switch leaves the window as it was then.
+func (a *App) canEnter(sp *space.Space) bool {
+	info, err := os.Stat(sp.Root)
 	if err == nil && !info.IsDir() {
-		err = &os.PathError{Op: "open", Path: root, Err: os.ErrInvalid}
+		err = &os.PathError{Op: "open", Path: sp.Root, Err: os.ErrInvalid}
 	}
-	if err != nil {
+	switch branch := ""; {
+	case err == nil:
+		return true
+	case !os.IsNotExist(err):
 		a.notify("无法打开空间：%v", err)
-		return false
+	default:
+		if branch = a.gitBranchOf(sp); branch == "" {
+			a.notify("无法打开空间「%s」，找不到它的文件夹：%s", sp.Name, shortPath(sp.Root))
+			break
+		}
+		action := ""
+		if a.gitRoot() == a.gitMain() {
+			action = i18n.T("切换到这个分支")
+		}
+		a.gitToast(fmt.Sprintf(i18n.T("现在的版本里没有「%s」"), sp.Name), fmt.Sprintf(i18n.T("分支「%s」里有它。"), branch),
+			action, func() { a.gitGoToBranch(branch, sp.ID) })
 	}
-	return true
+	return false
 }
 
 // stepSpace switches by spaces along, wrapping around.

@@ -48,11 +48,27 @@ const (
 	DefaultAssistantWidth float32 = 380
 )
 
-// Git bottom tool window height bounds and default in DIPs; 0 in prefs.json means DefaultGitPanelHeight.
+// Side panel bounds and defaults in DIPs: its height below the document and its
+// width beside it. 0 in prefs.json means the default.
 const (
 	MinGitPanelHeight     float32 = 210
 	MaxGitPanelHeight     float32 = 520
 	DefaultGitPanelHeight float32 = 310
+	MinGitPanelWidth      float32 = 320
+	MaxGitPanelWidth      float32 = 640
+	DefaultGitPanelWidth  float32 = 420
+)
+
+// PanelBottom in Prefs.PanelPlace puts the side panel below the document. It
+// is on the right by default.
+const PanelBottom = "bottom"
+
+// GitEach and GitShared in Prefs.GitRepository are which Git repositories keep
+// the versions of the spaces: each space has its own, or the ones in the folder
+// for new spaces share one.
+const (
+	GitEach   = "each"
+	GitShared = "shared"
 )
 
 // File sidebar width bounds and default in DIPs; 0 in prefs.json means
@@ -73,6 +89,16 @@ const (
 	AssistantScrollManual AssistantScrollMode = "manual"
 )
 
+// AutoSpace modes controlling spacing between Chinese and Latin letters/digits.
+const (
+	AutoSpaceVisual = "visual"
+	AutoSpaceInsert = "insert"
+	AutoSpaceOff    = "off"
+)
+
+// AutoSpaceModes lists the selectable CJK–Latin spacing modes in display order.
+var AutoSpaceModes = []string{AutoSpaceVisual, AutoSpaceInsert, AutoSpaceOff}
+
 // Prefs are the preferences.
 type Prefs struct {
 	Version             int                 `json:"version"`
@@ -83,6 +109,8 @@ type Prefs struct {
 	// PageZoom scales the entire document page proportionally (0.50–2.00);
 	// 0 means 100% (DefaultPageZoom).
 	PageZoom float32 `json:"pageZoom,omitempty"`
+	// DisableWheelZoom leaves modified scrolling to the page without disabling pinch zoom.
+	DisableWheelZoom bool `json:"disableWheelZoom,omitempty"`
 	// NoAutosave disables background automatic saving so edits stay in memory
 	// until explicitly saved or confirmed when closing.
 	NoAutosave bool `json:"noAutosave,omitempty"`
@@ -101,7 +129,12 @@ type Prefs struct {
 	ToolbarItems       []string     `json:"toolbarItems,omitempty"`
 	InlineColorPresets ColorPresets `json:"inlineColorPresets,omitempty"` // User presets by slot.
 	// AutoSpace puts a space between Chinese and Latin text as it is typed.
-	AutoSpace bool `json:"autoSpace,omitempty"`
+	// AutoSpaceMode selects "visual" (lossless render-time gap, default),
+	// "insert" (insert ASCII space on typing), or "off".
+	AutoSpace       bool   `json:"autoSpace,omitempty"`
+	AutoSpaceMode   string `json:"autoSpaceMode,omitempty"`
+	NoSmartWrap     bool   `json:"noSmartWrap,omitempty"`
+	ParagraphIndent bool   `json:"paragraphIndent,omitempty"`
 	// CopyPlainText strips Markdown formatting and omits external HTML/Markdown
 	// pasteboard formats on standard copy while keeping ArcMD's internal
 	// fragment format for in-app rich paste.
@@ -151,8 +184,13 @@ type Prefs struct {
 	OutlinePosition string  `json:"outlinePosition,omitempty"`
 	OutlineWidth    float32 `json:"outlineWidth,omitempty"`
 	AssistantWidth  float32 `json:"assistantWidth,omitempty"`
-	GitPanelHeight  float32 `json:"gitPanelHeight,omitempty"`
-	GitPanelWidth   float32 `json:"gitPanelWidth,omitempty"`
+	// The side panel sits right of the document, or below it with PanelPlace
+	// PanelBottom, and keeps a size for each place.
+	PanelPlace     string  `json:"panelPlace,omitempty"`
+	GitPanelHeight float32 `json:"gitPanelHeight,omitempty"`
+	GitPanelWidth  float32 `json:"gitPanelWidth,omitempty"`
+	// GitRepository is GitEach or GitShared, empty while nobody chose one.
+	GitRepository string `json:"gitRepository,omitempty"`
 	// SidebarWidth is the docked file sidebar's width. 0 keeps the default 230.
 	SidebarWidth float32 `json:"sidebarWidth,omitempty"`
 	// SidebarClosed folds the file sidebar away across launches; false keeps
@@ -219,6 +257,9 @@ type Prefs struct {
 	// PendingUpdate is the version ArcMD restarted to install; the launch
 	// that runs it says ArcMD was updated, then clears it.
 	PendingUpdate string `json:"pendingUpdate,omitempty"`
+	// PendingUpdateFrom records the version ArcMD was running before restarting
+	// to install PendingUpdate; cleared together with PendingUpdate.
+	PendingUpdateFrom string `json:"pendingUpdateFrom,omitempty"`
 	// TourSeen is set once the tour of the window was finished or skipped.
 	// Until then every launch shows it: the first of a new installation,
 	// and the first after an update from a version that had no tour.
@@ -628,16 +669,87 @@ func cleanFontFamily(name string) string {
 	return strings.TrimSpace(name)
 }
 
-// Column is the width of the text column: 680 narrow, 1040 wide, 0 for
-// the standard 820 (FullWidth takes precedence when Page is "full").
+// Column is the base width of the text column at 16px body type: 640 narrow
+// (~40 Han characters, 40ic), 1040 wide, 0 for the standard 820 (FullWidth
+// takes precedence when Page is "full"). The editor scales this width with
+// FontSize / 16 so characters per line stay steady across type sizes.
 func (p *Prefs) Column() float32 {
 	switch p.Page {
 	case "narrow":
-		return 680
+		return 640
 	case "wide":
 		return 1040
 	}
 	return 0
+}
+
+// EffectiveColumnWidth returns the active prose column width in DIPs scaled by
+// ReadingSize() / 16, or 0 when FullWidth() is active.
+func (p *Prefs) EffectiveColumnWidth() float32 {
+	if p.FullWidth() {
+		return 0
+	}
+	base := p.Column()
+	if base <= 0 {
+		base = 820
+	}
+	return base * (p.ReadingSize() / 16)
+}
+
+// EffectiveAutoSpaceMode resolves AutoSpaceMode with legacy AutoSpace fallback,
+// defaulting to AutoSpaceVisual (lossless render-time CJK–Latin spacing).
+func (p *Prefs) EffectiveAutoSpaceMode() string {
+	if p == nil {
+		return AutoSpaceVisual
+	}
+	switch p.AutoSpaceMode {
+	case AutoSpaceInsert:
+		return AutoSpaceInsert
+	case AutoSpaceOff:
+		return AutoSpaceOff
+	case AutoSpaceVisual:
+		return AutoSpaceVisual
+	}
+	if p.AutoSpace {
+		return AutoSpaceInsert
+	}
+	return AutoSpaceVisual
+}
+
+// SetAutoSpaceMode updates both AutoSpaceMode and the legacy AutoSpace flag.
+func (p *Prefs) SetAutoSpaceMode(mode string) {
+	if p == nil {
+		return
+	}
+	switch mode {
+	case AutoSpaceInsert:
+		p.AutoSpace = true
+		p.AutoSpaceMode = AutoSpaceInsert
+	case AutoSpaceOff:
+		p.AutoSpace = false
+		p.AutoSpaceMode = AutoSpaceOff
+	default:
+		p.AutoSpace = false
+		p.AutoSpaceMode = ""
+	}
+}
+
+// InsertsAutoSpace reports whether typing inserts a literal ASCII space between
+// Chinese and Latin letters or digits.
+func (p *Prefs) InsertsAutoSpace() bool {
+	return p.EffectiveAutoSpaceMode() == AutoSpaceInsert
+}
+
+// VisualAutoSpace reports whether layout renders a lossless visual gap between
+// adjacent Chinese and Latin letters or digits.
+func (p *Prefs) VisualAutoSpace() bool {
+	return p.EffectiveAutoSpaceMode() == AutoSpaceVisual
+}
+
+// SmartWrap reports whether non-active blocks, read-only views, and PDF exports
+// use balanced heading wraps and runt-free paragraph wraps.
+func (p *Prefs) SmartWrap() bool {
+	return p == nil || !p.NoSmartWrap
 }
 
 // FullWidth reports whether the reader chose to span the full editor viewport.
@@ -731,6 +843,23 @@ func (p *Prefs) EffectiveGitPanelHeight() float32 {
 	return NormalizeGitPanelHeight(p.GitPanelHeight)
 }
 
+// NormalizeGitPanelWidth clamps width to [MinGitPanelWidth, MaxGitPanelWidth]
+// rounded to whole DIPs, returning DefaultGitPanelWidth for invalid or non-positive values.
+func NormalizeGitPanelWidth(w float32) float32 {
+	if math.IsNaN(float64(w)) || math.IsInf(float64(w), 0) || w <= 0 {
+		return DefaultGitPanelWidth
+	}
+	return min(MaxGitPanelWidth, max(MinGitPanelWidth, float32(math.Round(float64(w)))))
+}
+
+// EffectiveGitPanelWidth returns the side panel's width in DIPs (420 when unset).
+func (p *Prefs) EffectiveGitPanelWidth() float32 {
+	if p == nil {
+		return DefaultGitPanelWidth
+	}
+	return NormalizeGitPanelWidth(p.GitPanelWidth)
+}
+
 // NormalizeSidebarWidth clamps width to [MinSidebarWidth, MaxSidebarWidth]
 // rounded to whole DIPs, returning DefaultSidebarWidth for invalid or non-positive values.
 func NormalizeSidebarWidth(w float32) float32 {
@@ -775,6 +904,17 @@ func (p *Prefs) normalize() {
 	}
 	if p.LineEnding != "lf" && p.LineEnding != "crlf" {
 		p.LineEnding = ""
+	}
+	switch p.EffectiveAutoSpaceMode() {
+	case AutoSpaceInsert:
+		p.AutoSpace = true
+		p.AutoSpaceMode = AutoSpaceInsert
+	case AutoSpaceOff:
+		p.AutoSpace = false
+		p.AutoSpaceMode = AutoSpaceOff
+	default:
+		p.AutoSpace = false
+		p.AutoSpaceMode = ""
 	}
 	if p.CloseBehavior != CloseBehaviorTray && p.CloseBehavior != CloseBehaviorQuit {
 		p.CloseBehavior = ""
@@ -827,6 +967,17 @@ func (p *Prefs) normalize() {
 		} else {
 			p.GitPanelHeight = h
 		}
+	}
+	if p.GitPanelWidth != 0 {
+		w := NormalizeGitPanelWidth(p.GitPanelWidth)
+		if w == DefaultGitPanelWidth {
+			p.GitPanelWidth = 0
+		} else {
+			p.GitPanelWidth = w
+		}
+	}
+	if p.PanelPlace != PanelBottom {
+		p.PanelPlace = ""
 	}
 	if p.SidebarWidth != 0 {
 		w := NormalizeSidebarWidth(p.SidebarWidth)

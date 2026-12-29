@@ -3,14 +3,12 @@ package app
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
 )
@@ -43,18 +41,18 @@ func setupSyncedWebDAVApp(t *testing.T) (*App, *ui.Tester, *appDAVServer) {
 	return a, tt, dav
 }
 
-func TestGitChangesDiffViewerAndSkipExpand(t *testing.T) {
+func TestCloudPanelListsChangesAndShowsThem(t *testing.T) {
 	a, tt, _ := setupSyncedWebDAVApp(t)
 	sp := a.state.ActiveSpace()
 
-	// Seed a multi-section document with >14 unchanged middle lines so UnifiedDiff produces a SkipBlockRow.
+	// Between what changes are paragraphs that do not.
 	var baseLines []string
 	baseLines = append(baseLines, "# Architecture Overview", "Status: Draft")
 	for i := 1; i <= 14; i++ {
 		baseLines = append(baseLines, "Paragraph line "+string(rune('A'+i-1))+" — unchanged specification detail.")
 	}
 	baseLines = append(baseLines, "Footer: v0.1")
-	if err := vault.Write(sp.Root, "Architecture.md", strings.Join(baseLines, "\n")+"\n"); err != nil {
+	if err := vault.Write(sp.Root, "Architecture.md", strings.Join(baseLines, "\n\n")+"\n"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -66,41 +64,53 @@ func TestGitChangesDiffViewerAndSkipExpand(t *testing.T) {
 	modLines := append([]string(nil), baseLines...)
 	modLines[1] = "Status: Approved for Release"
 	modLines[len(modLines)-1] = "Footer: v1.0"
-	if err := vault.Write(sp.Root, "Architecture.md", strings.Join(modLines, "\n")+"\n"); err != nil {
+	if err := vault.Write(sp.Root, "Architecture.md", strings.Join(modLines, "\n\n")+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	if err := vault.Write(sp.Root, "Roadmap.md", "# Roadmap\n\n- 3-Way Merge\n"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Open Git Changes modal via top toolbar button.
-	if err := tt.Click("变更与冲突"); err != nil {
+	// The toolbar's button opens the panel.
+	if err := tt.Click("变更"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
-
-	if !a.gitChanges.open || !tt.HasText("2 个文件变更") || !tt.HasText("修改") || !tt.HasText("新增") {
-		t.Fatalf("unexpected Git Changes header/cards: %q", tt.Texts())
-	}
-	// Hidden middle lines are collapsed behind SkipBlockRow initially.
-	if tt.HasText("Paragraph line G — unchanged specification detail.") {
-		t.Fatal("expected middle unchanged lines to be collapsed initially")
-	}
-	if !tt.HasText("展开隐藏的 8 行未改动内容") {
-		t.Fatalf("expected SkipBlockRow prompt, got: %q", tt.Texts())
+	settleGit(tt)
+	for _, want := range []string{"本机改动", "2", "Architecture", "+2", "−2", "Roadmap", "新建", "2 篇文档等待上传"} {
+		if !a.cloud.open || !tt.HasText(want) {
+			t.Fatalf("the panel does not show %q: %q", want, tt.Texts())
+		}
 	}
 
-	// Expand SkipBlockRow and verify hidden lines appear.
-	if err := tt.Click("展开隐藏的 8 行"); err != nil {
+	// A row shows what changed on the page. What did not is folded, and shows
+	// when asked for.
+	if err := tt.Click("Architecture"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
-	if !tt.HasText("Paragraph line G — unchanged specification detail.") {
-		t.Fatalf("SkipBlockRow did not expand middle context: %q", tt.Texts())
+	settleGit(tt)
+	middle := "Paragraph line G — unchanged specification detail."
+	cmp := a.reviewFor(a.doc)
+	if cmp == nil || !tt.HasText("和上次同步时相比") {
+		t.Fatalf("the page does not show the changes: %q", tt.Texts())
+	}
+	page := func() string { return a.reviewFor(a.doc).ed.Text() }
+	if strings.Contains(page(), middle) || !strings.Contains(page(), "Approved for Release") || !strings.Contains(page(), "Footer: v0.1") {
+		t.Fatalf("the page of changes shows:\n%s", page())
+	}
+	if err := tt.Click("12 段没有改动"); err != nil {
+		t.Fatalf("%v: %q", err, tt.Texts())
+	}
+	settleGit(tt)
+	if !strings.Contains(page(), middle) {
+		t.Fatalf("the unchanged lines do not show when asked for:\n%s", page())
 	}
 
-	// Copy file path button copies path to clipboard.
-	if err := tt.Click("复制路径 Architecture.md"); err != nil {
+	// The menu of a row copies where its file is.
+	if err := tt.RightClick("Architecture"); err != nil {
+		t.Fatal(err)
+	}
+	settleGit(tt)
+	if err := tt.Click("复制路径"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -108,13 +118,12 @@ func TestGitChangesDiffViewerAndSkipExpand(t *testing.T) {
 		t.Fatalf("clipboard = %q, want Architecture.md", got)
 	}
 
-	// Collapsing the card hides its diff body.
-	if err := tt.Click("折叠或展开 Architecture.md"); err != nil {
+	if err := tt.Click("收起面板"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
-	if tt.HasText("Paragraph line G — unchanged specification detail.") {
-		t.Fatal("expected diff body to hide after collapsing card")
+	settleGit(tt)
+	if a.cloud.open || tt.HasText("本机改动") {
+		t.Fatal("the panel still shows after it was closed")
 	}
 }
 
@@ -184,47 +193,46 @@ func TestThreeWayMergeCloudSyncConflict(t *testing.T) {
 	}
 	dav.mu.Unlock()
 
-	// 4. Sync -> detects 3-way conflict, creates ZERO "(冲突副本)" files, and opens IDEA 3-Way Merge modal directly!
+	// 4. Sync -> detects 3-way conflict, creates ZERO "(冲突副本)" files, and says so: nothing opens by itself.
 	a.runPluginCommand(p, "sync-now", nil, false)
-	tt.Frame()
+	settleMerge(tt)
 
 	matches, _ := filepath.Glob(filepath.Join(sp.Root, "Welcome (冲突副本*).md"))
 	if len(matches) != 0 {
 		t.Fatalf("expected ZERO conflict copy files on disk, got %v", matches)
 	}
-	if !a.mergeUI.open || a.mergeUI.session == nil {
-		t.Fatal("3-way merge modal did not open automatically upon sync conflict")
+	for _, want := range []string{"同步完成，1 篇文档需要你决定", "这篇文档在本机和云端都改过", "解决冲突"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q after a sync with a conflict, got %q", want, tt.Texts())
+		}
 	}
-	if !tt.HasText("剩余 1 处冲突") {
-		t.Fatalf("expected exactly 1 unresolved conflict (non-conflicting sections auto-applied), got: %q", tt.Texts())
+	if a.openMerge(a.doc) != nil {
+		t.Fatal("the merge opened by itself")
 	}
-	// Non-conflicting edits from both sides are already in ResultText!
-	initialMerged := a.mergeUI.session.ResultText()
-	if !strings.Contains(initialMerged, "Owner: Core & Desktop Team") || !strings.Contains(initialMerged, "Synced across S3 and WebDAV.") {
-		t.Fatalf("non-conflicting changes were not auto-merged:\n%s", initialMerged)
+	m := waitingMerge{a: a, tt: tt}
+	m.click(t, "解决冲突")
+	at := m.open()
+	if at == nil || len(at.places) != 1 || !tt.HasText("还有 1 处需要你决定") {
+		t.Fatalf("expected exactly 1 place to decide (non-conflicting sections auto-applied), got: %q", tt.Texts())
+	}
+	// Non-conflicting edits from both sides are on the page and in the text already.
+	if text := at.text(); !strings.Contains(text, "Owner: Core & Desktop Team") || !strings.Contains(text, "Synced across S3 and WebDAV.") {
+		t.Fatalf("non-conflicting changes were not auto-merged:\n%s", text)
+	}
+	if n := at.taken(); n != [2]int{1, 1} {
+		t.Fatalf("expected one change taken from each side, got %v", n)
 	}
 
-	// 5. Accept Yours (») then Append Theirs («) on the conflicting Milestone chunk!
-	if err := tt.Click("采纳左侧修改"); err != nil {
-		t.Fatal(err)
+	// 5. Keep both texts of the Milestone.
+	m.click(t, "两段都保留")
+	if !tt.HasText("已经决定好了") || !tt.HasText("两段都保留了") {
+		t.Fatalf("nothing says that all is decided: %q", tt.Texts())
 	}
-	tt.Frame()
-	if !tt.HasText("✓ 所有冲突已解决") {
-		t.Fatalf("conflict badge should turn resolved after accepting left: %q", tt.Texts())
-	}
-	if err := tt.Click("追加右侧修改（保留双方）"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
 
-	// 6. Commit merge & save -> writes merged document locally, clears conflicts.json, AND pushes merged result to WebDAV!
-	if err := tt.Click("完成合并并保存"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-
-	if a.mergeUI.open {
-		t.Fatal("merge modal remained open after save")
+	// 6. Finish -> writes merged document locally, clears conflicts.json, AND pushes merged result to WebDAV!
+	m.click(t, "完成合并")
+	if m.open() != nil {
+		t.Fatal("the merge remained open after save")
 	}
 	saved, err := vault.Read(sp.Root, "Welcome.md")
 	if err != nil {
@@ -261,7 +269,7 @@ func TestMarkBaselineResolvedPreservesTargetAndResetsLocalStat(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	markBaselineResolvedAgainstRemote(stateDir, "sp1", "Note.md", 99, "e2", 200)
+	markBaselineResolvedAgainstRemote(stateDir, "sp1", "Note.md", "", 99, "e2", 200)
 
 	pb, ok := readCloudBaseline(stateDir, "sp1")
 	if !ok {
@@ -279,6 +287,34 @@ func TestMarkBaselineResolvedPreservesTargetAndResetsLocalStat(t *testing.T) {
 	}
 }
 
+// A record that does not name its cloud may be used with any: a document missing
+// there must not be taken for one that was deleted since.
+func TestMarkBaselineResolvedNeedsTheRecordOfASync(t *testing.T) {
+	const text = "# Note\n\nFrom the cloud.\n"
+	for name, c := range map[string]struct{ record, want string }{
+		"no record":           {"", "resolved-pending-upload"},
+		"a record of a merge": {`{"version":1,"files":{"Other.md":{"localSha256":"resolved-pending-upload"}}}`, "resolved-pending-upload"},
+		"a first sync":        {`{"version":1,"target":"s3|bkt|Work","files":{}}`, textSum(text)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			if c.record != "" {
+				if err := os.WriteFile(filepath.Join(stateDir, "baseline_sp1.json"), []byte(c.record), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			markBaselineResolvedAgainstRemote(stateDir, "sp1", "Note.md", text, 99, "e2", 200)
+			pb, _ := readCloudBaseline(stateDir, "sp1")
+			if got := pb.Files["Note.md"]; got.LocalSHA256 != c.want || got.RemoteETag != "e2" {
+				t.Fatalf("recorded is %+v", got)
+			}
+			if kept, ok := readCloudBaseSnapshot(stateDir, "sp1", "Note.md"); ok != (c.want == textSum(text)) || ok && kept != text {
+				t.Fatalf("kept is %q", kept)
+			}
+		})
+	}
+}
+
 func TestThreeWayMergeDiskConflict(t *testing.T) {
 	a, tt, w := watchApp(t)
 	// Base is initial Welcome.md. Make an unsaved edit in editor, and write conflicting edit on disk.
@@ -289,30 +325,22 @@ func TestThreeWayMergeDiskConflict(t *testing.T) {
 	writeElsewhere(t, a, "Welcome.md", "# Welcome\n\nEdited externally by another tool.\n")
 	w.fire(t, a, tt, written("Welcome.md"))
 
-	if !a.doc.conflict || !tt.HasText("三栏合并…") {
-		t.Fatalf("disk conflict bar with 3-way merge button not shown: conflict=%v texts=%q", a.doc.conflict, tt.Texts())
+	m := waitingMerge{a: a, tt: tt}
+	settleMerge(tt)
+	for _, want := range []string{"文件在别处改过，这里还有没保存的修改", "用磁盘上的版本", "保留我的修改", "逐处选择"} {
+		if !a.doc.conflict || !tt.HasText(want) {
+			t.Fatalf("strip of a disk conflict without %q: conflict=%v texts=%q", want, a.doc.conflict, tt.Texts())
+		}
 	}
-
-	if err := tt.Click("三栏合并…"); err != nil {
-		t.Fatal(err)
+	m.click(t, "逐处选择")
+	at := m.open()
+	if at == nil {
+		t.Fatal("the merge did not open for a disk conflict")
 	}
-	tt.Frame()
-	if !a.mergeUI.open {
-		t.Fatal("3-way merge modal did not open for disk conflict")
+	for len(at.left()) > 0 {
+		m.click(t, "两段都保留")
 	}
-
-	// Resolve any remaining conflict by accepting left then appending right if conflict exists.
-	if a.mergeUI.session.UnresolvedConflicts() > 0 {
-		_ = tt.Click("采纳左侧修改")
-		tt.Frame()
-		_ = tt.Click("追加右侧修改（保留双方）")
-		tt.Frame()
-	}
-
-	if err := tt.Click("完成合并并保存"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
+	m.click(t, "完成合并")
 
 	if a.doc.conflict {
 		t.Fatal("document conflict flag was not cleared after 3-way merge save")
@@ -324,138 +352,4 @@ func TestThreeWayMergeDiskConflict(t *testing.T) {
 	if !strings.Contains(diskAfter, "Local Header Note") || !strings.Contains(diskAfter, "Edited externally by another tool.") {
 		t.Fatalf("merged disk document missing expected content:\n%s", diskAfter)
 	}
-}
-
-func TestGitMergeSnapshot(t *testing.T) {
-	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render Git Diff & 3-Way Merge snapshots")
-
-	saveShot := func(tt *ui.Tester, name string) {
-		t.Helper()
-		for range 6 {
-			tt.Frame()
-			tt.Advance(200 * time.Millisecond)
-		}
-		f, err := os.Create(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		if err := png.Encode(f, tt.Image()); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	a, tt, dav := setupSyncedWebDAVApp(t)
-	tt.Resize(1280, 800)
-	if sp := a.state.ActiveSpace(); sp != nil {
-		sp.SetTheme(space.Theme{
-			Colors:     []string{"#EAB8C2", "#F1D4C2"},
-			Intensity:  0.72,
-			Noise:      0.20,
-			Appearance: space.AppearanceLight,
-		})
-		a.paperDark = false
-	}
-
-	sp := a.state.ActiveSpace()
-	baseArch := strings.Join([]string{
-		"# Cloud Sync & Merge Architecture",
-		"",
-		"Transport: S3 SigV4 + WebDAV",
-		"Sandbox: wazero pure-Go WASM (CGO_ENABLED=0)",
-		"",
-		"## Storage Layout",
-		"- Manifest stored in plugin state directory",
-		"- Credentials isolated in OS Keychain / 0600 store",
-		"- Unsynced drafts stay in memory",
-		"- Deleted files move into 30-day Trashbin",
-		"- Conflict copies keep both sides intact",
-		"- Snapshots enable 3-way structural merge",
-		"- Atomic rename prevents partial writes",
-		"- Deterministic line-level LCS anchors",
-		"- Grapheme-level intra-line spans",
-		"",
-		"## Merge Strategy",
-		"Mode: Manual copy inspection",
-	}, "\n") + "\n"
-	_ = vault.Write(sp.Root, "Architecture.md", baseArch)
-
-	baseWelcome := strings.Join([]string{
-		"# Sprint 14 Release Notes",
-		"",
-		"Lead: Design & Core Runtime",
-		"Status: In Review",
-		"",
-		"## Highlights",
-		"- Translucent frosted glass plugin cards",
-		"- Incremental S3 and WebDAV sync",
-		"",
-		"## Conflict Resolution",
-		"- Preserve conflict copy on divergence",
-		"",
-		"## Verification",
-		"- macOS, Linux, and Windows builds pass",
-	}, "\n") + "\n"
-	_ = vault.Write(sp.Root, "Welcome.md", baseWelcome)
-	a.openIn(sp, "Welcome.md")
-	a.checkDisk()
-	tt.Frame()
-
-	p := a.findInstalledPlugin(cloudSyncPluginID)
-	a.runPluginCommand(p, "sync-now", nil, false)
-	tt.Frame()
-
-	// Create 3-way conflict on Welcome.md (local edits Status + Conflict Resolution; remote edits Conflict Resolution + Verification).
-	localWelcome := strings.Replace(baseWelcome, "Status: In Review", "Status: Ready to Ship", 1)
-	localWelcome = strings.Replace(localWelcome, "- Preserve conflict copy on divergence", "- Interactive 3-pane merge with Bezier ribbons\n- Clickable » / « chunk actions", 1)
-	_ = vault.Write(sp.Root, "Welcome.md", localWelcome)
-	a.checkDisk()
-
-	remoteWelcome := strings.Replace(baseWelcome, "- Preserve conflict copy on divergence", "- Automatic non-conflicting hunk merge\n- Move resolved conflict copies to Trashbin", 1)
-	remoteWelcome = strings.Replace(remoteWelcome, "- macOS, Linux, and Windows builds pass", "- macOS, Linux, Windows, and WASM builds pass", 1)
-	sum := md5.Sum([]byte(remoteWelcome))
-	dav.mu.Lock()
-	dav.files["/dav/ArcMD/Personal/Welcome.md"] = appDAVObj{
-		data:    []byte(remoteWelcome),
-		etag:    hex.EncodeToString(sum[:]),
-		modTime: time.Now().Add(5 * time.Second).UTC(),
-	}
-	dav.mu.Unlock()
-	a.runPluginCommand(p, "sync-now", nil, false)
-
-	// Modify Architecture.md locally after sync so Git Changes shows both Conflict + Modified (with SkipBlockRow).
-	modArch := strings.Replace(baseArch, "Transport: S3 SigV4 + WebDAV", "Transport: S3 SigV4, R2, MinIO + WebDAV", 1)
-	modArch = strings.Replace(modArch, "Mode: Manual copy inspection", "Mode: IntelliJ IDEA 3-Way Merge + Git Diff", 1)
-	_ = vault.Write(sp.Root, "Architecture.md", modArch)
-	a.undos = nil
-	a.notices = nil
-	tt.Frame()
-
-	// Snapshot 1: Git Changes & Diff Viewer (fredrikalindh/ui style — collapse 1st card slightly or show both).
-	a.mergeUI.open = false
-	a.openGitChanges()
-	if len(a.gitChanges.items) > 1 {
-		a.gitChanges.items[0].Collapsed = true
-	}
-	saveShot(tt, "git-changes-diff.png")
-
-	// Snapshot 2: IDEA 3-Way Merge (Light).
-	a.gitChanges.open = false
-	if cf, ok := a.findConflictForDoc(a.doc); ok {
-		a.openMergeForConflict(cf)
-	}
-	saveShot(tt, "idea-three-way-merge.png")
-
-	// Snapshot 3: IDEA 3-Way Merge (Dark).
-	tt.SetDark(true)
-	if sp != nil {
-		sp.SetTheme(space.Theme{
-			Colors:     []string{"#EAB8C2", "#F1D4C2"},
-			Intensity:  0.72,
-			Noise:      0.20,
-			Appearance: space.AppearanceDark,
-		})
-		a.paperDark = true
-	}
-	saveShot(tt, "idea-three-way-merge-dark.png")
 }

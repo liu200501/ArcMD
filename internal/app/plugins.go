@@ -45,6 +45,7 @@ type pluginState struct {
 	host                   *plugin.WASMHost
 	cfg                    *plugin.ConfigStore
 	instances              map[string]plugin.Instance
+	stops                  map[string]context.CancelFunc // ends the last command of a plugin, should it still run
 	startInstance          func(p *plugin.Installed) (plugin.Instance, error)
 	cachedConfigs          map[string]map[string]any
 	httpClient             *http.Client
@@ -280,15 +281,22 @@ func (a *App) syncPluginInstances() {
 			active[p.Manifest.ID] = true
 		}
 	}
-	for id, inst := range a.pluginsUI.instances {
+	for id := range a.pluginsUI.instances {
 		if !active[id] {
-			_ = inst.Close()
-			delete(a.pluginsUI.instances, id)
+			a.closePluginInstance(id)
 		}
+	}
+	if !active[cloudSyncPluginID] {
+		a.cloud.failed, a.cloud.offs = "", a.cloud.offs+1
 	}
 }
 
+// closePluginInstance ends what the plugin id is doing, too. Closing its
+// instance only keeps it from starting anything else.
 func (a *App) closePluginInstance(id string) {
+	if stop := a.pluginsUI.stops[id]; stop != nil {
+		stop()
+	}
 	if inst, ok := a.pluginsUI.instances[id]; ok {
 		_ = inst.Close()
 		delete(a.pluginsUI.instances, id)
@@ -356,7 +364,7 @@ func (a *App) pluginConfig(p *plugin.Installed) map[string]any {
 }
 
 func (a *App) pluginModalOpen() bool {
-	return a.pluginsUI.install.open || a.pluginsUI.settings.open || a.pluginsUI.sheet.open || a.gitChanges.open || a.mergeUI.open
+	return a.pluginsUI.install.open || a.pluginsUI.settings.open || a.pluginsUI.sheet.open
 }
 
 func pluginIconSVG(name string) *ui.SVG {
@@ -837,10 +845,8 @@ func (a *App) installedPluginCard(p *plugin.Installed) {
 					})
 					break
 				}
-				if m.ID == cloudSyncPluginID {
-					a.pluginGlassButton("git-"+m.ID, i18n.T("变更"), i18n.T("查看变更与冲突"), false).OnClick(func() {
-						a.openGitChanges()
-					})
+				if m.ID == cloudSyncPluginID && !a.cfg.Phone {
+					a.pluginGlassButton("changes-"+m.ID, i18n.T("变更"), i18n.T("查看变更和冲突"), false).OnClick(a.openCloudPanel)
 				}
 				if len(m.Contributes.Settings) > 0 {
 					a.pluginGlassButton("settings-"+m.ID, i18n.T("设置…"), name+" "+i18n.T("设置"), false).OnClick(func() {
@@ -1500,10 +1506,12 @@ func (a *App) savePluginSettings() bool {
 		}
 	}
 	if ss.pluginID == cloudSyncPluginID {
-		if connection := cloudConnectionOf(ss.values); connection != ss.cloudConnection {
+		connection := cloudConnectionOf(ss.values)
+		if connection != ss.cloudConnection {
 			ss.cloudConnection = connection
 			a.invalidateCloudDiscovery()
 		}
+		a.cloudMayMove(a.pluginConfig(p))
 	}
 	if err := a.pluginsUI.cfg.Save(p.Manifest, ss.values); err != nil {
 		ss.err = err.Error()
@@ -1516,6 +1524,9 @@ func (a *App) savePluginSettings() bool {
 	a.pluginsUI.cachedConfigs[p.Manifest.ID] = maps.Clone(ss.values)
 	ss.spacesViewDirty = true
 	ss.spacesViewRevision++
+	if p.Manifest.ID == cloudSyncPluginID {
+		a.onCloudSpace()
+	}
 	return true
 }
 
@@ -2472,7 +2483,7 @@ func (a *App) editorPluginMenuItems(hasSelection bool, run func(func())) []edito
 						run(func() {
 							// An open menu may outlive the selection or plugin version.
 							current := a.enabledPluginVersion(p.Manifest)
-							if current == nil || !pluginRichDoc(a.doc) || a.doc.ed.Composing() ||
+							if current == nil || !a.pluginRichDoc(a.doc) || a.doc.ed.Composing() ||
 								(needsSelection && a.doc.ed.Anchor == a.doc.ed.Caret) {
 								return
 							}
@@ -2529,18 +2540,18 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 	onlySpaceIDs := stringSliceValue(args["spaceIds"])
 	isCloudSync := p.Manifest.ID == cloudSyncPluginID && cmdID == "sync-now"
 	isPull := isCloudSync && args["trigger"] == "pull" && len(onlySpaceIDs) != 0
+	trigger, _ := args["trigger"].(string)
 	st := a.pluginRunState(p.Manifest.ID)
 	if st.busy {
 		if isCloudSync && len(onlySpaceIDs) == 0 {
-			trig, _ := args["trigger"].(string)
 			if !st.pendingSync {
 				st.pendingSync = true
-				st.pendingSyncTrigger = trig
+				st.pendingSyncTrigger = trigger
 				st.pendingSyncQuiet = quiet
 			} else {
 				st.pendingSyncQuiet = st.pendingSyncQuiet && quiet
-				if trig == "post-merge" || (!quiet && st.pendingSyncTrigger != "post-merge") {
-					st.pendingSyncTrigger = trig
+				if trigger == "post-merge" || (!quiet && st.pendingSyncTrigger != "post-merge") {
+					st.pendingSyncTrigger = trigger
 				}
 			}
 		}
@@ -2553,8 +2564,11 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 			a.pluginsUI.settings.pullingFolders = nil
 			a.finalizePendingPulls(onlySpaceIDs, nil, true)
 		}
-		if !quiet {
+		if !quiet && !(isCloudSync && !isPull && a.cloudTells(trigger, "", quiet, true)) {
 			a.notify("%v", err)
+		}
+		if isCloudSync && !isPull {
+			a.cloudSyncEnds(err.Error(), trigger, quiet, false)
 		}
 		return
 	}
@@ -2600,6 +2614,15 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 	}
 
 	var snapshots []plugin.SpaceSnapshot
+	begun := map[string]syncedFolder{} // the folders of the spaces when the sync began
+	stateDir, copied := "", &copiedTexts{}
+	var taken []string // the spaces the sync takes
+	if isCloudSync {
+		stateDir = a.cloudSyncStateDir()
+		if taken = onlySpaceIDs; len(taken) == 0 {
+			taken = stringSliceValue(a.pluginConfig(p)["spaces"])
+		}
+	}
 	for _, sp := range a.state.Spaces {
 		if sp.IsExternal() || sp.Root == "" {
 			continue
@@ -2627,6 +2650,18 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 			DocSubdirAssets: sp.DocSubdirAssets,
 			AssetsDirName:   sp.AssetsDirName,
 		})
+		if stateDir != "" {
+			id, name, root := sp.ID, sp.Name, sp.Root
+			snapshots[len(snapshots)-1].LastSynced = func() (map[string]bool, error) { return filesLastSynced(stateDir, id, root) }
+			snapshots[len(snapshots)-1].SyncedText = changedSince(stateDir, id)
+			snapshots[len(snapshots)-1].Copied = copied.of(stateDir, id)
+			snapshots[len(snapshots)-1].Same = func() error {
+				if folder, ok := begun[id]; ok && (!isDir(root) || !folder.at(root)) {
+					return errFolderMoved{name}
+				}
+				return nil
+			}
+		}
 	}
 	dirty := map[plugin.SpaceFileKey]bool{}
 	for _, d := range a.residentDocuments() {
@@ -2661,7 +2696,7 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 		case "test-connection":
 			st.busyLabel = i18n.T("正在测试连接…")
 		case "sync-now":
-			if trig, _ := args["trigger"].(string); trig == "pull" && st.status != "" {
+			if trigger == "pull" && st.status != "" {
 				st.busyLabel = st.status
 			} else {
 				st.busyLabel = i18n.T("正在同步云端空间…")
@@ -2669,26 +2704,80 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 		}
 	}
 	st.err = ""
+	var over func(synced []string) (gone bool)
+	if isCloudSync {
+		over = a.cloudSyncBegins()
+		a.cloud.writes = spaceSvc
+		a.modelChanged()
+	}
 
+	plain := func(said string) string { return said }
+	if isCloudSync {
+		plain = cloudReason
+	}
 	discoveryGen := a.pluginsUI.settings.remoteSpacesGen
 	finish := func(resp *plugin.Response, err error) {
+		if moved := spaceSvc.Moved(); moved != nil && err == nil && (resp == nil || !strings.HasPrefix(resp.Status, "同步失败")) {
+			// The plugin may go on with the files of other spaces.
+			said := "同步失败：" + moved.Error()
+			resp = &plugin.Response{Status: said, Toast: said}
+		}
 		st.busy = false
 		st.busyCmd = ""
 		st.busyLabel = ""
 		defer a.runQueuedPluginSync(p.Manifest.ID, st)
+		gone := false // the user turned the plugin off since, which ended this
+		if isCloudSync {
+			var synced []string
+			if resp != nil {
+				synced = stringSliceValue(resp.Data["syncedSpaceIds"])
+			}
+			gone = over(synced)
+			if a.cloud.writes == spaceSvc { // installed again, it may sync again by now
+				a.cloud.writes = nil
+			}
+			a.tellSettled()
+			copied.keep(stateDir)
+			a.cloudCopied(spaceSvc.Touched())
+			defer a.keepSyncedTexts()
+		} else if p.Manifest.ID == cloudSyncPluginID {
+			a.tellSettled() // before the sync that waits
+		}
+		for _, d := range a.residentDocuments() {
+			if d.missing { // unless the file could not be moved to the trash
+				a.withDocument(d, a.checkDisk)
+			}
+		}
 		showDiscovery := p.Manifest.ID == cloudSyncPluginID && cmdID == "test-connection" && a.cloudDiscoveryCurrent(discoveryGen)
 		if err != nil {
-			st.err = err.Error()
+			if isCloudSync { // what came before it broke off is not new to the next sync
+				a.numberApart(spaceSvc)
+			}
+			off := gone || a.enabledPluginVersion(p.Manifest) == nil
+			if !off {
+				st.err = err.Error()
+			}
 			if isPull {
 				a.pluginsUI.settings.pullingFolders = nil
 				a.finalizePendingPulls(onlySpaceIDs, nil, len(onlySpaceIDs) == 1)
 			}
-			if !quiet {
-				a.notify("插件「%s」执行失败。%v", i18n.T(p.Manifest.Name), err)
+			if !quiet && !off && !(isCloudSync && !isPull && a.cloudTells(trigger, "", quiet, true)) {
+				a.notify("插件「%s」执行失败。%v", i18n.T(p.Manifest.Name), plain(err.Error()))
+			}
+			if isPull {
+				a.refreshReviews(true)
+				a.refreshCloud(cloudAll)
+			} else if isCloudSync {
+				a.cloudSyncEnds(err.Error(), trigger, quiet, gone)
 			}
 			return
 		}
+		failed := ""
+		if resp != nil && (strings.HasPrefix(resp.Status, "连接失败") || strings.HasPrefix(resp.Status, "同步失败")) {
+			failed = resp.Status
+		}
 		if resp != nil {
+			stopped := gone && failed != "" // by the user, who knows
 			editNotice := ""
 			if len(resp.Edits) > 0 && canWriteDoc {
 				// The user can disable or remove a plugin while its result is
@@ -2703,19 +2792,16 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 			if showDiscovery && resp.Data != nil {
 				a.applyCloudDiscoveryResult(resp.Data)
 			}
-			if resp.Status != "" {
-				st.status = resp.Status
-				if strings.HasPrefix(resp.Status, "连接失败") || strings.HasPrefix(resp.Status, "同步失败") {
-					st.err = resp.Status
-				}
+			if resp.Status != "" && !stopped {
+				st.status, st.err = resp.Status, failed
 			}
 			if editNotice != "" {
 				if !quiet {
 					a.notify("%s", i18n.T(editNotice))
 				}
-			} else if resp.Toast != "" && (!quiet || strings.Contains(resp.Toast, "失败") || strings.Contains(resp.Toast, "冲突") ||
+			} else if resp.Toast != "" && !stopped && !(isCloudSync && !isPull && a.cloudTells(trigger, resp.Toast, quiet, failed != "")) && (!quiet || strings.Contains(resp.Toast, "失败") || strings.Contains(resp.Toast, "冲突") ||
 				strings.Contains(resp.Toast, "上传") || strings.Contains(resp.Toast, "下载") || strings.Contains(resp.Toast, "删除")) {
-				a.notify("%s", resp.Toast)
+				a.notify("%s", plain(resp.Toast))
 			}
 			if resp.Markdown != "" {
 				a.pluginsUI.sheet = pluginSheetState{
@@ -2726,7 +2812,7 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 			}
 		}
 		if isCloudSync {
-			if st.err == "" {
+			if failed == "" {
 				st.lastSyncAt = time.Now()
 			}
 			if isPull {
@@ -2739,13 +2825,13 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 					synced = stringSliceValue(resp.Data["syncedSpaceIds"])
 					known = synced != nil
 				}
-				if !known && st.err == "" {
+				if !known && failed == "" {
 					synced, known = onlySpaceIDs, true
 				}
 				a.finalizePendingPulls(onlySpaceIDs, synced, known || len(onlySpaceIDs) == 1)
 			}
 		}
-		if showDiscovery && st.err == "" &&
+		if showDiscovery && failed == "" &&
 			(resp == nil || resp.Data == nil || resp.Data["remoteSpaces"] == nil) &&
 			pluginHasCommand(p.Manifest, "list-remote-spaces") {
 			a.fetchCloudSyncRemoteSpaces(true)
@@ -2753,6 +2839,10 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 		touched := spaceSvc.Touched()
 		if len(touched) > 0 || p.Manifest.ID == cloudSyncPluginID {
 			a.invalidateConflictsCache()
+			a.refreshMerges()
+			if n := a.mergeNote; n != nil && slices.ContainsFunc(a.syncedConflicts(), func(cf persistedConflict) bool { return n.onto == place{cf.SpaceID, cf.Path} }) {
+				a.mergeNote = nil // the document has a conflict of its own to tell of by now
+			}
 		}
 		if len(touched) > 0 {
 			touchedSpaces := map[string]bool{}
@@ -2771,18 +2861,17 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 					a.withDocument(d, a.checkDisk)
 				}
 			}
-		}
-		if a.gitChanges.open {
-			a.refreshGitChanges()
-		}
-		if cmdID == "sync-now" && !quiet {
-			if conflicts := a.loadPersistedConflicts(); len(conflicts) > 0 && !a.mergeUI.open {
-				a.pluginsUI.settings.open = false
-				a.gitChanges.open = false
-				a.openMergeForConflict(conflicts[0])
+			if isCloudSync {
+				a.numberApart(spaceSvc)
 			}
 		}
-
+		switch {
+		case isCloudSync && !isPull:
+			a.cloudSyncEnds(strings.TrimPrefix(failed, "同步失败："), trigger, quiet, gone)
+		case len(touched) > 0 || isPull:
+			a.refreshReviews(true)
+			a.refreshCloud(cloudAll)
+		}
 	}
 
 	timeout := 2 * time.Minute
@@ -2793,25 +2882,46 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	baseCtx := plugin.WithSpaceService(parentCtx, spaceSvc)
+	ctx, cancel := context.WithTimeout(plugin.WithSpaceService(parentCtx, spaceSvc), timeout)
+	if a.pluginsUI.stops == nil {
+		a.pluginsUI.stops = map[string]context.CancelFunc{}
+	}
+	a.pluginsUI.stops[p.Manifest.ID] = cancel
 	post := a.asyncPost()
+	invoke := func() (*plugin.Response, error) {
+		for _, sp := range snapshots {
+			settleSyncedFolder(stateDir, sp.ID, sp.Root, slices.Contains(taken, sp.ID))
+			if !isCloudSync {
+				continue
+			}
+			if folder := readSyncedFolder(stateDir, sp.ID); folder.at(sp.Root) {
+				begun[sp.ID] = folder
+			}
+		}
+		defer func() {
+			for _, id := range taken {
+				if folder, ok := begun[id]; ok {
+					folderSynced(stateDir, id, folder.Root)
+				}
+			}
+		}()
+		return inst.Invoke(ctx, req)
+	}
 	if a.pluginsUI.sync || post == nil {
-		ctx, cancel := context.WithTimeout(baseCtx, timeout)
-		resp, err := inst.Invoke(ctx, req)
+		resp, err := invoke()
 		cancel()
 		finish(resp, err)
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(baseCtx, timeout)
 		defer cancel()
-		resp, err := inst.Invoke(ctx, req)
+		resp, err := invoke()
 		post(func() { finish(resp, err) })
 	}()
 }
 
-func pluginRichDoc(d *document) bool {
-	return d != nil && d.loadErr == nil && !d.source &&
+func (a *App) pluginRichDoc(d *document) bool {
+	return d != nil && a.coverFor(d) == nil && d.loadErr == nil && !d.source &&
 		!d.isWhiteboard() && !d.isDatabase() && !d.isPDF() && !d.isBook() && !d.isMDZ() &&
 		d.ed != nil
 }
@@ -2828,7 +2938,7 @@ type pluginEditTarget struct {
 
 func (a *App) capturePluginEditTarget() pluginEditTarget {
 	d := a.doc
-	if !pluginRichDoc(d) || d.ed.Composing() {
+	if !a.pluginRichDoc(d) || d.ed.Composing() {
 		return pluginEditTarget{}
 	}
 	t := pluginEditTarget{doc: d, model: d.ed.Doc, revision: d.ed.Revision()}
@@ -2874,7 +2984,7 @@ func (a *App) applyPluginEdits(origin pluginEditTarget, edits []plugin.Edit) str
 	if !origin.active(a) {
 		return "文档已切换，未应用插件修改。"
 	}
-	if !pluginRichDoc(target) {
+	if !a.pluginRichDoc(target) {
 		return "当前视图不支持应用插件修改。"
 	}
 	if target.ed.ReadOnly {
@@ -3096,6 +3206,15 @@ func cloudConnectionOf(vals map[string]any) cloudConnectionSettings {
 		conn.pathStyle, _ = vals["s3PathStyle"].(bool)
 	}
 	return conn
+}
+
+// files is the part of c that tells where the synced files are.
+func (c cloudConnectionSettings) files() cloudConnectionSettings {
+	at := cloudConnectionSettings{provider: cmp.Or(c.provider, "s3"), endpoint: strings.TrimRight(strings.TrimSpace(c.endpoint), "/"), root: strings.Trim(c.root, "/ "), bucket: strings.TrimSpace(c.bucket)}
+	if c.provider == "webdav" {
+		at.user = c.user // each account has files of its own
+	}
+	return at
 }
 
 // Request IDs remain unique when the settings dialog is closed and reopened.
@@ -3413,6 +3532,7 @@ func (a *App) ensureSpacesViewCache() {
 	owners := map[string]string{}
 	folders := map[string]string{}
 	counts := map[string]int{}
+	matched := map[string]bool{}
 	var unbound []*space.Space
 	for _, sp := range a.state.Spaces {
 		if sp.IsExternal() {
@@ -3438,6 +3558,15 @@ func (a *App) ensureSpacesViewCache() {
 			folders[sp.ID] = name
 			counts[name]++
 			unbound = append(unbound, sp)
+		} else {
+			// Not synced: another space may still take the folder, but its own row
+			// tells of the match, so it is not one that only the cloud has.
+			folder := ss.autoCloudFolders[sp.ID]
+			if !ss.canBindFolderName(folder) {
+				folder = sanitizeCloudFolderName(sp.Name)
+			}
+			folders[sp.ID] = folder
+			matched[folder] = true
 		}
 	}
 	for _, sp := range unbound {
@@ -3453,7 +3582,7 @@ func (a *App) ensureSpacesViewCache() {
 	ss.cachedFolderOwners = owners
 	var unpulled []remoteSpaceItem
 	for _, rs := range ss.remoteSpaces {
-		if owners[rs.Folder] == "" {
+		if owners[rs.Folder] == "" && !matched[rs.Folder] {
 			unpulled = append(unpulled, rs)
 		}
 	}
@@ -3637,6 +3766,8 @@ func (a *App) pluginSpacesSettingRow(f plugin.SettingField, label, note string) 
 			ui.Text(i18n.T("配置连接后点击「测试连接」或「刷新云端」，即可查看并拉取远端空间。")).Style(style.FontSize(12), style.TextColor(t.TextMuted))
 		case len(ss.remoteSpaces) == 0 && ss.skippedRemoteFolders == 0:
 			ui.Text(i18n.T("云端暂无空间（开启本机空间开关并同步后将上传）。")).Style(style.FontSize(12), style.TextColor(t.TextMuted))
+		case len(unpulled) == 0 && slices.ContainsFunc(ss.remoteSpaces, func(rs remoteSpaceItem) bool { return ss.cachedFolderOwners[rs.Folder] == "" }):
+			ui.Text(i18n.T("云端的空间在本机都有，打开上面的开关就会同步。")).Style(style.FontSize(12), style.TextColor(t.TextMuted))
 		case len(unpulled) == 0 && ss.skippedRemoteFolders == 0:
 			ui.Text(i18n.T("所有云端空间都已关联到本地。")).Style(style.FontSize(12), style.TextColor(t.TextMuted))
 		default:
@@ -4007,6 +4138,7 @@ func (a *App) finalizePendingPulls(spaceIDs, syncedIDs []string, resultsKnown bo
 		a.detachSpace(sp)
 		if !info.hadDir {
 			// Remove only a directory that is still completely empty.
+			unmarkFolder(sp.Root)
 			_ = os.Remove(sp.Root)
 		}
 		rolledBack = append(rolledBack, info.item.Name)
@@ -4073,7 +4205,8 @@ func inspectLocalSpaceFiles(root string) (fileCount int, starterRel string, err 
 			return fileCount, "", readErr
 		}
 		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		if text == starter || text == starterEnglish {
+		// ArcMD for another system names other keys, and so did earlier versions.
+		if slices.Contains([]string{starter, starterEnglish, i18n.PCKeys(starter), i18n.PCKeys(starterEnglish)}, text) {
 			starterRel = singleRel
 		}
 	}
@@ -4186,7 +4319,7 @@ func (a *App) cloudBindConfirmBanner(t *ui.Theme, bc *bindConfirmState) {
 		if bc.starterOnly != "" {
 			desc = fmt.Sprintf(i18n.T("本机空间当前仅含未修改的初始引导页「%s」，可先移除后再拉取，避免与云端撞车。"), bc.starterOnly)
 		} else {
-			desc = fmt.Sprintf(i18n.T("本机空间已有 %d 个文件，关联后将双向合并同步；同名且内容不同的文件会进入三栏冲突合并。"), bc.fileCount)
+			desc = fmt.Sprintf(i18n.T("本机空间已有 %d 个文件，关联后将双向合并同步；同名且内容不同的文档会由你逐处决定。"), bc.fileCount)
 		}
 		ui.Text(desc).Style(style.FontSize(11.5), style.TextColor(t.TextMuted))
 		ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {

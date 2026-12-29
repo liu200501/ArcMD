@@ -617,6 +617,8 @@ func TestQASettingsModelListRequirements(t *testing.T) {
 		{"blank key", "https://example.com/v1", "   ", false},
 		{"ready without model", "https://example.com/v1", "sk-test", true},
 		{"local without key", "http://localhost:11434/v1", "", true},
+		{"private IP without key", "http://192.168.0.199/v1", "", true},
+		{"private IP over HTTPS without key", "https://192.168.0.199/v1", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, tt := newTestApp(t)

@@ -10,9 +10,108 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/uitest"
+	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+func TestPageZoomWheelSetting(t *testing.T) {
+	a, tt := newTestApp(t)
+	if err := vault.Write(root(a), "Scroll.md", makeLongMarkdown("Scroll", 80)); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("Scroll.md")
+	settle(tt)
+	at := ui.Point{X: 800, Y: 360}
+	label := "按住 Ctrl 滚动缩放"
+	if ui.Cmd == ui.Super {
+		label = "按住 ⌘ 滚动缩放"
+	}
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		settle(tt)
+	}
+	checkSaved := func(disabled bool) {
+		t.Helper()
+		saved, err := a.prefStore.Load()
+		if err != nil || saved.DisableWheelZoom != disabled {
+			t.Fatalf("expected saved DisableWheelZoom=%v, got %+v, err=%v", disabled, saved, err)
+		}
+	}
+
+	a.openSettings(tabShortcuts)
+	settle(tt)
+	comments, hasComments := tt.Find("更改快捷键：批注栏")
+	wheel, hasWheel := tt.Find(label)
+	if !hasComments || !hasWheel || wheel.Y <= comments.Y {
+		t.Fatalf("expected %q below the comments shortcut, got %v and %v", label, wheel, comments)
+	}
+	click("搜索快捷键")
+	tt.Type("滚轮")
+	settle(tt)
+	click(label)
+	checkSaved(true)
+	click("关闭")
+	tt.Wheel(at, 0, 120, true, ui.Cmd)
+	settle(tt)
+	if a.doc.ed.Scroll.Y() <= 0 || a.doc.hasDocZoom || a.prefs.PageZoom != 0 {
+		t.Fatalf("scroll=%v, hasDocZoom=%v, default zoom=%v", a.doc.ed.Scroll.Y(), a.doc.hasDocZoom, a.prefs.PageZoom)
+	}
+	tt.Key(ui.Cmd, ui.KeyEqual)
+	settle(tt)
+	if a.pageZoom() != 1.1 {
+		t.Fatal("disabling wheel zoom also disabled the keyboard shortcut")
+	}
+	click("页面缩放")
+	click("125%")
+	if a.pageZoom() != 1.25 {
+		t.Fatal("the zoom menu should remain active")
+	}
+	a.openSettings(tabShortcuts)
+	settle(tt)
+	click("全部恢复默认")
+	checkSaved(false)
+	click("关闭")
+	if a.pageZoom() != 1.25 {
+		t.Fatal("changing the wheel setting changed the selected zoom")
+	}
+	tt.Wheel(at, 0, -120, false, ui.Cmd)
+	settle(tt)
+	if a.pageZoom() != 1.3 {
+		t.Fatalf("wheel zoom after re-enabling = %v", a.pageZoom())
+	}
+}
+
+func TestPageZoomWheelSettingInReaders(t *testing.T) {
+	a, tt := newTestApp(t)
+	if err := os.WriteFile(filepath.Join(root(a), "sample.epub"), buildSampleEPUB(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("sample.epub")
+	settle(tt)
+	for _, reader := range []string{"EPUB", "release notes"} {
+		if reader == "release notes" {
+			a.openWhatsNew(Version)
+			settle(tt)
+		}
+		for _, disabled := range []bool{true, false} {
+			a.prefs.DisableWheelZoom = disabled
+			a.savePrefs()
+			settle(tt)
+			before := a.pageZoom()
+			tt.Wheel(ui.Point{X: 800, Y: 310}, 0, -120, true, ui.Cmd)
+			settle(tt)
+			if (a.pageZoom() == before) != disabled {
+				t.Fatalf("%s: disabled=%v, zoom %v -> %v", reader, disabled, before, a.pageZoom())
+			}
+		}
+	}
+}
 
 func TestPageZoomShortcutsPillMenuAndPersistence(t *testing.T) {
 	a, tt := newTestApp(t)

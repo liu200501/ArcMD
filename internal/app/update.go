@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,10 @@ import (
 
 // updateStartExe captures the executable path at startup before any in-app update replaces it on Linux.
 var updateStartExe, _ = os.Executable()
+
+var changelogVersions = sync.OnceValue(func() []string {
+	return update.ReleaseVersions(arcmd.Changelog)
+})
 
 // Software updates, as Arc's and Cra's: ArcMD checks its GitHub releases
 // in the background, ten seconds after launch and every eight hours,
@@ -137,8 +142,9 @@ type updateState struct {
 	// one a background check found while automatic updates are off.
 	ready, found string
 	// updatedTo is the version this launch was updated to, for the
-	// "updated" card, until its ✕.
-	updatedTo string
+	// "updated" card, until its ✕; updatedFrom is the version it upgraded from.
+	updatedTo   string
+	updatedFrom string
 	// dismissed hides the ready/found banner until a newer version or launch.
 	dismissed        bool
 	dismissedVersion string
@@ -148,6 +154,7 @@ type updateState struct {
 	sponsorOpen     bool
 	whatsNewOpen    bool
 	whatsNewVersion string
+	whatsNewFrom    string
 	whatsNewEd      *editor.Editor
 	phase           updatePhase
 	failure         string
@@ -173,8 +180,12 @@ func (a *App) startUpdates() {
 	if v := a.prefs.PendingUpdate; v != "" {
 		if v == Version {
 			a.updates.updatedTo = Version
+			if from := strings.TrimPrefix(strings.TrimSpace(a.prefs.PendingUpdateFrom), "v"); from != "" && from != Version {
+				a.updates.updatedFrom = from
+			}
 		}
 		a.prefs.PendingUpdate = ""
+		a.prefs.PendingUpdateFrom = ""
 		if !a.prefsBroken {
 			a.savePrefs()
 		}
@@ -383,10 +394,15 @@ func (a *App) installUpdate() {
 		a.downloadUpdate()
 		return
 	}
+	if a.waitForGit(a.installUpdate) {
+		a.notify("Git 还在改写文件，做完以后会自动重新启动。")
+		return
+	}
 	if !a.confirmLeaveDocs(a.residentDocuments(), a.installUpdate) {
 		return
 	}
 	a.prefs.PendingUpdate = u.ready
+	a.prefs.PendingUpdateFrom = Version
 	a.savePrefs()
 	if u.relaunch != nil {
 		u.relaunch()
@@ -475,32 +491,68 @@ func (a *App) openSponsor() {
 // openWhatsNew opens the built-in read-only changelog document for version
 // (defaulting to the running Version) in the main document card.
 func (a *App) openWhatsNew(version string) {
+	a.openWhatsNewRange("", version)
+}
+
+// openWhatsNewRange opens the built-in read-only changelog document for version,
+// combining intermediate releases when fromVersion is older than version.
+func (a *App) openWhatsNewRange(fromVersion, version string) {
 	defer a.modelChanged()
 	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if v == "" {
 		v = Version
 	}
+	from := strings.TrimPrefix(strings.TrimSpace(fromVersion), "v")
+	entries := update.ReleaseNotesRange(arcmd.Changelog, from, v)
+	activeFrom := ""
+	if len(entries) > 1 {
+		activeFrom = from
+	}
 	a.settingsOpen = false
 	a.library.open = false
 	u := &a.updates
-	if u.whatsNewOpen && u.whatsNewVersion == v && u.whatsNewEd != nil {
+	if u.whatsNewOpen && u.whatsNewVersion == v && u.whatsNewFrom == activeFrom && u.whatsNewEd != nil {
 		u.whatsNewEd.ReadOnly = true
 		u.whatsNewEd.Focus()
 		return
 	}
-	notes := update.ReleaseNotes(arcmd.Changelog, v)
-	meta, body := update.ExtractReleaseMeta(notes)
-	header := fmt.Sprintf("---\nicon: %q\ncover: %q\n---\n\n# ArcMD %s %s\n\n", meta.Icon, meta.Cover, v, i18n.T("更新日志"))
 	var md string
-	if body != "" {
-		md = header + body + "\n"
-	} else {
+	switch len(entries) {
+	case 0:
+		meta, _ := update.ExtractReleaseMeta("")
+		header := fmt.Sprintf("---\nicon: %q\ncover: %q\n---\n\n# ArcMD %s %s\n\n", meta.Icon, meta.Cover, v, i18n.T("更新日志"))
 		md = header + fmt.Sprintf("%s [%s](%s)\n", i18n.T("暂无该版本的内置更新日志。"), i18n.T("在 GitHub 查看"), update.ReleaseURL(v))
+	case 1:
+		meta, body := update.ExtractReleaseMeta(entries[0].Notes)
+		header := fmt.Sprintf("---\nicon: %q\ncover: %q\n---\n\n# ArcMD %s %s\n\n", meta.Icon, meta.Cover, v, i18n.T("更新日志"))
+		if body != "" {
+			md = header + body + "\n"
+		} else {
+			md = header + fmt.Sprintf("%s [%s](%s)\n", i18n.T("暂无该版本的内置更新日志。"), i18n.T("在 GitHub 查看"), update.ReleaseURL(v))
+		}
+	default:
+		meta, _ := update.ExtractReleaseMeta(entries[0].Notes)
+		var b strings.Builder
+		fmt.Fprintf(&b, "---\nicon: %q\ncover: %q\n---\n\n# ArcMD %s %s\n\n", meta.Icon, meta.Cover, v, i18n.T("更新日志"))
+		fmt.Fprintf(&b, "> [!NOTE]\n> %s\n\n", fmt.Sprintf(i18n.T("从 v%s 升级至 v%s，以下包含期间 %d 个版本的更新内容。"), activeFrom, v, len(entries)))
+		for i, entry := range entries {
+			if i > 0 {
+				b.WriteString("\n---\n\n")
+			}
+			_, body := update.ExtractReleaseMeta(entry.Notes)
+			fmt.Fprintf(&b, "## ArcMD %s\n\n", entry.Version)
+			if body != "" {
+				b.WriteString(body)
+				b.WriteString("\n")
+			}
+		}
+		md = b.String()
 	}
 	ed := editor.New(md)
 	ed.ReadOnly = true
 	ed.Focus()
 	u.whatsNewVersion = v
+	u.whatsNewFrom = activeFrom
 	u.whatsNewEd = ed
 	u.whatsNewOpen = true
 }
@@ -510,6 +562,7 @@ func (a *App) closeWhatsNew() {
 	u := &a.updates
 	u.whatsNewOpen = false
 	u.whatsNewVersion = ""
+	u.whatsNewFrom = ""
 	u.whatsNewEd = nil
 }
 
@@ -517,6 +570,9 @@ func (a *App) whatsNewTitle() string {
 	ver := a.updates.whatsNewVersion
 	if ver == "" {
 		ver = Version
+	}
+	if a.updates.whatsNewFrom != "" {
+		return "ArcMD v" + a.updates.whatsNewFrom + " → v" + ver + " " + i18n.T("更新日志")
 	}
 	return "ArcMD " + ver + " " + i18n.T("更新日志")
 }

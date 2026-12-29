@@ -45,9 +45,8 @@ func (r *flowRouter) nudge() []flowCrowd {
 func (r *flowRouter) nudgeAxis(alongV bool) []flowCrowd {
 	tracks := r.tracks(alongV)
 	r.boundTracks(tracks, alongV)
-	if alongV != r.horizontal {
-		r.reserveLabels(tracks)
-	}
+	vertical := alongV != r.horizontal
+	r.reserveLabels(tracks, vertical)
 	tracks = r.orderTracks(tracks, alongV)
 
 	type rule struct {
@@ -64,7 +63,12 @@ func (r *flowRouter) nudgeAxis(alongV bool) []flowCrowd {
 			}
 			touches[i] = append(touches[i], len(rules))
 			touches[j] = append(touches[j], len(rules))
-			rules = append(rules, rule{i, j, max(flowLane, a.half, b.half, r.markers)})
+			labelGap := max(a.half, b.half)
+			if !vertical {
+				// Labels on parallel horizontal lines stack vertically.
+				labelGap = a.half + b.half
+			}
+			rules = append(rules, rule{i, j, max(flowLane, labelGap, r.markers)})
 		}
 	}
 	solve := func() {
@@ -93,8 +97,10 @@ func (r *flowRouter) nudgeAxis(alongV bool) []flowCrowd {
 	}
 	solve()
 	var crowded []flowCrowd
+	shrunk := make([]bool, len(rules))
 	for attempt := range 5 {
 		tight := false
+		clear(shrunk)
 		for _, c := range rules {
 			a, b := tracks[c.a], tracks[c.b]
 			lack := c.gap - (b.pos - a.pos)
@@ -108,8 +114,13 @@ func (r *flowRouter) nudgeAxis(alongV bool) []flowCrowd {
 				crowded = append(crowded, flowCrowd{alongV, (a.pos + b.pos) / 2, max(lo, blo), min(hi, bhi), lack})
 			}
 			// Everything pressed against this pair shares the shortage.
-			for _, k := range slices.Concat(touches[c.a], touches[c.b]) {
-				rules[k].gap = max(3, rules[k].gap*0.8)
+			for _, list := range [2][]int{touches[c.a], touches[c.b]} {
+				for _, k := range list {
+					if !shrunk[k] {
+						shrunk[k] = true
+						rules[k].gap = max(3, rules[k].gap*0.8)
+					}
+				}
 			}
 		}
 		if !tight {
@@ -130,9 +141,11 @@ func (r *flowRouter) nudgeAxis(alongV bool) []flowCrowd {
 	return crowded
 }
 
-// reserveLabels makes room beside vertical lines that will carry their edge's
-// label. A label on a horizontal line fits between ordinary lanes.
-func (r *flowRouter) reserveLabels(tracks []flowTrack) {
+// reserveLabels makes room beside lines that will carry their edge's label:
+// half the label width beside vertical lines, and half the label height beside
+// horizontal lines so parallel horizontal labels do not stack on top of each
+// other.
+func (r *flowRouter) reserveLabels(tracks []flowTrack, vertical bool) {
 	for ti := range tracks {
 		t := &tracks[ti]
 		for _, s := range t.segs {
@@ -145,12 +158,23 @@ func (r *flowRouter) reserveLabels(tracks []flowTrack) {
 			for i := range len(grid) - 1 {
 				_, _, n := segDirLen(grid[i], grid[i+1])
 				// Whether another piece suits the label better.
-				if flat := (i-s.index)%2 != 0; flat && n > e.labelW+36 || !flat && i != s.index && n > s.gridHi-s.gridLo {
-					carries = false
+				otherAxis := (i-s.index)%2 != 0
+				if vertical {
+					if otherAxis && n > e.labelW+36 || !otherAxis && i != s.index && n > s.gridHi-s.gridLo {
+						carries = false
+					}
+				} else {
+					if !otherAxis && i != s.index && n > s.gridHi-s.gridLo || otherAxis && s.gridHi-s.gridLo < e.labelW+20 && n > e.labelH+36 {
+						carries = false
+					}
 				}
 			}
 			if carries {
-				t.half = max(t.half, e.labelW/2+4)
+				if vertical {
+					t.half = max(t.half, e.labelW/2+4)
+				} else {
+					t.half = max(t.half, e.labelH/2+2)
+				}
 			}
 		}
 	}
@@ -484,7 +508,7 @@ func (r *flowRouter) walk(s flowSegment, lower bool) (pts [][2]float32, i, step 
 
 // widen asks for more room where lanes or labels did not fit, and reports
 // whether another round is worthwhile.
-func (l *flowLayout) widen(crowded []flowCrowd, labels []int) bool {
+func (l *flowLayout) widen(crowded []flowCrowd, labels []flowBlockedLabel) bool {
 	changed := false
 	rank := make([]float32, len(l.ranks))
 	pair := map[[2]int]float32{}
@@ -499,23 +523,24 @@ func (l *flowLayout) widen(crowded []flowCrowd, labels []int) bool {
 		}
 		// Of the ranks these lines pass, the narrowest gutter is the one
 		// that holds them back.
-		var key [2]int
+		var keys [][2]int
 		narrow := float32(math.MaxFloat32)
 		for k, row := range l.ranks {
 			if l.rowBot[k] < c.lo || l.rowTop[k] > c.hi {
 				continue
 			}
 			var prev, next *flowLayoutItem
-			for _, ii := range row {
+			prevIdx, nextIdx := -1, -1
+			for ri, ii := range row {
 				it := l.items[ii]
 				switch {
 				case it.node == nil && l.markers == 0:
 					// The markers of lines side by side need room of their own,
 					// so there the lanes count as well.
 				case it.crossPos < c.pos && (prev == nil || it.crossPos > prev.crossPos):
-					prev = it
+					prev, prevIdx = it, ri
 				case it.crossPos >= c.pos && (next == nil || it.crossPos < next.crossPos):
-					next = it
+					next, nextIdx = it, ri
 				}
 			}
 			if prev == nil || next == nil {
@@ -523,20 +548,62 @@ func (l *flowLayout) widen(crowded []flowCrowd, labels []int) bool {
 			}
 			if w := next.x - prev.x - prev.w; w < narrow {
 				narrow = w
-				a, b := l.siblings(prev, next)
-				key = [2]int{min(a, b), max(a, b)}
+				keys = keys[:0]
+				if !l.compact && prevIdx >= 0 && nextIdx > prevIdx {
+					// When dummy lane items sit between prev and next, place()
+					// queries the consecutive sibling gaps across those lanes
+					// rather than the direct (prev, next) pair.
+					for m := prevIdx; m < nextIdx; m++ {
+						a, b := l.siblings(l.items[row[m]], l.items[row[m+1]])
+						keys = append(keys, [2]int{min(a, b), max(a, b)})
+					}
+				} else {
+					a, b := l.siblings(prev, next)
+					keys = append(keys, [2]int{min(a, b), max(a, b)})
+				}
 			}
 		}
-		if narrow < math.MaxFloat32 {
-			pair[key] += c.need
+		if narrow < math.MaxFloat32 && len(keys) > 0 {
+			share := c.need / float32(len(keys))
+			for _, key := range keys {
+				pair[key] += share
+			}
 		}
 	}
-	for _, ei := range labels {
-		_, hi := l.endpointRanks(l.edges[ei].from)
-		lo, _ := l.endpointRanks(l.edges[ei].to)
-		k := min(hi, lo)
-		if k < len(l.ranks)-1 {
-			rank[k] = max(rank[k], l.edges[ei].labelH+10)
+	for _, bl := range labels {
+		e := l.edges[bl.edge]
+		k := -1
+		for r := range len(l.ranks) - 1 {
+			if bl.v >= l.rowBot[r]-12 && bl.v <= l.rowTop[r+1]+12 {
+				k = r
+				break
+			}
+		}
+		if k < 0 {
+			_, hi := l.endpointRanks(e.from)
+			lo, _ := l.endpointRanks(e.to)
+			first, last := min(hi, lo), max(hi, lo)-1
+			if last >= len(l.ranks)-1 {
+				last = len(l.ranks) - 2
+			}
+			if first <= last && first >= 0 {
+				bestDist := float32(math.MaxFloat32)
+				for r := first; r <= last; r++ {
+					mid := (l.rowBot[r] + l.rowTop[r+1]) / 2
+					if dist := abs32(bl.v - mid); dist < bestDist {
+						bestDist, k = dist, r
+					}
+				}
+			} else if first >= 0 && first < len(l.ranks)-1 {
+				k = first
+			}
+		}
+		if k >= 0 && k < len(l.ranks)-1 {
+			need := e.labelH + 14
+			if l.horizontal {
+				need = e.labelW + 16
+			}
+			rank[k] = max(rank[k], need)
 		}
 	}
 	for k, need := range rank {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/history"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
@@ -537,15 +538,8 @@ func attachmentMatches(sp *space.Space, root, docRel, url string) []string {
 	if decoded == "" || path.IsAbs(decoded) || strings.ContainsAny(decoded, `:`+"\x00") {
 		return nil
 	}
-	clean := path.Clean(decoded)
-	if clean == ".." || strings.HasPrefix(clean, "../") {
-		clean = path.Clean(path.Join(path.Dir(filepath.ToSlash(docRel)), decoded))
-	}
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
-		return nil
-	}
-	base := path.Base(clean)
-	if base == "." || base == "/" || base == "" {
+	candidates := attachmentCandidates(sp, docRel, decoded)
+	if len(candidates) == 0 {
 		return nil
 	}
 	var matches []string
@@ -558,22 +552,39 @@ func attachmentMatches(sp *space.Space, root, docRel, url string) []string {
 			matches = append(matches, rel)
 		}
 	}
-	add(path.Join(folder, clean))
-	if folder != "." && strings.HasPrefix(clean, folder+"/") {
-		add(path.Join(folder, strings.TrimPrefix(clean, folder+"/")))
-	}
-	add(path.Join(folder, base))
-	if seg, rest, ok := strings.Cut(clean, "/"); ok && vault.IsAssetsDirNameWith(seg, attachmentAssetsName(sp)) {
-		add(path.Join(folder, rest))
+	for _, rel := range candidates {
+		add(rel)
 	}
 	if len(matches) > 0 {
 		return matches
 	}
 	// The file sits deeper in the attachment folder: match it by name.
-	for _, rel := range findInAttachmentFolder(root, folder, base) {
+	for _, rel := range findInAttachmentFolder(root, folder, path.Base(path.Clean(decoded))) {
 		add(rel)
 	}
 	return matches
+}
+
+// attachmentCandidates lists where in the attachment folder of sp the file may
+// be that the document at docRel names decoded.
+func attachmentCandidates(sp *space.Space, docRel, decoded string) []string {
+	folder := attachmentFolder(sp)
+	clean := path.Clean(decoded)
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		clean = path.Clean(path.Join(path.Dir(filepath.ToSlash(docRel)), decoded))
+	}
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return nil
+	}
+	candidates := []string{path.Join(folder, clean)}
+	if folder != "." && strings.HasPrefix(clean, folder+"/") {
+		candidates = append(candidates, path.Join(folder, strings.TrimPrefix(clean, folder+"/")))
+	}
+	candidates = append(candidates, path.Join(folder, path.Base(clean)))
+	if seg, rest, ok := strings.Cut(clean, "/"); ok && vault.IsAssetsDirNameWith(seg, attachmentAssetsName(sp)) {
+		candidates = append(candidates, path.Join(folder, rest))
+	}
+	return candidates
 }
 
 // findInAttachmentFolder lists the files named name anywhere under folder,
@@ -957,6 +968,7 @@ func (a *App) applyAttachmentRewrite(sp *space.Space, change attachmentRewrite) 
 		a.notify("更新图片引用失败。%v", err)
 		return
 	}
+	defer fsutil.Exclusive()()
 	if now, err := readFile(sp, change.rel); err != nil || now != change.before {
 		return
 	}
@@ -1000,6 +1012,35 @@ func (a *App) markSelfWrite(full string) {
 // wroteRecently reports whether ArcMD wrote the file a moment ago.
 func (a *App) wroteRecently(full string) bool {
 	at, ok := a.selfWrites[full]
+	return ok && time.Since(at) < 15*time.Second
+}
+
+// selfMove is a file or folder of a space that went from one path to another.
+type selfMove struct{ space, from, to string }
+
+// markSelfMove remembers a move that ArcMD followed. The links are about the
+// new place then, and would go wrong when read as those of the old one.
+func (a *App) markSelfMove(sp *space.Space, from, to string) {
+	if sp.IsExternal() || from == to {
+		return
+	}
+	for m, at := range a.selfMoves {
+		if time.Since(at) > time.Minute {
+			delete(a.selfMoves, m)
+		}
+	}
+	if a.selfMoves == nil {
+		a.selfMoves = map[selfMove]time.Time{}
+	}
+	a.selfMoves[selfMove{sp.ID, from, to}] = time.Now()
+}
+
+// movedItself reports whether a watch event is about a move that ArcMD followed
+// a moment ago, and forgets the move: the next one like it is another.
+func (a *App) movedItself(sp *space.Space, from, to string) bool {
+	m := selfMove{sp.ID, from, to}
+	at, ok := a.selfMoves[m]
+	delete(a.selfMoves, m)
 	return ok && time.Since(at) < 15*time.Second
 }
 

@@ -114,6 +114,9 @@ Mapped to GitHub Alerts:
 Optional custom emoji icon via leading ` + "`<span data-emoji=\"...\"></span>`" + `:
 ` + "```markdown\n> [!TIP]\n> <span data-emoji=\"💡\"></span>**架构建议**：优先复用现有的双栖 `.db.md` 快照格式，保证 Git diff 可读。\n```" + `
 
+A callout can hold paragraphs, headings and lists. Keep code blocks, tables, math blocks and images on their own line out of it: with one of these inside, only the paragraphs stay callouts and everything else, lists included, becomes a separate block below. Put them after the callout, separated by a blank line:
+` + "```markdown\n> [!IMPORTANT]\n> **当前结论**：优先采用方案 A。\n> 1. 第一条依据\n> 2. 第二条依据\n\n| 方案 | P99 |\n| --- | --- |\n| A | 12 ms |\n```" + `
+
 ### 3.2 Toggle / Disclosure Blocks (` + "`<details>`" + `)
 Use ` + "`<details open>`" + ` for initially expanded or ` + "`<details>`" + ` for initially collapsed. Leave blank lines around inner Markdown blocks:
 ` + "```markdown\n<details open>\n<summary>展开查看压测数据</summary>\n\n- P99 延迟：`12.4 ms`\n- 吞吐量：`18,500 req/s`\n\n</details>\n```" + `

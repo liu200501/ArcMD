@@ -75,6 +75,17 @@ func tableCellView(
 	})
 }
 
+// dateText returns the text of a date to show. The times a record was made and
+// changed at are kept in UTC, and are shown in the zone of the user.
+func dateText(prop database.Property, val database.Value, opts Options) string {
+	if prop.Type == database.PropCreatedTime || prop.Type == database.PropEditedTime {
+		if t, _, ok := database.ParseDateString(val.Date.Start, opts.currentNow().Location()); ok {
+			return t.Format("2006-01-02 15:04")
+		}
+	}
+	return database.FormatValue(prop, val)
+}
+
 func cellViewStyled(
 	st *State,
 	rec *database.Record,
@@ -213,12 +224,7 @@ func cellViewStyled(
 				in.Style(s.Grow(1)).Style(s.MinWidth(0)).Style(s.Height(inH)).Style(s.Padding(2, inPadX)).
 					Style(s.TextColor(pal.Text)).Style(s.Background(inBg)).Style(s.Radius(inRad)).Style(s.BorderWidth(1), s.BorderColor(inBorder)).
 					AutoFocus().Label(prop.Name)
-				if st.EditSelectAll {
-					if st.Store == nil || st.Store.Revision() == st.renderedRevision {
-						st.EditSelectAll = false
-					}
-					in.SetTextSelection(0, len([]rune(st.EditText)))
-				} else if st.EditCaretEnd {
+				if !st.selectEditText(in) && st.EditCaretEnd {
 					if st.Store == nil || st.Store.Revision() == st.renderedRevision {
 						st.EditCaretEnd = false
 					}
@@ -237,12 +243,14 @@ func cellViewStyled(
 			return
 		}
 
-		readOnlyProp := opts.ReadOnly ||
-			prop.Type == database.PropCreatedTime ||
+		computed := prop.Type == database.PropCreatedTime ||
 			prop.Type == database.PropEditedTime ||
 			prop.Type == database.PropUniqueID ||
 			prop.Type == database.PropRollup ||
 			prop.Type == database.PropFormula
+		readOnlyProp := opts.ReadOnly || computed
+		// A locked record looks like one to read. It says why on a click.
+		tells := opts.ReadOnly && !computed && st.Store != nil && st.Store.RecordReadOnly(rec.ID)
 
 		if !readOnlyProp && prop.Type != database.PropCheckbox {
 			box.Style(s.Cursor(s.CursorPointer))
@@ -257,8 +265,13 @@ func cellViewStyled(
 					cb = renderBeuiCheckbox("chk", &checked, false, 18, 5, readOnlyProp, prop.Name, *be)
 				} else {
 					checkboxValue := ui.NewSignal(checked)
-					cb = ui.CheckboxBase(checkboxValue).OnChange(func() { checked = checkboxValue.Peek() }).Key("chk").Style(s.Width(18), s.Height(18)).Style(s.Radius(4), s.Align(s.Center), s.Justify(s.Center)).
-						Disabled(readOnlyProp).Label(prop.Name)
+					cb = ui.CheckboxBase(checkboxValue).OnChange(func() {
+						if tells {
+							checkboxValue.Set(checked)
+						}
+						checked = checkboxValue.Peek()
+					}).Key("chk").Style(s.Width(18), s.Height(18)).Style(s.Radius(4), s.Align(s.Center), s.Justify(s.Center)).
+						Disabled(readOnlyProp && !tells).Label(prop.Name)
 					if !readOnlyProp {
 						cb.Style(s.Cursor(s.CursorPointer))
 					}
@@ -277,6 +290,8 @@ func cellViewStyled(
 					}
 					if !readOnlyProp {
 						st.setCellAndNotify(rec.ID, prop.ID, database.BoolValue(checked), opts)
+					} else {
+						st.refuseEdit(rec.ID)
 					}
 					if onReturnFocus != nil {
 						onReturnFocus()
@@ -313,7 +328,7 @@ func cellViewStyled(
 
 			case database.PropDate, database.PropCreatedTime, database.PropEditedTime:
 				if !val.IsEmpty() {
-					text := database.FormatValue(prop, val)
+					text := dateText(prop, val, opts)
 					if inTable && prop.Type == database.PropDate && val.Kind == database.ValDate &&
 						len(val.Date.Start) >= 10 && len(val.Date.End) >= 10 && val.Date.Start[:4] == val.Date.End[:4] && !val.Date.IncludeTime {
 						text = val.Date.Start[:10] + " → " + val.Date.End[5:10]
@@ -409,12 +424,16 @@ func cellViewStyled(
 					} else if !val.IsEmpty() {
 						initial = val.PlainString()
 					}
-					st.StartEditCell(rec.ID, prop.ID, initial)
-					return
+					if st.StartEditCell(rec.ID, prop.ID, initial) {
+						return
+					}
 				} else if isPopoverProp(prop.Type) {
-					st.OpenCellPopover(rec, prop, opts.Now)
-					return
+					if st.OpenCellPopover(rec, prop, opts.Now) {
+						return
+					}
 				}
+			} else if tells && prop.Type != database.PropCheckbox {
+				st.refuseEdit(rec.ID)
 			}
 			if onReturnFocus != nil {
 				onReturnFocus()
@@ -515,6 +534,12 @@ func relationDisplayLabels(st *State, prop database.Property, refs []string) []s
 					label = matched.Title
 				}
 				out[i] = label
+				continue
+			}
+		}
+		if st != nil && st.Store != nil {
+			if title := st.Store.LinkTitle(prop, ref); title != "" {
+				out[i] = title
 				continue
 			}
 		}

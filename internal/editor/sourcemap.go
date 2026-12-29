@@ -32,6 +32,10 @@ func BuildMarkdownSourceMap(md string) *MarkdownSourceMap {
 	}
 }
 
+// Document is the document md was parsed into to build the map. Changing its
+// blocks spoils the map.
+func (m *MarkdownSourceMap) Document() *document.Document { return m.doc }
+
 // MarkdownSourceOffset returns the rune offset in md matching anchor in doc.
 func MarkdownSourceOffset(doc *document.Document, md string, anchor SourceAnchor) int {
 	if doc == nil || md == "" || anchor.BlockID == "" {
@@ -957,6 +961,10 @@ func mapRawCaretToSource(src string, start, end int, plain string, utf16Off int)
 	lines := splitSourceLines(src, start, end)
 	lineIdx, colRunes := lineAndColRunes(plain, utf16Off)
 	lr := lines[min(lineIdx, len(lines)-1)]
+	// In a quote or a list, its markers and indentation come first.
+	if text := strings.Split(plain, "\n"); lineIdx < len(text) && strings.HasSuffix(src[lr.start:lr.end], text[lineIdx]) {
+		lr.start = lr.end - len(text[lineIdx])
+	}
 	return advanceRunesClamped(src, lr.start, lr.end, colRunes)
 }
 

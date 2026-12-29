@@ -273,7 +273,7 @@ func renderCalendarBindingBar(
 
 	ui.Row().Key("cal-bind-bar").Style(style.Height(34), style.Padding(0, 16), style.Gap(8), style.Align(style.Center), style.Background(barBg), style.BorderColor(pal.Border.Alpha(0.55)), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 		dateBtn := renderFieldBindingPill("cal-bind-date", i18n.T("日期字段"), dateProp.Name, usingBuiltinDate && !explicitBuiltin, pal)
-		dateBtn.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(dateBtn, func(m *dbMenu) {
 			appendDatePropMenuItems(m, db, curDateID, false, opts.ReadOnly, func(propID string) {
 				vc := view.Clone()
 				ensureCalendarConfig(&vc, db).DatePropID = propID
@@ -281,10 +281,10 @@ func renderCalendarBindingBar(
 			}, func() {
 				addDefaultDateProperty(st, db, view, opts)
 			})
-		}, dbGlassMenuBtnOptions())
+		})
 
 		colorBtn := renderFieldBindingPill("cal-bind-color", i18n.T("分类着色"), colorName, catProp == nil, pal)
-		colorBtn.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(colorBtn, func(m *dbMenu) {
 			appendColorPropMenuItems(m, db, catProp, ccfg.ColorPropID, i18n.T("不按分类着色"), opts.ReadOnly, func(propID string) {
 				vc := view.Clone()
 				ensureCalendarConfig(&vc, db).ColorPropID = propID
@@ -292,7 +292,7 @@ func renderCalendarBindingBar(
 			}, func() {
 				addDefaultStatusProperty(st, db, view, opts)
 			})
-		}, dbGlassMenuBtnOptions())
+		})
 
 		ui.Spacer()
 
@@ -308,6 +308,44 @@ func renderCalendarBindingBar(
 			})
 		}
 	})
+}
+
+// calendarNewDate is the date of a record made in the calendar without
+// choosing a day, and its property: today, or the first day of what shows when
+// today is not in it. It is empty in other views, and where the date is not
+// the user's to set.
+func calendarNewDate(st *State, db *database.Database, view database.ViewConfig, opts Options) (prop string, day database.Value) {
+	if view.Type != database.ViewCalendar {
+		return "", database.EmptyValue()
+	}
+	var cfg database.CalendarViewConfig
+	if view.Calendar != nil {
+		cfg = *view.Calendar
+	}
+	date, _, _ := resolveDateBinding(db, cfg.DatePropID)
+	if date.Type != database.PropDate {
+		return "", database.EmptyValue()
+	}
+	now := opts.currentNow()
+	today := dateOnly(now)
+	cursor := today
+	if at := st.CalendarCursor.Peek(); !at.IsZero() {
+		cursor = dateOnly(at.In(now.Location()))
+	}
+	from, to := cursor, cursor
+	switch cfg.Mode {
+	case "day":
+	case "week":
+		from = startOfWeekFor(cursor, cfg.WeekStart)
+		to = from.AddDate(0, 0, 6)
+	default:
+		from = cursor.AddDate(0, 0, 1-cursor.Day())
+		to = from.AddDate(0, 1, -1)
+	}
+	if !today.Before(from) && !today.After(to) {
+		from = today
+	}
+	return date.ID, database.DateRangeValue(from.Format("2006-01-02"), "", false)
 }
 
 func buildCalendarGrid(cursor time.Time, cfg database.CalendarViewConfig, loc *time.Location) (rows [][]time.Time, gridStart, gridEnd time.Time) {
@@ -1285,6 +1323,7 @@ func renderCalendarEventTitleInput(
 
 	in := uimenu.InlineInput(&st.EditText, func() { st.CommitTextEdit(opts) }, st.CancelEdit, nil)
 	in.Key(key).Style(style.Grow(1), style.MinWidth(0), style.Height(height), style.Padding(0, 4), style.Radius(3), style.Background(pal.Paper), style.BorderWidth(1), style.BorderColor(pal.Accent), style.TextColor(pal.Text)).AutoFocus().Label(tp.Name)
+	st.selectEditText(in)
 	st.EditFocusPending = false
 }
 

@@ -68,10 +68,10 @@ func (a *App) settingsAI(pal settingsLook) {
 	sep()
 
 	type keyState struct {
-		key   string
-		local bool
+		key            string
+		localOrPrivate bool
 	}
-	modelView(a, func() keyState { return keyState{a.qa.key, agent.IsLocal(a.qaSettings().BaseURL)} }, func() {
+	modelView(a, func() keyState { return keyState{a.qa.key, agent.IsLocalOrPrivate(a.qaSettings().BaseURL)} }, func() {
 		row("key", "API Key", i18n.T("保存在本机配置目录"), func() {
 			switch {
 			case a.qa.key != "":
@@ -84,8 +84,8 @@ func (a *App) settingsAI(pal settingsLook) {
 				})
 			default:
 				placeholder := i18n.T("粘贴 API Key")
-				if agent.IsLocal(a.qaSettings().BaseURL) {
-					placeholder = i18n.T("本机服务可以不填")
+				if agent.IsLocalOrPrivate(a.qaSettings().BaseURL) {
+					placeholder = i18n.T("本地服务可以不填")
 				}
 				in := settingsInputStyle(a.textInput(&a.qa.keyInput).Password(true), pal).Placeholder(placeholder)
 				in.Key("field").Style(style.Grow(1), style.MinWidth(0)).Label(i18n.T("粘贴 API Key"))
@@ -224,7 +224,7 @@ func (a *App) settingsAI(pal settingsLook) {
 		}
 	})
 
-	settingsCallout(pal, "ai-privacy", iconLock, i18n.T("提问时，问题和模型读到的文档片段会发送给上面的服务；服务地址须为 https（本机服务除外）。ArcMD 不会把文档发到别处。"))
+	settingsCallout(pal, "ai-privacy", iconLock, i18n.T("提问时，问题和模型读到的文档片段会发送给上面的服务；服务地址须为 https（本地服务除外）。ArcMD 不会把文档发到别处。"))
 	a.settingsLocalAgents(pal, sep, row)
 	a.settingsWebClipper(pal, sep, row)
 }

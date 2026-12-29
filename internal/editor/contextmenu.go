@@ -312,24 +312,20 @@ func GlassPopoverMenuButtonOptions(t *ui.Theme, pg Page, base ...ui.PopoverMenuB
 	opts.Item = s.Of(s.Height(contextRowHeight), s.Radius(contextRowRadius), s.Padding(0, 10))
 	return opts
 }
-func GlassTextInput(el ui.Element, _ *ui.Theme, pg Page) ui.Element {
-	return GlassTextInputPage(el, func() Page { return pg })
+func GlassTextInput(el ui.Element, _ *ui.Theme, _ Page) ui.Element {
+	return GlassTextInputPage(el)
 }
 
-// GlassTextInputPage attaches a glass edit menu whose theme and paper look are
-// evaluated each time the menu opens.
-func GlassTextInputPage(el ui.Element, page func() Page) ui.Element {
+// GlassTextInputPage attaches a glass edit menu that takes the theme of the
+// page or dialog its field is on, as the labels in it do.
+func GlassTextInputPage(el ui.Element) ui.Element {
 	el.OnMenuPress(func(ui.Point) {
 		if !el.Focused() {
 			el.Focus(ui.FocusOptions{PreventScroll: true})
 		}
 	})
 	return el.PopoverMenu(func(m *ui.Menu) {
-		var pg Page
-		if page != nil {
-			pg = page()
-		}
-		m.Style(GlassPopoverMenuOptions(ui.Current().Theme(), pg), s.Width(204))
+		m.Style(uimenu.Panel(), s.Width(204))
 		DismissNativeIME()
 		m.EditItems()
 	})
@@ -424,7 +420,7 @@ func GlassColorMenuItem[I contentItem[I]](m itemMenu[I], fill s.Color, none bool
 			}
 			dot.Style(s.BorderWidth(w), s.BorderColor(func() s.Color {
 				if mc.Highlighted.Get() {
-					return uimenu.Highlight(ui.Current().Theme().Dark).OnFill.Alpha(over)
+					return uimenu.HighlightInk.Alpha(over)
 				}
 				return s.Palette.Text.Alpha(normal)
 			}))
@@ -543,6 +539,27 @@ type bodyMenuRowOpts struct {
 	submenu  bool
 	danger   bool
 	checked  bool
+}
+
+// Header switches belong to the edge under the pointer. A text selection
+// can keep the caret elsewhere, and a merged cell can span both edges.
+func (e *Editor) tableHeaderMenuItems(id string) (row, col bool) {
+	if e.tableSel.ok {
+		return false, false
+	}
+	if e.Anchor != e.Caret && e.Engine.LeafAt(e.Anchor).Block != e.Engine.LeafAt(e.Caret).Block {
+		return false, false
+	}
+	d, ok := e.tableDecoration(id)
+	if !ok || len(d.rows) < 2 || len(d.cols) < 2 {
+		return false, false
+	}
+	x := e.pointer.X
+	y := e.headerPoint(x, e.pointer.Y)
+	if x < d.cols[0] || x >= d.cols[len(d.cols)-1] || y < d.rows[0] || y >= d.rows[len(d.rows)-1] {
+		return false, false
+	}
+	return y < d.rows[1], x < d.cols[1]
 }
 
 func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() string, write func(string)) {
@@ -1099,18 +1116,23 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 						e.SelectTableCell(tableID, cellID)
 						e.Focus()
 					})
-					hdrItem, _ := menuRowOpts(m.Item(), iconTableHeader, i18n.T("标题行"), bodyMenuRowOpts{checked: document.TableHasHeader(table)})
-					hdrItem.OnClick(func() {
-						e.Engine.SetTableHeader(tableID, table.NoHeader)
-						e.sync()
-						e.Focus()
-					})
-					hdrColItem, _ := menuRowOpts(m.Item(), iconTableHeaderCol, i18n.T("标题列"), bodyMenuRowOpts{checked: document.TableHasHeaderCol(table)})
-					hdrColItem.OnClick(func() {
-						e.Engine.SetTableHeaderCol(tableID, !table.HeaderCol)
-						e.sync()
-						e.Focus()
-					})
+					showRow, showCol := e.tableHeaderMenuItems(tableID)
+					if showRow {
+						hdrItem, _ := menuRowOpts(m.Item(), iconTableHeader, i18n.T("标题行"), bodyMenuRowOpts{checked: document.TableHasHeader(table)})
+						hdrItem.OnClick(func() {
+							e.Engine.SetTableHeader(tableID, table.NoHeader)
+							e.sync()
+							e.Focus()
+						})
+					}
+					if showCol {
+						hdrColItem, _ := menuRowOpts(m.Item(), iconTableHeaderCol, i18n.T("标题列"), bodyMenuRowOpts{checked: document.TableHasHeaderCol(table)})
+						hdrColItem.OnClick(func() {
+							e.Engine.SetTableHeaderCol(tableID, !table.HeaderCol)
+							e.sync()
+							e.Focus()
+						})
+					}
 					curStyle := document.NormalizeTableStyle(table.TableStyle)
 					submenu(tableStyleIcon(curStyle), i18n.T("表格样式"), func(sm *ui.MenuParts) {
 						for _, item := range tableStyleItems() {

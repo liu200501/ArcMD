@@ -99,16 +99,32 @@ func (a *App) syncOpen() {
 				}
 			}
 			delete(a.openDocs, p)
+			a.backToPages(d)
 			evicted = append(evicted, d)
 		}
 	}
-	if d := a.doc; d != nil && d.loadErr == nil && inPins(d.space, d.rel) {
-		a.openDocs[place{d.space.ID, d.rel}] = d
+	pinned := func(d *document) {
+		if d != nil && d.loadErr == nil && inPins(d.space, d.rel) {
+			a.stayOpen(d)
+		}
 	}
+	for _, session := range a.sessions { // one can get pinned while another is the active one
+		pinned(session.doc)
+		if session.split != nil {
+			for _, p := range session.split.panes {
+				pinned(p.doc)
+			}
+		}
+	}
+	pinned(a.doc)
 	if len(evicted) > 0 || len(a.imgResolved) > 0 {
 		a.retireClosedDocuments(evicted...)
 	}
 }
+
+// stayOpen keeps d open behind the one shown: while it is pinned, or has text
+// that is only in its editor.
+func (a *App) stayOpen(d *document) { a.openDocs[place{d.space.ID, d.rel}] = d }
 
 // keptDoc is the open document kept for rel of the space sp, when it still
 // says what the file does; one the file moved on from closes.
@@ -153,7 +169,11 @@ func (a *App) closeOpen(sp *space.Space, rel string) {
 	if a.split != nil {
 		a.syncSplit()
 		for i, p := range a.split.panes {
-			if p.doc != nil && p.doc.space == sp && p.doc.rel == rel {
+			if d := p.doc; d != nil && d.space == sp && d.rel == rel {
+				if !a.confirmLeaveDocs([]*document{d}, func() { a.closeOpen(sp, d.rel) }) {
+					return
+				}
+				rel = d.rel
 				group := a.split
 				count := len(group.panes)
 				a.closePane(i)
@@ -178,7 +198,7 @@ func (a *App) closeOpen(sp *space.Space, rel string) {
 					return
 				}
 			}
-		} else if !a.confirmLeaveDocs([]*document{closed}, func() { a.closeOpen(sp, rel) }) {
+		} else if !a.confirmLeaveDocs([]*document{closed}, func() { a.closeOpen(sp, closed.rel) }) {
 			return
 		}
 		a.rememberReadingPosition(closed)
@@ -188,10 +208,12 @@ func (a *App) closeOpen(sp *space.Space, rel string) {
 		a.retireClosedDocuments(closed)
 		return
 	}
-	if !a.confirmLeaveDocs([]*document{a.doc}, func() { a.closeOpen(sp, rel) }) {
+	closed := a.doc
+	if !a.confirmLeaveDocs([]*document{closed}, func() { a.closeOpen(sp, closed.rel) }) {
 		return
 	}
-	closed := a.doc
+	rel = closed.rel
+	p = place{sp.ID, rel}
 	a.rememberReadingPosition(closed)
 	delete(a.openDocs, p)
 	a.collapseClosedDatabase(sp, rel)

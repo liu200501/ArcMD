@@ -152,6 +152,12 @@ func findSourceMatches(text, query string) [][2]int {
 
 // openDocumentFind sends menu commands to the note's visible editing mode.
 func (a *App) openDocumentFind(d *document, replace bool) {
+	if c := a.coverFor(d); c != nil {
+		if ed := c.pageEditor(); ed != nil {
+			ed.OpenFind(false)
+		}
+		return
+	}
 	if d.source {
 		a.openSourceFind(d, replace)
 		a.modelChanged()
@@ -270,7 +276,6 @@ func (a *App) sourceView(d *document, cardWidth float32) ui.Element {
 		return cardWidth
 	}
 	box.Children(func() {
-		a.documentConflictBars(d)
 		ui.DynamicOn(func() [4]bool {
 			a.watchModel()
 			return [4]bool{d.sourceSplit, d.sourceFind.open, d.ed.ReadOnly, width() < 680}
@@ -387,7 +392,7 @@ func (a *App) ensureSourcePreviewEditor(d *document) bool {
 	return false
 }
 
-func (a *App) flushPendingCodeToPreview(d *document) {
+func (d *document) flushPendingCodeToPreview() {
 	if d.sourcePreviewEd == nil || d.sourcePreviewEd.Composing() || d.sourceRichReplacePending || d.preview == d.sourcePreviewText {
 		return
 	}
@@ -419,7 +424,7 @@ func (a *App) syncPreviewToCode(d *document) (float32, float32, bool) {
 	if (d.previewClickPending || d.sourceActiveSide == sourceSidePreview) &&
 		d.sourcePreviewDirty && !d.sourceRichReplacePending && d.preview != d.sourcePreviewText &&
 		d.sourcePreviewEd.Version() == d.sourcePreviewSyncedVer {
-		a.flushPendingCodeToPreview(d)
+		d.flushPendingCodeToPreview()
 	}
 
 	richEdited := false
@@ -549,7 +554,7 @@ func (a *App) syncCodeToPreview(d *document, created bool) {
 			if !clicked && wait > 0 {
 				c.After(wait, a.modelChanged)
 			} else {
-				a.flushPendingCodeToPreview(d)
+				d.flushPendingCodeToPreview()
 				updated = true
 			}
 		}
@@ -791,6 +796,7 @@ func (a *App) sourceWorkspace(d *document, pg editor.Page, width func() float32)
 
 			pane.Children(func() {
 				editor.View(d.sourcePreviewEd, a.sourcePreviewOptions(d, max(1, width())))
+				a.watchStores(d, d.editors)
 			})
 			ui.DynamicOn(stacked, func(vertical bool) {
 				divider := ui.Box().Key("source-split-divider").Style(s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).
@@ -1056,8 +1062,10 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page, metrics *ui.Signal[s
 		viewport := ui.Column().Key("source-scroll").Role(ui.RoleGroup).Label(i18n.T("Markdown 源码视口")).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.Overflow(s.Clip))
 		viewport.Children(func() {
 			draft := ui.NewSignal(d.preview)
+			d.sourceRefreshed = false
 			ta := ui.TextAreaBase(draft)
-			if !d.previewCaretPending && (d.sourceSelStart > 0 || d.sourceSelEnd > 0 || d.sourceCaret > 0) {
+			ta.OnFocus(func(focused bool) { d.sourceFocused = focused })
+			if !d.previewCaretPending {
 				maxR := utf8.RuneCountInString(d.preview)
 				selA := min(max(d.sourceSelStart, 0), maxR)
 				selB := min(max(d.sourceSelEnd, 0), maxR)
@@ -1304,11 +1312,24 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page, metrics *ui.Signal[s
 					ta.ReplaceText(0, utf8.RuneCountInString(draft.Peek()), rep)
 					d.preview = draft.Peek()
 					d.sourcePreviewText = d.preview
-				} else if draft.Peek() != d.preview {
-					draft.Set(d.preview)
+				} else if was := draft.Peek(); was != d.preview {
+					if d.sourceRefreshed {
+						// A step to undo here too, as it is one of the model's.
+						start, end := ta.TextSelection()
+						if d.sourceCaret == start {
+							start, end = end, start
+						}
+						ta.ReplaceText(0, utf8.RuneCountInString(was), d.preview)
+						d.preview = draft.Peek()
+						ta.SetTextSelection(followRune(was, d.preview, start), followRune(was, d.preview, end))
+					} else {
+						draft.Set(d.preview)
+					}
 					draftSynced = true
 					c.After(0, a.modelChanged)
 				}
+
+				d.sourceRefreshed = false
 
 				f := &d.sourceFind
 				if f.open {
@@ -1429,7 +1450,9 @@ func (a *App) sourceEditorBody(d *document, pg editor.Page, metrics *ui.Signal[s
 			// scrolling inside it does not reinstall ranges on the native field.
 			window := ui.NewMemo(func() [2]int {
 				l := lines.Get()
-				top := max(float32(0), d.previewScroll.Y()-padTop)
+				// The document's own scroll position may still be of the view
+				// before this one.
+				top := max(float32(0), l.ScrollY-padTop)
 				const group = 32
 				first, last := l.At(top), l.At(top+size.Get().Height)
 				return [2]int{max(0, first/group*group-1), (last/group + 1) * group}
@@ -1626,6 +1649,29 @@ func lineColAtRune(text string, runeOff int) (line, col int) {
 		i++
 	}
 	return line, col
+}
+
+// followRune returns where the rune at off of text is in next, which differs
+// within some of its lines and in the empty ones at its end. With other lines
+// it stays at off.
+func followRune(text, next string, off int) int {
+	off = min(off, utf8.RuneCountInString(text))
+	line, col := lineColAtRune(text, off)
+	was, now := strings.Split(strings.TrimRight(text, "\n"), "\n"), strings.Split(strings.TrimRight(next, "\n"), "\n")
+	if n := utf8.RuneCountInString(next); len(was) != len(now) {
+		return min(off, n)
+	} else if line > len(was) {
+		return max(0, n-utf8.RuneCountInString(text)+off)
+	}
+	at := 0
+	for _, l := range now[:line-1] {
+		at += utf8.RuneCountInString(l) + 1
+	}
+	before, after := []rune(was[line-1]), []rune(now[line-1])
+	if col-1 <= len(after) && slices.Equal(before[:col-1], after[:col-1]) {
+		return at + col - 1
+	}
+	return at + max(0, len(after)-len(before)+col-1)
 }
 
 func runeSlice(text string, start, end int) string {

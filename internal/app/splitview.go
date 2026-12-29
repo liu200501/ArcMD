@@ -29,7 +29,7 @@ func (a *App) splitView() {
 	}
 	ui.DynamicOn(func() structure {
 		a.watchModel()
-		k := structure{group: a.split, folded: a.folded(), bar: c.TitleBar().Get(), caption: max(0, a.captionWidth()-a.qa.shown)}
+		k := structure{group: a.split, folded: a.folded(), bar: c.TitleBar().Get(), caption: max(0, a.captionWidth()-a.rightPanelShown)}
 		if a.split != nil {
 			copy(k.panes[:], a.split.panes)
 			k.vertical = a.split.vertical
@@ -118,7 +118,11 @@ func (a *App) splitLayout(s *splitGroup, bar ui.TitleBar, caption float32) {
 				reserve = caption
 			}
 			e.Children(func() {
-				ui.DynamicOn(func() documentPresentation { return a.pagePresentation(pane.doc) }, func(documentPresentation) {
+				ui.DynamicOn(func() documentPresentation {
+					page := a.pagePresentation(pane.doc)
+					page.cover = nil // the card stays, only the page in it changes
+					return page
+				}, func(documentPresentation) {
 					a.splitPaneView(s, pane, i, func() float32 { return rect().W }, reserve)
 				})
 			})
@@ -161,6 +165,7 @@ func (a *App) splitPaneView(s *splitGroup, pane *splitPane, index int, width fun
 			at, history              int
 			dirty, saveErr, conflict bool
 			missing                  bool
+			cover                    pageCover
 			options                  uint64
 			width                    int
 			dark                     bool
@@ -181,6 +186,7 @@ func (a *App) splitPaneView(s *splitGroup, pane *splitPane, index int, width fun
 				k.saveErr = d.saveErr != nil
 				k.conflict = d.conflict
 				k.missing = d.missing
+				k.cover = a.coverFor(d)
 			}
 			return k
 		},
@@ -197,7 +203,10 @@ func (a *App) splitPaneView(s *splitGroup, pane *splitPane, index int, width fun
 				})
 			})
 		} else {
-			a.documentContent(d, ui.Untrack(width)-2)
+			a.documentStrip(func() *document { return d })
+			ui.DynamicOn(func() pageCover { a.watchModel(); return a.coverFor(d) }, func(pageCover) {
+				a.documentContent(d, ui.Untrack(width)-2)
+			})
 		}
 	})
 	card.DrawOver(func(p *ui.Painter, r ui.Rect) {
@@ -237,9 +246,18 @@ func (a *App) paneToolbar(s *splitGroup, pane *splitPane, index int, width, capt
 		address.Children(func() {
 			name := i18n.T("搜索或打开文档…")
 			if d != nil {
+				sp, rel := d.space, d.rel
 				name = d.title()
+				if c := a.coverFor(d); c != nil && !c.own() {
+					sp, rel = c.file()
+					name = gitFileName(rel)
+				}
 				if width >= 325 {
-					fileIcon(d.rel, a.iconTitle(d.space.ID, d.rel), 14)
+					var spID string
+					if sp != nil {
+						spID = sp.ID
+					}
+					fileIcon(rel, a.iconTitle(spID, rel), 14)
 				}
 			}
 			ui.Text(name).Style(style.FontSize(12), style.SingleLine(true), style.Grow(1), style.MinWidth(0), style.TextColor(style.Palette.TextMuted))
@@ -556,22 +574,20 @@ func (a *App) splitDropTargetFor(target ui.Element, index int) {
 }
 
 func (a *App) splitSidebarRow(sp *space.Space, live bool) {
-	c := ui.Current()
-	t := spaceTheme(a.baseTheme(c), a.columnLook(sp))
 	s := a.session(sp.ID).split
 	if s == nil || len(s.panes) < 2 {
 		return
 	}
 	row := ui.Row().Key("split-row").Style(style.Height(a.sidebarRowHeight()), style.Padding(4), style.Gap(4), style.Radius(a.sidebarRowRadius()), style.Margin(2, 0, 4, 0))
 	if a.split == s {
-		row.Style(style.Background(glass(t)))
+		row.Style(style.Background(glassTone))
 	} else if live {
-		row.Style(style.Hover(style.Background(hoverFill(t))))
+		row.Style(style.Hover(style.Background(hoverTone)))
 	}
 	row.Children(func() {
 		for i, p := range slices.Clone(s.panes) {
 			if i > 0 {
-				ui.Box().Style(style.Width(1), style.Height(18), style.AlignSelf(style.Center), style.Background(separator(t)))
+				ui.Box().Style(style.Width(1), style.Height(18), style.AlignSelf(style.Center), style.Background(separatorTone))
 			}
 			name := i18n.T("新分屏")
 			if p.doc != nil {
@@ -582,7 +598,7 @@ func (a *App) splitSidebarRow(sp *space.Space, live bool) {
 				cell.Style(style.Cursor(style.CursorPointer))
 			}
 			if a.split == s && s.active == i {
-				cell.Style(style.Background(hoverFill(t)))
+				cell.Style(style.Background(hoverTone))
 			}
 			cell.Children(func() {
 				if p.doc != nil {

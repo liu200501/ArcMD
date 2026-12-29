@@ -134,6 +134,23 @@ func TestPaletteFindsText(t *testing.T) {
 	}
 }
 
+// A document deep in folders with long names keeps its name in the row, found by
+// it or by its text.
+func TestPaletteNamesADeepDocument(t *testing.T) {
+	a, tt := newTestApp(t)
+	folder := strings.Repeat("A folder with quite a long name/", 6)
+	addSpace(t, a, "Work", map[string]string{folder + "Travel Plan.md": "# Travel Plan\n\nThe harbor opens at dawn."})
+	for _, q := range []string{"travel plan", "harbor"} {
+		typeQuery(a, tt, q)
+		row, _ := tt.Find("Travel Plan")
+		if where, ok := tt.Find(a.results()[0].hint); !ok || where.X < row.X+row.W/3 {
+			t.Errorf("%q: the folders are at %v in a row at %v", q, where, row)
+		}
+		tt.Key(0, ui.KeyEscape)
+		tt.Frame()
+	}
+}
+
 // The open document is searched as it is, unsaved edits included, and a
 // document listed by its name is not listed again for its text.
 func TestPaletteSearchesLiveText(t *testing.T) {
@@ -200,6 +217,28 @@ func TestAllCommandsShortcut(t *testing.T) {
 			t.Fatalf("regular palette changed for %v", k)
 		}
 		tt.Key(0, ui.KeyEscape)
+	}
+}
+
+// A modifier on its own is the start of a shortcut and not one to refuse.
+func TestRecordingWaitsWhileOnlyModifiersAreHeld(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.openSettings(tabShortcuts)
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("更改快捷键：显示所有命令"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.CodeDown(ui.Cmd, ui.CodeSuperLeft)
+	tt.CodeDown(ui.Cmd|ui.Shift, ui.CodeShiftLeft)
+	if tt.HasText("快捷键需要包含") {
+		t.Error("holding the modifiers of a shortcut already refuses it")
+	}
+	key := combo(ui.Cmd|ui.Shift, ui.KeyJ)
+	tt.Key(key.Mods, key.Key)
+	tt.Frame()
+	if got := a.keyLabel("all-commands"); got != key.Label() {
+		t.Errorf("the recorded shortcut is %q, want %q", got, key.Label())
 	}
 }
 

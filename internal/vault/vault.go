@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -242,6 +244,32 @@ func IsMDZ(name string) bool {
 func IsDatabase(name string) bool {
 	base := path.Base(filepath.ToSlash(name))
 	return len(base) > len(ExtDatabase) && strings.EqualFold(FileExt(base), ExtDatabase)
+}
+
+// RecordsDir is the folder beside the database at rel that has its name and,
+// unless the database says otherwise, holds its records. It is "" for any
+// other file.
+func RecordsDir(rel string) string {
+	if !IsDatabase(rel) {
+		return ""
+	}
+	return rel[:len(rel)-len(ExtDatabase)]
+}
+
+// recordsWait reports whether a new database at rel would begin with records:
+// a deleted one leaves the folder with its records behind, for when it is
+// restored.
+func recordsWait(root, rel string) bool {
+	dir := RecordsDir(rel)
+	if dir == "" {
+		return false
+	}
+	full, err := Resolve(root, dir)
+	if err != nil {
+		return false
+	}
+	entries, _ := os.ReadDir(full)
+	return len(entries) > 0
 }
 
 // IsPDF reports whether name is a PDF document.
@@ -504,6 +532,7 @@ func listDocs(root string, wantStat bool) ([]DocStat, error) {
 }
 
 // CreateFile atomically chooses an unused document name and writes its content.
+// The name of a database is unused when there are no records under it either.
 func CreateFile(root, dir, title, extension, text string) (string, error) {
 	if extension != ".arcmd" && extension != ".md" && extension != ExtWhiteboardRaw && extension != ExtWhiteboard && extension != ExtDatabase {
 		return "", errors.New("vault: unsupported document extension")
@@ -521,6 +550,9 @@ func CreateFile(root, dir, title, extension, text string) (string, error) {
 		full, err := Resolve(root, rel)
 		if err != nil {
 			return "", err
+		}
+		if recordsWait(root, rel) {
+			continue
 		}
 		err = fsutil.CreateFileAtomic(full, []byte(text), 0o644)
 		if errors.Is(err, fs.ErrExist) {
@@ -549,6 +581,81 @@ func Write(root, rel, text string) error {
 		return err
 	}
 	return fsutil.WriteFileAtomic(p, []byte(text), 0o644)
+}
+
+// Rewrite has change turn what the document at rel holds into something else,
+// which it writes unless that is the same. It is its turn all the while (see
+// fsutil.Exclusive), so nothing gets lost that ArcMD writes there meanwhile.
+func Rewrite(root, rel string, change func(text string) (string, error)) (changed bool, err error) {
+	defer fsutil.Exclusive()()
+	text, err := Read(root, rel)
+	if err != nil {
+		return false, err
+	}
+	next, err := change(text)
+	if err != nil || next == text {
+		return false, err
+	}
+	err = Write(root, rel, next)
+	return err == nil, err
+}
+
+// RewriteAll is Rewrite for many documents, several at a time, which change
+// must be able to do. It returns how many it wrote, and the errors of others.
+func RewriteAll(root string, docs []string, change func(text string) string) (changed int, failed map[string]error) {
+	defer fsutil.Exclusive()()
+	wrote, errs := make([]bool, len(docs)), make([]error, len(docs))
+	severalAtOnce(len(docs), func(i int) {
+		text, err := Read(root, docs[i])
+		if err == nil {
+			if next := change(text); next != text {
+				err = Write(root, docs[i], next)
+				wrote[i] = err == nil
+			}
+		}
+		errs[i] = err
+	})
+	failed = map[string]error{}
+	for i, rel := range docs {
+		if wrote[i] {
+			changed++
+		}
+		if errs[i] != nil {
+			failed[rel] = errs[i]
+		}
+	}
+	return changed, failed
+}
+
+// WithText returns the documents that can be read and have a text that is
+// wanted. It looks at several at a time, which wanted must be able to do.
+func WithText(root string, docs []string, wanted func(text string) bool) []string {
+	is := make([]bool, len(docs))
+	severalAtOnce(len(docs), func(i int) {
+		text, err := Read(root, docs[i])
+		is[i] = err == nil && wanted(text)
+	})
+	var out []string
+	for i, rel := range docs {
+		if is[i] {
+			out = append(out, rel)
+		}
+	}
+	return out
+}
+
+// severalAtOnce calls do with every number below n.
+func severalAtOnce(n int, do func(i int)) {
+	var next atomic.Int64
+	var all sync.WaitGroup
+	for range min(n, 8) {
+		all.Go(func() {
+			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
+				do(i)
+			}
+		})
+	}
+	all.Wait()
 }
 
 // Create makes a new document named after title in the folder dir (""

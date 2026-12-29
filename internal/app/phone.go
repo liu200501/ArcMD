@@ -224,10 +224,13 @@ func (a *App) phoneView() {
 	}
 	ui.Watch(func() appearance { return appearance{a.watchModel(), c.Theme(), c.Preferences().ReduceMotion} }, func(v, _ appearance) {
 		a.now, a.reduceMotion = c.Now(), v.reduced
-		prev := a.look
+		prev, prevShade, prevDocDark := a.look, a.paperShade, a.docTheme.Dark
 		chrome.Set(a.updateWindowTheme(c, v.base))
 		if !looksEqual(prev, a.look) {
 			root.Repaint()
+		}
+		if prevShade != a.paperShade || prevDocDark != a.docTheme.Dark {
+			a.modelChanged()
 		}
 		a.syncOpen()
 		a.maintainDocuments(c)
@@ -272,7 +275,7 @@ func (a *App) phoneView() {
 			})
 			p.sheets()
 			a.pluginDialogs()
-			a.modalView(func() bool { return a.unsaved.open }, a.unsavedPromptView)
+			a.unsavedModal(func() bool { return true })
 		})
 	})
 	a.clearStartupGuard()

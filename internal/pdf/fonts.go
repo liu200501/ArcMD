@@ -152,12 +152,12 @@ func discoverSystemFonts() []fontCandidate {
 					return nil
 				}
 				seen[p] = true
-				cand, ok := classifyFontFile(p)
+				cand, penalized, ok := classifyFontFileInfo(p)
 				if ok {
 					if ext == ".ttc" || ext == ".otc" {
 						out = append(out, expandCollectionCandidates(cand)...)
-					} else {
-						out = append(out, cand)
+					} else if refined, keep := refineSingleFontCandidate(cand, penalized); keep {
+						out = append(out, refined)
 					}
 				}
 				return nil
@@ -258,7 +258,7 @@ func classifyCollectionSubface(full, sub string, fallbackBold, fallbackItalic bo
 	if strings.TrimSpace(combined) == "" {
 		return fallbackBold, fallbackItalic, 1, true
 	}
-	for _, skip := range []string{"light", "thin", "ultralight", "extralight", "hairline", "black", "heavy", "condensed", "narrow", "compressed", "extended", "poster", "hebrew", "arabic"} {
+	for _, skip := range []string{"light", "thin", "ultralight", "extralight", "hairline", "black", "heavy", "ultrabold", "extrabold", "condensed", "narrow", "compressed", "extended", "expanded", "outline", "poster", "hebrew", "arabic"} {
 		if strings.Contains(combined, skip) {
 			return false, false, 0, false
 		}
@@ -288,20 +288,122 @@ func classifyCollectionSubface(full, sub string, fallbackBold, fallbackItalic bo
 	return bold, italic, rank, true
 }
 
-func classifyFontFile(p string) (fontCandidate, bool) {
-	base := strings.ToLower(filepath.Base(p))
-	// Skip bitmap emoji, icon, symbol, and hidden system faces that do not
-	// contain outline text or cause huge scans.
-	for _, skip := range []string{"emoji", "lastresort", "apple symbols", "zapf", "wingdings", "webdings", "symbol", "marlett"} {
-		if strings.Contains(base, skip) {
+// refineSingleFontCandidate inspects a single-face font's OpenType name table
+// so extreme cuts with abbreviated file names (such as HelveticaNeueLTPro-95.otf
+// or Black/Condensed/Extended faces) cannot masquerade as regular prose fonts.
+func refineSingleFontCandidate(cand fontCandidate, penalized bool) (fontCandidate, bool) {
+	f, err := os.Open(cand.path)
+	if err != nil {
+		return cand, true
+	}
+	defer f.Close()
+	sf, err := sfnt.ParseReaderAt(f)
+	if err != nil {
+		return cand, true
+	}
+	var buf sfnt.Buffer
+	full, _ := sf.Name(&buf, sfnt.NameIDFull)
+	sub, _ := sf.Name(&buf, sfnt.NameIDSubfamily)
+	typoSub, _ := sf.Name(&buf, sfnt.NameIDTypographicSubfamily)
+	combined := strings.ToLower(strings.TrimSpace(full + " " + sub + " " + typoSub))
+	if combined == "" {
+		return cand, true
+	}
+	for _, skip := range []string{"black", "heavy", "ultrabold", "extrabold", "condensed", "narrow", "compressed", "extended", "expanded", "outline", "poster", "rounded", "hebrew", "arabic"} {
+		if strings.Contains(combined, skip) {
 			return fontCandidate{}, false
 		}
 	}
+	wasRegular := !cand.bold && !cand.italic
+	if !cand.italic && (strings.Contains(combined, "italic") || strings.Contains(combined, "oblique")) {
+		cand.italic = true
+	}
+	if !cand.bold && (strings.Contains(combined, "bold") || strings.Contains(combined, "w6") || strings.Contains(combined, "w7")) {
+		cand.bold = true
+	}
+	if wasRegular && (cand.bold || cand.italic) {
+		cand.score -= 4
+		penalized = false
+	}
+	if !cand.bold && !cand.italic && !penalized {
+		if strings.Contains(combined, "light") || strings.Contains(combined, "thin") || strings.Contains(combined, "hairline") {
+			cand.score -= 3
+		} else if strings.Contains(combined, "medium") {
+			cand.score -= 2
+		}
+	}
+	return cand, true
+}
 
-	bold := strings.Contains(base, "bold") || strings.Contains(base, "semibold") || strings.Contains(base, "medium") || strings.Contains(base, "heavy") || strings.Contains(base, "-bd")
-	italic := strings.Contains(base, "italic") || strings.Contains(base, "oblique") || strings.Contains(base, "-it")
-	if b, i, ok := windowsFontStyle(base); ok {
+func fontStyleSuffix(base string) (suffix string, ok bool) {
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	// Windows duplicate font installs append "_0", "_1", etc.
+	if idx := strings.LastIndexByte(stem, '_'); idx >= 0 && idx+1 < len(stem) {
+		allDigits := true
+		for i := idx + 1; i < len(stem); i++ {
+			if stem[i] < '0' || stem[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			stem = stem[:idx]
+		}
+	}
+	idx := strings.LastIndexByte(stem, '-')
+	if idx < 0 || idx+1 >= len(stem) {
+		return "", false
+	}
+	return stem[idx+1:], true
+}
+
+func classifyFontFile(p string) (fontCandidate, bool) {
+	cand, _, ok := classifyFontFileInfo(p)
+	return cand, ok
+}
+
+func classifyFontFileInfo(p string) (fontCandidate, bool, bool) {
+	base := strings.ToLower(filepath.Base(p))
+	// Skip bitmap emoji, icon, symbol, handwriting, and extreme display/width
+	// cuts that should never be selected as standard body or label faces.
+	for _, skip := range []string{
+		"emoji", "lastresort", "apple symbols", "zapf", "wingdings", "webdings", "symbol", "marlett",
+		"icons", "segoepr", "segoesc",
+		"black", "heavy", "ultrabold", "extrabold", "extrablack",
+		"condensed", "narrow", "compressed", "extended", "expanded", "outline", "poster", "rounded",
+		"hebrew", "arabic",
+	} {
+		if strings.Contains(base, skip) {
+			return fontCandidate{}, false, false
+		}
+	}
+
+	suffix, hasSuffix := fontStyleSuffix(base)
+	if hasSuffix {
+		// Reject Adobe/Linotype abbreviated Black, Heavy, Condensed, Extended,
+		// and Outline cuts (e.g. HelveticaNeueLTPro-Blk.otf, -Hv.otf, -Cn.otf,
+		// -Ex.otf, -BdOu_1.otf) while keeping ExtraLight and ExtB intact.
+		if strings.Contains(suffix, "blk") || strings.HasPrefix(suffix, "hv") ||
+			strings.Contains(suffix, "cn") || strings.Contains(suffix, "ou") ||
+			strings.HasSuffix(suffix, "ex") || strings.HasSuffix(suffix, "exo") {
+			return fontCandidate{}, false, false
+		}
+	}
+
+	bold := strings.Contains(base, "bold") || strings.Contains(base, "semibold") || strings.Contains(base, "demibold") ||
+		(hasSuffix && strings.HasPrefix(suffix, "bd"))
+	italic := strings.Contains(base, "italic") || strings.Contains(base, "oblique") ||
+		(hasSuffix && (suffix == "it" || strings.HasSuffix(suffix, "it") ||
+			suffix == "o" || suffix == "bdo" || suffix == "lto" || suffix == "mdo" || suffix == "tho"))
+	medium := strings.Contains(base, "medium") || (hasSuffix && (suffix == "md" || suffix == "mdit" || suffix == "mdo"))
+	light := strings.Contains(base, "light") || strings.Contains(base, "thin") || strings.Contains(base, "hairline") ||
+		(hasSuffix && (suffix == "lt" || suffix == "ltit" || suffix == "lto" ||
+			suffix == "th" || suffix == "thit" || suffix == "tho" || strings.HasPrefix(suffix, "ultlt")))
+	if b, i, l, ok := windowsFontStyle(base); ok {
 		bold, italic = b, i
+		if l {
+			light = true
+		}
 	}
 
 	score := 0
@@ -318,9 +420,10 @@ func classifyFontFile(p string) (fontCandidate, bool) {
 		if strings.Contains(base, "songti") {
 			family = FontSerif
 		}
-	case strings.Contains(base, "notosanscjk") || strings.Contains(base, "notosanssc") || strings.Contains(base, "wenquanyi"):
+	case strings.Contains(base, "notosanscjk") || strings.Contains(base, "notosanssc") || strings.Contains(base, "wenquanyi") ||
+		strings.Contains(base, "sourcehansans") || strings.Contains(base, "misans"):
 		score, cjk = 110, true
-	case strings.Contains(base, "notoserifcjk"):
+	case strings.Contains(base, "notoserifcjk") || strings.Contains(base, "sourcehanserif"):
 		score, cjk, family = 105, true, FontSerif
 	case strings.Contains(base, "msyh") || strings.Contains(base, "yahei") || strings.Contains(base, "simhei") || strings.Contains(base, "deng"):
 		score, cjk = 110, true
@@ -331,7 +434,7 @@ func classifyFontFile(p string) (fontCandidate, bool) {
 		family, score = FontMono, 90
 	case strings.Contains(base, "times") || strings.Contains(base, "georgia") || strings.Contains(base, "stix") || strings.Contains(base, "notoserif") || strings.Contains(base, "liberationserif") || strings.Contains(base, "dejavuserif"):
 		family, score = FontSerif, 85
-	case strings.Contains(base, "sfns") && !strings.Contains(base, "mono") && !strings.Contains(base, "rounded") ||
+	case strings.Contains(base, "sfns") && !strings.Contains(base, "mono") ||
 		strings.Contains(base, "helvetica") || strings.Contains(base, "arial") || strings.Contains(base, "inter") ||
 		strings.Contains(base, "segoe") || strings.Contains(base, "notosans") || strings.Contains(base, "dejavusans") ||
 		strings.Contains(base, "liberationsans"):
@@ -340,19 +443,36 @@ func classifyFontFile(p string) (fontCandidate, bool) {
 		score, cjk = 80, true
 	default:
 		// Ignore obscure specialty fonts until needed.
-		return fontCandidate{}, false
+		return fontCandidate{}, false, false
 	}
+	if bold && (strings.Contains(base, "semibold") || strings.Contains(base, "demibold")) {
+		score -= 2
+	}
+	penalized := false
 	if !bold && !italic {
 		score += 4
+		// Thin, light, and medium cuts sort ahead of Regular/Roman by file name
+		// (MiSans-ExtraLight.ttf, HelveticaNeueLTPro-Md.otf), so rank them below it.
+		switch {
+		case light:
+			score -= 3
+			penalized = true
+		case medium:
+			score -= 2
+			penalized = true
+		case strings.Contains(base, "-normal"):
+			score--
+			penalized = true
+		}
 	}
-	return fontCandidate{path: p, family: family, bold: bold, italic: italic, cjk: cjk, score: score}, true
+	return fontCandidate{path: p, family: family, bold: bold, italic: italic, cjk: cjk, score: score}, penalized, true
 }
 
 // windowsFontStyle reads the style of a font that comes with Windows from its
 // file name, which marks it with a letter or two after the family: segoeuib.ttf,
 // msyhbd.ttc, arialbi.ttf. Only known families count, because the same letters
 // mean other things elsewhere: simsunb.ttf is SimSun-ExtB, a regular face.
-func windowsFontStyle(base string) (bold, italic, ok bool) {
+func windowsFontStyle(base string) (bold, italic, light, ok bool) {
 	name := strings.TrimSuffix(base, filepath.Ext(base))
 	for _, family := range []string{"segoeui", "msyh", "deng", "arial", "times", "georgia", "consola"} {
 		mark, found := strings.CutPrefix(name, family)
@@ -361,14 +481,16 @@ func windowsFontStyle(base string) (bold, italic, ok bool) {
 		}
 		switch mark {
 		case "b", "bd":
-			return true, false, true
+			return true, false, false, true
 		case "i":
-			return false, true, true
+			return false, true, false, true
 		case "z", "bi":
-			return true, true, true
+			return true, true, false, true
+		case "l", "sl":
+			return false, false, true, true
 		}
 	}
-	return false, false, false
+	return false, false, false, false
 }
 
 type type3GlyphKey struct {

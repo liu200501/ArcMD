@@ -19,6 +19,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/trashbin"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
@@ -50,6 +51,7 @@ type dbPeekState struct {
 type pageDBEntry struct {
 	dbRel string
 	store *database.Store
+	text  string // what the file held when the store last read or wrote it
 }
 
 type sidebarDBView struct {
@@ -99,7 +101,7 @@ func openDatabaseDocument(sp *space.Space, rel, text string) *document {
 		db = database.NewDefault(vault.Title(rel), database.SourceConfig{Type: database.SourceFolder})
 	}
 	spaceRoot, dbRel := databaseSpaceRoot(sp, rel)
-	store := database.NewStore(spaceRoot, dbRel, db)
+	store := database.NewStoreOf(text, spaceRoot, dbRel, db)
 	if d.loadErr == nil && spaceRoot != "" {
 		if _, rerr := store.Refresh(nil); rerr != nil {
 			d.saveErr = rerr
@@ -137,6 +139,7 @@ func (d *document) writeDatabase(force bool) error {
 		d.saveErr = nil
 		return nil
 	}
+	defer d.exclusive()()
 	if !force {
 		disk, err := readFile(d.space, d.rel)
 		switch {
@@ -156,8 +159,7 @@ func (d *document) writeDatabase(force bool) error {
 		err = writeFile(d.space, d.rel, text)
 	}
 	if err != nil {
-		d.saveErr = err
-		return err
+		return d.notSaved(err, force)
 	}
 	before := d.diskText
 	d.diskText = text
@@ -243,8 +245,13 @@ func (a *App) refreshOpenDatabasesExcept(spaceID string, skip ...*database.Store
 			refreshStore(entry.store)
 		}
 	}
+	a.dropHiddenPages()
 	for k, entry := range a.embedDBs {
-		if entry != nil && entry.store != nil && strings.HasPrefix(k, spaceID+"\x00") {
+		switch {
+		case !strings.HasPrefix(k, spaceID+"\x00"):
+		case len(entry.pages) == 0 && !slices.Contains(skip, entry.store):
+			entry.stale = true
+		default:
 			refreshStore(entry.store)
 		}
 	}
@@ -274,10 +281,12 @@ func (h *appRelationHost) resolveTargetRel(spaceRoot, targetDB string) string {
 	return rel
 }
 
-func (h *appRelationHost) findOpenStore(targetDB string) (*database.Store, *document, string) {
+func (h *appRelationHost) findOpenStore(targetDB string) (st *database.Store, d *document, rel string) {
 	if h == nil || h.app == nil || h.sp == nil {
 		return nil, nil, ""
 	}
+	// One that no view has drawn yet must know the locked documents, too.
+	defer func() { h.app.attachRelationHost(h.sp, st) }()
 	targetClean := filepath.ToSlash(strings.TrimSpace(targetDB))
 	for _, res := range h.app.residentDocuments() {
 		if res != nil && res.space == h.sp && res.loadErr == nil && res.isDatabase() {
@@ -305,7 +314,9 @@ func (h *appRelationHost) findOpenStore(targetDB string) (*database.Store, *docu
 			if filepath.ToSlash(entry.dbRel) == targetClean ||
 				(db != nil && (db.ID == targetDB || db.Title == targetDB)) ||
 				strings.TrimSuffix(filepath.ToSlash(entry.dbRel), vault.ExtDatabase) == targetClean {
-				return entry.store, nil, entry.dbRel
+				if st := h.app.embeddedStore(h.sp, entry.dbRel); st != nil {
+					return st, nil, entry.dbRel
+				}
 			}
 		}
 	}
@@ -328,10 +339,40 @@ func (h *appRelationHost) ResolveDatabase(spaceRoot, targetDB string) (*database
 	return extStore.Database(), extStore.Records(), nil
 }
 
-func (h *appRelationHost) SyncExternalRelation(spaceRoot, targetDB, syncedPropID, sourceRef string, addTargets, removeTargets []string) ([]string, error) {
-	if extStore, extDoc, _ := h.findOpenStore(targetDB); extStore != nil {
-		affected, err := extStore.ApplySymmetricRelationDelta(syncedPropID, sourceRef, addTargets, removeTargets)
-		if err == nil && len(affected) > 0 {
+// readAgain has the open views of targetDB, whose file ArcMD just changed, read
+// it, and nothing else: another store may have edits that are not written yet.
+func (h *appRelationHost) readAgain(targetDB string) {
+	_, d, rel := h.findOpenStore(targetDB)
+	if d != nil {
+		h.app.withDocument(d, h.app.checkDisk)
+	}
+	for k, entry := range h.app.pageDBCache {
+		if entry != nil && entry.dbRel == rel && strings.HasPrefix(k, h.sp.ID+"\x00") {
+			delete(h.app.pageDBCache, k)
+		}
+	}
+	if entry := h.app.embedDBs[h.sp.ID+"\x00"+rel]; entry != nil {
+		entry.stale = true
+	}
+}
+
+func (h *appRelationHost) SyncExternalRelation(spaceRoot, targetDB, syncedPropID string, deltas ...database.RelationDelta) ([]string, error) {
+	fill := slices.ContainsFunc(deltas, func(d database.RelationDelta) bool { return d.Fill })
+	if fill {
+		h.readAgain(targetDB) // the column may be new
+	}
+	extStore, extDoc, _ := h.findOpenStore(targetDB)
+	if extStore != nil && fill {
+		// With edits that wait for the user, only the file has the column.
+		if _, at := extStore.Database().PropertyByID(syncedPropID); at < 0 {
+			extStore = nil
+		}
+	}
+	if extStore != nil {
+		before := extStore.Revision()
+		affected, err := extStore.ApplySymmetricRelationDelta(syncedPropID, deltas...)
+		// Records that are rows of the file have no path to be among the affected.
+		if err == nil && (len(affected) > 0 || extStore.Revision() != before) {
 			h.app.flushDatabaseEditsToDocs(h.sp, extDoc, extStore, affected)
 			h.app.refreshOpenDatabasesExcept(h.sp.ID, h.src, extStore)
 		}
@@ -341,25 +382,62 @@ func (h *appRelationHost) SyncExternalRelation(spaceRoot, targetDB, syncedPropID
 	if targetRel == "" || spaceRoot == "" {
 		return nil, nil
 	}
-	extStore, err := database.Open(spaceRoot, targetRel, h.app.liveDocsForSpace(h.sp))
-	if err != nil {
-		return nil, err
+	extStore = nil
+	var affected []string
+	was, linked := "", false
+	_, err := vault.Rewrite(spaceRoot, targetRel, func(text string) (string, error) {
+		var err error
+		was = text
+		if extStore, err = database.OpenText(spaceRoot, targetRel, text, h.app.liveDocsForSpace(h.sp)); err != nil {
+			return "", err
+		}
+		extStore.SetRecordGuard(h)
+		before := extStore.Revision()
+		if affected, err = extStore.ApplySymmetricRelationDelta(syncedPropID, deltas...); err != nil || extStore.Revision() == before {
+			return text, err
+		}
+		linked = true
+		if encoded, err := extStore.EncodeMarkdown(time.Now()); err == nil && !h.sp.IsExternal() {
+			return encoded, nil
+		}
+		return text, nil
+	})
+	if len(affected) > 0 {
+		h.app.flushDatabaseEditsToDocs(h.sp, nil, extStore, affected)
 	}
-	affected, err := extStore.ApplySymmetricRelationDelta(syncedPropID, sourceRef, addTargets, removeTargets)
-	if err == nil {
-		if len(affected) > 0 {
-			h.app.flushDatabaseEditsToDocs(h.sp, nil, extStore, affected)
-		}
-		if !h.sp.IsExternal() {
-			if encoded, encErr := extStore.EncodeMarkdown(time.Now()); encErr == nil {
-				if disk, rErr := readFile(h.sp, targetRel); rErr == nil && disk != encoded {
-					_ = writeFile(h.sp, targetRel, encoded)
-				}
-			}
-		}
+	switch {
+	case err == nil || errors.Is(err, fs.ErrNotExist):
+	case linked && h.app.residentDocument(h.sp.ID, targetRel) == nil:
+		h.app.keepUnwritten(h.sp, targetRel, extStore, was, err)
+		err = nil
+	case extStore == nil && !fill: // whoever fills a column tells about it
+		h.app.notify("保存 %s 失败。%v", vault.Title(targetRel), err)
+	}
+	if extStore != nil {
 		h.app.refreshOpenDatabasesExcept(h.sp.ID, h.src)
 	}
 	return affected, err
+}
+
+// RecordReadOnly reports whether the user locked the document at path.
+func (h *appRelationHost) RecordReadOnly(path string) bool {
+	if h.sp.IsReadOnly(path) {
+		return true
+	}
+	d := h.app.residentDocument(h.sp.ID, path)
+	return d != nil && d.ed != nil && d.ed.ReadOnly
+}
+
+func (h *appRelationHost) TellReadOnly(records []*database.Record) {
+	if len(records) > 1 {
+		h.app.notify("%d 条记录已锁定，没有修改。", len(records))
+		return
+	}
+	title := strings.TrimSpace(records[0].Title)
+	if title == "" {
+		title = vault.Title(records[0].Path)
+	}
+	h.app.notify("「%s」已锁定，解锁后才能修改。", title)
 }
 
 func (a *App) syncDatabaseEditsToDocs(sp *space.Space, dbDoc *document, store *database.Store, affectedPaths []string) {
@@ -376,15 +454,16 @@ func (a *App) flushDatabaseEditsToDocs(sp *space.Space, dbDoc *document, store *
 	if sp == nil || store == nil {
 		return
 	}
+	for _, d := range a.openDocs {
+		if dbDoc == nil && d.forPages && d.dbView.Store == store {
+			dbDoc = d
+		}
+	}
 	if dbDoc != nil {
 		dbDoc.dbDirtySnapshot = true
 	}
-	db := store.Database()
-	var schema []database.Property
-	if db != nil {
-		schema = db.Properties
-	}
-	for _, rel := range affectedPaths {
+	// Relations of the database with itself may have changed further records.
+	for _, rel := range append(slices.Clone(affectedPaths), store.Unwritten()...) {
 		rel = filepath.ToSlash(rel)
 		rec := store.RecordByPath(rel)
 		if rec == nil {
@@ -393,23 +472,7 @@ func (a *App) flushDatabaseEditsToDocs(sp *space.Space, dbDoc *document, store *
 		if res := a.residentDocument(sp.ID, rel); res != nil && res.loadErr == nil && !res.isDatabase() && !res.isWhiteboard() && !res.isPDF() && res.ed != nil {
 			if !res.ed.ReadOnly {
 				wasDirty := res.hasUnsavedChanges()
-				var fm *database.FrontmatterDoc
-				if strings.TrimSpace(res.ed.Doc.Frontmatter) != "" {
-					fm, _, _, _ = database.SplitFrontmatter("---\n" + res.ed.Doc.Frontmatter + "\n---\n")
-				} else {
-					fm = &database.FrontmatterDoc{}
-				}
-				database.WritePropsToFrontmatter(schema, fm, rec.Props)
-				res.ed.Engine.SetFrontmatter(fm.Format())
-
-				if rec.Title != "" && len(res.ed.Doc.Blocks) > 0 &&
-					res.ed.Doc.Blocks[0].Kind == "heading" &&
-					res.ed.Doc.Blocks[0].Level == 1 &&
-					res.ed.Doc.Blocks[0].Text() != rec.Title {
-					blk := res.ed.Doc.Blocks[0]
-					anchor, caret := res.ed.Engine.Anchor, res.ed.Engine.Caret
-					res.ed.Engine.ReplaceBlockRuns(blk.ID, []model.Run{{Text: rec.Title}}, anchor, caret, res.ed.Engine.Typing, res.ed.Engine.Explicit)
-				}
+				res.enterEdits(store.TakeEdits(rec.ID))
 				if (a.autosaveEnabled() || !wasDirty) && !res.ed.Composing() {
 					_ = res.write(false)
 				}
@@ -419,117 +482,243 @@ func (a *App) flushDatabaseEditsToDocs(sp *space.Space, dbDoc *document, store *
 			}
 			continue
 		}
-		if err := store.FlushRecord(rec.ID); err != nil {
+		if err := store.FlushRecord(rec.ID); err != nil && !a.keepUnwrittenRecord(sp, store, rec) {
 			a.notify("保存失败。%v", err)
 		}
 	}
-	if dbDoc == nil && !sp.IsExternal() {
+	switch {
+	case sp.IsExternal():
+	case dbDoc == nil:
 		a.flushCachedDatabaseMarkdown(sp, store)
+	case dbDoc.forPages && !a.isShown(sp, dbDoc.rel):
+		if err := dbDoc.save(); err != nil {
+			a.notify("保存 %s 失败。%v", dbDoc.title(), err)
+		}
 	}
+}
+
+// linkBack has the records on the other side of two-way relations link to those
+// at rels again, files or folders, which are back or could not be deleted.
+func (a *App) linkBack(sp *space.Space, dbDoc *document, store *database.Store, rels ...string) {
+	_, _ = store.Refresh(a.liveDocsForSpace(sp))
+	var back []string
+	for _, rec := range store.Records() {
+		if rec.Path != "" && slices.ContainsFunc(rels, func(rel string) bool { return within(rec.Path, rel) }) {
+			back = append(back, rec.ID)
+		}
+	}
+	store.LinkBack(back...)
+	if len(store.Unwritten()) > 0 {
+		a.flushDatabaseEditsToDocs(sp, dbDoc, store, nil)
+	}
+}
+
+// restoreTogether has restore bring back what was deleted together. Databases
+// read their records again for linkRestored, which is slow for one item at a
+// time.
+func (a *App) restoreTogether(restore func()) {
+	a.restored = map[*space.Space][]string{}
+	restore()
+	restored := a.restored
+	a.restored = nil
+	for sp, rels := range restored {
+		a.linkRestored(sp, rels...)
+	}
+}
+
+// linkRestored is linkBack in all databases of sp that may have records at rels.
+func (a *App) linkRestored(sp *space.Space, rels ...string) {
+	rels = slices.DeleteFunc(rels, func(rel string) bool { return vault.IsDocument(rel) && !strings.HasSuffix(rel, ".md") })
+	if sp.IsExternal() || len(rels) == 0 {
+		return
+	}
+	if a.restored != nil {
+		a.restored[sp] = append(a.restored[sp], rels...)
+		return
+	}
+	infos, _ := database.ListSpaceDatabases(sp.Root)
+	for _, info := range infos {
+		store, doc, _ := (&appRelationHost{app: a, sp: sp}).findOpenStore(info.RelPath)
+		if store == nil {
+			if !slices.ContainsFunc(info.Properties, func(p database.Property) bool { return p.Relation != nil && p.Relation.SyncedPropID != "" }) {
+				continue // nor does it have steps to undo
+			}
+			var err error
+			if store, err = database.Open(sp.Root, info.RelPath, a.liveDocsForSpace(sp)); err != nil {
+				continue
+			}
+			a.attachRelationHost(sp, store)
+		}
+		a.linkBack(sp, doc, store, rels...)
+	}
+}
+
+// enterEdits writes what was entered into a record into its open page, as
+// Store.FlushRecord does in the file of one that is not open.
+func (d *document) enterEdits(edits database.Edits) {
+	d.changeProperties(edits.Apply, edits.Title)
+}
+
+// changeProperties has change edit the frontmatter of an open page, and gives
+// the page another title unless that is "".
+func (d *document) changeProperties(change func(*database.FrontmatterDoc), title string) {
+	// The model lags behind the source shown, which is what gets saved.
+	d.syncSourceToModel()
+	before := d.ed.Version()
+	var fm *database.FrontmatterDoc
+	if strings.TrimSpace(d.ed.Doc.Frontmatter) != "" {
+		fm, _, _, _ = database.SplitFrontmatter("---\n" + d.ed.Doc.Frontmatter + "\n---\n")
+	} else {
+		fm = &database.FrontmatterDoc{}
+	}
+	change(fm)
+	d.ed.Engine.SetFrontmatter(fm.Format())
+	if title != "" {
+		d.enterTitle(title)
+	}
+	if d.source && d.ed.Version() != before {
+		d.refreshSourceFromModel()
+	}
+}
+
+// enterTitle writes title into the heading that names the record: the first of
+// level 1, wherever it is. A page without one gets it at the top, unless title
+// is the name of its file already. The caret stays with the text it is in.
+func (d *document) enterTitle(title string) {
+	engine := d.ed.Engine
+	anchor, caret := engine.Anchor, engine.Caret
+	for i, b := range engine.Doc.Blocks {
+		if b.Kind != "heading" || b.Level != 1 || i > 0 && strings.TrimSpace(b.Text()) == "" {
+			continue
+		}
+		leaf, ok := engine.LeafByID(b.ID)
+		if !ok || b.Text() == title {
+			return
+		}
+		end := leaf.Start + model.Len(title)
+		along := func(at int) int {
+			if at >= leaf.End {
+				return at + end - leaf.End
+			}
+			return min(at, end)
+		}
+		engine.ReplaceBlockRuns(b.ID, []model.Run{{Text: title}}, along(anchor), along(caret), engine.Typing, engine.Explicit)
+		return
+	}
+	if title == vault.Title(d.rel) {
+		return
+	}
+	heading := model.NewBlock("heading", title)
+	heading.Level = 1
+	engine.InsertAt(0, heading)
+	above := model.Len(title) + 1
+	engine.SetSelection(anchor+above, caret+above)
 }
 
 func (a *App) flushCachedDatabaseMarkdown(sp *space.Space, store *database.Store) {
 	if sp == nil || sp.IsExternal() || store == nil {
 		return
 	}
-	flushRel := func(dbRel string) {
+	flushRel := func(dbRel string, known *string) {
 		encoded, err := store.EncodeMarkdown(time.Now())
-		if err != nil {
-			return
+		if err == nil {
+			_, err = vault.Rewrite(sp.Root, dbRel, func(text string) (string, error) {
+				if text != *known {
+					return "", errChangedElsewhere
+				}
+				return encoded, nil
+			})
 		}
-		disk, err := readFile(sp, dbRel)
-		if err != nil || disk == encoded {
-			return
+		switch {
+		case err == nil:
+			*known = encoded
+		case errors.Is(err, errChangedElsewhere):
+			// The views show the file as it is now once the caches are gone.
+			a.invalidatePageDBCache(sp.ID)
+			a.notify("「%s」刚刚在别处改过，现在显示最新的内容。刚才的改动如果没有了，请再改一次。", vault.Title(dbRel))
+		default:
+			a.keepUnwritten(sp, dbRel, store, *known, err)
 		}
-		_ = writeFile(sp, dbRel, encoded)
 	}
 	for _, entry := range a.pageDBCache {
 		if entry != nil && entry.store == store && entry.dbRel != "" {
-			flushRel(entry.dbRel)
+			flushRel(entry.dbRel, &entry.text)
 			return
 		}
 	}
 	for _, entry := range a.embedDBs {
 		if entry != nil && entry.store == store && entry.dbRel != "" {
-			flushRel(entry.dbRel)
+			flushRel(entry.dbRel, &entry.text)
 			return
 		}
 	}
 }
 
-func (a *App) followDatabaseRecordMove(sp *space.Space, from, to string) {
-	if sp == nil || from == to {
+// keepUnwritten has the database rel of sp, which only pages show or which is
+// on the other side of a relation, stay open as a document with the changes in
+// store, because its file could not be written. Text is what the file held. So
+// the changes are treated as those of any document: ArcMD does not quit without
+// them, and saves them once it can.
+func (a *App) keepUnwritten(sp *space.Space, rel string, store *database.Store, text string, err error) {
+	d := a.openDoc(sp, rel, text, false)
+	if d.loadErr != nil {
 		return
 	}
-	a.invalidatePageDBCache(sp.ID)
-
-	if vault.IsDatabase(from) && vault.IsDatabase(to) {
-		oldDir := strings.TrimSuffix(from, vault.ExtDatabase)
-		newDir := strings.TrimSuffix(to, vault.ExtDatabase)
-		if oldDir != "" && newDir != "" && oldDir != newDir {
-			if fullOld, err := resolveFile(sp, oldDir); err == nil {
-				if info, serr := os.Stat(fullOld); serr == nil && info.IsDir() {
-					if fullNew, nerr := resolveFile(sp, newDir); nerr == nil {
-						if _, existErr := os.Stat(fullNew); errors.Is(existErr, fs.ErrNotExist) {
-							a.releasePDFHandles(sp, oldDir)
-							var movedDir string
-							var mvErr error
-							if parentDir(oldDir) == parentDir(newDir) {
-								movedDir, mvErr = vault.Rename(sp.Root, oldDir, path.Base(newDir))
-							} else {
-								movedDir, mvErr = vault.Move(sp.Root, oldDir, parentDir(newDir))
-							}
-							if mvErr == nil && movedDir != "" {
-								if !sp.IsExternal() {
-									if cErr := comments.MoveDir(sp.Root, oldDir, sp.Root, movedDir); cErr != nil {
-										a.notify("迁移目录评论失败：%v", cErr)
-									}
-								}
-								a.state.Renamed(sp.ID, oldDir, movedDir)
-								a.followOpenDocMove(sp, oldDir, movedDir)
-								a.followCopied(sp.ID, oldDir, sp.ID, movedDir)
-								a.saveState()
-							} else {
-								a.reopenResidentPDFs(sp, oldDir)
-							}
-						}
-					}
-				}
-			}
-		}
-		for _, res := range a.residentDocuments() {
-			if res != nil && res.space == sp && res.isDatabase() && res.rel == to {
-				db := res.dbView.Store.Database()
-				oldTitle := vault.Title(from)
-				newTitle := vault.Title(to)
-				if db != nil && db.Title == oldTitle && newTitle != "" && newTitle != db.Title {
-					_ = res.dbView.Store.SetTitle(newTitle)
-				}
-				spaceRoot, dbRel := databaseSpaceRoot(sp, to)
-				fresh := database.NewStore(spaceRoot, dbRel, res.dbView.Store.Database())
-				_, _ = fresh.Refresh(a.liveDocsForSpace(sp))
-				res.dbView.Store = fresh
-				res.dbDirtySnapshot = true
-			}
-		}
+	// Which view shows is no loss, nor is the table for other programs.
+	db := *store.Database()
+	db.ActiveView = d.dbView.Store.Database().ActiveView
+	if db.Digest() == d.dbBaseline {
 		return
 	}
-
-	for _, res := range a.residentDocuments() {
-		if res != nil && res.space == sp && res.loadErr == nil && res.isDatabase() {
-			res.dbView.Store.RenameRecordPath(from, to)
-			_, _ = res.dbView.Store.Refresh(a.liveDocsForSpace(sp))
-			res.dbDirtySnapshot = true
+	for key, entry := range a.pageDBCache {
+		if entry != nil && entry.dbRel == rel && strings.HasPrefix(key, sp.ID+"\x00") {
+			delete(a.pageDBCache, key)
 		}
 	}
-	if a.dbPeek.open && a.dbPeek.dbDoc != nil && a.dbPeek.dbDoc.space == sp && a.dbPeek.doc != nil && under(a.dbPeek.doc.rel, from) {
-		relTail := a.dbPeek.doc.rel[len(from):]
-		a.dbPeek.doc.rel = to + relTail
-		if a.dbPeek.recordID == from {
-			a.dbPeek.recordID = to + relTail
-		}
-	}
+	delete(a.embedDBs, sp.ID+"\x00"+rel)
+	d.dbView, d.forPages = dbview.NewState(store), true
+	a.stayOpen(d)
+	a.notify("保存 %s 失败。%v", d.title(), d.notSaved(err, false))
 }
+
+// keepUnwrittenRecord does for the document of rec what keepUnwritten does for a
+// database. Else the value would be gone when store reads its records again,
+// while the other side of a relation has the link.
+func (a *App) keepUnwrittenRecord(sp *space.Space, store *database.Store, rec *database.Record) bool {
+	text, err := readFile(sp, rec.Path)
+	if err != nil {
+		return false
+	}
+	d := a.openDoc(sp, rec.Path, text, false)
+	if d.loadErr != nil {
+		return false
+	}
+	d.enterEdits(store.TakeEdits(rec.ID))
+	if err = d.write(false); err != nil {
+		a.stayOpen(d)
+		a.notify("保存 %s 失败。%v", d.title(), err)
+	}
+	return true
+}
+
+// backToPages has pages show the database d, which was only open because of
+// keepUnwritten and is saved now, with the same store. It has the steps that
+// undo takes back, and a cell in which the user is typing stays as it is.
+func (a *App) backToPages(d *document) {
+	if !d.forPages {
+		return
+	}
+	d.forPages = false
+	if a.isResidentDocument(d) {
+		return // the user opened it
+	}
+	if a.embedDBs == nil {
+		a.embedDBs = make(map[string]*embedDBEntry)
+	}
+	a.embedDBs[d.space.ID+"\x00"+d.rel] = &embedDBEntry{root: d.space.Root, dbRel: d.rel, store: d.dbView.Store, text: d.diskText, stale: true}
+}
+
+var errChangedElsewhere = errors.New("the database was changed elsewhere")
 
 func (a *App) renameDatabaseTitle(sp *space.Space, dbDoc *document, newTitle string) error {
 	name := strings.TrimSpace(newTitle)
@@ -561,7 +750,10 @@ func (a *App) renameDatabaseTitle(sp *space.Space, dbDoc *document, newTitle str
 	if to != rel {
 		a.moved(sp, rel, to)
 		if vault.IsDocument(rel) {
-			a.relinkDoc(sp, rel, to, sources)
+			a.relinkDoc(sp, rel, to, sources, false)
+		}
+		if d := a.residentDocument(sp.ID, to); d != nil {
+			dbDoc = d // another program may have written it
 		}
 	}
 	finalTitle := vault.Title(dbDoc.rel)
@@ -573,21 +765,6 @@ func (a *App) renameDatabaseTitle(sp *space.Space, dbDoc *document, newTitle str
 		_ = dbDoc.writeDatabase(false)
 	}
 	return nil
-}
-
-func (a *App) followOpenDocMove(sp *space.Space, from, to string) {
-	for p, od := range a.openDocs {
-		if od != nil && od.space == sp && under(od.rel, from) {
-			delete(a.openDocs, p)
-			od.rel = to + od.rel[len(from):]
-			od.syncMovedPath()
-			a.openDocs[place{sp.ID, od.rel}] = od
-		}
-	}
-	if a.doc != nil && a.doc.space == sp && under(a.doc.rel, from) {
-		a.doc.rel = to + a.doc.rel[len(from):]
-		a.doc.syncMovedPath()
-	}
 }
 
 const maxDBThumbCache = 128
@@ -627,9 +804,7 @@ func (a *App) invalidatePageDBCache(spaceID string) {
 		if a.pageDBCache != nil {
 			clear(a.pageDBCache)
 		}
-		if a.embedDBs != nil {
-			clear(a.embedDBs)
-		}
+		a.refreshEmbeddedDatabases("")
 		if a.dbViewListCache != nil {
 			clear(a.dbViewListCache)
 		}
@@ -641,11 +816,7 @@ func (a *App) invalidatePageDBCache(spaceID string) {
 			delete(a.pageDBCache, k)
 		}
 	}
-	for k := range a.embedDBs {
-		if strings.HasPrefix(k, prefix) {
-			delete(a.embedDBs, k)
-		}
-	}
+	a.refreshEmbeddedDatabases(spaceID)
 	for k := range a.dbViewListCache {
 		if strings.HasPrefix(k, prefix) {
 			delete(a.dbViewListCache, k)
@@ -653,20 +824,85 @@ func (a *App) invalidatePageDBCache(spaceID string) {
 	}
 }
 
-func (a *App) trashDatabaseBackingPath(sp *space.Space, rel string) bool {
-	if sp == nil || sp.IsExternal() || rel == "" {
-		return false
+// refreshEmbeddedDatabases has the databases that pages show, in the space with
+// the ID or in all, read their records again, those of pages that are not on
+// the screen once they are needed.
+func (a *App) refreshEmbeddedDatabases(spaceID string) {
+	a.dropHiddenPages()
+	for key, entry := range a.embedDBs {
+		id, _, _ := strings.Cut(key, "\x00")
+		if spaceID != "" && id != spaceID {
+			continue
+		}
+		sp := a.state.Get(id)
+		if sp == nil || sp.Root != entry.root {
+			delete(a.embedDBs, key)
+			continue
+		}
+		entry.stale = true
+		if len(entry.pages) > 0 {
+			a.embeddedStore(sp, entry.dbRel)
+		}
 	}
+}
+
+// dropHiddenPages keeps in the embedDBs only the pages on the screen.
+func (a *App) dropHiddenPages() {
+	if len(a.embedDBs) == 0 {
+		return
+	}
+	shown := a.visibleDocuments()
+	for _, w := range a.windows {
+		shown = append(shown, w.doc)
+	}
+	for _, entry := range a.embedDBs {
+		entry.pages = slices.DeleteFunc(entry.pages, func(d *document) bool { return !slices.Contains(shown, d) })
+	}
+}
+
+// embeddedStore is the database rel of sp that a page showed, with its records
+// as they are now, or nil. A store stays as long as the file of its database is
+// as the store knows it, for it has the steps that undo takes back. The others
+// go, and the page reads the database anew.
+func (a *App) embeddedStore(sp *space.Space, rel string) *database.Store {
+	key := sp.ID + "\x00" + rel
+	entry := a.embedDBs[key]
+	if entry == nil {
+		return nil
+	}
+	if entry.stale {
+		if text, err := vault.Read(sp.Root, entry.dbRel); err != nil || text != entry.text {
+			delete(a.embedDBs, key)
+			return nil
+		}
+		entry.stale = false
+		_, _ = entry.store.Refresh(a.liveDocsForSpace(sp))
+		entry.store.InvalidateComputed()
+	}
+	return entry.store
+}
+
+func (a *App) trashDatabaseBackingPath(sp *space.Space, rel string) (trashbin.Item, bool, bool) {
+	if sp == nil || sp.IsExternal() || rel == "" {
+		return trashbin.Item{}, false, false
+	}
+	doc := a.residentDocument(sp.ID, rel)
 	if a.autosaveEnabled() {
 		_ = a.flush()
 	}
+	// The row has gone already, so nobody is asked: what was written in its
+	// document goes along to Recently Deleted.
+	if !a.flushDocs(a.documentsIn(sp, doc.relOr(rel))) {
+		return trashbin.Item{}, false, false
+	}
+	rel = doc.relOr(rel)
 	p, err := resolveFile(sp, rel)
 	if err != nil {
-		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), err)
-		return false
+		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
+		return trashbin.Item{}, false, false
 	}
 	if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) {
-		return true
+		return trashbin.Item{}, false, true
 	}
 	if a.renameSpace == sp.ID && a.renaming != "" && under(a.renaming, rel) {
 		a.renaming = ""
@@ -674,8 +910,8 @@ func (a *App) trashDatabaseBackingPath(sp *space.Space, rel string) bool {
 	}
 	kept, ok, commentArchID, kErr := a.keepDeletedChecked(sp.ID, sp.Name, sp.Root, rel)
 	if kErr != nil {
-		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), kErr)
-		return false
+		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(kErr))
+		return trashbin.Item{}, false, false
 	}
 	a.releasePDFHandles(sp, rel)
 	itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, p)
@@ -687,8 +923,8 @@ func (a *App) trashDatabaseBackingPath(sp *space.Space, rel string) bool {
 		if !sp.IsExternal() && commentArchID != "" {
 			comments.DiscardTrashBackup(sp.Root, commentArchID)
 		}
-		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), err)
-		return false
+		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
+		return trashbin.Item{}, false, false
 	}
 	a.recordOSTrashPaths(&kept, ok, itemTrashPath, assetsTrashPath)
 	for _, d := range a.residentDocuments() {
@@ -706,7 +942,46 @@ func (a *App) trashDatabaseBackingPath(sp *space.Space, rel string) bool {
 	a.state.Forget(sp.ID, rel)
 	delete(a.pageTrees, sp.ID)
 	a.saveState()
-	return true
+	return kept, ok, true
+}
+
+func (a *App) restoreDatabaseTrashedItems(sp *space.Space, dbDoc *document, items []trashbin.Item) {
+	if sp == nil || sp.IsExternal() || len(items) == 0 {
+		return
+	}
+	if cur := a.state.Get(sp.ID); cur != nil {
+		sp = cur
+	} else {
+		a.notify("「%s」所在的空间「%s」已从 ArcMD 移除，无法恢复。", items[0].Name(), items[0].SpaceName)
+		return
+	}
+	restored := 0
+	a.restoreTogether(func() {
+		for _, it := range items {
+			rel, err := a.restoreTrashItem(sp, it)
+			if rel == "" {
+				a.notify("恢复「%s」失败。%v", it.Name(), err)
+				continue
+			}
+			if err != nil {
+				a.notify("「%s」正文已恢复，但评论恢复失败（可重新恢复或运行「重试恢复评论」）：%v", it.Name(), err)
+			}
+			restored++
+		}
+	})
+	if restored == 0 {
+		return
+	}
+	a.invalidateResolvedImages()
+	a.invalidateConflictsCache()
+	a.library.items, a.library.err = a.bin.List(time.Now())
+	if dbDoc != nil {
+		dbDoc.dbDirtySnapshot = true
+	}
+	a.refreshOpenDatabases(sp.ID)
+	a.refreshTree()
+	a.refreshSearch()
+	a.modelChanged()
 }
 
 func (a *App) databaseOptionsFor(d *document) dbview.Options {
@@ -725,11 +1000,7 @@ func (a *App) databaseOptionsForStore(sp *space.Space, store *database.Store, db
 	}
 	now := nowFn()
 	ro := sp == nil || sp.IsExternal()
-	if !ro && store != nil && !store.HasRelationResolver() {
-		host := &appRelationHost{app: a, sp: sp, src: store}
-		store.SetRelationResolver(host)
-		store.SetRelationSyncer(host)
-	}
+	a.attachRelationHost(sp, store)
 	return dbview.Options{
 		ReadOnly: ro,
 		Now:      now,
@@ -745,6 +1016,7 @@ func (a *App) databaseOptionsForStore(sp *space.Space, store *database.Store, db
 			return a.loadDatabaseRecordImage(sp, dbDoc, hostDoc, recPath, imgURL)
 		},
 		OnChanged: func(affected []string) {
+			a.nameRecords(sp, store, affected)
 			a.syncDatabaseEditsToDocs(sp, dbDoc, store, affected)
 		},
 		OnRenameTitle: func() func(string) error {
@@ -756,11 +1028,8 @@ func (a *App) databaseOptionsForStore(sp *space.Space, store *database.Store, db
 			}
 		}(),
 		OnAfterCreate: func(rec *database.Record) {
-			if dbDoc != nil {
-				dbDoc.dbDirtySnapshot = true
-			} else if sp != nil {
-				a.flushCachedDatabaseMarkdown(sp, store)
-			}
+			store.DropFormerLinks(rec.ID)
+			a.flushDatabaseEditsToDocs(sp, dbDoc, store, nil)
 			a.invalidatePageDBCache(spaceIDOf(sp))
 			a.refreshTree()
 			a.refreshSearch()
@@ -796,11 +1065,27 @@ func (a *App) databaseOptionsForStore(sp *space.Space, store *database.Store, db
 			if sp == nil || sp.IsExternal() {
 				return
 			}
+			a.flushDatabaseEditsToDocs(sp, dbDoc, store, nil) // the records that linked to them
 			anyDeleted := false
+			var keptItems []trashbin.Item
+			var trashedPaths, stayed []string
+			title := "" // of the record, which its file may have another name than
 			for _, rel := range backingPaths {
-				if a.trashDatabaseBackingPath(sp, rel) {
-					anyDeleted = true
+				if raw, err := readFile(sp, rel); err == nil {
+					title = database.ExtractRecordFromMarkdown(nil, rel, raw, time.Time{}, time.Time{}).Title
 				}
+				if kept, ok, deleted := a.trashDatabaseBackingPath(sp, rel); deleted {
+					anyDeleted = true
+					if ok {
+						keptItems = append(keptItems, kept)
+						trashedPaths = append(trashedPaths, rel)
+					}
+				} else {
+					stayed = append(stayed, rel)
+				}
+			}
+			if len(stayed) > 0 {
+				defer a.linkBack(sp, dbDoc, store, stayed...)
 			}
 			if a.dbPeek.open && a.dbPeek.dbDoc == dbDoc && dbDoc != nil {
 				if store.Record(a.dbPeek.recordID) == nil {
@@ -815,6 +1100,19 @@ func (a *App) databaseOptionsForStore(sp *space.Space, store *database.Store, db
 				a.refreshSearch()
 			}
 			a.refreshOpenDatabases(spaceIDOf(sp))
+			if len(keptItems) > 0 {
+				label := path.Base(trashedPaths[0])
+				if len(trashedPaths) > 1 {
+					label = countLabel(trashedPaths)
+				}
+				a.offerUndo(i18n.T("已移到废纸篓"), label, func() {
+					a.restoreDatabaseTrashedItems(sp, dbDoc, keptItems)
+				})
+				if len(backingPaths) == 1 && title != "" {
+					a.undos[len(a.undos)-1].Description = title
+				}
+				a.modelChanged()
+			}
 		},
 		OnOpenURL: func(rawURL string) {
 			if ui.SafeToOpen(rawURL) && a.win != nil {
@@ -973,23 +1271,27 @@ func (a *App) openRecordPeek(dbDoc *document, store *database.Store, sp *space.S
 	if mode == "" {
 		mode = dbview.OpenSidePeek
 	}
-	if dbDoc == nil && rec.Path != "" {
-		a.closeRecordPeek()
-		a.openIn(sp, rec.Path)
+	asPage := rec.Path != "" && (dbDoc == nil || mode == dbview.OpenFullPage)
+	// Switching records: detach previous peek doc cleanly without leaking bitmaps.
+	if prev := a.dbPeek.doc; prev != nil && (prev.space != sp || prev.rel != rec.Path) {
+		if !a.leavePeekDoc(func() { a.openRecordPeek(dbDoc, store, sp, rec, mode) }) {
+			return
+		}
+		if !asPage { // else the panel stays until the page is there
+			a.detachPeekDoc()
+		}
+	} else if prev != nil && asPage && prev.missing && !a.flushDocs([]*document{prev}) {
+		return
+	}
+	if asPage {
+		// The page takes over the document of the panel, with what was written
+		// there, unless there is no file any more.
+		a.openIn(sp, rec.Path, func(*document) { a.closeRecordPeek() })
 		return
 	}
 	if mode == dbview.OpenFullPage {
-		targetPath := rec.Path
 		a.closeRecordPeek()
-		if targetPath != "" {
-			a.openIn(sp, targetPath)
-		}
 		return
-	}
-
-	// Switching records: detach previous peek doc cleanly without leaking bitmaps.
-	if a.dbPeek.doc != nil && a.dbPeek.doc.rel != rec.Path {
-		a.detachPeekDoc()
 	}
 
 	if !a.dbPeek.open {
@@ -1027,6 +1329,12 @@ func (a *App) openRecordPeek(dbDoc *document, store *database.Store, sp *space.S
 	if a.dbPeek.doc == nil || a.dbPeek.doc.space != sp || a.dbPeek.doc.rel != rec.Path {
 		if existing := a.residentDocument(sp.ID, rec.Path); existing != nil && existing.loadErr == nil {
 			a.dbPeek.doc = existing
+			if !inPins(sp, rec.Path) {
+				delete(a.openDocs, place{sp.ID, rec.Path}) // where detachPeekDoc kept it
+			}
+			if existing.source {
+				existing.toggleMode() // the panel edits rich text
+			}
 		} else {
 			text, err := readFile(sp, rec.Path)
 			if err != nil {
@@ -1046,6 +1354,35 @@ func (a *App) openRecordPeek(dbDoc *document, store *database.Store, sp *space.S
 	}
 }
 
+// onlyInPeek reports whether the record's document goes when the panel lets go
+// of it. A pinned one stays open, and another pane or window may have it, too.
+func (a *App) onlyInPeek() bool {
+	d := a.dbPeek.doc
+	if d == nil || inPins(d.space, d.rel) {
+		return false
+	}
+	a.dbPeek.doc = nil
+	defer func() { a.dbPeek.doc = d }()
+	return !a.isResidentDocument(d)
+}
+
+// leavePeekDoc saves what was written in the panel, or asks about it, before
+// the panel shows something else. If it returns false, the panel has to stay
+// for now, and proceed runs once the user has answered.
+func (a *App) leavePeekDoc(proceed func()) bool {
+	switch {
+	case a.dbPeek.doc == nil:
+		return true
+	case a.autosaveEnabled():
+		return a.flushDocs([]*document{a.dbPeek.doc})
+	default:
+		return !a.onlyInPeek() || a.confirmLeaveDocs([]*document{a.dbPeek.doc}, proceed)
+	}
+}
+
+// detachPeekDoc takes the document out of the panel. The panel may also go
+// without a question, with its database for example. What could not be saved
+// stays open then.
 func (a *App) detachPeekDoc() {
 	prev := a.dbPeek.doc
 	a.dbPeek.doc = nil
@@ -1053,15 +1390,37 @@ func (a *App) detachPeekDoc() {
 	if prev == nil {
 		return
 	}
-	if a.autosaveEnabled() && prev.hasUnsavedChanges() && prev.loadErr == nil {
-		_ = prev.save()
+	unsaved := prev.loadErr == nil && prev.hasUnsavedChanges() && (!a.autosaveEnabled() || prev.save() != nil)
+	if a.isResidentDocument(prev) {
+		return
 	}
-	for _, r := range a.residentDocuments() {
-		if r == prev {
-			return
-		}
+	if unsaved {
+		a.openDocs[place{prev.space.ID, prev.rel}] = prev
+		return
 	}
 	prev.close()
+}
+
+// leaveRecordPeek closes the panel for the user, who is asked first about what
+// is not saved.
+func (a *App) leaveRecordPeek() {
+	if a.leavePeekDoc(a.leaveRecordPeek) {
+		a.closeRecordPeek()
+	}
+}
+
+// showPeekOf brings the panel with d to the front, and reports whether it is
+// on the screen.
+func (a *App) showPeekOf(d *document) bool {
+	db := a.dbPeek.dbDoc
+	if !a.dbPeek.open || a.dbPeek.doc != d || db == nil {
+		return false
+	}
+	if w := a.windowOf(db.space.ID, db.rel); w != nil && w.doc == db {
+		w.win.Focus()
+		return true
+	}
+	return a.activateDocument(db) || a.dbPeek.mode == dbview.OpenCenterPeek
 }
 
 func (a *App) closeRecordPeek() {
@@ -1115,6 +1474,12 @@ func (a *App) syncInlinePeekBody() {
 
 func (a *App) syncPeekBodyEdits() {
 	if !a.dbPeek.open {
+		return
+	}
+	// The panel goes with its database, and gives way to a pane or window that
+	// turns the record into source.
+	if a.dbPeek.dbDoc != nil && !a.isResidentDocument(a.dbPeek.dbDoc) || a.dbPeek.doc != nil && a.dbPeek.doc.source {
+		a.closeRecordPeek()
 		return
 	}
 	if a.dbPeek.doc == nil {
@@ -1181,7 +1546,7 @@ func (a *App) databaseWorkspace(d *document, cardWidth float32) {
 				a.dbPeek.panelWidth = curW
 				size.Set(curW)
 			})
-			dt := a.documentTheme(a.paperDark)
+			dt := a.documentTheme(a.paperDarkForDoc(d))
 			drawer := ui.Themed(dt).Key("db-side-peek").Style(style.Width(size.Get), style.NoShrink(true), style.MinHeight(0), style.Background(dt.Background), style.BorderColor(dt.Border), style.Shadow(style.BoxShadow{X: -6, Y: 0, Blur: 20, Spread: -4, Color: black.Alpha(0.08)}), style.Overflow(style.Clip), style.BorderWidth(0, 0, 0, 1))
 			if !a.reduceMotion {
 				drawer.Style(style.Of(ui.Animate(&ui.Transition{Animation: peekSpring, Width: !a.dbPeek.resizing, ExitDuration: 150 * time.Millisecond, ExitEase: ui.EaseIn, Opacity: true, Pose: true}), style.Enter(style.X(24), style.Opacity(0.88)), style.Exit(style.X(24), style.Collapse(true), style.Opacity(0))))
@@ -1190,6 +1555,7 @@ func (a *App) databaseWorkspace(d *document, cardWidth float32) {
 				type peekContentKey struct {
 					recordID string
 					doc      *document
+					locked   bool
 					store    *database.Store
 				}
 				var last peekContentKey
@@ -1200,7 +1566,7 @@ func (a *App) databaseWorkspace(d *document, cardWidth float32) {
 						if d.dbView != nil {
 							st = d.dbView.Store
 						}
-						last = peekContentKey{recordID: a.dbPeek.recordID, doc: a.dbPeek.doc, store: st}
+						last = peekContentKey{recordID: a.dbPeek.recordID, doc: a.dbPeek.doc, locked: a.peekLocked(), store: st}
 					}
 					return last
 				}, func(k peekContentKey) {
@@ -1226,9 +1592,9 @@ func (a *App) databasePeekModal() {
 	}
 	a.syncPeekBodyEdits()
 
-	dt := a.documentTheme(a.paperDark)
+	dt := a.documentTheme(a.paperDarkForDoc(d))
 	modalSpring := ui.Animation{Spring: ui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.04}}
-	a.dialog("db-center-peek", &a.dbPeek.open, a.closeRecordPeek, func(backdrop, panel ui.Element) {
+	a.dialog("db-center-peek", &a.dbPeek.open, a.leaveRecordPeek, func(backdrop, panel ui.Element) {
 		styleModalBackdrop(backdrop, c.Theme(), a.look)
 		backdrop.Style(style.Padding(28, 32))
 		panel.Style(style.Width(760)).Style(style.MaxWidth(style.Percent(90)), style.Height(style.Percent(86))).Style(style.MinHeight(360)).
@@ -1245,6 +1611,7 @@ func (a *App) databasePeekModal() {
 					dbDoc    *document
 					recordID string
 					doc      *document
+					locked   bool
 					store    *database.Store
 				}
 				var last centerPeekKey
@@ -1255,7 +1622,7 @@ func (a *App) databasePeekModal() {
 						if a.dbPeek.dbDoc.dbView != nil {
 							st = a.dbPeek.dbDoc.dbView.Store
 						}
-						last = centerPeekKey{dbDoc: a.dbPeek.dbDoc, recordID: a.dbPeek.recordID, doc: a.dbPeek.doc, store: st}
+						last = centerPeekKey{dbDoc: a.dbPeek.dbDoc, recordID: a.dbPeek.recordID, doc: a.dbPeek.doc, locked: a.peekLocked(), store: st}
 					}
 					return last
 				}, func(k centerPeekKey) {
@@ -1269,6 +1636,9 @@ func (a *App) databasePeekModal() {
 	})
 
 }
+
+// peekLocked reports whether the record in the preview is a locked document.
+func (a *App) peekLocked() bool { return a.dbPeek.doc != nil && a.dbPeek.doc.ed.ReadOnly }
 
 func (a *App) databasePeekContent(dbDoc *document, width float32) {
 	c := ui.Current()
@@ -1303,6 +1673,7 @@ func (a *App) databasePeekContent(dbDoc *document, width float32) {
 	})
 
 	opts := a.databaseOptionsFor(dbDoc)
+	opts.ReadOnly = opts.ReadOnly || a.peekLocked()
 
 	// Peek header bar with mode switcher (Side / Center / Full Page) & Close.
 	ui.Row().Key("peek-header").Style(style.Height(40), style.Padding(0, 12, 0, 16), style.Gap(6), style.Align(style.Center), style.BorderColor(style.Palette.Border), style.BorderWidth(0, 0, 1, 0)).Children(func() {
@@ -1340,9 +1711,7 @@ func (a *App) databasePeekContent(dbDoc *document, width float32) {
 				a.openRecordPeek(dbDoc, store, dbDoc.space, rec, dbview.OpenFullPage)
 			})
 		}
-		iconButton("peek-close", iconX, i18n.T("关闭预览"), i18n.T("关闭预览"), false).Style(style.Width(26), style.Height(26)).OnClick(func() {
-			a.closeRecordPeek()
-		})
+		iconButton("peek-close", iconX, i18n.T("关闭预览"), i18n.T("关闭预览"), false).Style(style.Width(26), style.Height(26)).OnClick(a.leaveRecordPeek)
 	})
 
 	// Editable, multi-line wrapping title below the compact header bar.
@@ -1418,6 +1787,9 @@ func (a *App) databasePeekContent(dbDoc *document, width float32) {
 				titleRow.Style(style.Cursor(style.CursorText), style.Hover(style.Background(style.Palette.Text.Alpha(0.04)))).
 					Role(ui.RoleButton).Label(i18n.T("重命名"))
 				titleRow.OnClick(func() {
+					if store.RefuseEdit(a.dbPeek.recordID) {
+						return
+					}
 					if latest := store.Record(a.dbPeek.recordID); latest != nil {
 						a.dbPeek.titleDraft = latest.Title
 					} else {
@@ -1426,6 +1798,8 @@ func (a *App) databasePeekContent(dbDoc *document, width float32) {
 					a.dbPeek.editingTitle = true
 					a.modelChanged()
 				})
+			} else {
+				titleRow.OnClick(func() { store.RefuseEdit(a.dbPeek.recordID) })
 			}
 			titleRow.Children(func() {
 				ui.Text(displayTitle).Style(style.FontSize(18), style.FontWeight(700), style.LineHeight(1.35), style.TextColor(style.Palette.Text), style.Wrap(true))
@@ -1458,8 +1832,16 @@ func (a *App) databasePeekContent(dbDoc *document, width float32) {
 		edOpts.HideFrontmatter = true
 		edOpts.ShowWordBadge = false
 		edOpts.Column = max(float32(220), width-36)
+		a.documentStrip(func() *document { return pd })
 		ui.Column().Key("peek-body").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip)).Children(func() {
-			editor.View(pd.ed, edOpts)
+			ui.DynamicOn(func() pageCover { a.watchModel(); return a.coverFor(pd) }, func(cover pageCover) {
+				if cover != nil {
+					cover.view(width)
+					return
+				}
+				editor.View(pd.ed, edOpts)
+				a.watchStores(pd, pd.editors)
+			})
 		})
 		return
 	}
@@ -1610,23 +1992,43 @@ func (a *App) owningDatabaseFor(d *document) (*database.Store, string, *document
 			continue
 		}
 		spaceRoot, dbRel := databaseSpaceRoot(d.space, cand)
-		store := database.NewStore(spaceRoot, dbRel, db)
+		store := database.NewStoreOf(raw, spaceRoot, dbRel, db)
 		srcDir := store.ResolveSourceDir()
 		if db.Source.Type != database.SourceSpace && srcDir != "" && !strings.HasPrefix(rel, srcDir+"/") {
 			continue
 		}
 		if live == nil {
-			live = []database.LiveDoc{{Path: rel, Text: d.text(), UpdatedAt: time.Now()}}
+			live = append(a.liveDocsForSpace(d.space), database.LiveDoc{Path: rel, Text: d.text(), UpdatedAt: time.Now()})
 		}
 		_, _ = store.Refresh(live)
 		if rec := store.RecordByPath(rel); rec != nil {
-			a.pageDBCache[key] = &pageDBEntry{dbRel: cand, store: store}
+			a.pageDBCache[key] = &pageDBEntry{dbRel: cand, store: store, text: raw}
 			return store, rec.ID, nil
 		}
 	}
 
 	a.pageDBCache[key] = &pageDBEntry{}
 	return nil, "", nil
+}
+
+// propertyName is what the database that has the record rel calls the property
+// key of its YAML, and key for any other document or property.
+func (a *App) propertyName(sp *space.Space, rel, key string) string {
+	if sp == nil {
+		return key
+	}
+	store, _, _ := a.owningDatabaseFor(a.residentDocument(sp.ID, rel))
+	if store == nil {
+		return key
+	}
+	if db := store.SchemaSnapshot(); db != nil {
+		for _, p := range db.Properties {
+			if p.Key == key && p.Name != "" {
+				return p.Name
+			}
+		}
+	}
+	return key
 }
 
 func (a *App) pagePropertiesHeader(d *document) {
@@ -1643,8 +2045,12 @@ func (a *App) pagePropertiesHeader(d *document) {
 	key := d.space.ID + "\x00" + d.rel
 	collapsed := !a.pagePropsExpanded[key]
 	opts := a.databaseOptionsForStore(d.space, store, dbDoc, d)
-	ui.Themed(a.documentTheme(a.paperDark)).Key("page-props:" + key).Style(style.Background(style.Transparent)).Children(func() {
-		dbview.PagePropertiesView(store, recID, &collapsed, opts)
+	ro := opts.ReadOnly
+	ui.Themed(a.documentTheme(a.paperDarkForDoc(d))).Key("page-props:" + key).Style(style.Background(style.Transparent)).Children(func() {
+		ui.DynamicOn(func() bool { a.watchModel(); return d.ed.ReadOnly }, func(locked bool) {
+			opts.ReadOnly = ro || locked
+			dbview.PagePropertiesView(store, recID, &collapsed, opts)
+		})
 	})
 	a.pagePropsExpanded[key] = !collapsed
 }
@@ -1891,7 +2297,6 @@ func (a *App) databaseNodeMenu(m *editor.PopupMenu, sp *space.Space, n *vault.No
 // databaseViewTree renders a Feishu/WPS-style collapsible child tree of views
 // directly beneath a database node in the sidebar.
 func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live bool) {
-	c := ui.Current()
 	if sp == nil || n == nil || n.Dir || !vault.IsDatabase(n.Path) || !sp.IsExpanded(n.Path) {
 		return
 	}
@@ -1899,7 +2304,6 @@ func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live b
 	if len(views) == 0 {
 		return
 	}
-	t := spaceTheme(a.baseTheme(c), a.columnLook(sp))
 	indent := float32(depth * 16)
 	isDocActive := a.doc != nil && a.doc.space == sp && a.doc.rel == n.Path && a.doc.isDatabase()
 	activeViewID := ""
@@ -1919,7 +2323,7 @@ func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live b
 			chosen := isDocActive && activeViewID == vw.ID
 			renaming := live && a.dbViewRename.spaceID == sp.ID && a.dbViewRename.dbRel == n.Path && a.dbViewRename.viewID == vw.ID
 			if renaming {
-				ui.Row().Key("dbv-ren:"+sp.ID+"/"+n.Path+"/"+vw.ID).Style(style.Height(32), style.Margin(0, 0, 0, indent), style.Padding(0, 8, 0, 10), style.Radius(8), style.Gap(7), style.Background(glass(t)), style.Align(style.Center)).Children(func() {
+				ui.Row().Key("dbv-ren:"+sp.ID+"/"+n.Path+"/"+vw.ID).Style(style.Height(32), style.Margin(0, 0, 0, indent), style.Padding(0, 8, 0, 10), style.Radius(8), style.Gap(7), style.Background(glassTone), style.Align(style.Center)).Children(func() {
 					ui.Icon(dbview.ViewIcon(vw.Type)).Style(style.FontSize(13), style.TextColor(style.Palette.Accent))
 					cancel := func() { a.dbViewRename = sidebarDBViewRename{} }
 					in := uimenu.InlineInput(&a.dbViewRename.draft, func() {
@@ -1936,9 +2340,9 @@ func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live b
 				Role(ui.RoleTreeItem).AccessSelected(chosen).Label(vw.Name)
 			switch {
 			case chosen:
-				row.Style(style.Background(glass(t)))
+				row.Style(style.Background(glassTone))
 			case live:
-				row.Style(style.Hover(style.Background(hoverFill(t))))
+				row.Style(style.Hover(style.Background(hoverTone)))
 			}
 			row.Children(func() {
 				iconCol := style.Palette.TextMuted
@@ -1999,7 +2403,7 @@ func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live b
 						})
 					}
 				})
-				addRow.Style(style.Cursor(style.CursorPointer)).Style(style.Hover(style.Background(hoverFill(t))))
+				addRow.Style(style.Cursor(style.CursorPointer)).Style(style.Hover(style.Background(hoverTone)))
 			} else {
 				addRow = ui.Row()
 			}
@@ -2044,8 +2448,12 @@ func (a *App) isFoldedDBFolder(sp *space.Space, n *vault.Node) bool {
 }
 
 type embedDBEntry struct {
+	root  string // of the space the store reads
 	dbRel string
 	store *database.Store
+	text  string      // as in pageDBEntry
+	pages []*document // that show it, or did when a file last changed
+	stale bool        // the records may have changed since the store read them
 }
 
 func (a *App) resolveDatabaseRef(d *document, target string) (*space.Space, string, bool) {
@@ -2053,38 +2461,26 @@ func (a *App) resolveDatabaseRef(d *document, target string) (*space.Space, stri
 		return nil, "", false
 	}
 	sp := d.space
-	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(target)), "/"))
-	if clean == "" || clean == "." {
+	rel, _, ok := findEmbedded(d.rel, target, func(rel string) bool {
+		info := statBelow(sp.Root, rel)
+		return info != nil && !info.IsDir()
+	}, func() []database.SpaceDBInfo {
+		infos, _ := database.ListSpaceDatabases(sp.Root)
+		return infos
+	})
+	if !ok {
 		return nil, "", false
 	}
-	var cands []string
-	if dir := path.Dir(filepath.ToSlash(d.rel)); dir != "" && dir != "." {
-		relCand := path.Clean(path.Join(dir, clean))
-		if filepath.IsLocal(filepath.FromSlash(relCand)) {
-			cands = append(cands, relCand)
-		}
+	return sp, rel, true
+}
+
+// openStore is the database rel of sp as far as it is open, in an editor or on
+// a page.
+func (a *App) openStore(sp *space.Space, rel string) *database.Store {
+	if res := a.residentDocument(sp.ID, rel); res != nil && res.loadErr == nil && res.isDatabase() {
+		return res.dbView.Store
 	}
-	if filepath.IsLocal(filepath.FromSlash(clean)) {
-		cands = append(cands, clean)
-	}
-	for _, cand := range cands {
-		if !vault.IsDatabase(cand) {
-			continue
-		}
-		if full, err := resolveFile(sp, cand); err == nil {
-			if st, serr := os.Stat(full); serr == nil && !st.IsDir() {
-				return sp, cand, true
-			}
-		}
-	}
-	if infos, err := database.ListSpaceDatabases(sp.Root); err == nil {
-		for _, info := range infos {
-			if info.ID == target || info.Title == target || info.RelPath == clean || strings.TrimSuffix(info.RelPath, vault.ExtDatabase) == clean {
-				return sp, info.RelPath, true
-			}
-		}
-	}
-	return nil, "", false
+	return a.embeddedStore(sp, rel)
 }
 
 func (a *App) loadDatabaseFor(d *document, target string) (*database.Store, dbview.Options, uint64, error) {
@@ -2098,21 +2494,26 @@ func (a *App) loadDatabaseFor(d *document, target string) (*database.Store, dbvi
 		return res.dbView.Store, opts, res.dbView.Store.Revision(), nil
 	}
 	key := sp.ID + "\x00" + dbRel
-	if a.embedDBs != nil {
-		if entry, exists := a.embedDBs[key]; exists && entry != nil && entry.store != nil {
-			opts := a.databaseOptionsForStore(sp, entry.store, nil, d)
-			opts.Embedded = true
-			return entry.store, opts, entry.store.Revision(), nil
+	if store := a.embeddedStore(sp, dbRel); store != nil {
+		if entry := a.embedDBs[key]; !slices.Contains(entry.pages, d) {
+			entry.pages = append(entry.pages, d)
 		}
+		opts := a.databaseOptionsForStore(sp, store, nil, d)
+		opts.Embedded = true
+		return store, opts, store.Revision(), nil
 	}
-	store, err := database.Open(sp.Root, dbRel, a.liveDocsForSpace(sp))
+	text, err := vault.Read(sp.Root, dbRel)
+	if err != nil {
+		return nil, dbview.Options{}, 0, err
+	}
+	store, err := database.OpenText(sp.Root, dbRel, text, a.liveDocsForSpace(sp))
 	if err != nil {
 		return nil, dbview.Options{}, 0, err
 	}
 	if a.embedDBs == nil {
 		a.embedDBs = make(map[string]*embedDBEntry)
 	}
-	a.embedDBs[key] = &embedDBEntry{dbRel: dbRel, store: store}
+	a.embedDBs[key] = &embedDBEntry{root: sp.Root, dbRel: dbRel, store: store, text: text, pages: []*document{d}}
 	opts := a.databaseOptionsForStore(sp, store, nil, d)
 	opts.Embedded = true
 	return store, opts, store.Revision(), nil
@@ -2167,15 +2568,15 @@ func (a *App) createEmbeddedDatabaseFor(d *document, title string) (string, stri
 	rel = filepath.ToSlash(rel)
 	if actualTitle := vault.Title(rel); actualTitle != "" && actualTitle != db.Title {
 		db.Title = actualTitle
-		if updated, encErr := database.EncodeDatabaseMarkdownRelative(docDir, db, nil); encErr == nil {
-			_ = writeFile(sp, rel, updated)
+		if updated, encErr := database.EncodeDatabaseMarkdownRelative(docDir, db, nil); encErr == nil && writeFile(sp, rel, updated) == nil {
+			content = updated
 		}
 	}
 	if a.embedDBs == nil {
 		a.embedDBs = make(map[string]*embedDBEntry)
 	}
 	store := database.NewStore(sp.Root, rel, db)
-	a.embedDBs[sp.ID+"\x00"+rel] = &embedDBEntry{dbRel: rel, store: store}
+	a.embedDBs[sp.ID+"\x00"+rel] = &embedDBEntry{root: sp.Root, dbRel: rel, store: store, text: content}
 	a.refreshTree()
 	a.refreshSearch()
 	snap := database.RenderGFMSnapshot(docDir, db, nil)
@@ -2334,7 +2735,7 @@ func (a *App) importCSVFromPath(sp *space.Space, dir, csvPath string, intoDoc *d
 			a.notify("导入 CSV 失败。%v", err)
 			return intoDoc.rel, res, err
 		}
-		intoDoc.dbDirtySnapshot = true
+		a.flushDatabaseEditsToDocs(sp, intoDoc, intoDoc.dbView.Store, nil)
 		_ = intoDoc.writeDatabase(false)
 		a.refreshOpenDatabases(sp.ID)
 		a.refreshTree()

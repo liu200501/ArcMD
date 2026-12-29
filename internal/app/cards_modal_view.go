@@ -26,15 +26,16 @@ func cardCoverOverflows(bmp *ui.Bitmap, r ui.Rect) (overX, overY float32) {
 // (contain == true), it automatically fits the image's aspect ratio within
 // cardW while strictly never exceeding maxH so the card's maximum cover height
 // remains invariant.
-func cardCoverDisplayHeight(bmp *ui.Bitmap, cardW, maxH float32, contain bool) float32 {
-	if !contain || bmp == nil || cardW <= 0 {
+func cardCoverDisplayHeight(res editor.ImageResource, cardW, maxH float32, contain bool) float32 {
+	if !contain || cardW <= 0 {
 		return maxH
 	}
-	iw, ih := bmp.Size()
+	// The header probe supplies dimensions before the bitmap is ready.
+	iw, ih := res.IntrinsicSize()
 	if iw <= 0 || ih <= 0 {
 		return maxH
 	}
-	nat := cardW * float32(ih) / float32(iw)
+	nat := cardW * ih / iw
 	if nat < maxH {
 		return max(min(72, maxH), nat)
 	}
@@ -308,7 +309,7 @@ func (a *App) cardPickerView() {
 							ui.Text(fmt.Sprintf("%d", total)).Style(style.FontSize(11.5), style.FontWeight(style.Medium), style.TextColor(ink.Alpha(0.76)))
 						})
 					})
-					a.cardScopeToggle(mt, &pk.allSpaces, "picker-scope")
+					a.cardScopeToggle(mt, &pk.allSpaces, "picker-scope", a.modelChanged)
 				})
 			})
 
@@ -490,7 +491,7 @@ func (a *App) cardPickerView() {
 									generation uint64
 								}
 								modelView(a, func() pickerDetailKey {
-									return pickerDetailKey{pk.selected, pk.detailEditing, pk.detailEditKey, a.cardGen}
+									return pickerDetailKey{pk.selected, pk.detailEditing, pk.detailEditKey, a.cardImageGen}
 								}, func() {
 									a.cardPickerDetailPanel(mt, items[min(pk.selected, len(items)-1)], 340)
 								})

@@ -303,7 +303,7 @@ func (a *App) qaReady() error {
 	case errors.Is(err, agent.ErrNoKey) && a.qa.keyErr != nil:
 		return errors.New(i18n.T("无法读取 API Key：") + a.qa.keyErr.Error())
 	case errors.Is(err, agent.ErrBadAddress):
-		return errors.New(i18n.T("服务地址须以 https:// 开头（本机服务可用 http://）"))
+		return errors.New(i18n.T("服务地址须以 https:// 开头（本地服务可用 http://）"))
 	case errors.Is(err, agent.ErrNoModel):
 		return errors.New(i18n.T("还没有设置模型"))
 	default:
@@ -1492,7 +1492,7 @@ func (a *App) fetchModels() {
 	q.models, q.modelsFor = nil, ""
 	switch err := settings.CheckService(); {
 	case errors.Is(err, agent.ErrBadAddress):
-		q.modelsBusy, q.modelsErr = false, errors.New(i18n.T("服务地址须以 https:// 开头（本机服务可用 http://）"))
+		q.modelsBusy, q.modelsErr = false, errors.New(i18n.T("服务地址须以 https:// 开头（本地服务可用 http://）"))
 		return
 	case err != nil:
 		q.modelsBusy, q.modelsErr = false, errors.New(i18n.T("还没有设置 API Key"))

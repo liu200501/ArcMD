@@ -4,6 +4,7 @@ import (
 	"maps"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -49,6 +50,8 @@ type Page struct {
 	FindMatch, FindCurrent s.Color
 	// Comment holds Plate-style inline comment highlight and margin badge tokens.
 	Comment CommentStyle
+	// Changes holds inline and block change marker colors.
+	Changes ChangeStyle
 	// OnMarker is drawn on Marker, as a pin's plus.
 	OnMarker s.Color
 	// Popover is the fill of menus and floating bars.
@@ -84,18 +87,25 @@ type Page struct {
 	Diagram    DiagramStyle
 
 	// Typography, table alignment and custom color tokens from style.json.
-	BoldWeight        int
-	HeadingWeight     int
-	TableAlign        string
-	TableHeaderAlign  string
-	TableHeaderWeight int
-	HeadingText       s.Color
-	BoldText          s.Color
-	TableHeaderText   s.Color
-	TableStripe       s.Color
-	HighlightDefault  s.Color
-	InlineTexFill     s.Color
-	TexBlockFill      s.Color
+	BodyWeight           int
+	BoldWeight           int
+	HeadingWeight        int
+	LatinWeight          int
+	LetterSpacing        float32
+	HeadingLetterSpacing float32
+	LatinScale           float32
+	InlineCodeScale      float32
+	ParagraphIndent      *bool
+	TableAlign           string
+	TableHeaderAlign     string
+	TableHeaderWeight    int
+	HeadingText          s.Color
+	BoldText             s.Color
+	TableHeaderText      s.Color
+	TableStripe          s.Color
+	HighlightDefault     s.Color
+	InlineTexFill        s.Color
+	TexBlockFill         s.Color
 }
 
 // WhiteboardStyle holds the Excalidraw-inspired light/dark adaptive design
@@ -167,6 +177,18 @@ type CommentStyle struct {
 	BadgeFill, BadgeHover       s.Color
 	BadgeActive, BadgeInk       s.Color
 	BadgeActiveInk              s.Color
+}
+
+// ChangeStyle holds the page colors for inline and block change markers.
+type ChangeStyle struct {
+	AddedSpan    s.Color
+	AddedBlock   s.Color
+	AddedBar     s.Color
+	RemovedSpan  s.Color
+	RemovedBlock s.Color
+	RemovedBar   s.Color
+	RemovedText  s.Color
+	PendingBar   s.Color
 }
 
 // pageOf fills a Page from the theme where the host left it empty.
@@ -242,6 +264,26 @@ func pageOf(p Page, t *ui.Theme) Page {
 		set(&p.Comment.BadgeActive, amber.Alpha(.16))
 		set(&p.Comment.BadgeInk, t.Text.Alpha(.55))
 		set(&p.Comment.BadgeActiveInk, s.Hex("#B45309"))
+	}
+	ch := &p.Changes
+	if t.Dark {
+		set(&ch.AddedSpan, t.Success.Alpha(.24))
+		set(&ch.AddedBlock, t.Success.Alpha(.12))
+		set(&ch.AddedBar, t.Success)
+		set(&ch.RemovedSpan, t.Danger.Alpha(.20))
+		set(&ch.RemovedBlock, t.Danger.Alpha(.11))
+		set(&ch.RemovedBar, t.Warning.Mix(t.Danger, .45))
+		set(&ch.RemovedText, t.TextMuted.Mix(t.Danger, .25))
+		set(&ch.PendingBar, t.Warning)
+	} else {
+		set(&ch.AddedSpan, t.Success.Alpha(.18))
+		set(&ch.AddedBlock, t.Success.Alpha(.10))
+		set(&ch.AddedBar, t.Success)
+		set(&ch.RemovedSpan, t.Danger.Alpha(.12))
+		set(&ch.RemovedBlock, t.Danger.Alpha(.075))
+		set(&ch.RemovedBar, t.Warning.Mix(t.Danger, .55))
+		set(&ch.RemovedText, t.TextMuted.Mix(t.Danger, .30))
+		set(&ch.PendingBar, t.Warning)
 	}
 	set(&p.TagFill, t.Accent.Alpha(.1))
 	if p.Tags == ([TagPaletteSize]TagBadge{}) {
@@ -411,6 +453,7 @@ func samePage(a, b Page) bool {
 		a.DangerCell == b.DangerCell &&
 		a.FindMatch == b.FindMatch &&
 		a.FindCurrent == b.FindCurrent &&
+		a.Changes == b.Changes &&
 		a.OnMarker == b.OnMarker &&
 		a.Popover == b.Popover &&
 		a.TagFill == b.TagFill &&
@@ -422,8 +465,15 @@ func samePage(a, b Page) bool {
 		a.MathShadow == b.MathShadow &&
 		a.InlineTexFill == b.InlineTexFill &&
 		a.TexBlockFill == b.TexBlockFill &&
+		a.BodyWeight == b.BodyWeight &&
 		a.BoldWeight == b.BoldWeight &&
 		a.HeadingWeight == b.HeadingWeight &&
+		a.LatinWeight == b.LatinWeight &&
+		a.LetterSpacing == b.LetterSpacing &&
+		a.HeadingLetterSpacing == b.HeadingLetterSpacing &&
+		a.LatinScale == b.LatinScale &&
+		a.InlineCodeScale == b.InlineCodeScale &&
+		equalBoolPtr(a.ParagraphIndent, b.ParagraphIndent) &&
 		a.TableAlign == b.TableAlign &&
 		a.TableHeaderAlign == b.TableHeaderAlign &&
 		a.TableHeaderWeight == b.TableHeaderWeight &&
@@ -490,7 +540,46 @@ func clonePage(p Page) Page {
 	p.Callouts = maps.Clone(p.Callouts)
 	p.Whiteboard.Strokes = maps.Clone(p.Whiteboard.Strokes)
 	p.Whiteboard.Fills = maps.Clone(p.Whiteboard.Fills)
+	if p.ParagraphIndent != nil {
+		v := *p.ParagraphIndent
+		p.ParagraphIndent = &v
+	}
 	return p
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (p *Page) BodyFontWeight() int {
+	if p.BodyWeight > 0 {
+		return p.BodyWeight
+	}
+	return 0
+}
+
+func (e *Editor) inlineCodeScale() float32 {
+	if e.page.InlineCodeScale > 0 {
+		return e.page.InlineCodeScale
+	}
+	return 0.875
+}
+
+func (e *Editor) effectiveLatinScale() float32 {
+	if e.latinFontFamily == "" {
+		return 1
+	}
+	return textlayout.OpticalLatinScale(e.latinFontFamily, e.latinXHeightRatio, e.page.LatinScale)
+}
+
+func (e *Editor) paragraphIndentEnabled() bool {
+	if e.page.ParagraphIndent != nil {
+		return *e.page.ParagraphIndent
+	}
+	return e.paragraphIndent
 }
 
 func (e *Editor) boldWeight() int {

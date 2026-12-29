@@ -161,3 +161,49 @@ func TestCreateFileAtomicLinkFallbackAndErrExist(t *testing.T) {
 		t.Fatalf("temporary files leaked: %v, %v", entries, err)
 	}
 }
+
+func TestIsTemp(t *testing.T) {
+	var temp string
+	linkFile = func(from, to string) error {
+		temp = from
+		return os.Link(from, to)
+	}
+	defer func() { linkFile = os.Link }()
+	if err := CreateFileAtomic(filepath.Join(t.TempDir(), "note.md"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !IsTemp(temp) {
+		t.Errorf("%s was being written", temp)
+	}
+	for _, name := range []string{"note.md", ".note.md", "note.1.tmp", ".note.tmp", ".note.v1.tmp", ".1.tmp", ".tmp", "a/.note.md.1.tmp/b.md"} {
+		if IsTemp(name) {
+			t.Errorf("%s is a file of the user", name)
+		}
+	}
+}
+
+// What is on its way to the trash is not written to any more. Afterwards the
+// name is free again.
+func TestLeave(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "Note.md")
+	if err := WriteFileAtomic(name, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	arrived := Leave(name)
+	for _, write := range []func(string, []byte, os.FileMode) error{WriteFileAtomic, WriteFileAtomicNoSync, CreateFileAtomic} {
+		if err := write(name, []byte("new"), 0o644); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("a file on its way to the trash was written to: %v", err)
+		}
+		if err := write(filepath.Join(dir, "Other.md"), []byte("new"), 0o644); err != nil && !errors.Is(err, fs.ErrExist) {
+			t.Fatal(err)
+		}
+	}
+	if got, err := os.ReadFile(name); err != nil || string(got) != "old" {
+		t.Fatalf("the file has %q, %v", got, err)
+	}
+	arrived()
+	if err := WriteFileAtomic(name, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

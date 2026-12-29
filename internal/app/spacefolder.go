@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 const draftDocCountLimit = 200
@@ -335,6 +338,7 @@ func (a *App) onWindowFocus() {
 		a.home.indexDirty = true
 		a.refreshSearch()
 	}
+	a.onGitSpaceChanged(sp.ID) // another program may have committed
 	if a.settingsOpen && a.settingsTab == tabSpaces {
 		a.refreshSettingsSpacesCache()
 	}
@@ -379,6 +383,7 @@ func (a *App) applySpaceFolderRelocation(spaceID, dir string) bool {
 		return false
 	}
 	if pathsReferToSameDir(sp.Root, clean) {
+		a.folderChosenAgain(sp)
 		a.refreshSpaceFolder(sp, true)
 		return true
 	}
@@ -399,7 +404,9 @@ func (a *App) applySpaceFolderRelocation(spaceID, dir string) bool {
 	for _, d := range spaceDocs {
 		a.replaceReferences(d, nil)
 	}
+	a.beforeFolderChange(sp)
 	sp.Root = clean
+	a.mergesMove(sp)
 	if !sp.ExternalHistory && !a.isManagedSpaceRoot(clean) {
 		if _, statErr := os.Stat(filepath.Join(clean, filepath.FromSlash(history.Dir))); errors.Is(statErr, os.ErrNotExist) {
 			sp.ExternalHistory = true
@@ -415,6 +422,8 @@ func (a *App) applySpaceFolderRelocation(spaceID, dir string) bool {
 	}
 	a.saveState()
 	a.syncWatches()
+	a.onGitSpaceChanged(sp.ID)
+	a.onCloudFilesChanged(sp.ID)
 	if a.state.ActiveSpace() == sp {
 		a.refreshTree()
 		if a.treeErr == nil && sp.LastOpen != "" {
@@ -446,4 +455,43 @@ func (a *App) refreshSettingsSpacesCache() {
 		}
 	}
 	a.settingsSpaceOffline = offline
+}
+
+// missingFolderCard stands for the files of a space whose folder is not there.
+// A space that only the open version of the shared repository lacks needs no
+// other folder.
+func (a *App) missingFolderCard(sp *space.Space) {
+	tone, icon := style.Palette.Danger, iconAlert
+	title, sub := i18n.T("无法访问空间文件夹"), shortPath(sp.Root)
+	branch := a.gitBranchOf(sp)
+	if branch != "" {
+		tone, icon = style.Palette.TextMuted, iconGitBranch
+		title, sub = i18n.T("现在的版本里没有这个空间"), fmt.Sprintf(i18n.T("分支「%s」里有它。"), branch)
+	}
+	ui.Column().Key("tree-offline").Style(style.Margin(4, 2), style.Padding(10, 10), style.Gap(6), style.Radius(10), style.Background(tone.Alpha(0.1)), style.BorderWidth(1), style.BorderColor(tone.Alpha(0.28))).Children(func() {
+		ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+			ui.Icon(icon).Style(style.FontSize(13), style.TextColor(tone), style.NoShrink(true))
+			head := ui.Text(title).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(tone), style.MinWidth(0))
+			if branch == "" {
+				head.Style(style.SingleLine(true))
+			} else {
+				head.Style(style.TextColor(style.Palette.Text), style.Pretty(true))
+			}
+		})
+		ui.Text(sub).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.SingleLine(true)).Tooltip(sp.Root)
+		ui.Row().Style(style.Gap(6), style.Padding(2, 0, 0, 0)).Children(func() {
+			if branch != "" {
+				if a.gitRoot() == a.gitMain() {
+					a.button("tree-branch", i18n.T("切换到这个分支"), sbtnPrimary, false).OnClick(func() { a.gitGoToBranch(branch, sp.ID) })
+				}
+				return
+			}
+			a.button("tree-retry", i18n.T("重试"), sbtnSecondary, false).OnClick(func() {
+				a.refreshSpaceFolder(sp, true)
+			})
+			a.button("tree-relocate", i18n.T("重新定位…"), sbtnPrimary, false).OnClick(func() {
+				a.relocateSpaceFolder(sp)
+			})
+		})
+	})
 }

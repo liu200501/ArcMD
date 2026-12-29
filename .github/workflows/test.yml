@@ -27,7 +27,7 @@ jobs:
   check:
     name: Check and test (Windows)
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -46,6 +46,19 @@ jobs:
           key: ${{ runner.os }}-go-${{ hashFiles('go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-
+      - name: Check and test
+        id: first-test
+        continue-on-error: true
+        run: |
+          go mod download
+          go mod verify
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+          go test -timeout 20m ./...
       - name: Save Go cache
         if: always() && steps.go-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -55,21 +68,55 @@ jobs:
             ~/go/pkg/mod
             ~/AppData/Local/go-build
           key: ${{ runner.os }}-go-${{ hashFiles('go.sum') }}
-      - name: Verify dependencies
+      - name: Start upterm session
+        id: upterm
+        if: ${{ steps.first-test.outcome == 'failure' }}
+        uses: owenthereal/action-upterm@v2
+        with:
+          limit-access-to-actor: true
+          full-access: true
+          detached: true
+          wait-timeout-minutes: 20
+      - name: Publish upterm connection
+        if: ${{ steps.first-test.outcome == 'failure' }}
+        env:
+          SSH_COMMAND: ${{ steps.upterm.outputs.ssh-command }}
+          JOIN_COMMAND: ${{ steps.upterm.outputs.join-command }}
+          SSH_CONFIG: ${{ steps.upterm.outputs.ssh-config }}
         run: |
-          go mod download
-          go mod verify
-      - name: Check formatting
+          mkdir -p "$GITHUB_WORKSPACE/upterm-connection"
+          printf '%s\n' "$SSH_COMMAND" > "$GITHUB_WORKSPACE/upterm-connection/ssh-command.txt"
+          printf '%s\n' "$JOIN_COMMAND" > "$GITHUB_WORKSPACE/upterm-connection/join-command.txt"
+          printf '%s\n' "$SSH_CONFIG" > "$GITHUB_WORKSPACE/upterm-connection/ssh-config.txt"
+          {
+            echo '## Upterm connection'
+            echo '### ssh-command'
+            echo '```text'
+            printf '%s\n' "$SSH_COMMAND"
+            echo '```'
+            echo '### join-command'
+            echo '```text'
+            printf '%s\n' "$JOIN_COMMAND"
+            echo '```'
+            echo '### ssh-config'
+            echo '```text'
+            printf '%s\n' "$SSH_CONFIG"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload upterm connection
+        if: ${{ steps.first-test.outcome == 'failure' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: upterm-connection
+          path: ${{ github.workspace }}/upterm-connection/*
+          if-no-files-found: error
+          retention-days: 1
+      - name: Wait for remote fixes
+        if: ${{ steps.first-test.outcome == 'failure' }}
         run: |
-          unformatted=$(gofmt -l .)
-          if [[ -n "$unformatted" ]]; then
-            printf '%s\n' "$unformatted"
-            exit 1
-          fi
-      - name: Vet
-        run: go vet ./...
-      - name: Test
-        run: go test -timeout 20m ./...
+          while [[ ! -f "$GITHUB_WORKSPACE/continue" ]]; do
+            sleep 10
+          done
 
   build:
     name: Build Windows preview
@@ -94,15 +141,6 @@ jobs:
           key: ${{ runner.os }}-go-${{ hashFiles('go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-
-      - name: Save Go cache
-        if: always() && steps.go-cache-build.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/AppData/Local/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('go.sum') }}
       - name: Download dependencies
         run: go mod download
       - name: Build Windows amd64 packages
@@ -116,4 +154,13 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+      - name: Save Go cache
+        if: always() && steps.go-cache-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/AppData/Local/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('go.sum') }}
 

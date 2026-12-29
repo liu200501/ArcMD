@@ -93,6 +93,9 @@ func TestUpdateBackgroundDownloadsAndRestarts(t *testing.T) {
 	if a.prefs.PendingUpdate != "0.2.0" {
 		t.Fatalf("pending update %q", a.prefs.PendingUpdate)
 	}
+	if a.prefs.PendingUpdateFrom != Version {
+		t.Fatalf("pending update from %q, want %q", a.prefs.PendingUpdateFrom, Version)
+	}
 	// Two hours on, a downloaded update is not checked again.
 	a.updates.next = a.services.Now() // the next check falls due
 	tt.Frame()
@@ -581,9 +584,122 @@ func TestArrowCutsOutOfHeart(t *testing.T) {
 	}
 }
 
+func TestUpdatedCardMultiVersionRangeAndSwitcher(t *testing.T) {
+	versions := update.ReleaseVersions(arcmd.Changelog)
+	if len(versions) < 3 {
+		t.Fatalf("expected at least 3 releases in CHANGELOG.md, got %d", len(versions))
+	}
+	if versions[0] != Version {
+		t.Fatalf("newest changelog version = %q, want %q", versions[0], Version)
+	}
+	skipped, older := versions[1], versions[2]
+	skippedNotes := update.ReleaseNotes(arcmd.Changelog, skipped)
+	var skippedHeading string
+	for _, line := range strings.Split(skippedNotes, "\n") {
+		if h, ok := strings.CutPrefix(line, "### "); ok {
+			skippedHeading = strings.TrimSpace(h)
+			break
+		}
+	}
+	if skippedHeading == "" {
+		t.Fatalf("expected a ### heading in changelog for %s", skipped)
+	}
+
+	dir := t.TempDir()
+	cfg := Config{ConfigDir: filepath.Join(dir, "config"), DocumentsDir: filepath.Join(dir, "docs")}
+	store := prefs.Store{Path: filepath.Join(cfg.ConfigDir, "prefs.json")}
+	if err := store.Save(&prefs.Prefs{PendingUpdate: Version, PendingUpdateFrom: older}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.tour = tour{}
+	a.tourSeen()
+	_, opened := withUpdates(a, &fakeUpdates{})
+	tt := ui.NewTester(a.View, 1200, 760)
+	tt.SetTitleBar(ui.TitleBar{Height: 46, Left: 78})
+	tt.Frame()
+	tt.Advance(time.Second)
+
+	if p, _ := store.Load(); p.PendingUpdate != "" || p.PendingUpdateFrom != "" {
+		t.Fatalf("expected PendingUpdate and PendingUpdateFrom to be cleared, got %q / %q", p.PendingUpdate, p.PendingUpdateFrom)
+	}
+	if err := tt.Click("新功能"); err != nil {
+		t.Fatalf("click 新功能: %v", err)
+	}
+	tt.Frame()
+	if !a.updates.whatsNewOpen || a.updates.whatsNewEd == nil || !a.updates.whatsNewEd.ReadOnly {
+		t.Fatalf("expected read-only built-in changelog to open")
+	}
+	if a.updates.whatsNewFrom != older || a.updates.whatsNewVersion != Version {
+		t.Fatalf("whatsNew range = %q -> %q, want %q -> %q", a.updates.whatsNewFrom, a.updates.whatsNewVersion, older, Version)
+	}
+	docText := a.updates.whatsNewEd.Text()
+	for _, want := range []string{
+		"从 v" + older + " 升级至 v" + Version,
+		"ArcMD " + Version,
+		"ArcMD " + skipped,
+		skippedHeading,
+	} {
+		if !strings.Contains(docText, want) {
+			t.Fatalf("range changelog missing %q", want)
+		}
+	}
+	if strings.Contains(docText, "<!-- arcmd-release:") {
+		t.Fatalf("range changelog must strip arcmd-release directives")
+	}
+	if strings.Contains(docText, "ArcMD "+older) {
+		t.Fatalf("range changelog must not include already-installed version %s", older)
+	}
+
+	if err := tt.Click("切换更新日志版本"); err != nil {
+		t.Fatalf("open version switcher: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("v" + skipped); err != nil {
+		t.Fatalf("select skipped version v%s: %v", skipped, err)
+	}
+	tt.Frame()
+	if a.updates.whatsNewFrom != "" || a.updates.whatsNewVersion != skipped {
+		t.Fatalf("single version mode = %q -> %q, want '' -> %q", a.updates.whatsNewFrom, a.updates.whatsNewVersion, skipped)
+	}
+	singleText := a.updates.whatsNewEd.Text()
+	if !strings.Contains(singleText, "ArcMD "+skipped) || !strings.Contains(singleText, skippedHeading) {
+		t.Fatalf("single version changelog missing %s content", skipped)
+	}
+	if strings.Contains(singleText, "从 v"+older) {
+		t.Fatalf("single version changelog must not contain range note")
+	}
+	if !tt.HasText("v" + skipped + " 更新日志.md") {
+		t.Fatalf("toolbar address did not update to v%s: %q", skipped, tt.Texts())
+	}
+	if err := tt.Click("在 GitHub 查看"); err != nil {
+		t.Fatalf("click GitHub: %v", err)
+	}
+	tt.Frame()
+	if len(*opened) != 1 || (*opened)[0] != update.ReleaseURL(skipped) {
+		t.Fatalf("opened %q, want %q", *opened, update.ReleaseURL(skipped))
+	}
+
+	if err := tt.Click("切换更新日志版本"); err != nil {
+		t.Fatalf("reopen version switcher: %v", err)
+	}
+	tt.Frame()
+	rangeLabel := "本次更新 (v" + older + " → v" + Version + ")"
+	if err := tt.Click(rangeLabel); err != nil {
+		t.Fatalf("select range item %q: %v", rangeLabel, err)
+	}
+	tt.Frame()
+	if a.updates.whatsNewFrom != older || a.updates.whatsNewVersion != Version {
+		t.Fatalf("switched back to range = %q -> %q, want %q -> %q", a.updates.whatsNewFrom, a.updates.whatsNewVersion, older, Version)
+	}
+}
+
 func TestSnapshotUpdates(t *testing.T) {
 	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render the update banners")
-	for _, name := range []string{"ready", "available", "updated", "community", "sponsor", "sponsor@narrow", "whats-new", "whats-new@narrow", "toast", "window-found", "window-ready", "window-disabled-pkg", "window-appimage", "ready@dark", "updated@dark", "community@dark", "sponsor@dark", "whats-new@dark", "settings"} {
+	for _, name := range []string{"ready", "available", "updated", "community", "sponsor", "sponsor@narrow", "whats-new", "whats-new@narrow", "whats-new-range", "toast", "window-found", "window-ready", "window-disabled-pkg", "window-appimage", "ready@dark", "updated@dark", "community@dark", "sponsor@dark", "whats-new@dark", "settings"} {
 		t.Run(name, func(t *testing.T) {
 			a, tt := newTestApp(t)
 			withUpdates(a, &fakeUpdates{})
@@ -612,6 +728,11 @@ func TestSnapshotUpdates(t *testing.T) {
 			case "whats-new", "whats-new-dark", "whats-new-narrow":
 				a.updates.updatedTo = Version
 				a.openWhatsNew(Version)
+			case "whats-new-range":
+				older := update.ReleaseVersions(arcmd.Changelog)[2]
+				a.updates.updatedTo = Version
+				a.updates.updatedFrom = older
+				a.openWhatsNewRange(older, Version)
 			case "toast":
 				a.updates.ready = "0.2.0"
 				a.toggleSidebar()

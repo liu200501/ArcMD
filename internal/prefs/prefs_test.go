@@ -145,6 +145,42 @@ func TestFontAndPageWidth(t *testing.T) {
 	if got.Font != "" || got.Page != "" || got.BodyFamily() != "" || got.Column() != 0 || got.FullWidth() {
 		t.Fatal("unknown choices fall back to the defaults")
 	}
+	got.Page = "narrow"
+	got.FontSize = 20
+	if got.Column() != 640 || got.EffectiveColumnWidth() != 800 {
+		t.Fatalf("narrow 20px column = (%v, %v); want (640, 800)", got.Column(), got.EffectiveColumnWidth())
+	}
+}
+
+func TestAutoSpaceModeAndTypographyPrefs(t *testing.T) {
+	store := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.EffectiveAutoSpaceMode() != AutoSpaceVisual || !p.VisualAutoSpace() || p.InsertsAutoSpace() || !p.SmartWrap() || p.ParagraphIndent {
+		t.Fatalf("unexpected defaults: %+v", p)
+	}
+
+	// Legacy {"version":1,"autoSpace":true} upgrades seamlessly to insert mode.
+	if err := os.WriteFile(store.Path, []byte(`{"version":1,"autoSpace":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := store.Load()
+	if err != nil || legacy.EffectiveAutoSpaceMode() != AutoSpaceInsert || !legacy.InsertsAutoSpace() || legacy.VisualAutoSpace() {
+		t.Fatalf("legacy autoSpace migration failed: %+v, err=%v", legacy, err)
+	}
+
+	legacy.SetAutoSpaceMode(AutoSpaceOff)
+	legacy.NoSmartWrap = true
+	legacy.ParagraphIndent = true
+	if err := store.Save(legacy); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.Load()
+	if err != nil || reloaded.EffectiveAutoSpaceMode() != AutoSpaceOff || reloaded.VisualAutoSpace() || reloaded.InsertsAutoSpace() || reloaded.SmartWrap() || !reloaded.ParagraphIndent {
+		t.Fatalf("typography prefs round-trip failed: %+v, err=%v", reloaded, err)
+	}
 }
 
 func TestLoadUnknownAIProtocol(t *testing.T) {
@@ -408,6 +444,45 @@ func TestSidebarWidthPrefs(t *testing.T) {
 	}
 	if NormalizeSidebarWidth(0) != DefaultSidebarWidth || NormalizeSidebarWidth(-3) != DefaultSidebarWidth {
 		t.Fatal("non-positive width did not fall back to the default")
+	}
+}
+
+func TestSidePanelPrefs(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.PanelPlace != "" || p.EffectiveGitPanelWidth() != 420 || p.EffectiveGitPanelHeight() != 310 {
+		t.Fatalf("defaults: %+v err=%v", p, err)
+	}
+	p.PanelPlace, p.GitPanelWidth, p.GitPanelHeight = PanelBottom, 501.6, 299.7
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.Load()
+	if err != nil || p.PanelPlace != PanelBottom || p.GitPanelWidth != 502 || p.GitPanelHeight != 300 {
+		t.Fatalf("round-trip: %+v err=%v", p, err)
+	}
+	p.GitPanelWidth, p.GitPanelHeight = 5000, 5000
+	if p.EffectiveGitPanelWidth() != MaxGitPanelWidth || p.EffectiveGitPanelHeight() != MaxGitPanelHeight {
+		t.Fatalf("max clamp: %v × %v", p.EffectiveGitPanelWidth(), p.EffectiveGitPanelHeight())
+	}
+	p.GitPanelWidth, p.GitPanelHeight = 10, 10
+	if p.EffectiveGitPanelWidth() != MinGitPanelWidth || p.EffectiveGitPanelHeight() != MinGitPanelHeight {
+		t.Fatalf("min clamp: %v × %v", p.EffectiveGitPanelWidth(), p.EffectiveGitPanelHeight())
+	}
+
+	// What is as it was at first is not written, nor is a place unknown.
+	p.PanelPlace, p.GitPanelWidth, p.GitPanelHeight = "top", DefaultGitPanelWidth, DefaultGitPanelHeight
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"panelPlace", "gitPanelWidth", "gitPanelHeight"} {
+		if strings.Contains(string(data), key) {
+			t.Fatalf("%s should be omitted, got:\n%s", key, data)
+		}
 	}
 }
 

@@ -153,6 +153,41 @@ func TestCaseOnlyRename(t *testing.T) {
 	}
 }
 
+func TestSpelling(t *testing.T) {
+	root := t.TempDir()
+	if err := Write(root, "Notes/Plan.md", "text"); err != nil {
+		t.Fatal(err)
+	}
+	want := "Notes/Plan.md"
+	if _, err := Read(root, "notes/plan.md"); err != nil {
+		want = "notes/plan.md" // this disk has no such file
+	}
+	for rel, want := range map[string]string{
+		"notes/plan.md": want, "Notes/Plan.md": "Notes/Plan.md", "Notes/other.md": "Notes/other.md", "none/plan.md": "none/plan.md",
+		"notes/other.md": "notes/other.md", // nothing is there to have another name
+	} {
+		if got := Spelling(root, rel); got != want {
+			t.Errorf("Spelling(%q) = %q, want %q", rel, got, want)
+		}
+	}
+}
+
+// The disk of a Mac finds a name whose accents are encoded either way.
+func TestSpellingOfAccents(t *testing.T) {
+	root := t.TempDir()
+	const composed, onDisk = "caf\u00e9.md", "cafe\u0301.md"
+	if err := Write(root, onDisk, "text"); err != nil {
+		t.Fatal(err)
+	}
+	want := onDisk
+	if _, err := Read(root, composed); err != nil {
+		want = composed // this disk has no such file
+	}
+	if got := Spelling(root, composed); got != want {
+		t.Errorf("Spelling(%q) = %q, want %q", composed, got, want)
+	}
+}
+
 func TestCaseOnlyRenamePreservesDistinctTarget(t *testing.T) {
 	root := t.TempDir()
 	if err := Write(root, "Note.arcmd", "source"); err != nil {

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/database"
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/history"
@@ -63,10 +65,36 @@ func (d *document) recordVersion(before string) {
 		if info, err := os.Stat(d.fullPath()); err == nil && info.ModTime().Before(at) {
 			at = info.ModTime()
 		}
-		_ = history.Record(root, d.rel, before, at, true)
+		_ = history.Begin(root, d.rel, before, at, time.Now())
 	}
 	d.historyStarted = true
 	_ = history.Record(root, d.rel, d.diskText, time.Now(), false)
+}
+
+// keepVersion keeps text, which is about to be replaced, as a version from just
+// before that.
+func (d *document) keepVersion(text string) error {
+	if d.historyOff || text == "" {
+		return nil
+	}
+	return history.Retain(d.historyBase(), d.rel, text, time.Now().Add(-time.Second))
+}
+
+// retain keeps what the document is by now as a version, as something else is
+// about to take its place.
+func (d *document) retain() error {
+	if d.historyOff {
+		return nil
+	}
+	d.waitAsyncSave()
+	text, err := d.diskText, error(nil)
+	if d.dirty() {
+		text, err = d.fileText()
+	}
+	if err != nil {
+		return err
+	}
+	return history.Retain(d.historyBase(), d.rel, text, time.Now())
 }
 
 // fullPath is the document's file.
@@ -83,10 +111,31 @@ func (a *App) openVersions() {
 		a.notify("这篇文档还没有版本历史。")
 		return
 	}
-	a.flush()
+	if a.autosaveEnabled() {
+		a.flush()
+	}
 	v := &a.versions
 	*v = versionsState{open: true, for_: d}
 	v.versions, v.err = history.List(a.historyRoot(d.space), d.rel)
+}
+
+// showVersion shows the history of d, which was opened for that, at the last
+// version that has text. The window it is in stands in the main one.
+func (a *App) showVersion(d *document, text string) {
+	if w := a.windowOf(d.space.ID, d.rel); w != nil {
+		a.backToMain(w, func(d *document) { a.showVersion(d, text) })
+		return
+	}
+	if a.doc != d || d.loadErr != nil {
+		return
+	}
+	a.openVersions()
+	for i, ver := range a.versions.versions {
+		if old, err := history.Read(a.historyRoot(d.space), d.rel, ver); err == nil && old == text {
+			a.selectVersion(i)
+			return
+		}
+	}
 }
 
 // selectVersion reads the version at i and compares it with the document
@@ -121,11 +170,17 @@ func (a *App) selectVersion(i int) {
 		}
 		thenText = scene.PlainText()
 	} else if vault.IsDatabase(ver.File) || v.for_.isDatabase() {
-		v.dbText = text
-		if v.for_.isDatabase() {
-			nowText = extractDatabaseSearchText(v.for_.rel, v.for_.text()).Text
+		if _, err := database.DecodeDatabaseMarkdown(text); err != nil {
+			// The user was not done with it when it was kept. It can be read, but
+			// not take the place of the database.
+			nowText, thenText = v.for_.text(), text
+		} else {
+			v.dbText = text
+			if v.for_.isDatabase() {
+				nowText = extractDatabaseSearchText(v.for_.rel, v.for_.text()).Text
+			}
+			thenText = extractDatabaseSearchText(ver.File, text).Text
 		}
-		thenText = extractDatabaseSearchText(ver.File, text).Text
 	} else {
 		if strings.EqualFold(path.Ext(ver.File), ".arcmd") {
 			v.doc, err = model.Decode(text)
@@ -157,32 +212,50 @@ func (a *App) selectVersion(i int) {
 // step of the editor's history.
 func (a *App) restoreVersion() {
 	v := &a.versions
-	if v.for_ != a.doc || (v.doc == nil && v.boardScene == nil && v.dbText == "") {
+	if v.for_ != a.doc || (v.doc == nil && v.boardScene == nil && v.dbText == "") || a.doc.locked() {
 		return
 	}
 	at := v.versions[v.sel].Time
+	// The strip over the page asks about what another program wrote meanwhile.
+	save := func(done string) {
+		switch err := a.doc.write(false); {
+		case err == nil:
+			a.notify(done, versionTime(at, time.Now()))
+		case !errors.Is(err, errConflict) && !errors.Is(err, errMissing):
+			a.notify("保存 %s 失败。%v", a.doc.title(), err)
+		}
+	}
+	var db *document
+	if v.dbText != "" && a.doc.isDatabase() {
+		if db = openDatabaseDocument(a.doc.space, a.doc.rel, v.dbText); db.loadErr != nil {
+			a.notify("恢复版本失败。%v", db.loadErr)
+			return
+		}
+	}
+	// Undo goes when the document closes, and a database has none.
+	if err := a.doc.retain(); err != nil {
+		a.notify("恢复版本失败。%v", err)
+		return
+	}
 	if v.boardScene != nil && a.doc.isWhiteboard() {
 		a.doc.board.ReplaceScene(v.boardScene.Clone(), true)
 		a.doc.board.Focus()
 		v.open = false
-		_ = a.doc.write(true)
-		a.notify("已恢复到 %s 的版本，可用 ⌘Z 撤销。", versionTime(at, time.Now()))
+		save("已恢复到 %s 的版本，可用 ⌘Z 撤销。")
 		return
 	}
-	if v.dbText != "" && a.doc.isDatabase() {
-		reloaded := openDatabaseDocument(a.doc.space, a.doc.rel, v.dbText)
-		if reloaded.loadErr != nil {
-			a.notify("恢复版本失败。%v", reloaded.loadErr)
-			return
-		}
-		a.doc.dbView = reloaded.dbView
+	if db != nil {
+		a.doc.dbView = db.dbView
 		a.doc.dbView.Focus()
 		a.doc.dbDirtySnapshot = true
 		v.open = false
-		_ = a.doc.write(true)
+		save("已恢复到 %s 的版本。")
 		a.invalidatePageDBCache(a.doc.space.ID)
-		a.notify("已恢复到 %s 的版本。", versionTime(at, time.Now()))
 		return
+	}
+	a.doc.syncSourceToModel() // which undo is to bring back
+	if !a.doc.isArcmd() {     // whose versions have the IDs
+		keepIDs(v.doc.Blocks, a.doc.ed.Engine.Doc.Blocks)
 	}
 	a.doc.ed.Engine.ReplaceDocument(v.doc)
 	if a.doc.source {
@@ -202,8 +275,8 @@ func (a *App) createMilestone() {
 	if d == nil || label == "" {
 		return
 	}
-	if d.dirty() {
-		a.flush()
+	if d.dirty() && !a.flushDocs([]*document{d}) {
+		return
 	}
 	content := d.diskText
 	if content == "" {
@@ -309,6 +382,7 @@ func (a *App) versionsView() {
 			shown, renaming, label string
 			count                  int
 			creating, filtered     bool
+			locked                 bool
 			err                    error
 		}
 		ui.DynamicOn(func() versionList {
@@ -317,7 +391,7 @@ func (a *App) versionsView() {
 			if v.sel >= 0 && v.sel < len(v.versions) {
 				label = v.versions[v.sel].Label
 			}
-			return versionList{v.shown, v.renamingFile, label, len(v.versions), v.creating, v.milestonesOnly, v.err}
+			return versionList{v.shown, v.renamingFile, label, len(v.versions), v.creating, v.milestonesOnly, v.for_.locked(), v.err}
 		}, func(versionList) { a.versionContents(t) })
 	})
 }
@@ -333,8 +407,11 @@ func (a *App) versionContents(t *ui.Theme) {
 				v.createLabel = ""
 				v.createFocused = false
 			})
-			if v.doc != nil || v.boardScene != nil {
-				a.button("version-restore", i18n.T("恢复此版本"), sbtnPrimary, false).OnClick(func() {
+			if v.doc != nil || v.boardScene != nil || v.dbText != "" {
+				if v.for_.locked() {
+					ui.Text(i18n.T("文档已锁定，解锁后才能恢复")).Style(s.FontSize(12), s.TextColor(t.TextMuted))
+				}
+				a.button("version-restore", i18n.T("恢复此版本"), sbtnPrimary, v.for_.locked()).OnClick(func() {
 					a.restoreVersion()
 				})
 			}
@@ -482,7 +559,7 @@ func (a *App) versionContents(t *ui.Theme) {
 				case v.err != nil:
 					ui.Text(i18n.T("无法读取这个版本。") + v.err.Error()).Style(s.TextColor(t.Danger))
 					return
-				case v.doc == nil && v.boardScene == nil:
+				case v.diff == nil:
 					return
 				case v.added == 0 && v.gone == 0:
 					ui.Text(i18n.T("与当前内容相同。")).Style(s.FontSize(12), s.TextColor(t.TextMuted))
@@ -566,14 +643,5 @@ func (a *App) releaseClosedModals() {
 			*v = versionsState{}
 			a.retireClosedDocuments(old)
 		}
-	}
-	if !a.gitChanges.open {
-		a.gitChanges.items = nil
-	}
-	ms := &a.mergeUI
-	if !ms.open && (ms.session != nil || ms.diskConflictDoc != nil || ms.rawResult != "") {
-		old := ms.diskConflictDoc
-		*ms = threeWayMergeState{}
-		a.retireClosedDocuments(old)
 	}
 }

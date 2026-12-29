@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/image/font/gofont/gomono"
@@ -133,5 +134,65 @@ func TestFontCollectionKeepsEachFamilyAndFaceIndex(t *testing.T) {
 	loaded, err := s.Load()
 	if err != nil || len(loaded) != 1 || len(loaded[0].Faces) != 2 {
 		t.Fatalf("collection restore: %+v %v", loaded, err)
+	}
+}
+
+// Reuse the Mac Roman license record in a private copy of Go Regular so
+// the legacy subfamily stays Regular even when the typographic name differs.
+func withTypographicStyle(t *testing.T, style string) []byte {
+	t.Helper()
+	data := bytes.Clone(goregular.TTF)
+	be := binary.BigEndian
+	for i := range int(be.Uint16(data[4:])) {
+		table := data[12+16*i:]
+		if string(table[:4]) != "name" {
+			continue
+		}
+		names := data[be.Uint32(table[8:]):]
+		storage := names[be.Uint16(names[4:]):]
+		for j := range int(be.Uint16(names[2:])) {
+			record := names[6+12*j:]
+			if be.Uint16(record) == 1 && be.Uint16(record[6:]) == 13 && len(style) <= int(be.Uint16(record[8:])) {
+				be.PutUint16(record[6:], 17)
+				be.PutUint16(record[8:], uint16(len(style)))
+				copy(storage[be.Uint16(record[10:]):], style)
+				return data
+			}
+		}
+	}
+	t.Fatal("no suitable name record in Go Regular")
+	return nil
+}
+
+func TestImportAndReloadFamilyStyles(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	want := map[string]string{}
+	for style, data := range map[string][]byte{"Regular": goregular.TTF, "Medium": withTypographicStyle(t, " Medium ")} {
+		asset, added, err := store.Import(fontFile(t, "font.ttf", data), nil)
+		if err != nil || !added {
+			t.Fatalf("import %s: added=%v err=%v", style, added, err)
+		}
+		if face := asset.Faces[0]; face.Family != "Go" || face.Style != style {
+			t.Errorf("imported Go %s as %+v", style, face)
+		}
+		want[asset.ID] = style
+	}
+	assets, err := store.Load()
+	if err != nil || len(assets) != 2 {
+		t.Fatalf("loaded %d fonts: %v", len(assets), err)
+	}
+	for _, asset := range assets {
+		if face := asset.Faces[0]; face.Family != "Go" || face.Style != want[asset.ID] {
+			t.Errorf("restored Go %s as %+v", want[asset.ID], face)
+		}
+	}
+}
+
+func TestUnusableTypographicStyleFallsBackToSubfamily(t *testing.T) {
+	for _, style := range []string{"", "   ", "Me\x00dium", strings.Repeat("a", 129)} {
+		asset, err := Inspect(withTypographicStyle(t, style))
+		if err != nil || asset.Faces[0].Style != "Regular" {
+			t.Errorf("typographic style %q: faces=%+v err=%v", style, asset.Faces, err)
+		}
 	}
 }

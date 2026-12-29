@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"path"
 	"reflect"
 	"slices"
@@ -78,6 +79,10 @@ const (
 type library struct {
 	open bool
 	page libraryPage // the page shown, kept while it is closed
+	// search is the page's search field. searching tells whether it has the
+	// keyboard, or takes it as the page is made.
+	search    ui.Element
+	searching bool
 	// frames counts the frames since it opened or closed, for the slide.
 	frames int
 	// trees and errs are each space's folder by ID, read as it opened.
@@ -134,13 +139,11 @@ func (a *App) moveInSpace(sp *space.Space, rel, dir string) string {
 	if sp == nil || sp.IsExternal() || under(dir, rel) || parentDir(rel) == dir {
 		return ""
 	}
-	moving := a.residentDocument(sp.ID, rel)
-	if !a.flush() {
+	now, ok := a.flushFor(sp, rel)
+	if !ok {
 		return ""
 	}
-	if moving != nil {
-		rel = moving.rel
-	}
+	rel = now[0]
 	from := parentDir(rel)
 	to, _, err := a.moveWithResources(sp, rel, sp, dir)
 	if err != nil {
@@ -155,7 +158,7 @@ func (a *App) moveInSpace(sp *space.Space, rel, dir string) string {
 	if a.library.open && a.library.page == libSpaces {
 		a.loadLibrary()
 	}
-	a.offerUndo(i18n.T("已移到「")+folderName(sp, dir)+"」", path.Base(to), func() {
+	a.offerUndo(fmt.Sprintf(i18n.T("已移到「%s」"), folderName(sp, dir)), path.Base(to), func() {
 		a.moveInSpace(sp, to, from)
 	})
 	return to
@@ -189,10 +192,30 @@ func (a *App) openLibrary(page libraryPage) {
 		l.frames = 0
 	}
 	l.open, l.page = true, page
+	l.takeKeys()
 	a.spaceForm = spaceForm{knob: -1}
 	a.renaming = ""
 	a.palette.open = false
 	a.loadLibrary()
+}
+
+// takeKeys gives the page's search the keyboard: the field there is, and the one
+// of a page that is about to be made.
+func (l *library) takeKeys() {
+	l.searching = true
+	l.search.Focus()
+}
+
+// librarySearchKeys has field, the search of the library's page, take the
+// keyboard when it is asked to or had it. The page is made anew when the window
+// takes other colors or a card changes, too. What is written in the document or
+// in a card then stays there.
+func (a *App) librarySearchKeys(field ui.Element) {
+	a.library.search = field
+	if a.library.searching {
+		field.AutoFocus()
+	}
+	ui.Effect(func() { a.library.searching = field.Focused() })
 }
 
 // loadLibrary reads what the page shows.
@@ -328,13 +351,14 @@ func (a *App) libraryView(width float32) {
 				page     libraryPage
 				dark     bool
 				darkness int
+				shade    shade
 			}
 			ui.DynamicOn(func() pageState {
 				a.watchModel()
 				if l.page == libSpaces {
 					return pageState{page: libSpaces}
 				}
-				return pageState{l.page, a.look.Dark, int(a.look.darkness*100 + 0.5)}
+				return pageState{l.page, a.look.Dark, int(a.look.darkness*100 + 0.5), a.shade}
 			}, func(s pageState) {
 				switch s.page {
 				case libSpaces:
@@ -1003,7 +1027,7 @@ func (a *App) libraryTrash() {
 		ui.Icon(iconSearch).Style(style.FontSize(iconFS), style.TextColor(ink.Alpha(0.5)))
 		field := a.textInput(&l.query).Placeholder(i18n.T("搜索最近删除…")).Style(style.Grow(1), style.MinWidth(0), style.Height(inputH), style.Padding(0), style.TextColor(ink.Alpha(0.82)), style.Background(style.Transparent), style.BorderWidth(0), style.BorderColor(style.Transparent), style.FontSize(inputFS)).Label(i18n.T("搜索最近删除"))
 		if !a.cfg.Phone {
-			field.AutoFocus()
+			a.librarySearchKeys(field)
 		}
 	})
 	type listing struct {

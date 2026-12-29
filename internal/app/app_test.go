@@ -37,6 +37,9 @@ func newTestApp(t testing.TB) (*App, *ui.Tester) {
 	if a.prefs != nil {
 		a.prefs.PetHidden = true
 	}
+	if gitTestShared {
+		shareGit(a)
+	}
 	// Tests never reach a model service: listing models fails unless a
 	// test lists them itself.
 	a.qa.listModels = func(agent.Settings) ([]string, error) { return nil, errors.New("offline") }

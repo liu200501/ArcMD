@@ -107,7 +107,7 @@ func renderRelationConfigSection(
 	ui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 		ui.Text(i18n.T("目标数据库")).Style(style.FontSize(12.5), style.TextColor(pal.Text))
 		tb := ui.Button(targetLbl).Key("cfg-rel-target").Style(style.Height(28), style.Padding(0, 10))
-		tb.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(tb, func(m *dbMenu) {
 			m.Item(i18n.T("当前数据库（自关联）")).Checked(cfg.TargetDB == "").OnClick(func() {
 				next := prop.Clone()
 				if next.Relation == nil {
@@ -133,7 +133,7 @@ func renderRelationConfigSection(
 					saveProp(next)
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 	})
 
 	limitOne := cfg.LimitOne
@@ -149,7 +149,7 @@ func renderRelationConfigSection(
 	ui.Column().Style(style.Gap(6), style.Padding(6), style.Radius(7), style.Background(pal.Surface)).Children(func() {
 		ui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 			ui.Text(i18n.T("双向关联")).Style(style.FontSize(12.5), style.FontWeight(600), style.TextColor(pal.Text))
-			if cfg.SyncedPropID != "" {
+			if st.Store.GoesBothWays(prop, dbs) {
 				bg, fg := TagColors(pal.Dark, "green")
 				ui.Box().Style(style.Padding(2, 7), style.Radius(5), style.Background(bg)).Children(func() {
 					ui.Text(i18n.T("已同步")).Style(style.FontSize(11), style.FontWeight(500), style.TextColor(fg))
@@ -160,12 +160,16 @@ func renderRelationConfigSection(
 			Placeholder(i18n.T("对端属性名称…")).Label(i18n.T("对端属性名称")).
 			Style(style.Height(30), style.Padding(4, 8), style.Radius(6), style.Background(pal.Paper), style.BorderWidth(1), style.BorderColor(pal.Border), style.TextColor(pal.Text))
 		ui.PrimaryButton(i18n.T("启用双向关联")).Key("cfg-rel-sync").Style(style.Height(28), style.Padding(0, 12)).OnClick(func() {
-			if _, err := st.Store.SetupTwoWayRelation(prop.ID, cfg.TargetDB, st.EditRelationBackName); err != nil {
-				if opts.OnNotify != nil {
-					opts.OnNotify(err.Error())
+			_, err := st.Store.SetupTwoWayRelation(prop.ID, cfg.TargetDB, st.EditRelationBackName)
+			if err == nil {
+				var linked []string
+				linked, err = st.Store.FillSyncedRelation(prop.ID)
+				if opts.OnChanged != nil {
+					opts.OnChanged(linked)
 				}
-			} else if opts.OnChanged != nil {
-				opts.OnChanged(nil)
+			}
+			if err != nil && opts.OnNotify != nil {
+				opts.OnNotify(err.Error())
 			}
 		})
 	})
@@ -210,7 +214,7 @@ func renderRollupConfigSection(
 	ui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 		ui.Text(i18n.T("关联属性")).Style(style.FontSize(12.5), style.TextColor(pal.Text))
 		rb := ui.Button(relName).Key("cfg-ro-rel").Style(style.Height(28), style.Padding(0, 10))
-		rb.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(rb, func(m *dbMenu) {
 			if len(relProps) == 0 {
 				m.Item(i18n.T("暂无关联属性")).Disabled(true)
 				return
@@ -227,7 +231,7 @@ func renderRollupConfigSection(
 					saveProp(next)
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 	})
 
 	var targetProps []database.Property
@@ -252,7 +256,7 @@ func renderRollupConfigSection(
 	ui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 		ui.Text(i18n.T("目标属性")).Style(style.FontSize(12.5), style.TextColor(pal.Text))
 		tb := ui.Button(targetName).Key("cfg-ro-tgt").Style(style.Height(28), style.Padding(0, 10))
-		tb.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(tb, func(m *dbMenu) {
 			if len(targetProps) == 0 {
 				m.Item(i18n.T("请先配置关联属性")).Disabled(true)
 				return
@@ -269,7 +273,7 @@ func renderRollupConfigSection(
 					saveProp(next)
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 	})
 
 	rollupAggs := []database.AggregationType{
@@ -293,7 +297,7 @@ func renderRollupConfigSection(
 	ui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 		ui.Text(i18n.T("计算方式")).Style(style.FontSize(12.5), style.TextColor(pal.Text))
 		ab := ui.Button(aggregationLabel(rcfg.Calculate)).Key("cfg-ro-agg").Style(style.Height(28), style.Padding(0, 10))
-		ab.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(ab, func(m *dbMenu) {
 			for _, agg := range rollupAggs {
 				cand := agg
 				m.Item(aggregationLabel(cand)).Checked(cand == rcfg.Calculate).OnClick(func() {
@@ -306,7 +310,7 @@ func renderRollupConfigSection(
 					saveProp(next)
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 	})
 }
 
@@ -425,7 +429,7 @@ func renderNumberFormatSection(
 	ui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 		ui.Text(i18n.T("数字格式")).Style(style.FontSize(12.5), style.TextColor(pal.Text))
 		fb := ui.Button(fmtLabel).Key("cfg-num-fmt").Style(style.Height(26), style.Padding(0, 8))
-		fb.PopoverMenuButton(func(m *ui.Menu) {
+		dbMenuButton(fb, func(m *dbMenu) {
 			for _, f := range formats {
 				cand := f
 				m.Item(cand.label).Checked(nc.Format == cand.id).OnClick(func() {
@@ -436,7 +440,7 @@ func renderNumberFormatSection(
 					saveProp(next)
 				})
 			}
-		}, dbGlassMenuBtnOptions())
+		})
 	})
 
 	styles := []struct{ id, label string }{

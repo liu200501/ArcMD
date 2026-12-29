@@ -2,9 +2,11 @@ package vault
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -524,5 +526,64 @@ func TestDocSubdirAssetsHelpersAndCustomAssetsName(t *testing.T) {
 	// ignoreBase lets a rename/check exclude a known file.
 	if _, _, ok := ExclusiveDocSubdirAssets(root, "notes/Plan.md", "images", "plan.arcmd"); !ok {
 		t.Fatal("ExclusiveDocSubdirAssets should succeed when sibling is ignored")
+	}
+}
+
+func TestRewrite(t *testing.T) {
+	root := t.TempDir()
+	if changed, err := Rewrite(root, "Note.md", replacing("a", "b")); changed || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a missing document: %v, %v", changed, err)
+	}
+	if err := Write(root, "Note.md", "a a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		old, new, text string
+		changed        bool
+	}{{"b", "c", "a a", false}, {"a", "b", "b b", true}} {
+		if changed, err := Rewrite(root, "Note.md", replacing(step.old, step.new)); changed != step.changed || err != nil {
+			t.Fatalf("%q for %q: %v, %v", step.new, step.old, changed, err)
+		}
+		if text, err := Read(root, "Note.md"); text != step.text || err != nil {
+			t.Fatalf("the document has %q, %v", text, err)
+		}
+	}
+	refused := errors.New("no")
+	if changed, err := Rewrite(root, "Note.md", func(string) (string, error) { return "c", refused }); changed || err != refused {
+		t.Fatalf("a refused change: %v, %v", changed, err)
+	}
+	if text, _ := Read(root, "Note.md"); text != "b b" {
+		t.Fatalf("the document has %q", text)
+	}
+}
+
+func replacing(old, new string) func(string) (string, error) {
+	return func(text string) (string, error) { return strings.ReplaceAll(text, old, new), nil }
+}
+
+// A name under which records wait for a deleted database is not unused. Under
+// its own name a copied database may come to its records.
+func TestDatabaseNameWithRecords(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"Work/Tasks/a.md", "Work/Tasks 3/b.md", "Tasks.db.md"} {
+		if err := Write(root, rel, "# It\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(root, "Work", "Tasks 4"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Work/Tasks 2.db.md", "Work/Tasks 4.db.md"} {
+		if rel, err := CreateFile(root, "Work", "Tasks", ExtDatabase, "# It\n"); err != nil || rel != want {
+			t.Fatalf("created %q, %v, want %s", rel, err, want)
+		}
+	}
+	if rel, err := CreateFile(root, "Work", "Tasks", ".md", "# It\n"); err != nil || rel != "Work/Tasks.md" {
+		t.Fatalf("the page is %q, %v", rel, err)
+	}
+	for _, want := range []string{"Work/Tasks.db.md", "Work/Tasks 5.db.md"} {
+		if rel, err := Copy(root, "Tasks.db.md", "Work"); err != nil || rel != want {
+			t.Fatalf("copied to %q, %v, want %s", rel, err, want)
+		}
 	}
 }

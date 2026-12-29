@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -17,12 +18,14 @@ import (
 type Font struct {
 	Family, Features string
 	Size, LineHeight float32
+	LetterSpacing    float32
 	Weight           int
 	Italic           bool
 }
 
 func (f Font) Style() style.Attr {
 	return style.Of(style.Font(f.Family), style.FontSize(f.Size), style.LineHeight(f.LineHeight),
+		style.LetterSpacing(f.LetterSpacing),
 		style.FontWeight(style.Weight(f.Weight)), style.Italic(f.Italic), style.FontFeatures(f.Features))
 }
 
@@ -97,8 +100,80 @@ func ShapeRichText(spans []ui.Span, font style.Attr, width float32) *TextLayout 
 	return ShapeRichTextWith(spans, font, ui.TextShape{Width: width})
 }
 
+// MyGo can mistake a whole line of Han text and formulas for one word.
+// Leave explicit line breaks to its per-paragraph wrapper.
+func checkPrettyTail(spans []ui.Span) bool {
+	candidate := false
+	for _, span := range spans {
+		for _, r := range span.Text {
+			switch r {
+			case '\r', '\n', '\u2028', '\u2029':
+				return false
+			case '\ufffc':
+				candidate = true
+			default:
+				if !candidate && r >= utf8.RuneSelf && unicode.Is(unicode.Han, r) {
+					candidate = true
+				}
+			}
+		}
+	}
+	return candidate
+}
+
+func wrapSpace(r rune) bool { return r != '\u00a0' && unicode.IsSpace(r) }
+
+// Only spaces between words can move the break earlier.
+func hasEarlierBreak(line []rune) bool {
+	for len(line) > 0 && wrapSpace(line[len(line)-1]) {
+		line = line[:len(line)-1]
+	}
+	for i := 1; i < len(line); i++ {
+		if wrapSpace(line[i]) && !wrapSpace(line[i-1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Count Han characters and objects separately, but not trailing punctuation.
+func orphanTail(line []rune) bool {
+	units, inWord, visible := 0, false, false
+	for _, r := range line {
+		if wrapSpace(r) {
+			inWord = false
+			continue
+		}
+		visible = true
+		switch {
+		case r == '\ufffc' || unicode.Is(unicode.Han, r):
+			units++
+			inWord = false
+		case !inWord && (unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsSymbol(r)):
+			units++
+			inWord = true
+		}
+		if units > 1 {
+			return false
+		}
+	}
+	return visible
+}
+
 func ShapeRichTextWith(spans []ui.Span, font style.Attr, shape ui.TextShape) *TextLayout {
+	checkTail := shape.Pretty && !shape.Balance && shape.Width > 0 && checkPrettyTail(spans)
+	if checkTail {
+		shape.Pretty = false
+	}
 	geometry := ui.ShapeRichTextWith(spans, font, shape)
+	if checkTail && len(geometry.Lines) > 1 {
+		last := geometry.Lines[len(geometry.Lines)-1]
+		prev := geometry.Lines[len(geometry.Lines)-2]
+		if orphanTail(geometry.Runes[last.Start:last.End]) && hasEarlierBreak(geometry.Runes[prev.Start:prev.End]) {
+			shape.Pretty = true
+			geometry = ui.ShapeRichTextWith(spans, font, shape)
+		}
+	}
 	plain := true
 	for _, sp := range spans {
 		if sp.Style != (style.Attr{}) || sp.ObjectWidth > 0 {
@@ -178,6 +253,28 @@ func (l *TextLayout) Lines() []TextLine {
 		}
 	}
 	return out
+}
+
+// TextBetween returns the text of the lines that show between two heights.
+func (l *TextLayout) TextBetween(top, bottom float32) ui.TextInputRange {
+	lines := native(l).Lines
+	first := sort.Search(len(lines), func(i int) bool { return lines[i].Y+lines[i].Height > top })
+	end := sort.Search(len(lines), func(i int) bool { return lines[i].Y >= bottom })
+	if first >= end {
+		return ui.TextInputRange{}
+	}
+	return ui.TextInputRange{Start: l.utf16Index(lines[first].Start), End: l.utf16Index(lines[end-1].End)}
+}
+
+// LineOf returns the bounds of the line that the text at offset is on.
+func (l *TextLayout) LineOf(offset int) ui.Rect {
+	lines := native(l).Lines
+	if len(lines) == 0 {
+		return ui.Rect{}
+	}
+	at := l.runeOffset(offset)
+	line := lines[max(0, sort.Search(len(lines), func(i int) bool { return lines[i].Start > at })-1)]
+	return ui.Rect{X: line.X, Y: line.Y, W: line.Width, H: line.Height}
 }
 
 func (l *TextLayout) Caret(offset int) ui.Rect {
@@ -633,6 +730,129 @@ func (l *TextLayout) DrawForeground(p *ui.Painter, x, y float32, ink style.Color
 		return
 	}
 	p.TextSpans(native(l), l.spans, x, y, ink)
+}
+
+// DrawForegroundTinted paints l's foreground glyphs like DrawForeground while
+// recoloring the UTF-16 ranges (in l's coordinate space) to tint without
+// reshaping the layout.
+func (l *TextLayout) DrawForegroundTinted(p *ui.Painter, x, y float32, ink, tint style.Color, ranges []ui.TextInputRange) {
+	if l == nil {
+		return
+	}
+	if len(ranges) == 0 || l.length == 0 {
+		l.DrawForeground(p, x, y, ink)
+		return
+	}
+	type runeRange struct{ start, end int }
+	merged := make([]runeRange, 0, len(ranges))
+	for _, r := range ranges {
+		a, z := min(r.Start, r.End), max(r.Start, r.End)
+		r0 := l.runeIndex(a, false)
+		r1 := l.runeIndex(z, true)
+		if r0 < r1 {
+			merged = append(merged, runeRange{r0, r1})
+		}
+	}
+	if len(merged) == 0 {
+		l.DrawForeground(p, x, y, ink)
+		return
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].start != merged[j].start {
+			return merged[i].start < merged[j].start
+		}
+		return merged[i].end < merged[j].end
+	})
+	compacted := merged[:0]
+	for _, rr := range merged {
+		if n := len(compacted); n > 0 && rr.start <= compacted[n-1].end {
+			compacted[n-1].end = max(compacted[n-1].end, rr.end)
+		} else {
+			compacted = append(compacted, rr)
+		}
+	}
+	if len(compacted) == 1 && compacted[0].start == 0 && compacted[0].end >= l.length {
+		if l.plain {
+			p.Text(native(l), x, y, tint)
+			return
+		}
+		l.initBackgrounds()
+		base := l.spans
+		if l.bgReady {
+			base = l.fgSpans
+		}
+		tinted := make([]ui.Span, len(base))
+		for i, sp := range base {
+			sp.Style = style.Of(sp.Style, style.TextColor(tint), style.DecorationColor(tint))
+			tinted[i] = sp
+		}
+		p.TextSpans(native(l), tinted, x, y, tint)
+		return
+	}
+	l.initBackgrounds()
+	base := l.spans
+	if l.bgReady {
+		base = l.fgSpans
+	}
+	if len(base) == 0 {
+		base = []ui.Span{{Text: string(native(l).Runes)}}
+	}
+	out := make([]ui.Span, 0, len(base)+len(compacted)*2)
+	pos := 0
+	ri := 0
+	for _, sp := range base {
+		rc := utf8.RuneCountInString(sp.Text)
+		if rc == 0 {
+			out = append(out, sp)
+			continue
+		}
+		end := pos + rc
+		for ri < len(compacted) && compacted[ri].end <= pos {
+			ri++
+		}
+		if ri >= len(compacted) || compacted[ri].start >= end {
+			out = append(out, sp)
+			pos = end
+			continue
+		}
+		cur := pos
+		bytePos := 0
+		advanceBytes := func(targetRune int) int {
+			for cur < targetRune && bytePos < len(sp.Text) {
+				_, sz := utf8.DecodeRuneInString(sp.Text[bytePos:])
+				bytePos += sz
+				cur++
+			}
+			return bytePos
+		}
+		for cur < end {
+			for ri < len(compacted) && compacted[ri].end <= cur {
+				ri++
+			}
+			if ri >= len(compacted) || compacted[ri].start >= end {
+				piece := sp
+				piece.Text = sp.Text[bytePos:]
+				out = append(out, piece)
+				break
+			}
+			if cur < compacted[ri].start {
+				b0 := bytePos
+				b1 := advanceBytes(min(end, compacted[ri].start))
+				piece := sp
+				piece.Text = sp.Text[b0:b1]
+				out = append(out, piece)
+				continue
+			}
+			b0 := bytePos
+			b1 := advanceBytes(min(end, compacted[ri].end))
+			piece := sp
+			piece.Text = sp.Text[b0:b1]
+			piece.Style = style.Of(piece.Style, style.TextColor(tint), style.DecorationColor(tint))
+			out = append(out, piece)
+		}
+		pos = end
+	}
+	p.TextSpans(native(l), out, x, y, ink)
 }
 
 func (l *TextLayout) Draw(p *ui.Painter, x, y float32, ink style.Color) {

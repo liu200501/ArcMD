@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/mermaid"
 	"github.com/Ciao1019/ArcMD/internal/pdf"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	"github.com/egoist/mygo/ui"
@@ -229,7 +230,7 @@ func TestMermaidErrorStaysVisibleAndInsertHelpers(t *testing.T) {
 		t.Fatalf("InsertMermaidSequence did not insert and focus block: blocks=%+v editing=%q", e3.Doc.Blocks, e3.mermaidEditing)
 	}
 	for _, it := range turnItems(document.NewBlock("paragraph", "hi")) {
-		if it.kind == "mermaid-flow" || it.kind == "mermaid-seq" || it.kind == "mermaid-state" || it.kind == "mermaid-timeline" || it.kind == "mermaid-er" {
+		if strings.HasPrefix(it.kind, "mermaid-") {
 			t.Fatalf("mermaid insert item %q leaked into turnItems", it.kind)
 		}
 	}
@@ -536,5 +537,149 @@ func TestTallSequenceDiagramRendersFullWidthAndZoomPreview(t *testing.T) {
 	ePrint.Paginate(Options{Width: 794, Theme: ui.LightTheme()}, 1027)
 	if ePrint.rows[0].mermaid.H*ePrint.rows[0].mermaidScale > 851 {
 		t.Fatalf("printed diagram exceeded A4 height cap: %.1f", ePrint.rows[0].mermaid.H*ePrint.rows[0].mermaidScale)
+	}
+}
+
+func TestMermaidDataChartsInsertRenderPDFAndPNG(t *testing.T) {
+	cases := []struct {
+		kind   string
+		title  string
+		insert func(*Editor)
+	}{
+		{"sankey", "桑基图", (*Editor).InsertMermaidSankey},
+		{"pie", "饼图", (*Editor).InsertMermaidPie},
+		{"quadrant", "四象限图", (*Editor).InsertMermaidQuadrant},
+		{"xychart", "柱状折线图", (*Editor).InsertMermaidXYChart},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.kind, func(t *testing.T) {
+			e, tt := newTester("")
+			focus(e, tt)
+			tc.insert(e)
+			tt.Frame()
+			if len(e.rows) == 0 || !isMermaidBlock(e.Doc.Blocks[0]) {
+				t.Fatalf("insert %s did not create mermaid block", tc.kind)
+			}
+			r := e.rows[0]
+			if r.mermaid == nil || r.mermaidErr != "" {
+				t.Fatalf("insert %s failed to parse: err=%q", tc.kind, r.mermaidErr)
+			}
+			if r.mermaid.Kind != tc.kind {
+				t.Fatalf("insert %s kind = %q, want %q", tc.kind, r.mermaid.Kind, tc.kind)
+			}
+
+			// Open lightbox preview and verify localized diagram title.
+			if !e.openMermaidPreview(e.Doc.Blocks[0].ID) {
+				t.Fatalf("openMermaidPreview failed for %s", tc.kind)
+			}
+			tt.Frame()
+			if !e.mermaidViewer.open || e.mermaidViewer.title != tc.title {
+				t.Fatalf("viewer title = %q (open=%v), want %q", e.mermaidViewer.title, e.mermaidViewer.open, tc.title)
+			}
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+
+			// Vector PDF export.
+			md := "```mermaid\n" + e.Doc.Blocks[0].Text() + "\n```\n"
+			pdfEd := New(md)
+			opts := Options{Width: 700, Theme: ui.LightTheme()}
+			tops := pdfEd.Paginate(opts, 1027)
+			if len(tops) == 0 {
+				t.Fatalf("Paginate returned 0 pages for %s", tc.kind)
+			}
+			var pdfBuf bytes.Buffer
+			pw := pdf.NewWriter(&pdfBuf, tc.kind)
+			for i, top := range tops {
+				bottom := top + 1027
+				if i+1 < len(tops) {
+					bottom = tops[i+1]
+				}
+				vp := pw.NewVectorPage(pdf.A4Width, pdf.A4Height)
+				pdfEd.ExportVectorPage(vp, opts, top, bottom, i, len(tops), tops, 794, 1123, 48)
+				if err := pw.FinishVectorPage(vp); err != nil {
+					t.Fatalf("FinishVectorPage(%s): %v", tc.kind, err)
+				}
+			}
+			if err := pw.Close(); err != nil {
+				t.Fatalf("pdf Close(%s): %v", tc.kind, err)
+			}
+			if pdfBuf.Len() < 400 || !bytes.HasPrefix(pdfBuf.Bytes(), []byte("%PDF-")) {
+				t.Fatalf("unexpected vector PDF for %s: len=%d", tc.kind, pdfBuf.Len())
+			}
+
+			// Offscreen PNG export in both light and dark modes.
+			for _, theme := range []*ui.Theme{ui.LightTheme(), ui.DarkTheme()} {
+				pngBytes, pwDIP, phDIP, err := RenderMermaidPNG(e.Doc.Blocks[0].Text(), 700, theme, Page{}, 2)
+				if err != nil || len(pngBytes) < 200 || pwDIP <= 0 || phDIP <= 0 {
+					t.Fatalf("RenderMermaidPNG(%s, dark=%v) failed: len=%d size=%.1fx%.1f err=%v", tc.kind, theme.Dark, len(pngBytes), pwDIP, phDIP, err)
+				}
+			}
+
+			// HTML/SVG export (both light and dark inline SVGs with localized aria-label).
+			htmlOut := ExportHTMLPage(e.Doc, HTMLTheme{
+				Light: HTMLStyle{Theme: ui.LightTheme()},
+				Dark:  HTMLStyle{Theme: ui.DarkTheme()},
+			})
+			if !strings.Contains(htmlOut, "<svg") || !strings.Contains(htmlOut, `aria-label="`+tc.title+`"`) {
+				t.Fatalf("ExportHTMLPage(%s) missing embedded SVG or aria-label %q", tc.kind, tc.title)
+			}
+		})
+	}
+}
+
+func TestMermaidSankeyTitleDoesNotFadeOnHover(t *testing.T) {
+	src := "---\ntitle: 能源流向总览\n---\nsankey\nSolar,Grid,100\nGrid,Homes,60\nGrid,Export,40\n"
+	diag, err := mermaid.ParseAndLayout(src, nil)
+	if err != nil {
+		t.Fatalf("ParseAndLayout sankey failed: %v", err)
+	}
+	var titleLb *mermaid.LabelOp
+	for i := range diag.Labels {
+		if diag.Labels[i].Text == "能源流向总览" {
+			titleLb = &diag.Labels[i]
+			break
+		}
+	}
+	if titleLb == nil {
+		t.Fatal("missing sankey title label")
+	}
+	theme := ui.LightTheme()
+	pg := Page{}
+	base := flowInk(titleLb.Ink, theme, &pg)
+	hovered := flowLabelInk(&diag, titleLb, theme, &pg, flowFocus{node: 1, amount: 1}, flowNeighbours(&diag, 1))
+	if hovered != base {
+		t.Fatalf("diagram title dimmed during node hover: got %v, want %v", hovered, base)
+	}
+}
+
+func TestMermaidSlashMenuSearchKeywords(t *testing.T) {
+	e, _ := newTester("")
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"柱状图", "mermaid-xychart"},
+		{"折线图", "mermaid-xychart"},
+		{"zhuzhuangtu", "mermaid-xychart"},
+		{"zhexiantu", "mermaid-xychart"},
+		{"zhuzhuangzhe", "mermaid-xychart"},
+		{"zzt", "mermaid-xychart"},
+		{"桑基图", "mermaid-sankey"},
+		{"饼图", "mermaid-pie"},
+		{"四象限图", "mermaid-quadrant"},
+	} {
+		e.slashQuery = tc.query
+		entries := e.slashEntries()
+		found := false
+		for _, ent := range entries {
+			if ent.item.kind == tc.want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("slash query %q did not match %q", tc.query, tc.want)
+		}
 	}
 }

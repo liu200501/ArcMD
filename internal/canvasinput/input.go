@@ -29,11 +29,14 @@ type Event struct {
 	Mods                        ui.Modifiers
 	Repeat                      bool
 	X, Y, DX, DY, Scale         float32
+	Window                      ui.Point
+	HasWindow                   bool
 	Button, Clicks              int
 	Canceled, Precise, Momentum bool
 	Pressure                    float32
 	Pointer                     ui.PointerType
 	Text                        string
+	EventTime                   float64
 	Time                        time.Time
 }
 
@@ -67,8 +70,8 @@ func (h Handler) PointerEvents(el ui.Element) {
 		case ui.PointerRelease, ui.PointerCancel:
 			kind = PointerUp
 		}
-		h.dispatch(el, Event{Kind: kind, X: p.X, Y: p.Y, Button: p.Button, Clicks: p.Clicks, Mods: p.Mods,
-			Canceled: p.Kind == ui.PointerCancel, Pointer: p.Pointer, Pressure: p.Pressure})
+		h.dispatch(el, Event{Kind: kind, X: p.X, Y: p.Y, Window: p.Window, HasWindow: true, Button: p.Button, Clicks: p.Clicks, Mods: p.Mods,
+			Canceled: p.Kind == ui.PointerCancel, Pointer: p.Pointer, Pressure: p.Pressure, EventTime: p.Time})
 	})
 	el.OnPointerMove(func(x, y float32) {
 		h.dispatch(el, Event{Kind: PointerMove, Button: -1, X: x, Y: y, Mods: ui.Current().Modifiers()})

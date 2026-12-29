@@ -1,16 +1,20 @@
 package app
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/cards"
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
+	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/fuzzy"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/search"
@@ -22,7 +26,7 @@ import (
 )
 
 // Links between documents are [[Name]] in their text (package wiki): ⌘-click
-// opens the document named, or makes it when there is none; typing [[
+// opens a resolved page, or creates a missing bare name. Typing [[
 // offers the documents; below each document are the ones linking to it;
 // renaming a document renames the links to it.
 
@@ -75,37 +79,37 @@ func b2i(b bool) int {
 // findNamed resolves relative to the document's own space, even when a
 // favorite is displayed in another space. Other spaces keep their saved order.
 func (a *App) findNamed(name string) (*space.Space, string, bool) {
-	id := a.state.ActiveSpace().ID
 	if a.doc != nil {
-		id = a.doc.space.ID
+		return a.findWiki(a.doc.space.ID, a.doc.rel, name)
 	}
-	return a.findNamedFrom(id, name)
+	return a.findNamedFrom(a.state.ActiveSpace().ID, name)
 }
 
 func (a *App) findNamedFrom(id, name string) (*space.Space, string, bool) {
-	var candidates []place
-	a.eachDoc(func(sp *space.Space, n *vault.Node) bool {
-		if wiki.Same(n.Title(), name) {
-			candidates = append(candidates, place{sp.ID, n.Path})
-		}
-		return true
-	})
-	priority := func(spaceID string) int {
-		if spaceID == id {
-			return -1
-		}
-		return slices.IndexFunc(a.state.Spaces, func(sp *space.Space) bool { return sp.ID == spaceID })
+	return a.findWiki(id, "", name)
+}
+
+func (a *App) wikiCandidates(name string) []wiki.Page {
+	base := path.Base(strings.TrimSpace(name))
+	var pages []wiki.Page
+	for _, sp := range a.state.Spaces {
+		nodes, _ := a.treeOf(sp)
+		visitDocNodes(nodes, func(n *vault.Node) bool {
+			if wiki.Same(n.Title(), base) || wiki.Same(path.Base(n.Path), base) {
+				pages = append(pages, wiki.Page{Space: sp.ID, Path: n.Path, Title: n.Title()})
+			}
+			return true
+		})
 	}
-	slices.SortFunc(candidates, func(x, y place) int {
-		if d := priority(x.space) - priority(y.space); d != 0 {
-			return d
-		}
-		return strings.Compare(x.rel, y.rel)
-	})
-	if len(candidates) == 0 {
+	return pages
+}
+
+func (a *App) findWiki(id, sourcePath, name string) (*space.Space, string, bool) {
+	p, ok := wiki.Resolve(a.wikiCandidates(name), id, sourcePath, name)
+	if !ok {
 		return nil, "", false
 	}
-	return a.state.Get(candidates[0].space), candidates[0].rel, true
+	return a.state.Get(p.Space), p.Path, true
 }
 
 // renameSources captures resolution before the file name changes. Identical
@@ -119,11 +123,15 @@ func (a *App) renameSources(sp *space.Space, rel string) map[string]bool {
 	return allowed
 }
 
-// openWiki opens the document a [[link]] names, or makes it beside the
-// open document when there is none.
+// Only a bare link can create a document. A missing path must never be
+// sanitized into an unrelated filename beside the current document.
 func (a *App) openWiki(name string) {
 	if sp, rel, ok := a.findNamed(name); ok {
 		a.openAnywhere(sp.ID, rel)
+		return
+	}
+	if strings.ContainsAny(name, `/\`) {
+		a.notify("找不到文档「%s」。", name)
 		return
 	}
 	a.newDocNamed(a.currentDir(), name)
@@ -167,40 +175,95 @@ func (a *App) wikiSuggest(typed string) []editor.WikiItem {
 
 func (a *App) wikiSuggestFor(d *document, typed string) []editor.WikiItem {
 	type scored struct {
-		item  editor.WikiItem
-		score int
+		page      wiki.Page
+		spaceName string
+		score     int
+	}
+	sourceID, sourcePath := a.state.ActiveSpace().ID, ""
+	if d != nil {
+		sourceID, sourcePath = d.space.ID, d.rel
 	}
 	var out []scored
-	seen := map[string]bool{}
-	self := ""
-	if d != nil {
-		self = d.title()
+	var exactCandidates []wiki.Page
+	groups := map[string][]wiki.Page{}
+	priority := map[string]int{}
+	for i, sp := range a.state.Spaces {
+		priority[sp.ID] = i
+	}
+	priority[sourceID] = -1
+	byPath := strings.Contains(typed, "/")
+	base := path.Base(typed)
+	query := strings.TrimPrefix(typed, "/")
+	if strings.HasPrefix(typed, "//") {
+		query = typed
+	}
+	if strings.HasPrefix(typed, "./") || strings.HasPrefix(typed, "../") {
+		query = path.Join(path.Dir(sourcePath), typed)
 	}
 	a.eachDoc(func(sp *space.Space, n *vault.Node) bool {
-		title := n.Title()
-		key := strings.ToLower(title)
-		if seen[key] || wiki.Same(title, self) && typed == "" {
-			return true
+		p := wiki.Page{Space: sp.ID, Path: n.Path, Title: n.Title()}
+		score := 0
+		subject := p.Title
+		switch {
+		case strings.HasPrefix(typed, "//"):
+			subject = "//" + p.Space + "/" + p.Path
+		case byPath || wiki.Same(typed, path.Base(p.Path)):
+			subject = p.Path
 		}
-		s := 0
-		if typed != "" {
+		if query != "" {
 			var ok bool
-			if s, ok = fuzzy.Score(typed, title); !ok {
+			score, ok = fuzzy.Score(query, subject)
+			if !ok {
 				return true
 			}
 		}
-		seen[key] = true
-		hint := sp.Name
-		if dir := path.Dir(n.Path); dir != "." {
-			hint += " / " + dir
+		if (byPath && wiki.Same(base, p.Title)) || wiki.Same(base, path.Base(p.Path)) {
+			exactCandidates = append(exactCandidates, p)
 		}
-		out = append(out, scored{editor.WikiItem{Name: title, Hint: hint}, s})
+		key := wiki.Key(p.Title)
+		groups[key] = append(groups[key], p)
+		if typed == "" && p.Space == sourceID && p.Path == sourcePath {
+			return true
+		}
+		out = append(out, scored{p, sp.Name, score})
 		return true
 	})
-	slices.SortStableFunc(out, func(x, y scored) int { return y.score - x.score })
+	exact, _ := wiki.Resolve(exactCandidates, sourceID, sourcePath, typed)
+	slices.SortStableFunc(out, func(x, y scored) int {
+		if d := b2i(y.page == exact) - b2i(x.page == exact); d != 0 {
+			return d
+		}
+		if x.score != y.score {
+			return y.score - x.score
+		}
+		if x.page.Space == y.page.Space {
+			return strings.Compare(x.page.Path, y.page.Path)
+		}
+		return priority[x.page.Space] - priority[y.page.Space]
+	})
 	items := make([]editor.WikiItem, 0, 8)
 	for _, s := range out[:min(len(out), 8)] {
-		items = append(items, s.item)
+		p := s.page
+		item := editor.WikiItem{Name: p.Title, Hint: s.spaceName}
+		if dir := path.Dir(p.Path); dir != "." {
+			item.Hint += " / " + dir
+		}
+		group := groups[wiki.Key(p.Title)]
+		if len(group) > 1 || byPath || wiki.Same(typed, path.Base(p.Path)) {
+			item.Target = p.Reference(group, sourceID, sourcePath)
+			if p == exact {
+				item.Target = typed
+			}
+			if slices.ContainsFunc(group, func(other wiki.Page) bool {
+				return other != p && other.Space == p.Space && wiki.Same(other.Stem(), p.Stem())
+			}) {
+				item.Hint += " / " + path.Base(p.Path)
+			}
+		}
+		if p.Space == sourceID && !wiki.Holds(item.LinkTarget()) {
+			item.URL = docRelativeURL(parentDir(sourcePath), p.Path)
+		}
+		items = append(items, item)
 	}
 	return items
 }
@@ -217,8 +280,8 @@ func (a *App) openTag(tag string) {
 // live is the open document as search sees it.
 func (a *App) live() *search.Live {
 	if d := a.doc; d != nil && d.loadErr == nil {
-		text, spans := d.plainTextAndCodeSpans()
-		return &search.Live{Space: d.space.ID, Path: d.rel, Text: text, CodeSpans: spans}
+		live := d.searchLive()
+		return &live
 	}
 	return nil
 }
@@ -356,16 +419,18 @@ func (a *App) pageFooterFor(d *document) {
 		rev                      uint64
 		location                 place
 		blank, dark, noBacklinks bool
+		shade                    shade
 	}
 	ui.DynamicOn(func() footer {
 		a.watchModel()
 		data := a.settledFooter(d)
-		return footer{data.liveRevision, data.location, d.ed.Blank(), a.paperDark, a.prefs != nil && a.prefs.HideBacklinks}
+		return footer{data.liveRevision, data.location, d.ed.Blank(), a.paperDarkForDoc(d), a.prefs != nil && a.prefs.HideBacklinks, a.paperShade}
 	}, func(footer) { a.drawPageFooter(d) })
 }
 
 func (a *App) drawPageFooter(d *document) {
-	pg := pageStyle(a.paperDark)
+	dark := a.paperDarkForDoc(d)
+	pg := pageStyle(dark)
 	data := &d.footer
 	tags, hits := data.tags, data.hits
 	hideBacklinks := a.prefs != nil && a.prefs.HideBacklinks
@@ -381,7 +446,7 @@ func (a *App) drawPageFooter(d *document) {
 			ui.Row().Key("page-tags").Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				ui.Icon(iconHash).Style(style.FontSize(14), style.TextColor(style.Palette.TextMuted))
 				for _, tag := range tags {
-					bs := a.tagBadgeFor(d, tag, a.paperDark)
+					bs := a.tagBadgeFor(d, tag, dark)
 					bg := bs.Fill
 					chip := ui.ButtonBase().Key("tag:"+tag).Style(style.Height(24), style.PaddingStart(9), style.PaddingEnd(10), style.Gap(5), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(i18n.T("标签 ") + tag)
 					chip.Style(style.Hover(style.Background(bs.HoverFill)))
@@ -430,7 +495,7 @@ func (a *App) drawPageFooter(d *document) {
 			menuItem(m, iconEyeOff, i18n.T("隐藏底部反向链接")).OnClick(hideBacklinksAction)
 		})
 		if len(hits) == 0 {
-			ui.Text(i18n.T("还没有文档链接到这里。在其他文档中输入 [[ 即可链接到「")+d.title()+"」。").Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted.Alpha(0.8)))
+			ui.Text(fmt.Sprintf(i18n.T("还没有文档链接到这里。在其他文档中输入 [[ 即可链接到「%s」。"), d.title())).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted.Alpha(0.8)))
 			return
 		}
 		for _, h := range hits {
@@ -485,108 +550,198 @@ func (a *App) relink(from, to string, allowed map[string]bool) {
 	if wiki.Same(from, to) || from == "" || to == "" {
 		return
 	}
-	pairsBySpace := map[string][][2]string{}
-	for spaceID, ok := range allowed {
-		if ok {
-			pairsBySpace[spaceID] = [][2]string{{from, to}}
+	a.relinkReferences(func(file place, targets []string) ([][2]string, []ordinaryLink) {
+		if allowed[file.space] && slices.ContainsFunc(targets, func(target string) bool { return wiki.Same(target, from) }) {
+			return [][2]string{{from, to}}, nil
 		}
-	}
-	if len(pairsBySpace) == 0 {
-		return
-	}
-	a.relinkSpacePairs(pairsBySpace, to)
+		return nil, nil
+	}, nil, to)
 }
 
-// relinkDoc updates wikilinks and note embeds referencing the document moved or
-// renamed from fromRel to toRel within sp. Path-based links (such as
-// [[Notes/Ref]] and [[Notes/Ref.md]]) are rewritten in sp and in any allowed
-// space that does not contain its own file at fromRel; bare title links
-// ([[Ref]]) follow titleAllowed to preserve same-title disambiguation.
-func (a *App) relinkDoc(sp *space.Space, fromRel, toRel string, titleAllowed map[string]bool) {
+// relinkDoc resolves references against the tree before the move. The same
+// spelling can refer to different files depending on the source directory.
+// With relocated, the ordinary links in what moved follow already.
+func (a *App) relinkDoc(sp *space.Space, fromRel, toRel string, titleAllowed map[string]bool, relocated bool) {
 	if sp == nil || fromRel == "" || toRel == "" || fromRel == toRel {
 		return
 	}
-	fromTitle := vault.Title(fromRel)
-	toTitle := vault.Title(toRel)
-	fromNoExt := strings.TrimSuffix(fromRel, vault.FileExt(fromRel))
-	toNoExt := strings.TrimSuffix(toRel, vault.FileExt(toRel))
-
-	var pathPairs [][2]string
-	addPathPair := func(from, to string) {
-		if from == "" || to == "" || wiki.Same(from, to) {
-			return
+	moves := vault.Moves{{From: fromRel, To: toRel}}
+	moved := newMovedFiles(sp, sp.Root, sp, sp.Root, moves)
+	folder := false
+	if info := statBelow(sp.Root, toRel); info != nil && info.IsDir() {
+		folder = allWent(sp.Root, moves)
+	}
+	previous := func(id, rel string) string {
+		if id == sp.ID && within(rel, toRel) {
+			return fromRel + rel[len(toRel):]
 		}
-		for _, p := range pathPairs {
-			if wiki.Same(p[0], from) {
-				return
+		return rel
+	}
+	before, after := wiki.Catalog{}, wiki.Catalog{}
+	for _, space := range a.state.Spaces {
+		nodes, _ := a.treeOf(space)
+		visitDocNodes(nodes, func(n *vault.Node) bool {
+			old := previous(space.ID, n.Path)
+			before.Add(wiki.Page{Space: space.ID, Path: old, Title: vault.Title(old)})
+			after.Add(wiki.Page{Space: space.ID, Path: n.Path, Title: n.Title()})
+			return true
+		})
+	}
+	a.relinkReferences(func(file place, targets []string) (pairs [][2]string, ordinary []ordinaryLink) {
+		source := previous(file.space, file.rel)
+		for _, target := range targets {
+			old, ok := before.Resolve(file.space, source, target)
+			if !ok {
+				continue
 			}
-		}
-		pathPairs = append(pathPairs, [2]string{from, to})
-	}
-	if strings.Contains(fromNoExt, "/") {
-		addPathPair(fromNoExt, toNoExt)
-	}
-	if vault.FileExt(fromRel) != "" {
-		addPathPair(fromRel, toRel)
-	}
-
-	hasTitleChange := fromTitle != "" && toTitle != "" && !wiki.Same(fromTitle, toTitle)
-
-	pairsBySpace := map[string][][2]string{}
-	addSpacePair := func(spaceID, from, to string) {
-		if from == "" || to == "" || wiki.Same(from, to) {
-			return
-		}
-		for _, p := range pairsBySpace[spaceID] {
-			if wiki.Same(p[0], from) {
-				return
+			dest := old
+			if old.Space == sp.ID && within(old.Path, fromRel) {
+				dest.Path = toRel + old.Path[len(fromRel):]
+				dest.Title = vault.Title(dest.Path)
+			} else if source == file.rel {
+				continue
 			}
-		}
-		pairsBySpace[spaceID] = append(pairsBySpace[spaceID], [2]string{from, to})
-	}
-
-	for _, p := range pathPairs {
-		addSpacePair(sp.ID, p[0], p[1])
-	}
-	for spaceID, ok := range titleAllowed {
-		if !ok {
-			continue
-		}
-		if spaceID != sp.ID {
-			if other := a.state.Get(spaceID); other != nil && !a.exists(other, fromRel) {
-				for _, p := range pathPairs {
-					addSpacePair(spaceID, p[0], p[1])
+			bare := !strings.Contains(target, "/") && wiki.Same(target, old.Title)
+			if bare && (!titleAllowed[file.space] || wiki.Same(old.Title, dest.Title)) {
+				continue
+			}
+			// Keep relative paths intact when both endpoints moved together.
+			resolves := func(t string) bool {
+				p, ok := after.Resolve(file.space, file.rel, t)
+				return ok && p == dest
+			}
+			if resolves(target) {
+				continue
+			}
+			next := dest.Title
+			if !bare {
+				next = dest.Stem()
+				if wiki.Same(path.Base(target), path.Base(old.Path)) {
+					next = dest.Path
+				}
+				switch {
+				case strings.HasPrefix(target, "//"):
+					next = "//" + dest.Space + "/" + next
+				case strings.HasPrefix(target, "/"):
+					next = "/" + next
+				case path.Dir(old.Path) == path.Dir(dest.Path):
+					next = target[:len(target)-len(path.Base(target))] + path.Base(next)
 				}
 			}
+			if !resolves(next) {
+				next = dest.Reference(after.Candidates(dest.Title), file.space, file.rel)
+			}
+			switch {
+			case wiki.Holds(next):
+				pairs = append(pairs, [2]string{target, next})
+			case dest.Space == file.space:
+				ordinary = append(ordinary, ordinaryLink{target, dest.Title, docRelativeURL(parentDir(file.rel), dest.Path)})
+			}
+			// An ordinary link has no address in another space. The name stays
+			// then, rather than mean another document.
 		}
-		if hasTitleChange {
-			addSpacePair(spaceID, fromTitle, toTitle)
+		return pairs, ordinary
+	}, func(file place, links, images []string) (map[string]string, map[string]string) {
+		source := previous(file.space, file.rel)
+		if file.space != sp.ID || sp.IsExternal() || relocated && source != file.rel {
+			return nil, nil
 		}
-	}
-	if len(pairsBySpace) == 0 {
-		return
-	}
-	a.relinkSpacePairs(pairsBySpace, toTitle)
+		if !folder {
+			// A single file that a document shows is up to relinkShown, or to
+			// relinkAttachments.
+			images = nil
+		}
+		return moved.links(source, file.rel, links), moved.images(source, file.rel, images)
+	}, vault.Title(toRel))
 }
 
-func (a *App) relinkSpacePairs(pairsBySpace map[string][][2]string, displayTo string) {
-	if len(pairsBySpace) == 0 {
-		return
-	}
-	namesBySpace := make(map[string][]string, len(pairsBySpace))
-	for spaceID, pairs := range pairsBySpace {
-		names := make([]string, 0, len(pairs))
-		for _, p := range pairs {
-			names = append(names, p[0])
+// ordinaryLink is what [[name]] is to be when no [[link]] can hold the name
+// that its document has now.
+type ordinaryLink struct{ name, title, url string }
+
+// ordinaryIn finds the [[names]] in text that links has ordinary ones for.
+// They keep their label and their heading.
+func ordinaryIn(text string, links []ordinaryLink) (found []model.ProseLink) {
+	for _, l := range wiki.Links(text) {
+		i := slices.IndexFunc(links, func(o ordinaryLink) bool { return wiki.Same(o.name, l.Target) })
+		if i < 0 {
+			continue
 		}
-		namesBySpace[spaceID] = names
+		name, label, _ := strings.Cut(text[l.Start+2:l.End-2], "|")
+		_, heading, _ := strings.Cut(name, "#")
+		url := links[i].url
+		if heading = strings.TrimSpace(heading); heading != "" {
+			url += "#" + escapeImagePath(heading)
+		}
+		found = append(found, model.ProseLink{Start: l.Start, End: l.End, Text: cmp.Or(strings.TrimSpace(label), links[i].title), URL: url})
+	}
+	return found
+}
+
+// renameLinks gives the [[links]] of d the names in pairs, and has ordinary
+// ones in place of others. It reports whether there were any.
+func (d *document) renameLinks(pairs [][2]string, ordinary []ordinaryLink) bool {
+	renamed := len(pairs) > 0 && d.ed.RenameInProse(func(s string) string {
+		out, _ := wiki.RenameMany(s, pairs)
+		return out
+	})
+	linked := len(ordinary) > 0 && d.ed.LinkInProse(func(s string) []model.ProseLink { return ordinaryIn(s, ordinary) })
+	return renamed || linked
+}
+
+// wikiTargets are the names that the links and embeds in text give.
+func wikiTargets(text string) (targets []string) {
+	if !strings.Contains(text, "[[") {
+		return nil
+	}
+	for _, l := range wiki.Links(text) {
+		targets = append(targets, l.Target)
+	}
+	for _, e := range wiki.Embeds(text) {
+		targets = append(targets, e.Target)
+	}
+	return targets
+}
+
+// relinkReferences changes the names that namesFor gives for those a document
+// has, or has ordinary links in their place, and the addresses that urlsFor
+// gives for those of its ordinary links and of its pictures. Without displayTo
+// it does not tell the user.
+func (a *App) relinkReferences(namesFor func(file place, targets []string) ([][2]string, []ordinaryLink), urlsFor func(file place, links, images []string) (map[string]string, map[string]string), displayTo string) {
+	if namesFor == nil {
+		namesFor = func(place, []string) ([][2]string, []ordinaryLink) { return nil, nil }
+	}
+	if urlsFor == nil {
+		urlsFor = func(place, []string, []string) (map[string]string, map[string]string) { return nil, nil }
+	}
+	stays := func(file place, refs noteReferences) bool {
+		links, images := urlsFor(file, refs.links, refs.images)
+		return len(links)+len(images) == 0
+	}
+	keeps := func(file place, names []string) bool {
+		pairs, ordinary := namesFor(file, names)
+		return len(pairs)+len(ordinary) == 0
+	}
+	relocate := func(d *document, links, images map[string]string) {
+		d.ed.RelocateLinks(links)
+		if len(images) > 0 {
+			validCover(d.rel, d.ed.Doc.Cover, images)
+			d.ed.RelocateImages(images)
+		}
 	}
 	changed := 0
 	resident := map[place]bool{}
 	for _, d := range a.residentDocuments() {
 		resident[place{d.space.ID, d.rel}] = true
-		pairs := pairsBySpace[d.space.ID]
-		if len(pairs) > 0 && d.loadErr == nil && !d.isDatabase() && wiki.ReferencesAny(d.plainText(), namesBySpace[d.space.ID]...) {
+		if d.loadErr != nil || d.isDatabase() || d.isPDF() || d.isBook() || d.isMDZ() {
+			continue
+		}
+		var links, images map[string]string
+		if !d.isWhiteboard() && !d.ed.ReadOnly {
+			has, shows := d.fileURLs()
+			links, images = urlsFor(place{d.space.ID, d.rel}, has, shows)
+		}
+		if pairs, ordinary := namesFor(place{d.space.ID, d.rel}, wikiTargets(d.plainText())); len(pairs)+len(ordinary)+len(links)+len(images) > 0 {
 			if d.isWhiteboard() {
 				if !d.boardReadOnly && d.board.RewriteWikiLinkPairs(pairs) {
 					changed++
@@ -595,11 +750,9 @@ func (a *App) relinkSpacePairs(pairsBySpace map[string][][2]string, displayTo st
 				if d.sourceHasPendingEdits() {
 					d.syncSourceToModel()
 				}
-				rename := func(s string) string {
-					out, _ := wiki.RenameMany(s, pairs)
-					return out
-				}
-				if d.ed.Engine.MapText(rename) {
+				renamed := d.renameLinks(pairs, ordinary)
+				relocate(d, links, images)
+				if renamed || len(links)+len(images) > 0 {
 					if d.source {
 						d.refreshSourceFromModel()
 					}
@@ -611,18 +764,18 @@ func (a *App) relinkSpacePairs(pairsBySpace map[string][][2]string, displayTo st
 	var files []place
 	seenFile := map[place]bool{}
 	a.eachDoc(func(sp *space.Space, n *vault.Node) bool {
-		if len(pairsBySpace[sp.ID]) > 0 {
-			p := place{sp.ID, n.Path}
-			seenFile[p] = true
-			files = append(files, p)
-		}
+		p := place{sp.ID, n.Path}
+		seenFile[p] = true
+		files = append(files, p)
 		return true
 	})
+	known := map[string]map[string]noteReferences{}
 	for _, sp := range a.state.Spaces {
-		if len(pairsBySpace[sp.ID]) == 0 || sp.IsExternal() {
+		if sp.IsExternal() {
 			continue
 		}
-		if docs, err := vault.List(sp.Root); err == nil {
+		if docs, err := vault.ListStat(sp.Root); err == nil {
+			known[sp.ID] = a.referencesOf(sp, docs)
 			for _, d := range docs {
 				p := place{sp.ID, d.Path}
 				if !seenFile[p] {
@@ -632,6 +785,17 @@ func (a *App) relinkSpacePairs(pairsBySpace map[string][][2]string, displayTo st
 			}
 		}
 	}
+	var unsaved []*document
+	save := func() {
+		for i, err := range saveTogether(unsaved) {
+			if err != nil {
+				a.notify("更新 %s 的双链失败。%v", unsaved[i].rel, err)
+				continue
+			}
+			changed++
+		}
+		unsaved = unsaved[:0]
+	}
 	for _, file := range files {
 		if resident[file] || !vault.IsDocument(file.rel) || vault.IsPDF(file.rel) || vault.IsBook(file.rel) || vault.IsMDZ(file.rel) || vault.IsDatabase(file.rel) {
 			continue
@@ -640,134 +804,107 @@ func (a *App) relinkSpacePairs(pairsBySpace map[string][][2]string, displayTo st
 		if sp.IsReadOnly(file.rel) {
 			continue
 		}
-		pairs := pairsBySpace[file.space]
-		names := namesBySpace[file.space]
+		if refs, ok := known[file.space][file.rel]; ok && keeps(file, refs.names) && stays(file, refs) {
+			continue
+		}
 		text, err := readFile(sp, file.rel)
-		if err != nil || (!vault.IsWhiteboard(file.rel) && !wiki.ReferencesAny(text, names...)) {
+		if err != nil {
+			continue
+		}
+		if !vault.IsWhiteboard(file.rel) && keeps(file, wikiTargets(text)) && stays(file, known[file.space][file.rel]) {
 			continue
 		}
 		d := a.openDoc(sp, file.rel, text, false)
 		if d.loadErr != nil {
 			continue
 		}
-		if vault.IsWhiteboard(file.rel) && !wiki.ReferencesAny(d.plainText(), names...) {
-			continue
-		}
 		var ok bool
 		if d.isWhiteboard() {
+			pairs, _ := namesFor(file, wikiTargets(d.plainText()))
 			ok = d.board.RewriteWikiLinkPairs(pairs)
 		} else {
-			rename := func(s string) string {
-				out, _ := wiki.RenameMany(s, pairs)
-				return out
-			}
-			ok = d.ed.Engine.MapText(rename)
+			pairs, ordinary := namesFor(file, wikiTargets(text))
+			links, images := urlsFor(file, d.ed.LinkURLs(), d.ed.ImageURLs())
+			ok = d.renameLinks(pairs, ordinary) || len(links)+len(images) > 0
+			relocate(d, links, images)
 		}
 		if !ok {
 			continue
 		}
-		if err := d.save(); err != nil {
-			a.notify("更新 %s 的双链失败。%v", file.rel, err)
-			continue
+		if unsaved = append(unsaved, d); len(unsaved) == 128 {
+			save()
 		}
-		changed++
 	}
+	save()
 
 	if changed > 0 {
 		a.refreshSearch()
+	}
+	if changed > 0 && displayTo != "" {
 		a.notify("已更新 %d 篇文档中指向「%s」的链接。", changed, displayTo)
 	}
 }
 
-// relinkWhiteboardEmbed updates ![[old.excalidraw]] / ![](...) references in
-// Markdown documents when a whiteboard file is renamed or moved inside sp.
-func (a *App) relinkWhiteboardEmbed(sp *space.Space, oldRel, newRel string) {
-	if sp == nil || oldRel == "" || newRel == "" || oldRel == newRel {
+// saveTogether saves documents that are not open anywhere, and returns an error
+// for each that could not be saved. Nearly all the time goes into waiting for
+// the disk, which takes many files at once: a thousand documents may link to
+// one that gets another name, and the window waits.
+func saveTogether(docs []*document) []error {
+	errs := make([]error, len(docs))
+	defer fsutil.Exclusive()()
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 16)
+	for i, d := range docs {
+		slots <- struct{}{}
+		wg.Go(func() {
+			d.hasTurn = true
+			errs[i] = d.save()
+			d.hasTurn = false
+			<-slots
+		})
+	}
+	wg.Wait()
+	return errs
+}
+
+// relinkShown has the documents that show the PDF, the book or the board that
+// went along moves below root name it as it is called now.
+func (a *App) relinkShown(sp *space.Space, root string, moves vault.Moves) {
+	if len(moves) == 0 || !allWent(root, moves) {
 		return
 	}
-	if !vault.IsWhiteboard(oldRel) && !vault.IsPDF(oldRel) && !vault.IsBook(oldRel) {
-		return
-	}
-	oldBase := path.Base(oldRel)
-	newBase := path.Base(newRel)
-	matchURL := func(docRel, raw string) (string, bool) {
-		rawBase, frag, hasFrag := strings.Cut(raw, "#")
-		if !vault.IsWhiteboard(rawBase) && !vault.IsPDF(rawBase) && !vault.IsBook(rawBase) {
-			return "", false
+	moved := newMovedFiles(sp, root, sp, root, moves)
+	a.relinkReferences(nil, func(file place, _, images []string) (map[string]string, map[string]string) {
+		if file.space != sp.ID {
+			return nil, nil
 		}
-		clean := unescapeImagePath(strings.TrimSpace(rawBase))
-		cleanNoSlash := strings.TrimPrefix(path.Clean(clean), "/")
-		docDir := path.Dir(docRel)
-		joined := cleanNoSlash
-		if docDir != "." && !strings.HasPrefix(clean, "/") {
-			joined = path.Clean(path.Join(docDir, clean))
-		}
-		if clean != oldBase && cleanNoSlash != oldRel && joined != oldRel {
-			return "", false
-		}
-		var out string
-		switch {
-		case clean == oldBase && path.Dir(oldRel) == path.Dir(newRel):
-			out = newBase
-		case strings.HasPrefix(clean, "/"):
-			out = "/" + newRel
-		default:
-			out = newRel
-		}
-		if hasFrag {
-			out += "#" + frag
-		}
-		return out, true
-	}
-	resident := map[string]bool{}
-	for _, d := range a.residentDocuments() {
-		if d.space != sp {
-			continue
-		}
-		resident[d.rel] = true
-		if d.loadErr != nil || d.isWhiteboard() || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() || d.ed.ReadOnly {
-			continue
-		}
-		urls := map[string]string{}
-		for _, u := range d.ed.ImageURLs() {
-			if nu, ok := matchURL(d.rel, u); ok {
-				urls[u] = nu
+		rel := file.rel
+		if sp.IsExternal() {
+			var err error
+			if rel, err = filepath.Rel(root, sp.ExternalFiles[rel]); err != nil || !filepath.IsLocal(rel) {
+				return nil, nil
 			}
+			rel = filepath.ToSlash(rel)
 		}
-		if len(urls) > 0 {
-			d.ed.RelocateImages(urls)
-		}
-	}
-	if sp.IsExternal() {
+		return nil, moved.images(rel, rel, images)
+	}, "")
+}
+
+// relinkAttached has the documents of sp follow attachments that went along
+// files with another document. That one, which moving is of, does already.
+func (a *App) relinkAttached(sp *space.Space, files, moving vault.Moves) {
+	if len(files) == 0 {
 		return
 	}
-	docs, err := vault.List(sp.Root)
-	if err != nil {
-		return
-	}
-	for _, info := range docs {
-		if resident[info.Path] || sp.IsReadOnly(info.Path) || vault.IsWhiteboard(info.Path) || vault.IsPDF(info.Path) || vault.IsBook(info.Path) || vault.IsMDZ(info.Path) || vault.IsDatabase(info.Path) {
-			continue
+	moved := newMovedFiles(sp, sp.Root, sp, sp.Root, files)
+	a.relinkReferences(nil, func(file place, links, images []string) (map[string]string, map[string]string) {
+		_, was := moving.Path(file.rel)
+		_, is := moving.Back().Path(file.rel)
+		if file.space != sp.ID || was || is {
+			return nil, nil
 		}
-		text, rErr := readFile(sp, info.Path)
-		if rErr != nil || !strings.Contains(text, oldBase) {
-			continue
-		}
-		d := a.openDoc(sp, info.Path, text, false)
-		if d.loadErr != nil {
-			continue
-		}
-		urls := map[string]string{}
-		for _, u := range d.ed.ImageURLs() {
-			if nu, ok := matchURL(info.Path, u); ok {
-				urls[u] = nu
-			}
-		}
-		if len(urls) > 0 {
-			d.ed.RelocateImages(urls)
-			_ = d.save()
-		}
-	}
+		return moved.links(file.rel, file.rel, links), moved.images(file.rel, file.rel, images)
+	}, "")
 }
 
 type noteSectionMove struct {
@@ -788,6 +925,9 @@ func noteSectionURL(raw string, targetSpace *space.Space, targetRel string, host
 		if _, _, valid := wiki.ParseSectionRef(stripped + "#h"); valid {
 			targetRel = stripped
 		}
+	}
+	if !wiki.Holds(targetRel) {
+		return raw // as relinkDoc has it
 	}
 	if targetSpace == hostSpace {
 		targetRel = "/" + targetRel
@@ -812,7 +952,7 @@ func (a *App) rebaseNoteSection(raw string, src *space.Space, hostRel string, ds
 	return noteSectionURL(raw, sp, rel, dst)
 }
 
-func (a *App) noteSectionBeforeMove(source *document, raw string, move noteSectionMove, spaceDocs func(*space.Space) []vault.Doc) (*space.Space, string, bool) {
+func (a *App) noteSectionBeforeMove(source *document, raw string, move noteSectionMove, spaceDocs func(*space.Space) []vault.DocStat) (*space.Space, string, bool) {
 	target, heading, ok := wiki.ParseSectionRef(raw)
 	if !ok {
 		return nil, "", false
@@ -896,36 +1036,122 @@ func (a *App) noteSectionBeforeMove(source *document, raw string, move noteSecti
 	return a.state.Get(first.space), first.rel, true
 }
 
+// mayMean reports whether an embed of raw may be of a file that went along with
+// the move. It does not look at the disk.
+func (move noteSectionMove) mayMean(raw string) bool {
+	target, _, ok := wiki.ParseSectionRef(raw)
+	if !ok || !vault.IsDocument(move.from) {
+		return ok
+	}
+	name := path.Base(target)
+	return wiki.Same(name, path.Base(move.from)) || wiki.Same(noteLookupName(name), vault.Title(move.from))
+}
+
+// noteReferences is what a file names that has this size and was written then.
+type noteReferences struct {
+	size     int64
+	modified time.Time
+	embeds   []string // as Engine.ImageURLs has them
+	names    []string // of its [[links]] and embeds
+	links    []string // the addresses of its other links
+	images   []string // of its pictures, and maybe some more
+}
+
+// referencesOf returns what these documents of sp name. A file is read again
+// only after it changed: when many files move, this is asked for each of them.
+func (a *App) referencesOf(sp *space.Space, docs []vault.DocStat) map[string]noteReferences {
+	was, now := a.noteRefs[sp.ID], make(map[string]noteReferences, len(docs))
+	for _, info := range docs {
+		isArcmd, isBoard := strings.EqualFold(path.Ext(info.Path), ".arcmd"), vault.IsWhiteboard(info.Path)
+		if !isArcmd && !isBoard && !vault.IsMarkdown(info.Path) || vault.IsDatabase(info.Path) {
+			continue
+		}
+		known, ok := was[info.Path]
+		if !ok || known.size != info.Size || !known.modified.Equal(info.Modified) {
+			text, err := readFile(sp, info.Path)
+			if err != nil {
+				continue
+			}
+			known = noteReferences{size: info.Size, modified: info.Modified}
+			if !isArcmd && !isBoard {
+				known.links = linksInMarkdown(text)
+				known.images = append(imagesInMarkdown(text), known.links...)
+			}
+			shown := !isArcmd && strings.Contains(text, "![[")
+			if isBoard || isArcmd && (strings.Contains(text, `"image"`) || strings.Contains(text, `"link"`) || strings.Contains(text, `"cover"`)) || shown || !isArcmd && spacedPicture.MatchString(text) {
+				switch d := a.openDoc(sp, info.Path, text, false); {
+				case d.loadErr != nil:
+					text = ""
+				case isBoard:
+					text = d.plainText()
+				default:
+					known.images = d.ed.ImageURLs()
+					if isArcmd || shown {
+						known.embeds = known.images
+					}
+					if isArcmd {
+						known.links = d.ed.LinkURLs()
+					}
+				}
+			}
+			known.names = wikiTargets(text)
+		}
+		now[info.Path] = known
+	}
+	if a.noteRefs == nil {
+		a.noteRefs = map[string]map[string]noteReferences{}
+	}
+	a.noteRefs[sp.ID] = now
+	return now
+}
+
 func (a *App) relinkNoteSectionFiles(move noteSectionMove, skipMoving bool) {
 	if move.src == nil || move.dst == nil || move.src.IsExternal() || move.dst.IsExternal() || vault.IsDocument(move.from) && !vault.IsMarkdown(move.from) {
 		return
 	}
-	cachedDocs := map[string][]vault.Doc{}
-	spaceDocs := func(sp *space.Space) []vault.Doc {
+	cachedDocs := map[string][]vault.DocStat{}
+	spaceDocs := func(sp *space.Space) []vault.DocStat {
 		if docs, ok := cachedDocs[sp.ID]; ok {
 			return docs
 		}
-		var docs []vault.Doc
+		var docs []vault.DocStat
 		if sp.IsExternal() {
 			for rel := range sp.ExternalFiles {
-				docs = append(docs, vault.Doc{Path: rel})
+				docs = append(docs, vault.DocStat{Doc: vault.Doc{Path: rel}})
 			}
-		} else if list, err := vault.List(sp.Root); err == nil {
+		} else if list, err := vault.ListStat(sp.Root); err == nil {
 			docs = list
 		}
 		cachedDocs[sp.ID] = docs
 		return docs
 	}
 	resident := map[place]bool{}
+	// follow returns what embeds in the document at rel of in become.
+	follow := func(in *space.Space, rel string, references []string) map[string]string {
+		before := &document{space: in, rel: rel}
+		if in == move.dst && within(rel, move.to) {
+			before.space, before.rel = move.src, move.from+rel[len(move.to):]
+		}
+		urls := map[string]string{}
+		for _, raw := range references {
+			if !move.mayMean(raw) {
+				continue
+			}
+			sp, rel, ok := a.noteSectionBeforeMove(before, raw, move, spaceDocs)
+			if !ok || sp != move.src || !within(rel, move.from) {
+				continue
+			}
+			next := noteSectionURL(raw, move.dst, move.to+rel[len(move.from):], in)
+			if next != raw {
+				urls[raw] = next
+			}
+		}
+		return urls
+	}
 	rewrite := func(d *document) bool {
 		if d.loadErr != nil || d.isWhiteboard() || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() || d.ed.ReadOnly {
 			return false
 		}
-		before := &document{space: d.space, rel: d.rel}
-		if d.space == move.dst && within(d.rel, move.to) {
-			before.space, before.rel = move.src, move.from+d.rel[len(move.to):]
-		}
-		urls := map[string]string{}
 		references := d.ed.ImageURLs()
 		if d.sourceHasPendingEdits() {
 			doc := editor.ImportMarkdown(d.preview)
@@ -936,16 +1162,7 @@ func (a *App) relinkNoteSectionFiles(move noteSectionMove, skipMoving bool) {
 				return raw
 			})
 		}
-		for _, raw := range references {
-			sp, rel, ok := a.noteSectionBeforeMove(before, raw, move, spaceDocs)
-			if !ok || sp != move.src || !within(rel, move.from) {
-				continue
-			}
-			next := noteSectionURL(raw, move.dst, move.to+rel[len(move.from):], d.space)
-			if next != raw {
-				urls[raw] = next
-			}
-		}
+		urls := follow(d.space, d.rel, references)
 		if len(urls) == 0 {
 			return false
 		}
@@ -969,20 +1186,13 @@ func (a *App) relinkNoteSectionFiles(move noteSectionMove, skipMoving bool) {
 		if sp.IsExternal() {
 			continue
 		}
+		known := a.referencesOf(sp, spaceDocs(sp))
 		for _, info := range spaceDocs(sp) {
-			isArcmd := strings.EqualFold(path.Ext(info.Path), ".arcmd")
-			if resident[place{sp.ID, info.Path}] || skipMoving && sp == move.dst && within(info.Path, move.to) || (!vault.IsMarkdown(info.Path) && !isArcmd) {
+			if resident[place{sp.ID, info.Path}] || skipMoving && sp == move.dst && within(info.Path, move.to) || len(follow(sp, info.Path, known[info.Path].embeds)) == 0 {
 				continue
 			}
 			text, err := readFile(sp, info.Path)
 			if err != nil {
-				continue
-			}
-			if isArcmd {
-				if !strings.Contains(text, `"image"`) {
-					continue
-				}
-			} else if !strings.Contains(text, "![[") {
 				continue
 			}
 			d := a.openDoc(sp, info.Path, text, false)
@@ -1002,7 +1212,7 @@ func (a *App) previewWikiFor(source *document, name string) editor.WikiPreview {
 	if source == nil {
 		return p
 	}
-	sp, rel, ok := a.findNamedFrom(source.space.ID, name)
+	sp, rel, ok := a.findWiki(source.space.ID, source.rel, name)
 	if !ok {
 		return p
 	}

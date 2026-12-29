@@ -16,6 +16,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/cards"
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
+	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
@@ -858,10 +859,13 @@ func TestCardMultiImageCoverPickerAndPositionPersistence(t *testing.T) {
 	// Verify full-fit cover height auto-fits wide images and never exceeds maxH for tall images.
 	wideBmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 400, 100)))
 	tallBmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 100, 400)))
-	if h := cardCoverDisplayHeight(wideBmp, 300, 188, true); h != 75 {
+	if h := cardCoverDisplayHeight(editor.ImageResource{Loading: true, Width: 400, Height: 100}, 300, 188, true); h != 75 {
+		t.Fatalf("loading cover height = %v, want 75", h)
+	}
+	if h := cardCoverDisplayHeight(editor.ImageResource{Bitmap: wideBmp}, 300, 188, true); h != 75 {
 		t.Fatalf("wide full-fit height = %v, want 75", h)
 	}
-	if h := cardCoverDisplayHeight(tallBmp, 300, 188, true); h != 188 {
+	if h := cardCoverDisplayHeight(editor.ImageResource{Bitmap: tallBmp}, 300, 188, true); h != 188 {
 		t.Fatalf("tall full-fit height = %v, want capped 188", h)
 	}
 }
@@ -1433,7 +1437,7 @@ func TestCardPickerUnifiedLayoutFiltersAndListScrollbarDrag(t *testing.T) {
 	tt.Frame()
 
 	// Unified Library-aligned controls are present.
-	for _, want := range []string{"插入知识卡片", "全部来源", "#精选", "卡片预览", "新建卡片", "普通内容 (⌘↩)", "引用嵌入 (↩)"} {
+	for _, want := range []string{"插入知识卡片", "全部来源", "#精选", "卡片预览", "新建卡片", i18n.T("普通内容 (⌘↩)"), i18n.T("引用嵌入 (↩)")} {
 		if !tt.HasText(want) {
 			t.Fatalf("card picker missing %q in %v", want, tt.Texts())
 		}

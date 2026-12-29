@@ -112,16 +112,11 @@ func (a *App) replaceCurrentCardImageRef(card *cards.Card, target cardImageOccur
 	*card = saved
 	a.invalidateResolvedImages()
 	a.syncSavedCard(sp, saved, oldRel)
-	if oldRel == saved.RelPath && a.cardIndex != nil && a.cardIndex.UpdateSaved(saved) {
-		a.noteRevision++
-		if a.isImageViewerActive() {
-			a.cardImgDirty = true
-		} else {
-			a.cardGen++
-			a.modelChanged()
-		}
-	} else {
+	if oldRel != saved.RelPath || a.asyncPost() != nil {
 		a.refreshCards()
+	}
+	if !a.isImageViewerActive() {
+		a.modelChanged()
 	}
 	return nil
 }

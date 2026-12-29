@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"runtime"
 	"strings"
 
@@ -82,7 +83,10 @@ var bindings = []binding{
 	{id: "prev-bookmark", label: "上一个书签", defaults: []editor.Combo{combo(ctrlCmd(), ui.KeyUp)}},
 	{id: "next-bookmark", label: "下一个书签", defaults: []editor.Combo{combo(ctrlCmd(), ui.KeyDown)}},
 	{id: "ask", label: "向当前空间提问（问答）", defaults: []editor.Combo{combo(ui.Cmd, ui.KeyJ)}},
-	{id: "git", label: "Git 版本控制", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyG)}},
+	{id: "git", label: "版本控制", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyG)}},
+	{id: "panel-place", label: "面板：切换位置"},
+	{id: "change-prev", label: "上一处改动", defaults: []editor.Combo{combo(ui.Shift, ui.KeyF7)}},
+	{id: "change-next", label: "下一处改动", defaults: []editor.Combo{combo(0, ui.KeyF7)}},
 	{id: "comments", label: "批注栏"},
 	{id: "history", label: "版本历史", defaults: []editor.Combo{combo(ui.Cmd|ui.Alt, ui.KeyY)}},
 	{id: "export-pdf", label: "导出 PDF", defaults: []editor.Combo{combo(ui.Cmd|ui.Shift, ui.KeyE)}},
@@ -180,7 +184,7 @@ func (a *App) combos(id string) []editor.Combo {
 	b, _ := bindingOf(id)
 	// An older preferences file may already assign a newly introduced
 	// shortcut to a different command. Leave that explicit choice in charge.
-	if (id == "inline-color" || id == "reveal" || id == "all-commands") && a.prefs != nil && len(b.defaults) > 0 {
+	if (id == "inline-color" || id == "reveal" || id == "change-prev" || id == "change-next" || id == "all-commands") && a.prefs != nil && len(b.defaults) > 0 {
 		for _, raw := range a.prefs.Keys {
 			if c, ok := editor.ParseCombo(raw); ok && c == b.defaults[0] {
 				return nil
@@ -328,7 +332,11 @@ func (a *App) rebind(id string, k *editor.Combo) bool {
 	}
 	if k != nil {
 		if !k.Valid() {
-			a.notify("快捷键需要包含 ⌘、⌃ 或 ⌥（功能键除外）。")
+			if ui.Cmd == ui.Ctrl {
+				a.notify("快捷键需要包含 Ctrl 或 Alt（功能键除外）。")
+			} else {
+				a.notify("快捷键需要包含 ⌘、⌃ 或 ⌥（功能键除外）。")
+			}
 			return false
 		}
 		for _, b := range bindings {
@@ -372,6 +380,7 @@ func (a *App) resetKeys(id string) {
 	}
 	if id == "" {
 		a.prefs.Keys = nil
+		a.prefs.DisableWheelZoom = false
 	} else {
 		delete(a.prefs.Keys, id)
 	}
@@ -409,7 +418,7 @@ func (a *App) anyCmdDigitBound() bool {
 }
 
 func (a *App) spaceSwitchShortcutKeys() string {
-	if ui.Cmd != ui.Ctrl && a.anyCmdDigitBound() {
+	if ui.Cmd == ui.Ctrl || a.anyCmdDigitBound() {
 		return "⌃1…⌃9"
 	}
 	return "⌃1…⌃9 / ⌘1…⌘9"
@@ -562,6 +571,18 @@ func (a *App) settingsShortcuts(pal settingsLook) {
 }
 
 func (a *App) shortcutRows(pal settingsLook) {
+	mod := "Ctrl"
+	if ui.Cmd == ui.Super {
+		mod = "⌘"
+	}
+	wheelLabel := fmt.Sprintf(i18n.T("按住 %s 滚动缩放"), mod)
+	renderWheelZoom := func() {
+		enabled := !a.prefs.DisableWheelZoom
+		settingsToggleRow(pal, "wheel-zoom", wheelLabel, "", &enabled, func() {
+			a.prefs.DisableWheelZoom = !enabled
+			a.savePrefs()
+		})
+	}
 	renderBindingRow := func(b binding) {
 		id := b.id
 		row := ui.Row().Key("key-row:"+id).Style(style.Height(42), style.Gap(8), style.Align(style.Center))
@@ -612,6 +633,10 @@ func (a *App) shortcutRows(pal settingsLook) {
 					settingsDivider(pal)
 				}
 				renderBindingRow(b)
+				if b.id == "comments" {
+					settingsDivider(pal)
+					renderWheelZoom()
+				}
 			}
 		}
 	} else {
@@ -630,6 +655,14 @@ func (a *App) shortcutRows(pal settingsLook) {
 				}
 				renderBindingRow(b)
 			}
+		}
+		const wheelKeywords = "滚轮 触控板 页面缩放"
+		if matchShortcut(q, wheelLabel, wheelKeywords, i18n.T(wheelKeywords)) {
+			if totalMatched > 0 {
+				settingsDivider(pal)
+			}
+			renderWheelZoom()
+			totalMatched++
 		}
 	}
 
@@ -651,7 +684,7 @@ func (a *App) shortcutRows(pal settingsLook) {
 				settingsDivider(pal)
 			}
 			ui.Row().Key(s.label).Style(style.Height(42), style.Gap(10), style.Align(style.Center)).Children(func() {
-				ui.Text(i18n.T(s.label)).Style(style.FontSize(13.5), style.TextColor(pal.text), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+				ui.Text(i18n.T(s.label)).Style(style.FontSize(13.5), style.TextColor(pal.text), style.Grow(1), style.MinWidth(0))
 				settingsKbd(pal, i18n.T(s.keys))
 			})
 		}
@@ -688,6 +721,8 @@ func (a *App) keyField(pal settingsLook, b binding) {
 				if a.rebind(b.id, nil) {
 					a.recording = ""
 				}
+			case ev.Key == ui.KeyUnknown:
+				// A modifier held on its own, before the key that goes with it.
 			default:
 				k := editor.Combo{Mods: ev.Mods, Key: ev.Key}
 				if k.Valid() || ev.Mods != 0 {

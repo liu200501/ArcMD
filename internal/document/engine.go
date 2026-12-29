@@ -47,7 +47,10 @@ type Engine struct {
 	preeditEnd    int
 	txListeners   []txListenerEntry
 	// OnChange schedules observers after a content or selection change.
-	OnChange           func()
+	OnChange func()
+	// CaptureTableLine records a structural selection that text offsets cannot
+	// represent. Only structural edits need this extra history context.
+	CaptureTableLine   func() *TableLineFocus
 	OnBeforeChange     func()
 	OnBeforeLeafChange func(id string, runs []Run)
 }
@@ -145,12 +148,16 @@ func (e *Engine) Edit(change func()) {
 	e.notifyBeforeChange()
 	beforeRev, beforeVer := e.revision, e.version
 	before := e.Capture()
+	var line *TableLineFocus
+	if e.CaptureTableLine != nil {
+		line = e.CaptureTableLine()
+	}
 	change()
 	dropStrayColors(e.Doc.Blocks)
 	if SameDocument(before.Doc, e.Doc) {
 		return
 	}
-	histID := e.recordUndo(historyEntry{state: before})
+	histID := e.recordUndo(historyEntry{state: before, tableLine: line})
 	e.version++
 	e.changed()
 	var afterDoc *Document
@@ -365,6 +372,7 @@ func (e *Engine) Undo() {
 	entry := e.undo[len(e.undo)-1]
 	redoEntry := e.captureHistory(entry.blockID)
 	redoEntry.txID = entry.txID
+	redoEntry.tableLine = entry.tableLine
 	if entry.hasEditRange {
 		redoEntry.hasEditRange = true
 		redoEntry.editStart = entry.editStart
@@ -413,6 +421,7 @@ func (e *Engine) Redo() {
 	entry := e.redo[len(e.redo)-1]
 	undoEntry := e.captureHistory(entry.blockID)
 	undoEntry.txID = entry.txID
+	undoEntry.tableLine = entry.tableLine
 	if entry.hasEditRange {
 		undoEntry.hasEditRange = true
 		undoEntry.editStart = entry.editStart
@@ -651,6 +660,9 @@ func (e *Engine) replace(a, z int, text string) {
 		first.Block.Comments = mergedComments
 		*first.Parent = append((*first.Parent)[:first.Index+1], (*first.Parent)[last.Index+1:]...)
 	}
+	if len(first.Block.MarkdownEscapes)+len(last.Block.MarkdownEscapes) > 0 {
+		first.Block.MarkdownEscapes = spliceEscapes(first.Block.MarkdownEscapes, last.Block.MarkdownEscapes, ByteOffset(left, a-first.Start), ByteOffset(right, z-last.Start), len(normText))
+	}
 	splitBlocks := false
 	// Code, preserved source and cells retain internal newlines. Paragraph
 	// separators split blocks and carry the marks on each side of the caret.
@@ -668,6 +680,7 @@ func (e *Engine) replace(a, z int, text string) {
 				splitComments = SplitCommentsByNewline(blockText(runs), mergedComments)
 			}
 			blocks := make([]*Block, 0, len(split))
+			lineStart := 0
 			for i, lineRuns := range split {
 				block := first.Block.Clone()
 				if i == 0 && first.Block.Kind == "toggle" {
@@ -692,6 +705,16 @@ func (e *Engine) replace(a, z int, text string) {
 					}
 				}
 				block.Runs = lineRuns
+				if len(first.Block.MarkdownEscapes) > 0 {
+					end := lineStart + len(blockText(lineRuns))
+					block.MarkdownEscapes = nil
+					for _, pos := range first.Block.MarkdownEscapes {
+						if pos >= lineStart && pos < end {
+							block.MarkdownEscapes = append(block.MarkdownEscapes, pos-lineStart)
+						}
+					}
+					lineStart = end + 1
+				}
 				if i < len(splitComments) {
 					block.Comments = splitComments[i]
 					if len(block.Comments) > 0 {
@@ -1034,12 +1057,21 @@ func (e *Engine) autoformat(inserted string) {
 }
 
 func (e *Engine) Enter(soft bool) {
+	e.EnterWithEscapes(soft, nil)
+}
+
+// EnterWithEscapes keeps typed literal punctuation out of Markdown block
+// shortcuts. Offsets are UTF-8 byte positions in the current leaf.
+func (e *Engine) EnterWithEscapes(soft bool, escaped []int) {
 	if soft {
 		e.Replace(min(e.Anchor, e.Caret), max(e.Anchor, e.Caret), "\u2028")
 		return
 	}
 	leaf := e.LeafAt(e.Caret)
-	if e.enterMath(leaf) || e.enterCodeFence(leaf) || e.enterMermaidExit(leaf) || e.enterRawExit(leaf) || e.enterPipeTable(leaf) {
+	if escaped == nil {
+		escaped = leaf.Block.MarkdownEscapes
+	}
+	if e.enterMath(leaf) || e.enterCodeFence(leaf, escaped) || e.enterMermaidExit(leaf) || e.enterRawExit(leaf) || e.enterPipeTable(leaf, escaped) {
 		return
 	}
 	if e.Anchor == e.Caret && leaf.Block.Kind == "paragraph" && leaf.Start == leaf.End && leaf.Owner != leaf.Block.ID && leaf.Index+1 == len(*leaf.Parent) {
@@ -1601,6 +1633,7 @@ func (e *Engine) applyFormat(change func(*Style)) {
 						blockID:   first.Block.ID,
 						runs:      slices.Clone(runs),
 						comments:  slices.Clone(first.Block.Comments),
+						escapes:   slices.Clone(first.Block.MarkdownEscapes),
 						rawSpacer: first.Block.RawSpacer,
 					}
 					first.Block.Runs = next

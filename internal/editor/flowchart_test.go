@@ -296,3 +296,49 @@ func TestDiagramHoverKeepsMarkersHollow(t *testing.T) {
 		t.Errorf("the header rule reaches past the card: %v became %v", outside, got)
 	}
 }
+
+func TestFlowchartRealFontParallelEdgeLabelsDoNotOverlap(t *testing.T) {
+	src := "```mermaid\nflowchart LR\n" +
+		"  FE[前端 / 业务系统] --> CAP[nlp-cap<br/>业务能力 + 模型调度]\n" +
+		"  CAP -->|写作、总结、润色、排版等| DRAFT[plss-nlp-draft<br/>prompt + /chat 接口]\n" +
+		"  CAP -->|问答、以文搜文| APP[plss-nlp-application<br/>问答、联网搜索、以文搜文、查重]\n" +
+		"  CAP -->|文档入库| OFFLINE[plss-algorithm 离线算法服务]\n" +
+		"  CAP -->|检索词转向量、检索结果重排| ONLINE[plss-algorithm 在线算法服务]\n" +
+		"  CAP -->|生成内容| LLM[百度、阿里的大模型]\n" +
+		"  CAP -->|文档任务| SPECIAL[单独部署的专用模型<br/>知识提取、元数据提取、智能分件等]\n" +
+		"  CAP -->|校对、审核| AUDIT[校对和审核服务<br/>黑马校对、金山内容审核]\n" +
+		"  CAP -->|文件处理| TOOLS[文档工具<br/>格式转换、OCR]\n" +
+		"  APP -->|生成回答| DRAFT\n" +
+		"  APP -->|向量化、重排、意图识别| ONLINE\n" +
+		"  DRAFT --> ADAPTER[plss-model-adapter<br/>青丘推理镜像]\n" +
+		"  DRAFT --> DS[DeepSeek]\n" +
+		"```\n"
+	e, _ := newTester(src)
+	d := e.rows[0].mermaid
+	if d == nil {
+		t.Fatal("expected laid out flowchart")
+	}
+	for i := 0; i < len(d.Labels); i++ {
+		for j := i + 1; j < len(d.Labels); j++ {
+			a, b := d.Labels[i], d.Labels[j]
+			if a.X < b.X+b.W && b.X < a.X+a.W && a.Y < b.Y+b.H && b.Y < a.Y+a.H {
+				t.Errorf("overlapping labels %q (X=%.1f..%.1f Y=%.1f..%.1f) and %q (X=%.1f..%.1f Y=%.1f..%.1f)",
+					a.Text, a.X, a.X+a.W, a.Y, a.Y+a.H, b.Text, b.X, b.X+b.W, b.Y, b.Y+b.H)
+			}
+		}
+	}
+	for _, lb := range d.Labels {
+		if lb.Role != mermaid.RoleEdgeLabel {
+			continue
+		}
+		for ni, s := range d.Shapes {
+			if s.Role != mermaid.RoleNode {
+				continue
+			}
+			if lb.X-4 < s.X+s.W && s.X < lb.X+lb.W+4 && lb.Y-1 < s.Y+s.H && s.Y < lb.Y+lb.H+1 {
+				t.Errorf("edge label %q (X=%.1f..%.1f Y=%.1f..%.1f) overlaps node[%d] (X=%.1f..%.1f Y=%.1f..%.1f)",
+					lb.Text, lb.X, lb.X+lb.W, lb.Y, lb.Y+lb.H, ni, s.X, s.X+s.W, s.Y, s.Y+s.H)
+			}
+		}
+	}
+}

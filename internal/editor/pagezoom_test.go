@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/canvasinput"
 	"github.com/egoist/mygo/ui"
@@ -295,6 +296,43 @@ func TestPageZoomPrintingIsolationAndImageResize(t *testing.T) {
 	tt.Frame()
 	if got := e.Doc.Blocks[0].ImageWidth; got < 340 || got > 360 {
 		t.Fatalf("Cmd+Z right after resize drag release did not undo centered resize: got %.1f, want ~350", got)
+	}
+}
+
+func TestPageZoomDisabledWheelScrollsAndKeepsPinch(t *testing.T) {
+	for _, count := range []int{80, virtualizeLeafThreshold + 100} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			e, tt := newTester(strings.Repeat("Scroll me.\n\n", count))
+			var zoom float32
+			changeOptions(e, func(o *Options) { o.OnZoom = func(z float32) { zoom = z } })
+			at := ui.Point{X: 450, Y: 300}
+			tt.Wheel(at, 0, 18, true, ui.Cmd)
+			changeOptions(e, func(o *Options) { o.DisableWheelZoom = true })
+			for _, mods := range []ui.Modifiers{ui.Cmd, ui.Ctrl} {
+				for _, precise := range []bool{true, false} {
+					before := e.Scroll.Y()
+					tt.Wheel(at, 0, 120, precise, mods)
+					tt.Advance(time.Second)
+					if zoom != 0 || e.Scroll.Y() <= before {
+						t.Fatalf("mods=%v precise=%v: scroll %v -> %v, zoom callback=%v", mods, precise, before, e.Scroll.Y(), zoom)
+					}
+				}
+			}
+			tt.Pinch(at, 1.35)
+			if zoom != 1.35 {
+				t.Fatalf("pinch zoom = %v", zoom)
+			}
+			// The partial notch from before disabling must not carry over.
+			changeOptions(e, func(o *Options) { o.DisableWheelZoom = false })
+			tt.Wheel(at, 0, 10, true, ui.Cmd)
+			if zoom != 1.35 {
+				t.Fatal("re-enabling wheel zoom reused a stale delta")
+			}
+			tt.Wheel(at, 0, 20, true, ui.Cmd)
+			if zoom != 0.9 {
+				t.Fatalf("re-enabled wheel zoom = %v, want 0.9", zoom)
+			}
+		})
 	}
 }
 

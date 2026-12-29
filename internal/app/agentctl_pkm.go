@@ -922,9 +922,7 @@ type spaceDocIndex struct {
 	sp       *space.Space
 	allPaths []string
 	mdPaths  []string
-	byTitle  map[string]string
-	byNoExt  map[string]string
-	byPath   map[string]string
+	pages    wiki.Catalog
 }
 
 func buildSpaceDocIndex(sp *space.Space) *spaceDocIndex {
@@ -933,45 +931,33 @@ func buildSpaceDocIndex(sp *space.Space) *spaceDocIndex {
 	idx := &spaceDocIndex{
 		sp:       sp,
 		allPaths: all,
-		byTitle:  make(map[string]string, len(all)),
-		byNoExt:  make(map[string]string, len(all)),
-		byPath:   make(map[string]string, len(all)),
+		pages:    wiki.Catalog{},
 	}
 	for _, p := range all {
 		if docKind(p) == "markdown" {
 			md = append(md, p)
 		}
-		lowP := strings.ToLower(p)
-		if _, ok := idx.byPath[lowP]; !ok {
-			idx.byPath[lowP] = p
-		}
-		noExt := strings.ToLower(strings.TrimSuffix(p, vault.FileExt(p)))
-		if _, ok := idx.byNoExt[noExt]; !ok {
-			idx.byNoExt[noExt] = p
-		}
-		title := strings.ToLower(strings.TrimSpace(vault.Title(p)))
-		if _, ok := idx.byTitle[title]; !ok {
-			idx.byTitle[title] = p
-		}
+		idx.pages.Add(wiki.Page{Space: sp.ID, Path: p, Title: vault.Title(p)})
 	}
 	idx.mdPaths = md
 	return idx
 }
 
 func (idx *spaceDocIndex) resolve(fromRel, target string, isEmbed bool) (resolved string, exists bool) {
-	t := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(target), `\`, "/"), "/")
+	// CLI input historically accepts Windows separators. Embeds retain
+	// their root-first lookup, independent of bare wikilink title ranking.
+	target = strings.ReplaceAll(strings.TrimSpace(target), `\`, "/")
+	t := strings.TrimPrefix(target, "/")
 	if t == "" {
 		return "", false
 	}
-	low := strings.ToLower(t)
-	if p, ok := idx.byPath[low]; ok {
-		return p, true
+	if isEmbed && !strings.HasPrefix(target, "/") {
+		if p, ok := idx.pages.Resolve(idx.sp.ID, fromRel, "/"+target); ok {
+			return p.Path, true
+		}
 	}
-	if p, ok := idx.byNoExt[low]; ok {
-		return p, true
-	}
-	if p, ok := idx.byTitle[low]; ok {
-		return p, true
+	if p, ok := idx.pages.Resolve(idx.sp.ID, fromRel, target); ok {
+		return p.Path, true
 	}
 	if isEmbed && idx.sp != nil {
 		if full, err := resolveSpaceImage(idx.sp, fromRel, t); err == nil {
@@ -1056,24 +1042,23 @@ func (a *App) ctlLinksBacklinks(raw []byte) (any, error) {
 		lines := splitNormalizedLines(src)
 		seenLine := map[int]bool{}
 		for _, ref := range extractWikiRefsFromSource(src) {
-			resolved, ok := idx.resolve(docPath, ref.Target, ref.Embed)
-			if !ok || resolved != rel {
-				continue
+			if resolved, ok := idx.resolve(docPath, ref.Target, ref.Embed); ok && resolved == rel {
+				seenLine[ref.Line] = true
 			}
-			if seenLine[ref.Line] {
-				continue
-			}
-			seenLine[ref.Line] = true
-			snippet := ""
-			if ref.Line >= 1 && ref.Line <= len(lines) {
-				snippet = strings.TrimSpace(lines[ref.Line-1])
-			}
-			backlinks = append(backlinks, backlinkItem{
-				Path:    docPath,
-				Title:   vault.Title(docPath),
-				Line:    ref.Line,
-				Snippet: snippet,
+		}
+		if !sp.IsExternal() && strings.Contains(src, "](") {
+			walkMarkdownBodyLines(src, func(lineNum int, line, _ string) {
+				editor.VisitMarkdownLineLinks(line, func(_, _ int, href string) {
+					if dest, _, ok := (&document{space: sp, rel: docPath}).resolveLink(href); ok && dest == rel {
+						seenLine[lineNum] = true
+					}
+				})
 			})
+		}
+		for i, line := range lines {
+			if seenLine[i+1] {
+				backlinks = append(backlinks, backlinkItem{Path: docPath, Title: vault.Title(docPath), Line: i + 1, Snippet: strings.TrimSpace(line)})
+			}
 		}
 	}
 	return map[string]any{
@@ -1853,8 +1838,10 @@ func resolveHistoryVersion(versions []history.Version, spec string) (history.Ver
 		}
 		return history.Version{}, 0, fmt.Errorf("version index %d out of range (1..%d)", idx, len(versions))
 	}
+	// A version that came to stay since it was listed has a ~ in its name now.
+	bare := func(file string) string { return strings.Replace(file, "~", "", 1) }
 	for i, v := range versions {
-		if v.File == s || strings.TrimSuffix(v.File, vault.FileExt(v.File)) == s {
+		if bare(v.File) == bare(s) || strings.TrimSuffix(v.File, vault.FileExt(v.File)) == s {
 			return v, i + 1, nil
 		}
 	}
@@ -2208,12 +2195,17 @@ func (a *App) ctlHistoryRestore(raw []byte) (any, error) {
 		return nil, err
 	}
 
-	// Snapshot current state before restoring so no data is ever lost.
-	if cur, cErr := a.readCurrentTextForHistory(sp, rel); cErr == nil && cur != "" {
-		_ = history.Record(histRoot, rel, cur, time.Now().Add(-time.Second), true)
+	if err := a.documentForControl(sp, rel).refusesControl(); err != nil {
+		return nil, err
 	}
 
 	k := docKind(rel)
+	// Snapshot current state before restoring so no data is ever lost.
+	// commitMarkdownForControl does that for a page.
+	if cur, cErr := a.readCurrentTextForHistory(sp, rel); k != "markdown" && cErr == nil && cur != "" {
+		_ = history.Retain(histRoot, rel, cur, time.Now())
+	}
+
 	switch k {
 	case "markdown":
 		restoredText, dErr := decodeHistoryText(ver.File, rawTarget)
@@ -2230,7 +2222,7 @@ func (a *App) ctlHistoryRestore(raw []byte) (any, error) {
 		}
 		if res := a.residentDocument(sp.ID, rel); res != nil && res.isWhiteboard() && res.loadErr == nil {
 			res.board.ReplaceScene(scene.Clone(), true)
-			if err := res.write(true); err != nil {
+			if err := res.saveForControl(); err != nil {
 				return nil, err
 			}
 		} else {
@@ -2247,11 +2239,7 @@ func (a *App) ctlHistoryRestore(raw []byte) (any, error) {
 			return nil, err
 		}
 		if res := a.residentDocument(sp.ID, rel); res != nil && res.isDatabase() && res.loadErr == nil {
-			reloaded := openDatabaseDocument(sp, rel, rawTarget)
-			if reloaded.loadErr == nil {
-				res.dbView = reloaded.dbView
-				res.diskText = rawTarget
-			}
+			a.withDocument(res, func() { a.replaceDoc(rawTarget) })
 		}
 		a.noteExternalWrite(sp, rel)
 	default:
@@ -2432,7 +2420,7 @@ func (a *App) buildMarkdownPDFBytes(d *document) ([]byte, int, error) {
 	if d == nil || d.ed == nil {
 		return nil, 0, errors.New("markdown document unavailable for PDF export")
 	}
-	d.ed.UnmarkText()
+	d.ed.LeavePreedit()
 	d.ed.FlushNoteSection()
 	doc := a.documentForExport(d)
 	if doc == nil {
@@ -2462,23 +2450,27 @@ func (a *App) buildMarkdownPDFBytes(d *document) ([]byte, int, error) {
 	ed := editor.FromDocument(doc)
 	latinFamily := a.prefs.BodyLatinFamily()
 	opts := editor.Options{
-		Width:            paperWidth,
-		Theme:            documentTheme(false),
-		Page:             pageStyle(false),
-		FontSize:         a.prefs.ReadingSize(),
-		LineHeight:       a.prefs.ReadingLine(),
-		FontFamily:       a.prefs.BodyBaseFamily(),
-		LatinFontFamily:  latinFamily,
-		CodeFontFamily:   a.prefs.CodeFamily(),
-		PDFBodyFont:      a.prefs.FontFamily != "",
-		PDFBodyLatinFont: latinFamily != "",
-		PDFCodeFont:      a.prefs.CodeFontFamily != "",
-		LoadImage:        func(url string) editor.ImageResource { return a.pdfImageResource(d, url) },
-		LoadRawImage:     func(url string) image.Image { return a.pdfRawImage(d, url) },
-		LoadNoteSection:  func(ref string) (editor.NoteSection, error) { return a.loadNoteSectionForPDF(d, ref) },
-		LoadWhiteboard:   func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(d, url) },
-		LoadPDF:          func(url string) (*pdfdoc.Document, uint64, error) { return a.loadPDFFor(d, url) },
-		LoadBook:         func(url string) (*bookdoc.Document, uint64, error) { return a.loadBookFor(d, url) },
+		Width:             paperWidth,
+		Theme:             documentTheme(false),
+		Page:              pageStyle(false),
+		FontSize:          a.prefs.ReadingSize(),
+		LineHeight:        a.prefs.ReadingLine(),
+		FontFamily:        a.prefs.BodyBaseFamily(),
+		LatinFontFamily:   latinFamily,
+		LatinXHeightRatio: a.latinXHeightRatio(),
+		CodeFontFamily:    a.prefs.CodeFamily(),
+		PDFBodyFont:       a.prefs.FontFamily != "",
+		PDFBodyLatinFont:  latinFamily != "",
+		PDFCodeFont:       a.prefs.CodeFontFamily != "",
+		NoVisualAutoSpace: !a.prefs.VisualAutoSpace(),
+		NoSmartWrap:       !a.prefs.SmartWrap(),
+		ParagraphIndent:   a.prefs.ParagraphIndent,
+		LoadImage:         func(url string) editor.ImageResource { return a.pdfImageResource(d, url) },
+		LoadRawImage:      func(url string) image.Image { return a.pdfRawImage(d, url) },
+		LoadNoteSection:   func(ref string) (editor.NoteSection, error) { return a.loadNoteSectionForPDF(d, ref) },
+		LoadWhiteboard:    func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(d, url) },
+		LoadPDF:           func(url string) (*pdfdoc.Document, uint64, error) { return a.loadPDFFor(d, url) },
+		LoadBook:          func(url string) (*bookdoc.Document, uint64, error) { return a.loadBookFor(d, url) },
 		LoadDatabase: func(target string) (*database.Store, dbview.Options, uint64, error) {
 			return a.loadDatabaseFor(d, target)
 		},
@@ -2559,7 +2551,7 @@ func (a *App) buildMDZArchiveForControl(d *document) ([]byte, int, error) {
 	if d == nil || d.ed == nil {
 		return nil, 0, errors.New("markdown document unavailable for MDZ export")
 	}
-	d.ed.UnmarkText()
+	d.ed.LeavePreedit()
 	root, nameOnDisk, err := fileLocation(d.space, d.rel)
 	if err != nil {
 		return nil, 0, err

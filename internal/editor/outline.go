@@ -44,6 +44,12 @@ const (
 	outlineSpare = 12
 	// outlineIndent is the standard step-in per heading level.
 	outlineIndent = 12
+	// outlineToggle is the width of a heading row's fold toggle; rows
+	// without subheadings leave the same room empty so their text lines up.
+	outlineToggle = 20
+	// outlineFoldSlide is how long rows below a folded heading glide to
+	// close (or open) the gap, and newly shown rows drop in over.
+	outlineFoldSlide = 220 * time.Millisecond
 	// outlineSlide is how long the page takes to slide over.
 	outlineSlide = 220 * time.Millisecond
 	// jumpDuration is how long a click on an entry scrolls for.
@@ -121,6 +127,29 @@ type outlineState struct {
 
 	dragging string
 
+	// collapsed hides a heading's subheadings, by heading ID. It is view
+	// state only and is never written into the document.
+	collapsed map[string]bool
+	// chevrons is a toggled heading's chevron angle, kept here as a
+	// persistent animated value so the turn runs on the rows' curve from
+	// the toggle frame instead of snapping with the remounted icon.
+	chevrons map[string]*ui.Animated
+
+	// foldEnter holds the subheading rows a fold opening just revealed, so
+	// they drop in as they mount; the rows build for foldEnterGen consumes it.
+	foldEnter map[string]bool
+	// foldEnterGen is the fold generation foldEnter belongs to.
+	foldEnterGen uint64
+	// foldGen bumps on every toggle so the row range rebuilds in place.
+	foldGen *ui.Signal[uint64]
+	// foldAt is when the last toggle landed; while it is fresher than
+	// outlineFoldSlide the highlight rides the rows' glide instead of
+	// flying on its own curve.
+	foldAt         time.Time
+	visibleCache   []int  // outlineVisible memo; stamped by the two fields below
+	visibleGen     uint64 // fold generation visibleCache was built for
+	visibleVersion uint64 // content version visibleCache was built for
+
 	headingsDoc   *document.Document
 	headingsRev   uint64
 	headingsKnown bool
@@ -157,12 +186,15 @@ type outlineSlideState struct {
 	start    time.Time
 }
 
-// outlineJump scrolls the page to a heading picked in the outline.
+// outlineJump scrolls the page to a heading picked in the outline, or to a place.
 type outlineJump struct {
 	id             string
+	place          Place
 	from, to, last float32
 	start          time.Time
 }
+
+func (j outlineJump) active() bool { return j.id != "" || !j.place.empty() }
 
 // hasHeadings reports whether the outline has more than the page title to
 // list.
@@ -181,8 +213,8 @@ func (e *Editor) hasHeadings() bool {
 		}
 	}
 	has := false
-	for i, b := range e.Doc.Blocks {
-		if b.Kind == "heading" && b.VisibleText() != "" && !(i == 0 && b.Level <= 1) {
+	for _, b := range e.Doc.Blocks {
+		if b.Kind == "heading" && b.VisibleText() != "" && !(b.Level <= 1 && e.isFirstBlock(b)) {
 			has = true
 			break
 		}
@@ -320,7 +352,7 @@ func (e *Editor) ToggleOutline() {
 // jumpTo scrolls the page to y, easing out.
 func (e *Editor) jumpTo(id string, y float32) {
 	c := ui.Current()
-	e.scrollGlide.active = false
+	e.stopScrollGlide()
 	to := min(max(0, y-24), e.outlineState.scrollMax)
 	if c.Preferences().ReduceMotion {
 		e.Scroll.SetY(to)
@@ -334,21 +366,25 @@ func (e *Editor) jumpTo(id string, y float32) {
 func (e *Editor) stepJump() {
 	c := ui.Current()
 	j := &e.outlineState.jump
-	if j.id == "" {
+	if !j.active() {
 		return
 	}
 	if d := e.Scroll.Y() - j.last; d > 1 || d < -1 {
-		j.id = ""
+		*j = outlineJump{}
 		return
 	}
-	if hi, ok := e.handleIDs[j.id]; ok {
+	if !j.place.empty() {
+		if to, ok := e.PlaceScroll(j.place); ok {
+			j.to = to
+		}
+	} else if hi, ok := e.handleIDs[j.id]; ok {
 		h := *e.indexedHandle(hi)
 		j.to = min(max(0, h.top-24), e.outlineState.scrollMax)
 	}
 	t := float32(c.Now().Sub(j.start)) / float32(jumpDuration)
 	if t >= 1 {
 		e.Scroll.SetY(j.to)
-		j.id = ""
+		*j = outlineJump{}
 		return
 	}
 	t = 1 - (1-t)*(1-t)*(1-t)
@@ -551,7 +587,31 @@ func (e *Editor) outlineResizeHandle(paneWidth, reserve func() float32) {
 type outlinePillMatch struct{ ed weak.Pointer[Editor] }
 type outlineBarMatch struct{ ed weak.Pointer[Editor] }
 
+// outlineRange keys the rows build: the span into the shown headings plus
+// the fold generation, so a toggle rebuilds rows in place.
+type outlineRange struct {
+	from, to int
+	gen      uint64
+}
+
+// outlineRowMatch carries a heading row across the rebuild a fold causes:
+// the rows build recreates elements, so the match is what lets a row glide
+// from where it showed instead of snapping. Density is part of the identity
+// so a density change settles at once instead of flying.
+type outlineRowMatch struct {
+	ed      weak.Pointer[Editor]
+	id      string
+	density float32
+}
+
+// outlineFoldAnim moves fold rows over the list curve the sidebar folds with.
+var outlineFoldAnim = ui.Animation{Duration: outlineFoldSlide, Ease: ui.CubicBezier(0.2, 0.9, 0.25, 1)}
+
 func (e *Editor) activeOutlineHeading() int {
+	// A fold changes which visible row a heading sits at without the
+	// scroll moving, so the memo behind the highlight must hear the
+	// toggle too, or it keeps pointing at the pre-fold row.
+	_ = e.outlineState.foldSignal().Get()
 	active := max(0, sort.Search(len(e.outline), func(i int) bool { return e.indexedOutline(i).y > e.Scroll.Y()+96 })-1)
 	if e.outlineState.jump.id != "" {
 		// A jump marks where it goes at once, not each heading it passes.
@@ -561,7 +621,158 @@ func (e *Editor) activeOutlineHeading() int {
 			}
 		}
 	}
-	return active
+	return e.outlineVisiblePos(active)
+}
+
+// outlineWalk visits every heading with whether the outline shows it: a
+// collapsed heading hides the deeper headings after it, up to the next
+// heading of its own level or shallower, and stays shown itself. Returning
+// false stops the walk early.
+func (e *Editor) outlineWalk(fn func(i int, shown bool) bool) {
+	skip, skipping := 0, false
+	for i, item := range e.outline {
+		shown := true
+		if skipping && item.level > skip {
+			shown = false
+		} else {
+			skipping = false
+			if e.outlineState.collapsed[item.id] && e.outlineHasChildren(i) {
+				skipping, skip = true, item.level
+			}
+		}
+		if !fn(i, shown) {
+			return
+		}
+	}
+}
+
+// outlineVisiblePos is where heading full sits among the shown headings.
+// A heading hidden under a collapsed ancestor maps to that ancestor, the
+// last shown heading before it, so the highlight stays on the chapter the
+// reader is inside.
+func (e *Editor) outlineVisiblePos(full int) int {
+	pos, at := 0, 0
+	e.outlineWalk(func(i int, shown bool) bool {
+		if i == full {
+			at = pos
+			if !shown && pos > 0 {
+				at = pos - 1
+			}
+			return false
+		}
+		if shown {
+			pos++
+		}
+		return true
+	})
+	return at
+}
+
+// outlineHasChildren reports whether heading i is followed by a deeper
+// heading before the next heading of its own level or shallower; those
+// deeper headings are its subheadings.
+func (e *Editor) outlineHasChildren(i int) bool {
+	return i+1 < len(e.outline) && e.outline[i+1].level > e.outline[i].level
+}
+
+// outlineVisible returns the indexes of the headings the outline shows. A
+// collapsed heading hides the deeper headings after it, up to the next
+// heading of its own level or shallower, and stays listed itself.
+func (e *Editor) outlineVisible() []int {
+	visible := make([]int, 0, len(e.outline))
+	e.outlineWalk(func(i int, shown bool) bool {
+		if shown {
+			visible = append(visible, i)
+		}
+		return true
+	})
+	return visible
+}
+
+// toggleOutlineFold collapses or reopens a heading's subheadings; the
+// heading itself stays listed and clickable either way.
+func (e *Editor) toggleOutlineFold(id string) {
+	s := &e.outlineState
+	if s.collapsed == nil {
+		s.collapsed = map[string]bool{}
+	}
+	// The chevron turns with the rows: its angle is a persistent animated
+	// value (created at the angle it shows now), driven below once the
+	// fold state flips, on the rows' own curve from this frame.
+	anim, ok := s.chevrons[id]
+	if !ok {
+		angle := float32(90)
+		if s.collapsed[id] {
+			angle = 0
+		}
+		anim = ui.NewAnimated(angle, outlineFoldAnim)
+		if s.chevrons == nil {
+			s.chevrons = map[string]*ui.Animated{}
+		}
+		s.chevrons[id] = anim
+	}
+	if s.collapsed[id] {
+		delete(s.collapsed, id)
+		s.foldEnter = map[string]bool{}
+		for i, item := range e.outline {
+			if item.id != id {
+				continue
+			}
+			for j := i + 1; j < len(e.outline) && e.outline[j].level > item.level; j++ {
+				s.foldEnter[e.outline[j].id] = true
+			}
+			break
+		}
+	} else {
+		s.collapsed[id] = true
+		s.foldEnter = nil
+	}
+	if s.collapsed[id] {
+		anim.Set(0)
+	} else {
+		anim.Set(90)
+	}
+	// Bump the fold generation instead of the content version: the rows
+	// rebuild through their range key, so they glide rather than
+	// remounting, and the chevron turns on this same curve.
+	s.foldAt = ui.Current().Now()
+	gen := s.foldSignal()
+	next := gen.Peek() + 1
+	gen.Set(next)
+	if s.foldEnter != nil {
+		s.foldEnterGen = next
+	}
+	e.invalidate()
+}
+
+// outlineFolding reports whether a fold toggle's glide is still running:
+// inside that window the highlight rides its row instead of flying on
+// its own matched curve beside it.
+func (e *Editor) outlineFolding() bool {
+	s := &e.outlineState
+	return !s.foldAt.IsZero() && ui.Current().Now().Sub(s.foldAt) < outlineFoldSlide
+}
+
+func (s *outlineState) foldSignal() *ui.Signal[uint64] {
+	if s.foldGen == nil {
+		s.foldGen = ui.NewSignal(uint64(0))
+	}
+	return s.foldGen
+}
+
+// outlineVisibleCached is outlineVisible memoized by fold generation and
+// content version, for the row range key tracked on every list scroll.
+func (e *Editor) outlineVisibleCached() []int {
+	s := &e.outlineState
+	// Peek: rowRange above does the tracked Get that subscribes the range
+	// key; here only the current generation stamps the cache.
+	gen := s.foldSignal().Peek()
+	if s.visibleCache != nil && s.visibleGen == gen && s.visibleVersion == s.version {
+		return s.visibleCache
+	}
+	visible := e.outlineVisible()
+	s.visibleCache, s.visibleGen, s.visibleVersion = visible, gen, s.version
+	return visible
 }
 
 // outlineRows builds the visible heading rows followed by the bookmarks.
@@ -575,8 +786,16 @@ func (e *Editor) outlineRows() {
 	}
 	owner := weak.Make(e)
 	highlight := func() {
-		slidingPill(outlinePillMatch{owner}, style.Palette.Accent.Alpha(0.08), m.radius)
-		ui.Box().Key("active-bar").Style(style.Position(style.Absolute), style.Left(1), style.Top(m.barInset), style.Bottom(m.barInset), style.Width(2.5), style.Radius(1.5), style.Background(style.Palette.Accent), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Match: outlineBarMatch{owner}})).PassThrough(true)
+		// While a fold glide runs, the pill and bar carry no match of
+		// their own: as children of the active row they ride its glide
+		// instead of flying beside it on a curve that never lines up.
+		// Outside the window they keep their matched slide between rows.
+		var pillMatch, barMatch any = outlinePillMatch{owner}, outlineBarMatch{owner}
+		if e.outlineFolding() {
+			pillMatch, barMatch = nil, nil
+		}
+		slidingPill(pillMatch, style.Palette.Accent.Alpha(0.08), m.radius, ui.Animation{Duration: 95 * time.Millisecond, Ease: ui.EaseOut})
+		ui.Box().Key("active-bar").Style(style.Position(style.Absolute), style.Left(1), style.Top(m.barInset), style.Bottom(m.barInset), style.Width(2.5), style.Radius(1.5), style.Background(style.Palette.Accent), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Match: barMatch})).PassThrough(true)
 	}
 	active := ui.NewMemo(e.activeOutlineHeading)
 	top := 6
@@ -587,153 +806,244 @@ func (e *Editor) outlineRows() {
 	// thousands of headings, and building each one every frame was most of
 	// a frame. Spacers keep the rows out of view taking their room.
 	s := &e.outlineState
-	rowRange := func() [2]int {
-		from, to := 0, len(e.outline)
-		if len(e.outline) > outlineAll {
+	// The range is ranged and keyed over the shown headings, so a collapsed
+	// heading's subheadings take no room in the list. Keying by fold
+	// generation rebuilds rows in place on a toggle: same elements, so
+	// they glide, drop in, and fade out instead of remounting.
+	rowRange := func() outlineRange {
+		gen := s.foldSignal().Get()
+		visible := e.outlineVisibleCached()
+		from, to := 0, len(visible)
+		if len(visible) > outlineAll {
 			// Y may be set past the end (the container clamps it as it lays
 			// out); MaxY is how far the last frame let it go.
 			y := max(0, min(s.list.Y(), s.list.MaxY()))
-			from = min(len(e.outline), max(0, int(y/m.row)-outlineSpare))
-			to = min(len(e.outline), from+int(e.viewport/m.row)+2*outlineSpare)
+			from = min(len(visible), max(0, int(y/m.row)-outlineSpare))
+			to = min(len(visible), from+int(e.viewport/m.row)+2*outlineSpare)
 		}
-		return [2]int{from, to}
+		return outlineRange{from: from, to: to, gen: gen}
 	}
 
-	dragAt := -1
-	if s.dragging != "" {
-		for i, item := range e.outline {
-			if item.id == s.dragging {
-				dragAt = i
-				break
+	// A negative TooltipWarm under Themed: a heading's tip waits the
+	// whole delay on its own instead of chaining off the previous
+	// heading's tip as the pointer travels down the outline. A function
+	// that reads c.Theme() here would get the window's theme once that
+	// changes, not the page's; the rows are built anew with another one.
+	th := *t
+	th.TooltipWarm = -1
+	ui.Themed(&th).Style(style.Background(style.Transparent)).Children(func() {
+		ui.DynamicOn(rowRange, func(span outlineRange) {
+			from, to := span.from, span.to
+			visible := e.outlineVisibleCached()
+			var foldEntering map[string]bool
+			if span.gen == s.foldEnterGen && s.foldEnter != nil {
+				foldEntering = s.foldEnter
+				s.foldEnter = nil
 			}
-		}
-	}
-	ui.DynamicOn(rowRange, func(span [2]int) {
-		from, to := span[0], span[1]
-		// Keep the offscreen drag source at its original keyed position, with
-		// spacers for everything between it and the visible rows.
-		cursor := 0
-		rows := func(a, z int) {
-			if a >= z {
-				return
-			}
-			if a > cursor {
-				ui.Box().Key("outline-gap:" + strconv.Itoa(cursor)).Style(style.Height(float32(a-cursor) * m.row))
-			}
-			for i := a; i < z; i++ {
-				item := *e.indexedOutline(i)
-				index := i
-				label := e.outlineHeadingLabel(item)
-				row := ui.ButtonBase().Key("outline:"+item.id).Style(style.Height(m.row), style.Radius(m.radius), style.Padding(0, 8, 0, 8+float32(min(item.level-top, 4))*m.indent), style.Cursor(style.CursorPointer)).FocusRingOffset(-1.5).Label(i18n.T("跳到 ") + label).Tooltip(label).KeepFocus()
-				if item.id != title {
-					id := item.id
-					row.Drag(outlineDrag{id}).OnDragging(func(in bool) {
-						ed := owner.Value()
-						if ed == nil {
-							return
-						}
-						if in {
-							ed.outlineState.dragging = id
-							row.Style(style.Opacity(.4))
-						} else {
-							ed.outlineState.dragging = ""
-							row.Style(style.Opacity(1))
-						}
-					})
+			dragAt := -1
+			if s.dragging != "" {
+				for pos, idx := range visible {
+					if e.outline[idx].id == s.dragging {
+						dragAt = pos
+						break
+					}
 				}
-				row.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.05))))
-				// A section dragged onto a heading goes before it.
-				over := false
-				row.OnDragOver(func(d outlineDrag, in bool) { over = in && d.id != item.id && item.id != title; row.Repaint() })
-				row.OnDrop(func(d outlineDrag, _ ui.Point) {
-					if d.id != item.id && item.id != title {
-						e.Engine.MoveSection(d.id, item.id)
-						e.sync()
-						e.invalidate()
+			}
+			// Only a fold opening's rows drop in. Rows mounting on scroll, or
+			// remounting on a heading edit, appear at once; matched rows glide.
+			// Keep the offscreen drag source at its original keyed position, with
+			// spacers for everything between it and the visible rows.
+			cursor := 0
+			rows := func(a, z int) {
+				if a >= z {
+					return
+				}
+				if a > cursor {
+					ui.Box().Key("outline-gap:" + strconv.Itoa(cursor)).Style(style.Height(float32(a-cursor) * m.row))
+				}
+				for pos := a; pos < z; pos++ {
+					index := visible[pos]
+					item := *e.indexedOutline(index)
+					label := e.outlineHeadingLabel(item)
+					row := ui.ButtonBase().Key("outline:"+item.id).Style(style.Height(m.row), style.Radius(m.radius), style.Padding(0, 8, 0, 8+float32(min(item.level-top, 4))*m.indent), style.Cursor(style.CursorPointer), ui.Animate(&ui.Transition{Animation: outlineFoldAnim, Match: outlineRowMatch{owner, item.id, m.row}, Position: true, Pose: true, Opacity: true})).FocusRingOffset(-1.5).Label(i18n.T("跳到 ") + label).Tooltip(label).KeepFocus()
+					if foldEntering[item.id] {
+						// Drop in only: the chevron and title show at once
+						// instead of fading in behind the glide.
+						row.Style(style.Enter(style.Y(-6)))
 					}
-				})
-				row.Draw(func(p *ui.Painter, r ui.Rect) {
-					if over {
-						p.Fill(ui.Rect{X: r.X, Y: r.Y - 1, W: r.W, H: 2}, style.Palette.Accent, 1)
-					}
-				})
-				row.Children(func() {
-					if !strings.ContainsRune(item.text, '$') {
-						ui.Show(func() bool { return active.Get() == index }, highlight)
-						ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Justify(style.Start), style.Align(style.Center)).Children(func() {
-							ui.Text(label).Style(
-								style.FontSize(m.fontSize),
-								style.FontWeight(func() style.Weight {
-									if active.Get() == index {
-										return style.Weight(e.page.HeadingFontWeight())
-									}
-									return 400
-								}),
-								style.TextColor(func() style.Color {
-									if active.Get() == index {
-										return style.Palette.Accent
-									}
-									return style.Palette.Text.Alpha(.72)
-								}),
-								style.SingleLine(true),
-								style.MinWidth(0),
-								style.Shrink(1),
-							)
-						})
-						return
-					}
-					ui.DynamicOn(func() bool { return active.Get() == index }, func(on bool) {
-						color, weight := style.Palette.Text.Alpha(.72), 400
-						if on {
-							color, weight = style.Palette.Accent, e.page.HeadingFontWeight()
-						}
-
-						if on {
-							highlight()
-						}
-						ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Justify(style.Start), style.Align(style.Center)).Children(func() {
-							if om := e.outlineMathRow(item, weight); om != nil {
-								ui.Box().Key("outline-math:"+item.id).Style(style.Height(m.row), style.MinWidth(0), style.Shrink(1), style.Grow(1)).
-									Draw(func(p *ui.Painter, r ui.Rect) { e.paintOutlineMath(p, r, om, color, weight, t) })
+					if item.id != title && !e.ReadOnly {
+						id := item.id
+						row.Drag(outlineDrag{id}).OnDragging(func(in bool) {
+							ed := owner.Value()
+							if ed == nil {
+								return
+							}
+							if in {
+								ed.outlineState.dragging = id
+								row.Style(style.Opacity(.4))
 							} else {
-								ui.Text(label).Style(style.FontSize(m.fontSize), style.FontWeight(style.Weight(weight)), style.TextColor(color), style.SingleLine(true), style.MinWidth(0), style.Shrink(1))
+								ed.outlineState.dragging = ""
+								row.Style(style.Opacity(1))
 							}
 						})
-					})
-				})
-				row.OnClick(func() {
-					y := item.y
-					if index < len(e.outline) && e.outline[index].id == item.id {
-						y = e.indexedOutline(index).y
 					}
-					e.jumpTo(item.id, y)
-				})
+					row.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.05))))
+					// A section dragged onto a heading goes before it.
+					over := false
+					row.OnDragOver(func(d outlineDrag, in bool) { over = in && d.id != item.id && item.id != title; row.Repaint() })
+					row.OnDrop(func(d outlineDrag, _ ui.Point) {
+						if d.id != item.id && item.id != title {
+							e.Engine.MoveSection(d.id, item.id)
+							e.sync()
+							e.invalidate()
+						}
+					})
+					row.Draw(func(p *ui.Painter, r ui.Rect) {
+						if over {
+							p.Fill(ui.Rect{X: r.X, Y: r.Y - 1, W: r.W, H: 2}, style.Palette.Accent, 1)
+						}
+					})
+					// The fold toggle sits before the heading text; a heading
+					// without subheadings leaves its room empty so every text
+					// lines up by level. Clicking it folds instead of jumping.
+					hasChildren := e.outlineHasChildren(index)
+					folded := s.collapsed[item.id]
+					toggle := func() {
+						if !hasChildren {
+							ui.Box().Key("outline-toggle-space:"+item.id).Style(style.Width(outlineToggle), style.Height(m.row), style.NoShrink(true))
+							return
+						}
+						foldLabel := i18n.T("折叠子标题：") + label
+						angle := float32(90)
+						if folded {
+							foldLabel = i18n.T("展开子标题：") + label
+							angle = 0
+						}
+						btn := ui.ButtonBase().Key("outline-toggle:"+item.id).Style(style.Width(outlineToggle), style.Height(m.row), style.NoShrink(true)).Style(style.Radius(5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).FocusRingOffset(-1.5).Label(foldLabel).Tooltip(foldLabel).KeepFocus()
+						hover := hoverSignal(btn)
+						btn.Style(style.Hover(style.Background(style.Palette.Text.Alpha(.06))))
+						btn.Children(func() {
+							icon := ui.Icon(iconChevronRight).Key("outline-chevron:" + item.id).Style(style.FontSize(13))
+							if anim := s.chevrons[item.id]; anim != nil {
+								// A toggled heading's chevron follows its
+								// persistent value, turning with the rows.
+								icon.Style(ui.LivePose(ui.AnimatedPose{Rotate: anim}))
+							} else {
+								icon.Style(style.Rotate(angle))
+							}
+							icon.Style(style.TextColor(func() style.Color {
+								if hover.Get() {
+									return style.Palette.Text.Alpha(.85)
+								}
+								return style.Palette.Text.Alpha(.45)
+							}))
+						})
+						btn.OnClick(func() { e.toggleOutlineFold(item.id) })
+					}
+					row.Children(func() {
+						if !strings.ContainsRune(item.text, '$') {
+							ui.Show(func() bool { return active.Get() == pos }, highlight)
+							toggle()
+							ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Justify(style.Start), style.Align(style.Center)).Children(func() {
+								ui.Text(label).Style(
+									style.FontSize(m.fontSize),
+									style.FontWeight(func() style.Weight {
+										if active.Get() == pos {
+											return style.Weight(e.page.HeadingFontWeight())
+										}
+										return 400
+									}),
+									style.TextColor(func() style.Color {
+										if active.Get() == pos {
+											return style.Palette.Accent
+										}
+										return style.Palette.Text.Alpha(.72)
+									}),
+									style.SingleLine(true),
+									style.MinWidth(0),
+									style.Shrink(1),
+								)
+							})
+							return
+						}
+						toggle()
+						ui.DynamicOn(func() bool { return active.Get() == pos }, func(on bool) {
+							color, weight := style.Palette.Text.Alpha(.72), 400
+							if on {
+								color, weight = style.Palette.Accent, e.page.HeadingFontWeight()
+							}
+
+							if on {
+								highlight()
+							}
+							ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Justify(style.Start), style.Align(style.Center)).Children(func() {
+								if om := e.outlineMathRow(item, weight); om != nil {
+									ui.Box().Key("outline-math:"+item.id).Style(style.Height(m.row), style.MinWidth(0), style.Shrink(1), style.Grow(1)).
+										Draw(func(p *ui.Painter, r ui.Rect) { e.paintOutlineMath(p, r, om, color, weight, t) })
+								} else {
+									ui.Text(label).Style(style.FontSize(m.fontSize), style.FontWeight(style.Weight(weight)), style.TextColor(color), style.SingleLine(true), style.MinWidth(0), style.Shrink(1))
+								}
+							})
+						})
+					})
+					row.OnClick(func() {
+						y := item.y
+						if index < len(e.outline) && e.outline[index].id == item.id {
+							y = e.indexedOutline(index).y
+						}
+						e.jumpTo(item.id, y)
+					})
+				}
+				cursor = z
 			}
-			cursor = z
-		}
-		if dragAt >= 0 && dragAt < from {
-			rows(dragAt, dragAt+1)
-		}
-		rows(from, to)
-		if dragAt >= to {
-			rows(dragAt, dragAt+1)
-		}
-		if cursor < len(e.outline) {
-			ui.Box().Key("outline-gap:" + strconv.Itoa(cursor)).Style(style.Height(float32(len(e.outline)-cursor) * m.row))
-		}
-		// Below the last heading: the end of the document.
-		end := ui.Box().Key("outline-end").Style(style.Height(16))
-		over := false
-		end.OnDragOver(func(_ outlineDrag, in bool) { over = in; end.Repaint() })
-		end.OnDrop(func(d outlineDrag, _ ui.Point) { e.Engine.MoveSection(d.id, ""); e.sync(); e.invalidate() })
-		end.Draw(func(p *ui.Painter, r ui.Rect) {
-			if over {
-				p.Fill(ui.Rect{X: r.X, Y: r.Y + 1, W: r.W, H: 2}, style.Palette.Accent, 1)
+			if dragAt >= 0 && dragAt < from {
+				rows(dragAt, dragAt+1)
 			}
+			rows(from, to)
+			if dragAt >= to {
+				rows(dragAt, dragAt+1)
+			}
+			if cursor < len(visible) {
+				ui.Box().Key("outline-gap:" + strconv.Itoa(cursor)).Style(style.Height(float32(len(visible)-cursor) * m.row))
+			}
+			// Below the last heading: the end of the document.
+			end := ui.Box().Key("outline-end").Style(style.Height(16))
+			over := false
+			end.OnDragOver(func(_ outlineDrag, in bool) { over = in; end.Repaint() })
+			end.OnDrop(func(d outlineDrag, _ ui.Point) { e.Engine.MoveSection(d.id, ""); e.sync(); e.invalidate() })
+			end.Draw(func(p *ui.Painter, r ui.Rect) {
+				if over {
+					p.Fill(ui.Rect{X: r.X, Y: r.Y + 1, W: r.W, H: 2}, style.Palette.Accent, 1)
+				}
+			})
+			e.bookmarkSection()
+			e.relatedCardsSection()
 		})
-		e.bookmarkSection()
-		e.relatedCardsSection()
 	})
+}
+
+// outlineBlock is heading b as the outline has it: without the words that were
+// taken out, on a page with both versions.
+func (e *Editor) outlineBlock(b *document.Block) *document.Block {
+	var runs []document.Run
+	at := 0
+	spans := e.changeSpansForBlock(b.ID)
+	for i, sp := range spans {
+		if sp.Kind != ChangeRemoved {
+			continue
+		}
+		runs = append(runs, document.SliceRuns(b.Runs, at, sp.Start)...)
+		at = sp.End
+		if i+1 < len(spans) && spans[i+1].Kind == ChangeAdded && spans[i+1].Start == at+1 {
+			at++ // mergeRuns keeps two formulas apart by a space
+		}
+	}
+	if at == 0 {
+		return b
+	}
+	out := *b
+	out.Runs = append(runs, document.SliceRuns(b.Runs, at, document.Len(b.Text()))...)
+	return &out
 }
 
 func (e *Editor) outlineMathRow(item outlineItem, weight int) *outlineMathLayout {
@@ -744,6 +1054,7 @@ func (e *Editor) outlineMathRow(item outlineItem, weight int) *outlineMathLayout
 	leaf, hasLeaf := e.Engine.LeafByID(item.id)
 	rawText := item.text
 	if hasLeaf {
+		leaf.Block = e.outlineBlock(leaf.Block)
 		rawText = leaf.Block.Text()
 	}
 	var all []inlineToken

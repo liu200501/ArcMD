@@ -23,7 +23,8 @@ type windowResize struct {
 }
 
 func (e *Editor) layoutForView(o Options) {
-	if e.windowResize.pending && e.resizePending && !o.Resizing {
+	completing := e.windowResize.pending && e.resizePending && !o.Resizing
+	if completing {
 		o.Resizing = true
 		now := e.services.Now()
 		// Layout, viewport and scroll measurements may all be published
@@ -34,8 +35,8 @@ func (e *Editor) layoutForView(o Options) {
 			e.resizeRemaining = resizeBatchShapes
 		}
 	}
-	batch := e.resizeBatch
 	e.layout(o)
+	e.awaitBoards()
 	e.resizeBatch, e.resizeRemaining = false, 0
 	// Reflow above the reading anchor changes its absolute scroll offset.
 	// Refresh the viewport at that new offset before painting, without doing
@@ -46,7 +47,7 @@ func (e *Editor) layoutForView(o Options) {
 	e.materializeViewport(o)
 	if !e.resizePending {
 		e.windowResize.pending = false
-	} else if batch {
+	} else if completing {
 		e.updateAfter(8 * time.Millisecond)
 	}
 }
@@ -151,10 +152,11 @@ func (e *Editor) reanchorScroll(nextY float32) {
 		e.Scroll.SetY(nextY)
 		if e.scrollGlide.active {
 			e.scrollGlide.to = max(0, e.scrollGlide.to+dy)
+			e.scrollGlide.lastY = max(0, e.scrollGlide.lastY+dy)
 			e.scrollGlide.pending = nextY
 		}
 	}
-	if e.outlineState.jump.id != "" {
+	if e.outlineState.jump.active() {
 		e.outlineState.jump.from = max(0, e.outlineState.jump.from+dy)
 		e.outlineState.jump.to = max(0, e.outlineState.jump.to+dy)
 		e.outlineState.jump.last = max(0, e.outlineState.jump.last+dy)

@@ -226,7 +226,7 @@ func (a *App) cardModalImageResource(prev cards.Card, url string) editor.ImageRe
 			return decodeImageBytes(data, true)
 		}
 	}
-	return a.cardImageResource(prev, url, true)
+	return a.mountedCardImage(prev, url)
 }
 
 // cardModalLeftStage keeps the title input anchored at the top across both
@@ -354,7 +354,7 @@ func (a *App) cardModalContentEditor(mt *ui.Theme) {
 			body, cover, spaceID string
 			generation           uint64
 		}
-		modelView(a, func() imgStripKey { return imgStripKey{m.body, m.cover, m.spaceID, a.cardGen} }, func() {
+		modelView(a, func() imgStripKey { return imgStripKey{m.body, m.cover, m.spaceID, a.cardGen + a.cardImageGen} }, func() {
 			imgs := cards.AllImages(m.body)
 			if len(imgs) == 0 {
 				return
@@ -472,7 +472,7 @@ func (a *App) cardModalPreviewStage(mt *ui.Theme) {
 					}
 					modelView(a, func() coverSlotKey {
 						prev := a.cardModalPreview()
-						return coverSlotKey{prev.CoverImage, m.spaceID, m.coverFull, prev.Kind == cards.KindImage, prev.ImageCount, a.cardGen}
+						return coverSlotKey{prev.CoverImage, m.spaceID, m.coverFull, prev.Kind == cards.KindImage, prev.ImageCount, a.cardGen + a.cardImageGen}
 					}, func() {
 						prev := a.cardModalPreview()
 						if prev.CoverImage == "" {
@@ -623,7 +623,7 @@ func (a *App) cardModalPreviewStage(mt *ui.Theme) {
 								ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Overflow(style.Clip)).Children(func() {
 									modelView(a, func() bodySlotKey {
 										p := a.cardModalPreview()
-										return bodySlotKey{m.body, p.CoverImage, p.CoverImage == "" && p.Kind == cards.KindMixed, a.cardGen}
+										return bodySlotKey{m.body, p.CoverImage, p.CoverImage == "" && p.Kind == cards.KindMixed, a.cardGen + a.cardImageGen}
 									}, func() {
 										p := a.cardModalPreview()
 										coverShown := p.CoverImage != ""
@@ -695,7 +695,7 @@ func (a *App) cardModalPreviewStage(mt *ui.Theme) {
 				}
 				modelView(a, func() coverPickerKey {
 					prev := a.cardModalPreview()
-					return coverPickerKey{strings.Join(cards.AllImages(m.body), "\x00"), prev.CoverImage, m.spaceID, m.coverFull, a.cardGen}
+					return coverPickerKey{strings.Join(cards.AllImages(m.body), "\x00"), prev.CoverImage, m.spaceID, m.coverFull, a.cardGen + a.cardImageGen}
 				}, func() {
 					prev := a.cardModalPreview()
 					imgs := cards.AllImages(m.body)

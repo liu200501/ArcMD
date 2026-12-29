@@ -11,12 +11,41 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+var dismissCanceledIME = DismissNativeIME
+
+// StubIMEDismissal has tests of other packages see when the input method is
+// told to end its composition. The returned function undoes it.
+func StubIMEDismissal(told func()) (restore func()) {
+	old := dismissCanceledIME
+	dismissCanceledIME = told
+	return func() { dismissCanceledIME = old }
+}
+
+// Only editor-initiated cancellation needs to notify the input method.
+// Clear our marked range first: AppKit can call back synchronously.
+func (e *Editor) cancelPreedit() {
+	e.cancelComposition()
+	if e.focused {
+		dismissCanceledIME()
+	}
+}
+
+// LeavePreedit keeps what an input method composes as it is, and has the input
+// method end there too, or it puts the text in again at the next caret.
+func (e *Editor) LeavePreedit() {
+	if e.Composing() {
+		e.UnmarkText()
+		dismissCanceledIME()
+	}
+}
+
 func (e *Editor) handleZoomInput(ev canvasinput.Event) bool {
 	if e.onZoom == nil || e.printing || e.HasZoomModal() {
 		return false
 	}
 
 	if ev.Kind == canvasinput.Zoom {
+		e.touch.resetGesture()
 		if ev.Scale > 0 && !math.IsNaN(float64(ev.Scale)) && !math.IsInf(float64(ev.Scale), 0) {
 			next := clampPageZoom(e.zoomFactor() * ev.Scale)
 			if next != e.zoomFactor() {
@@ -25,7 +54,7 @@ func (e *Editor) handleZoomInput(ev canvasinput.Event) bool {
 		}
 		return true
 	}
-	if ev.Kind == canvasinput.Scroll && ev.Mods&(ui.Cmd|ui.Ctrl) != 0 {
+	if ev.Kind == canvasinput.Scroll && !e.disableWheelZoom && ev.Mods&(ui.Cmd|ui.Ctrl) != 0 {
 		delta := -ev.DY
 		if delta == 0 {
 			delta = ev.DX
@@ -68,10 +97,7 @@ func (e *Editor) handleZoomInput(ev canvasinput.Event) bool {
 func (e *Editor) handleContextMenuPress(x, y float32) {
 	e.tableHint = tableSelection{}
 	e.pointer = ui.Point{X: x, Y: y}
-	if _, composing := e.MarkedRange(); composing {
-		DismissNativeIME()
-		e.UnmarkText()
-	}
+	e.LeavePreedit()
 	if e.inInlineMathPopover(x, y) {
 		return
 	}
@@ -122,6 +148,23 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 	if ev.Kind == canvasinput.PointerDown && e.codeNameID != "" {
 		e.commitCodeNameEdit()
 	}
+	// A finger may still scroll. Only a confirmed tap replays the press
+	// that ends composition before moving the caret.
+	if e.handleTouchInput(ev, read, write, open) {
+		return true
+	}
+	if ev.Kind == canvasinput.PointerDown {
+		e.LeavePreedit()
+	}
+	if ev.Kind == canvasinput.PointerDown && (ev.Button == 0 || ev.Button == 1) && !e.isTouchInput(ev) {
+		if ev.Button == 0 {
+			e.touch.imeAllowed = !e.ReadOnly
+		}
+		if e.clearCaretMenu() {
+			e.invalidate()
+		}
+		e.clearCaretMenuSuppress()
+	}
 	if ev.Button == 0 {
 		switch ev.Kind {
 		case canvasinput.PointerDown:
@@ -138,6 +181,9 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		e.markPop = markPopover{}
 		at := e.inlineMathSourceIndex(ev.X)
 		e.startTextSelection(ev, at)
+		if e.touch.replaying && ev.Clicks == 1 && !e.ReadOnly {
+			e.touch.tapWantsIME = true
+		}
 		e.selectionDrag.inlineMath = true
 		start, end := e.inlinePopStart, e.inlinePopStart+e.inlinePopLen
 		switch {
@@ -167,6 +213,9 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		e.clickSeq++
 		e.clickPoint = ui.Point{X: ev.X, Y: ev.Y}
 	}
+	// Shift extends from a text anchor only when the previous selection was
+	// text. A handle or deletion marker may retain a caret outside the table.
+	fromLine := e.tableSel.ok || e.tableHint.ok
 	if e.structuralPointer(ev) {
 		return true
 	}
@@ -258,7 +307,16 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 				e.openMarkPopover(at)
 			}
 		}
+		if fromLine {
+			ev.Mods &^= ui.Shift
+		}
 		e.startTextSelection(ev, at)
+		if e.touch.replaying && ev.Clicks == 1 && !e.ReadOnly {
+			e.touch.tapWantsIME = true
+		}
+		if ev.Mods == 0 && ev.Clicks < 2 {
+			e.clickEscape(at, ev.X, ev.Y)
+		}
 		if ev.Clicks == 2 {
 			if r := e.rowAt(at); r != nil && isPDFEmbed(r.leaf.Block) && !r.pdfBrowsing && r.pdfError == nil {
 				e.openPDFModal(r.leaf.Block.ID)
@@ -312,6 +370,12 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 			return false
 		}
 		e.dragging = false
+		if ev.Canceled {
+			e.selectionDrag.startCellID, e.selectionDrag.crossedCell = "", false
+			e.pendingLink = linkSpan{}
+			e.pendingToggleID = ""
+			return true
+		}
 		if !e.ReadOnly && e.selectionDrag.crossedCell && e.selectionDrag.startCellID != "" {
 			if leaf := e.Engine.LeafAt(e.Caret); leaf.Block != nil && leaf.Block.ID == e.selectionDrag.startCellID {
 				if table, _, _, ok := e.Engine.CellAt(leaf.Block.ID); ok {
@@ -333,10 +397,12 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 					web := webTargetAt(e.Engine.LeafAt(span.start), span)
 					direct := web.id != "" || isLocalFilePathLink(span.url) || e.ReadOnly && (e.directLinks || e.isLinkedInlineImagePoint(ev.X, ev.Y))
 					if direct {
+						e.touch.tapWantsIME = false
 						if open != nil && safeLinkURL(span.url) {
 							open(strings.TrimSpace(span.url))
 						}
 					} else if !e.ReadOnly {
+						e.touch.tapWantsIME = false
 						e.openLinkSpan(span)
 					}
 				}
@@ -351,6 +417,7 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		}
 		if e.Anchor == e.Caret && e.onCommentClick != nil {
 			if id, anchor := e.commentAtPoint(ev.X, ev.Y); id != "" {
+				e.touch.tapWantsIME = false
 				e.onCommentClick(id, anchor)
 			}
 		}
@@ -438,20 +505,24 @@ func (e *Editor) CopyPlainText() {
 }
 
 func (e *Editor) command(command string, read func() string, write func(string)) bool {
+	if (e.tableSel.ok || e.tableHint.ok) && (command == "undo" || command == "redo") {
+		if e.ReadOnly || (command == "undo" && !e.Engine.CanUndo()) || (command == "redo" && !e.Engine.CanRedo()) {
+			return true
+		}
+		e.tableSel = tableSelection{}
+	}
 	if e.tableSel.ok {
 		switch command {
 		case "copy", "copyPlain", "cut", "paste", "pasteAndMatchStyle":
 			// Clipboard commands have no row or column representation yet.
 			return true
-		case "undo", "redo":
-			if e.ReadOnly || (command == "undo" && !e.Engine.CanUndo()) || (command == "redo" && !e.Engine.CanRedo()) {
-				return true
-			}
-			e.tableSel = tableSelection{}
 		}
 	}
 	if e.tableHint.ok && command != "undo" && command != "redo" {
-		if command != "selectAll" && e.passiveTableHint() {
+		if e.passiveTableHint() {
+			if command == "selectAll" {
+				e.selectDocumentText()
+			}
 			return true
 		}
 		e.tableHint = tableSelection{}
@@ -537,6 +608,7 @@ func (e *Editor) command(command string, read func() string, write func(string))
 		}
 	}
 	if command == "selectAll" {
+		e.UnmarkText()
 		if len(e.blocks.ids) > 0 {
 			e.SelectAllBlocks()
 			return true
@@ -556,6 +628,9 @@ func (e *Editor) command(command string, read func() string, write func(string))
 		e.copySelection(write)
 		e.ReplaceText(nil, "")
 	case "paste":
+		if !e.ReadOnly {
+			e.UnmarkText()
+		}
 		if _, _, cell, ok := e.selectedTableCell(); ok && cell != nil {
 			if leaf, ok := e.Engine.LeafByID(cell.ID); ok {
 				e.SetSelection(leaf.Start, leaf.End)
@@ -569,6 +644,7 @@ func (e *Editor) command(command string, read func() string, write func(string))
 		if e.ReadOnly {
 			return true
 		}
+		e.UnmarkText()
 		if _, _, cell, ok := e.selectedTableCell(); ok && cell != nil {
 			if leaf, ok := e.Engine.LeafByID(cell.ID); ok {
 				e.SetSelection(leaf.Start, leaf.End)
@@ -628,6 +704,14 @@ func validNavMods(mods ui.Modifiers) bool {
 func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string)) bool {
 	mods, key := ev.Mods, ev.Key
 	e.readOnlySpace = false
+	e.touch.suppressImageClick = false
+	e.clearCaretMenuSuppress()
+	e.clearCaretMenu()
+	e.touch.clickOffset = 0
+	if e.phone && !e.ReadOnly && !e.touch.imeAllowed && mods&(ui.Cmd|ui.Ctrl|ui.Alt) == 0 && key != ui.KeyUnknown && key != ui.KeyEscape && key != ui.KeyBack {
+		e.touch.imeAllowed = true
+		e.invalidate()
+	}
 	for _, r := range e.reserved {
 		if r.Mods == mods && r.Key == key {
 			return false
@@ -845,7 +929,7 @@ handleTableCellPassedThrough:
 		if mods == ui.Shift {
 			dy = -dy
 		}
-		e.scrollGlide = scrollGlideState{}
+		e.stopScrollGlide()
 		e.outlineState.jump = outlineJump{}
 		e.Scroll.SetY(min(e.outlineState.scrollMax, max(0, e.Scroll.Y()+dy)))
 		e.notifyScrollbars(0, dy)
@@ -854,7 +938,14 @@ handleTableCellPassedThrough:
 	}
 	if _, composing := e.MarkedRange(); composing {
 		if key == ui.KeyEscape {
-			e.cancelComposition()
+			e.cancelPreedit()
+			return true
+		}
+		if mods == ui.Cmd && key == ui.KeyZ && !e.ReadOnly {
+			if e.markUntouched {
+				return e.command("undo", read, write)
+			}
+			e.cancelPreedit()
 			return true
 		}
 		return false
@@ -962,6 +1053,9 @@ handleTableCellPassedThrough:
 			direction = 1
 		}
 		selection := e.Selection().Range
+		if mods == 0 && e.stepEscape(direction) {
+			return true
+		}
 		if mods == 0 && direction > 0 && e.exitFilledInline() {
 			return true
 		}
@@ -987,6 +1081,10 @@ handleTableCellPassedThrough:
 		}
 		switch {
 		case !shift && selection.Start != selection.End:
+			// Do not glide from the previous cell when collapsing a Tab selection.
+			if mods == 0 && selection == e.cellTabSelection {
+				e.motion.caret = caretGlide{}
+			}
 			position = selection.Start
 			if direction > 0 {
 				position = selection.End
@@ -1078,7 +1176,31 @@ handleTableCellPassedThrough:
 			e.compileTypedImage(p.end + 1)
 		}
 		e.refused = e.refused || e.ReadOnly
+		if e.insideEscape() {
+			l := e.LeafAt(e.Caret)
+			pos := document.ByteOffset(l.Block.Text(), e.Caret-l.Start)
+			br := "\n"
+			if shift || l.Block.Kind == "cell" {
+				br = "\u2028"
+			}
+			e.Engine.Edit(func() {
+				removeEscape(l.Block, pos)
+				e.Engine.ReplaceLiteral(e.Caret, e.Caret, `\`+br)
+			})
+			e.sync()
+			e.reveal, e.vertical = true, false
+			return true
+		}
 		if !shift && mods == 0 && !e.ReadOnly {
+			if e.canRetryEscape() {
+				l := e.LeafAt(e.Caret)
+				e.retryEscape(l, true)
+				if l.Block.Kind == "cell" {
+					e.cellEnter()
+				}
+				e.reveal, e.vertical = true, false
+				return true
+			}
 			if e.consumeMathFenceEnter() || e.exitInlineMath() || e.cellEnter() {
 				e.vertical = false
 				return true
@@ -1089,19 +1211,21 @@ handleTableCellPassedThrough:
 		e.reveal, e.vertical = true, false
 		return true
 	case ui.KeyTab:
-		if !shift && mods == 0 && e.Anchor == e.Caret && !e.ReadOnly {
+		if mods & ^ui.Shift != 0 {
+			return false
+		}
+		// A page that only shows something has nothing to indent: the key goes
+		// on to its buttons and what is around it.
+		if e.ReadOnly && (len(e.laidSlots) > 0 || e.hideReadOnlyNotice) {
+			return false
+		}
+		if !shift && e.Anchor == e.Caret && !e.ReadOnly {
 			if e.exitInlineMath() || e.exitFilledInline() || e.tabOutPair() || e.exitDisplayMath() || e.tabFromMermaidPreview() {
 				e.vertical = false
 				return true
 			}
 		}
-		if e.cellTab(shift) {
-			return true
-		}
-		if mods&ui.Ctrl != 0 || mods&ui.Alt != 0 {
-			return false
-		}
-		if mods & ^ui.Shift == 0 && e.columnTab(shift) {
+		if e.cellTab(shift) || e.columnTab(shift) {
 			return true
 		}
 		if e.ReadOnly {
@@ -1133,6 +1257,17 @@ func (e *Editor) delete(direction int, word, line bool) {
 		return
 	}
 	e.sourcePreview = sourcePreview{}
+	if !word && !line && e.escapeAt(e.Caret) {
+		if (direction < 0) == e.insideEscape() {
+			e.editEscape("", false)
+			return
+		}
+		if direction > 0 {
+			e.editEscape("", true)
+			e.startEscape(e.LeafAt(e.Caret))
+			return
+		}
+	}
 	if direction < 0 && !word && !line && (e.rollbackSmartInput() || e.deletePair()) {
 		return
 	}

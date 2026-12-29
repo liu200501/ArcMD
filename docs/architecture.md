@@ -244,6 +244,21 @@ file lookup uses the existing go-text fontscan dependency in a background task.
 HTML and DOCX exports retain the selected font names; their reader supplies fonts
 that are not embedded in those formats.
 
+### Wiki links and backlinks
+
+`internal/wiki.Resolve` uses the same destination rules for navigation,
+previews and backlinks. A bare `[[Report]]` prefers the source Space, then
+saved Space order, with ties broken by lexical path. `[[B/Report]]` looks
+beside the source first and then from the Space root. `[[/B/Report]]`
+starts at that root. Completion shows each candidate's Space and directory.
+It can insert `[[//<space-id>/B/Report]]` to distinguish another Space.
+Only known document paths are eligible. Only missing bare names may create
+a document.
+
+The search index stores local Markdown link destinations alongside the byte
+ranges of their visible labels. Backlinks resolve them relative to the
+source file, including unsaved edits. Images and external URLs are excluded.
+
 ### Note section transclusion
 
 Standalone `![[note#heading]]` paragraphs reuse the atomic image-block model,
@@ -476,3 +491,12 @@ restarts, and are cleared when the document is removed. Temporary external
 files keep their locks in memory until promoted. The engine rejects text and
 structural transactions, composition, undo and redo while locked. Selection,
 copy, search and navigation remain available.
+
+A locked document that is a record of a database keeps its values there as well.
+The host gives each `database.Store` a `RecordGuard`, which the store asks before
+it changes a cell, applies the other side of a two-way relation, or undoes and
+redoes a step. The store leaves such records as they are, changes the others, and
+tells the guard after it released its mutex, so that the user sees the reason. A
+step of the history that is only about locked records waits until they are
+unlocked. Changing or deleting a property changes how a locked record is shown,
+not its document. Its place in a view, its name and its folder can still change.

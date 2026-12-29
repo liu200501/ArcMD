@@ -210,6 +210,7 @@ func (a *App) deleteCardWithAssets(c cards.Card, deleteAssets []cardDeleteAsset)
 		if len(trashedAssets) > 0 {
 			a.invalidateResolvedImages()
 		}
+		a.cardIdx.invalidateAll()
 		a.refreshCards()
 	})
 }
@@ -233,6 +234,11 @@ func (a *App) trashCard(c cards.Card) (trashbin.Item, bool) {
 	if a.cardUI.selectedID == c.ID && a.cardUI.selectedSp == c.SpaceID {
 		a.cardUI.selectedID, a.cardUI.selectedSp = "", ""
 		a.cardUI.detailOpen = false
+	}
+	a.cardIdx.revision++
+	if a.cardIndex != nil {
+		a.cardIndex = a.cardIndex.WithoutRel(sp.ID, c.RelPath)
+		a.cardsChanged()
 	}
 	a.refreshCards()
 	return item, true

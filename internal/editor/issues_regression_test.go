@@ -623,6 +623,12 @@ func TestIssue121CalloutWithNestedBlocksAndLayoutGuards(t *testing.T) {
 				wantKinds: []string{"callout", "numbered", "numbered", "code", "image", "table"},
 			},
 			{
+				// The example in the format guide for agents.
+				name:      "callout-with-list-then-table-after-it",
+				md:        "> [!IMPORTANT]\n> **当前结论**：优先采用方案 A。\n> 1. 第一条依据\n> 2. 第二条依据\n\n| 方案 | P99 |\n| --- | --- |\n| A | 12 ms |\n",
+				wantKinds: []string{"callout", "table"},
+			},
+			{
 				name:      "callout-with-background-paragraph",
 				md:        "> [!NOTE]\n> <p data-bg=\"yellow\">高亮段落</p>\n",
 				wantKinds: []string{"callout"},

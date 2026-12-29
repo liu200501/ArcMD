@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"path"
 	"time"
 
@@ -114,50 +115,37 @@ func (a *App) moveAcross(fromID, rel, toID, dir string) string {
 	if src == nil || dst == nil || src == dst {
 		return ""
 	}
-	moving := a.residentDocument(src.ID, rel)
-	if !a.flush() {
+	if !a.confirmFollow(src, dst, []string{rel}, func() { a.moveAcross(fromID, rel, toID, dir) }) {
 		return ""
 	}
-	if moving != nil {
-		rel = moving.rel
+	now, ok := a.flushFor(src, rel)
+	if !ok {
+		return ""
 	}
-	to, copied, err := a.moveWithResources(src, rel, dst, dir)
+	rel = now[0]
+	went, err := a.relocateInto(src, rel, dst, dir)
 	if err != nil {
 		a.notify("移动 %s 到「%s」失败。%v", path.Base(rel), dst.Name, err)
 		return ""
 	}
-	if copied {
-		// Another disk: the copy (including comments) is there; the original goes to the trash.
-		if p, err := resolveFile(src, rel); err == nil {
-			if err := a.trashDocOrItem(src, rel, p); err != nil {
-				a.notify("已复制 %s 到「%s」，但未能将原件移到废纸篓。%v", path.Base(rel), dst.Name, err)
-			}
-		}
-	}
-	a.state.MovedAcross(fromID, rel, toID, to)
-	if a.dragGrab.active && a.dragGrab.space == fromID && a.dragGrab.rel == rel {
-		a.dragGrab.space, a.dragGrab.rel = toID, to
-	}
-	if src.IsExternal() {
-		delete(src.ExternalFiles, rel)
+	to := went.disk[0].To
+	// On another disk there are copies now (including comments); the originals go to the trash.
+	follow, err := a.movedAcross(src, rel, dst, went)
+	if err != nil {
+		a.notify("已复制 %s 到「%s」，但未能将原件移到废纸篓。%v", path.Base(rel), dst.Name, err)
 	}
 	if dir != "" {
 		dst.SetExpanded(dir, true)
 	}
-	follow := a.split == nil && a.doc != nil && a.doc.space == src && within(a.doc.rel, rel)
-	a.followOpen(fromID, rel, toID, to)
-	a.followCopied(fromID, rel, toID, to)
-	a.followSplitPaths(fromID, rel, toID, to)
 	a.saveState()
 	if a.doc != nil && a.state.IsFavorite(a.doc.space.ID, a.doc.rel) {
 		follow = false
 	}
-	if session := a.sessions[fromID]; session != nil && session.doc != nil && session.doc.space == dst {
-		session.doc = nil
-	}
+	a.leftBehind(fromID, dst)
 	delete(a.pageTrees, fromID)
 	delete(a.pageTrees, toID)
 	a.refreshTree()
+	a.followDatabases(src, dst, dst.Root, went.disk)
 	if follow && a.state.ActiveSpace() != dst {
 		a.followTo(dst)
 	}
@@ -165,7 +153,7 @@ func (a *App) moveAcross(fromID, rel, toID, dir string) string {
 		a.loadLibrary()
 	}
 	if !src.IsExternal() {
-		a.offerUndo(i18n.T("已移到空间「")+dst.Name+"」", path.Base(to), func() { a.moveAcross(toID, to, fromID, parentDir(rel)) })
+		a.offerUndo(fmt.Sprintf(i18n.T("已移到空间「%s」"), dst.Name), path.Base(to), func() { a.moveAcross(toID, to, fromID, parentDir(rel)) })
 	}
 	return to
 }

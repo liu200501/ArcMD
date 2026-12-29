@@ -332,6 +332,22 @@ func TestSettingsCheck(t *testing.T) {
 		{Settings{BaseURL: "https://api.openai.com/v1", Model: "m", APIKey: "k"}, nil},
 		{Settings{BaseURL: "http://localhost:11434/v1", Model: "llama", APIKey: ""}, nil},
 		{Settings{BaseURL: "http://127.0.0.1:8080", Model: "m", APIKey: ""}, nil},
+		{Settings{BaseURL: "http://192.168.0.199/v1", Model: "m"}, nil},
+		{Settings{BaseURL: "https://192.168.0.199/v1", Model: "m"}, nil},
+		{Settings{BaseURL: "http://10.0.0.1:8080/v1", Model: "m"}, nil},
+		{Settings{BaseURL: "http://172.16.0.1", Model: "m"}, nil},
+		{Settings{BaseURL: "http://172.31.255.255", Model: "m"}, nil},
+		{Settings{BaseURL: "http://[fd00::1]:8080", Model: "m"}, nil},
+		{Settings{BaseURL: "http://[::1]", Model: "m"}, nil},
+		{Settings{BaseURL: "http://172.15.255.255", Model: "m", APIKey: "k"}, ErrBadAddress},
+		{Settings{BaseURL: "http://172.32.0.1", Model: "m", APIKey: "k"}, ErrBadAddress},
+		{Settings{BaseURL: "http://8.8.8.8", Model: "m", APIKey: "k"}, ErrBadAddress},
+		{Settings{BaseURL: "http://192.168.1.1.example.com", Model: "m", APIKey: "k"}, ErrBadAddress},
+		{Settings{BaseURL: "http://192.168.1.1@example.com", Model: "m", APIKey: "k"}, ErrBadAddress},
+		{Settings{BaseURL: "ftp://192.168.1.1", Model: "m", APIKey: "k"}, ErrBadAddress},
+		{Settings{BaseURL: "http://169.254.169.254", Model: "m", APIKey: "k"}, ErrBadAddress},
+		{Settings{BaseURL: "http://0.0.0.0", Model: "m", APIKey: "k"}, ErrBadAddress},
+		{Settings{BaseURL: "http://ollama.local", Model: "m", APIKey: "k"}, ErrBadAddress},
 		{Settings{BaseURL: "http://api.example.com/v1", Model: "m", APIKey: "k"}, ErrBadAddress},
 		{Settings{BaseURL: "api.openai.com", Model: "m", APIKey: "k"}, ErrBadAddress},
 		{Settings{BaseURL: "https://api.openai.com/v1", Model: " ", APIKey: "k"}, ErrNoModel},
@@ -434,8 +450,8 @@ func TestChatStreamOmitsIndexContextCancelAndUTF8Truncation(t *testing.T) {
 	if len(cs) != 2 || cs[0].Path != "C# 笔记.md" || cs[0].From != 1 || cs[0].To != 5 || cs[1].Path != "Issue #12.md" || cs[1].From != 3 || cs[1].To != 3 {
 		t.Fatalf("Citations with # in filename = %+v", cs)
 	}
-	if !IsLocal("http://LOCALHOST:11434/v1") {
-		t.Fatal("IsLocal rejected uppercase LOCALHOST")
+	if !IsLocalOrPrivate("http://LOCALHOST:11434/v1") {
+		t.Fatal("IsLocalOrPrivate rejected uppercase LOCALHOST")
 	}
 	if err := (Settings{BaseURL: "http://LOCALHOST:11434/v1", Model: "qwen"}).Check(); err != nil {
 		t.Fatalf("Settings.Check rejected uppercase LOCALHOST: %v", err)

@@ -53,6 +53,12 @@ type HTMLWebView interface {
 	Destroy()
 }
 
+// BookZoom keeps both zoom settings in sync for an already mounted chapter.
+type BookZoom struct {
+	Scale            float32
+	DisableWheelZoom bool
+}
+
 // BookOptions configures BookView rendering and host callbacks.
 type BookOptions struct {
 	Theme           *ui.Theme
@@ -66,8 +72,7 @@ type BookOptions struct {
 	LatinFontFamily string
 	Column          float32
 	FullWidth       bool
-	Zoom            float32
-	ZoomFunc        func() float32
+	ZoomFunc        func() BookZoom
 	OnZoom          func(float32)
 
 	PinnedChapter int // 1-based pinned chapter for EPUB embeds when > 0
@@ -323,7 +328,7 @@ func (v *BookViewer) RestorePosition(ch int, scrollY float32) {
 	v.hasPendingScroll = scrollY > 0
 	if ent := v.chapterCache[ch]; ent != nil && ent.ed != nil {
 		ent.ed.Scroll.SetY(scrollY)
-		ent.ed.scrollGlide = scrollGlideState{}
+		ent.ed.stopScrollGlide()
 		ent.ed.outlineState.jump = outlineJump{}
 	}
 	v.changed()
@@ -349,7 +354,7 @@ func (v *BookViewer) GoToChapter(ch int, instant bool) {
 	}
 	if ent := v.chapterCache[ch]; ent != nil && ent.ed != nil {
 		ent.ed.Scroll.SetY(0)
-		ent.ed.scrollGlide = scrollGlideState{}
+		ent.ed.stopScrollGlide()
 	}
 	v.changed()
 }
@@ -375,7 +380,7 @@ func (v *BookViewer) GoToChapterAnchor(ch int, anchor string, instant bool) {
 	if anchor == "" {
 		if ent := v.chapterCache[ch]; ent != nil && ent.ed != nil {
 			ent.ed.Scroll.SetY(0)
-			ent.ed.scrollGlide = scrollGlideState{}
+			ent.ed.stopScrollGlide()
 		}
 	}
 	v.changed()
@@ -401,7 +406,7 @@ func (v *BookViewer) GoToTOCItem(it flatBookTOC) {
 	if it.anchor == "" && it.headingIndex < 0 {
 		if ent := v.chapterCache[ch]; ent != nil && ent.ed != nil {
 			ent.ed.Scroll.SetY(0)
-			ent.ed.scrollGlide = scrollGlideState{}
+			ent.ed.stopScrollGlide()
 		}
 	}
 	v.changed()
@@ -436,7 +441,7 @@ func (v *BookViewer) scrollChapter(delta float32) {
 	if ed == nil {
 		return
 	}
-	ed.scrollGlide = scrollGlideState{}
+	ed.stopScrollGlide()
 	ed.outlineState.jump = outlineJump{}
 	ed.Scroll.SetY(min(ed.outlineState.scrollMax, max(0, ed.Scroll.Y()+delta)))
 	ed.notifyScrollbars(0, delta)
@@ -811,7 +816,7 @@ func (v *BookViewer) applyPendingNavigation(ent *bookChapterEntry, layoutReady b
 	}
 	if v.hasPendingScroll {
 		ent.ed.Scroll.SetY(max(0, v.pendingScrollY))
-		ent.ed.scrollGlide = scrollGlideState{}
+		ent.ed.stopScrollGlide()
 		ent.ed.outlineState.jump = outlineJump{}
 		if layoutReady {
 			v.pendingScrollY = 0
@@ -1087,14 +1092,12 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 						}
 					}
 
-					zoom := opts.Zoom
-					if opts.ZoomFunc != nil {
-						zoom = ui.Untrack(opts.ZoomFunc)
-					}
+					var zoom BookZoom
 					onZoom := opts.OnZoom
 					if opts.Compact || v.ShowSource {
-						zoom = 0
 						onZoom = nil
+					} else if opts.ZoomFunc != nil {
+						zoom = ui.Untrack(opts.ZoomFunc)
 					}
 					var reserved []Combo
 					if !v.FindOpen && !v.ShowSource {
@@ -1144,7 +1147,8 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 						LatinFontFamily:    opts.LatinFontFamily,
 						Column:             col,
 						FullWidth:          fullW,
-						Zoom:               zoom,
+						Zoom:               zoom.Scale,
+						DisableWheelZoom:   zoom.DisableWheelZoom,
 						OnZoom:             onZoom,
 						CompactMargins:     opts.Compact,
 						Outline:            false,
@@ -1175,10 +1179,11 @@ func BookView(v *BookViewer, opts BookOptions) ui.Element {
 					}
 					View(ed, edOpts).Key(edKey)
 					if opts.ZoomFunc != nil && !opts.Compact && !v.ShowSource {
-						ui.Watch(opts.ZoomFunc, func(next, prev float32) {
+						ui.Watch(opts.ZoomFunc, func(next, prev BookZoom) {
 							if next != prev {
 								updated := edOpts
-								updated.Zoom = next
+								updated.Zoom = next.Scale
+								updated.DisableWheelZoom = next.DisableWheelZoom
 								ed.SetOptions(updated)
 							}
 						})

@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 )
 
@@ -158,7 +160,7 @@ func TestStoreFolderSpaceLiveAndMtimeCache(t *testing.T) {
 	}
 }
 
-func TestStoreRenameRecordPath(t *testing.T) {
+func TestStoreFollowRecord(t *testing.T) {
 	db := NewDefault("Tasks", SourceConfig{Type: SourceFolder})
 	db.Properties = append(db.Properties, Property{ID: "p_rel", Key: "rel", Name: "Rel", Type: PropRelation})
 	db.Views[0].ManualOrder = []string{"Tasks/A.md", "Tasks/B.md"}
@@ -170,7 +172,7 @@ func TestStoreRenameRecordPath(t *testing.T) {
 	st.byID = map[string]*Record{recA.ID: recA, recB.ID: recB}
 	st.byPath = map[string]*Record{recA.Path: recA, recB.Path: recB}
 
-	st.RenameRecordPath("Tasks/A.md", "Tasks/Alpha.md")
+	st.Follow("", Moved{Moves: vault.Moves{{From: "Tasks/A.md", To: "Tasks/Alpha.md"}}})
 	if st.Record("Tasks/Alpha.md") == nil || st.Record("Tasks/A.md") != nil {
 		t.Fatal("record ID/path map not updated")
 	}
@@ -179,6 +181,34 @@ func TestStoreRenameRecordPath(t *testing.T) {
 	}
 	if got := recB.Props["p_rel"].List; !slices.Equal(got, []string{"Tasks/Alpha.md", "Alpha"}) {
 		t.Fatalf("relation links = %v, want [Tasks/Alpha.md Alpha]", got)
+	}
+}
+
+func TestStoreFollowFolderOfRecords(t *testing.T) {
+	db := NewDefault("Tasks", SourceConfig{Type: SourceFolder, Recursive: true})
+	db.Properties = append(db.Properties, Property{ID: "p_rel", Key: "rel", Name: "Rel", Type: PropRelation})
+	db.Views[0].ManualOrder = []string{"Tasks/sub/B.md", "Tasks/A.md", "Tasks 2/C.md"}
+
+	st := NewStore("", "Tasks.db.md", db)
+	recA := &Record{ID: "Tasks/A.md", Path: "Tasks/A.md", Title: "A", Props: map[string]Value{"p_rel": ListValue("Tasks/sub/B.md", "Tasks", "Tasks 2/C.md")}}
+	recB := &Record{ID: "Tasks/sub/B.md", Path: "Tasks/sub/B.md", Title: "B", Props: map[string]Value{}}
+	recC := &Record{ID: "Tasks 2/C.md", Path: "Tasks 2/C.md", Title: "C", Props: map[string]Value{}}
+	st.records = []*Record{recA, recB, recC}
+	st.byID = map[string]*Record{recA.ID: recA, recB.ID: recB, recC.ID: recC}
+	st.byPath = map[string]*Record{recA.Path: recA, recB.Path: recB, recC.Path: recC}
+
+	st.Follow("", Moved{Moves: vault.Moves{{From: "Tasks", To: "Plan"}}})
+	for from, to := range map[string]string{"Tasks/A.md": "Plan/A.md", "Tasks/sub/B.md": "Plan/sub/B.md", "Tasks 2/C.md": "Tasks 2/C.md"} {
+		if st.Record(to) == nil || st.RecordByPath(to) == nil || from != to && (st.Record(from) != nil || st.RecordByPath(from) != nil) {
+			t.Errorf("%s is not at %s", from, to)
+		}
+	}
+	if got := st.Database().Views[0].ManualOrder; !slices.Equal(got, []string{"Plan/sub/B.md", "Plan/A.md", "Tasks 2/C.md"}) {
+		t.Errorf("ManualOrder = %v", got)
+	}
+	// The name of a record that is the folder's too stays.
+	if got := recA.Props["p_rel"].List; !slices.Equal(got, []string{"Plan/sub/B.md", "Tasks", "Tasks 2/C.md"}) {
+		t.Errorf("relation links = %v", got)
 	}
 }
 
@@ -976,4 +1006,535 @@ func TestUnsortedQueryPreservesInsertionOrderOnCreateAndRename(t *testing.T) {
 			t.Fatalf("order after DeleteRecord = %v, want %v", got, wantAfterDel)
 		}
 	})
+}
+
+func TestForkIsApart(t *testing.T) {
+	for _, source := range []SourceType{SourceInline, SourceFolder} {
+		t.Run(string(source), func(t *testing.T) {
+			root := t.TempDir()
+			st := NewStore(root, "任务.db.md", NewDefault("任务", SourceConfig{Type: source}))
+			for _, name := range []string{"甲", "乙"} {
+				if _, err := st.CreateRecord(name, map[string]Value{"prop_status": TextValue("未开始")}, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			titles := func(s *Store) (out []string) {
+				for _, r := range s.Query("", QueryOptions{}).Rows {
+					out = append(out, r.Title+" "+r.Props["prop_status"].Text)
+				}
+				return out
+			}
+			was, rev := titles(st), st.Revision()
+
+			fork := st.Fork()
+			if got := titles(fork); len(got) != 2 || !slices.Equal(got, was) {
+				t.Fatalf("the fork has %q, not %q", got, was)
+			}
+			view := fork.Database().Views[0]
+			view.Sorts = []SortRule{{PropertyID: "prop_title", Desc: was[0] < was[1]}}
+			if err := fork.UpdateView(view); err != nil {
+				t.Fatal(err)
+			}
+			first := fork.Records()[0].ID
+			if _, err := fork.SetCell(first, "prop_status", TextValue("已完成")); err != nil {
+				t.Fatal(err)
+			}
+			if got := titles(fork); slices.Equal(got, was) {
+				t.Fatal("nothing changed in the fork")
+			}
+			if got := titles(st); !slices.Equal(got, was) || st.Revision() != rev || len(st.Database().Views[0].Sorts) != 0 {
+				t.Fatalf("the store changed with its fork: %q", got)
+			}
+			if fork.Record(first) == st.Record(first) {
+				t.Fatal("both have the same record")
+			}
+		})
+	}
+}
+
+// The table is written anew with the line endings the file has.
+func TestRefreshSnapshotKeepsLineEndings(t *testing.T) {
+	db := NewDefault("Tasks", SourceConfig{Type: SourceInline})
+	db.InlineRows = []*Record{{ID: "1", Title: "Report"}}
+	want := encoded(t, db)
+	for _, le := range []string{"\n", "\r\n"} {
+		old := strings.Replace(strings.ReplaceAll(want, "\n", le), "| Report |", "| Old |", 1)
+		got, err := RefreshSnapshot(t.TempDir(), "Tasks.db.md", old, time.Now())
+		if err != nil || got == old || got != strings.ReplaceAll(want, "\n", le) {
+			t.Errorf("with %q: %v\n%q", le, err, got)
+		}
+	}
+}
+
+// The sync may write a file while the database changes something in it. Both
+// changes are there after that.
+func TestDatabaseTakesTurns(t *testing.T) {
+	const alpha = "---\nstatus: 未开始\n---\n\n# Alpha\n\nBody.\n"
+	for i := range 8 {
+		root := t.TempDir()
+		write := func(rel, text string) {
+			t.Helper()
+			if err := vault.Write(root, rel, text); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tasks, err := EncodeDatabaseMarkdown(NewDefault("Tasks", SourceConfig{Type: SourceFolder}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := NewDefault("Plan", SourceConfig{Type: SourceFolder})
+		plan.Properties = append(plan.Properties, Property{ID: "p_tasks", Key: "tasks", Name: "Tasks", Type: PropRelation, Relation: &RelationConfig{TargetDB: "Tasks.db.md"}})
+		planText, err := EncodeDatabaseMarkdown(plan, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write("Tasks.db.md", tasks)
+		write("Plan.db.md", planText)
+		write("Plan/alpha.md", alpha)
+		st, err := Open(root, "Plan.db.md", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := st.RecordByPath("Plan/alpha.md")
+		if _, err := st.SetCellsBatch([]CellEdit{{RecordID: rec.ID, PropID: "prop_status", Value: TextValue("进行中")}}); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, change := range []struct {
+			rel, synced string
+			by          func() error
+			want        [2]string
+		}{
+			{"Plan/alpha.md", strings.Replace(alpha, "Body", "Synced body", 1), func() error { return st.FlushRecord(rec.ID) }, [2]string{"status: 进行中", "Synced body"}},
+			{"Tasks.db.md", strings.Replace(tasks, `"title": "Tasks"`, `"title": "Synced"`, 1), func() error {
+				_, err := st.SetupTwoWayRelation("p_tasks", "Tasks.db.md", "Back")
+				return err
+			}, [2]string{`"name": "Back"`, `"title": "Synced"`}},
+		} {
+			turn := fsutil.Exclusive()
+			changed := make(chan error, 1)
+			go func() { changed <- change.by() }()
+			write(change.rel, change.synced)
+			turn()
+			if err := <-changed; err != nil {
+				t.Fatal(err)
+			}
+			text, err := vault.Read(root, change.rel)
+			if err != nil || !strings.Contains(text, change.want[0]) || !strings.Contains(text, change.want[1]) {
+				t.Fatalf("round %d: %s lacks %q or %q: %v\n%s", i, change.rel, change.want[0], change.want[1], err, text)
+			}
+		}
+	}
+}
+
+// The sync or Git may have written a document since the database read it. Only
+// what the user enters into the table goes there then.
+func TestFlushRecordKeepsTheRest(t *testing.T) {
+	const (
+		rel    = "Plan/alpha.md"
+		synced = "---\nstatus: 已完成\nowner: Bob\ndate: 2026-12-24\ndate_end: 2026-12-26\n---\n\n# Synced\n\nSynced body.\n"
+	)
+	for _, c := range []struct {
+		prop     string
+		to       Value
+		old, new string // what changes in the document
+	}{
+		{"prop_status", TextValue("进行中"), "已完成", "进行中"},
+		{"p_owner", TextValue("Carol"), "Bob", "Carol"},
+		{"p_owner", EmptyValue(), "owner: Bob\n", ""},
+		{"prop_date", DateRangeValue("2026-12-31", "", false), "2026-12-24\ndate_end: 2026-12-26", "2026-12-31"},
+		{"prop_title", TextValue("Entered"), "# Synced", "# Entered"},
+	} {
+		t.Run(c.prop+c.new, func(t *testing.T) {
+			root := t.TempDir()
+			write := func(rel, text string) {
+				t.Helper()
+				if err := vault.Write(root, rel, text); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db := NewDefault("Plan", SourceConfig{Type: SourceFolder})
+			db.Properties = append(db.Properties, Property{ID: "p_owner", Key: "owner", Name: "Owner", Type: PropText})
+			text, err := EncodeDatabaseMarkdown(db, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write("Plan.db.md", text)
+			write(rel, "---\nstatus: 未开始\nowner: Alice\n---\n\n# Alpha\n\nBody.\n")
+			st, err := Open(root, "Plan.db.md", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			was := st.RecordByPath(rel).Clone()
+			title := *st.Database().TitleProperty()
+
+			// check writes what the table has and looks at the document and at
+			// the table, which have the synced values but for the one property.
+			check := func(val Value) string {
+				t.Helper()
+				if err := st.FlushRecord(rel); err != nil {
+					t.Fatal(err)
+				}
+				text, err := vault.Read(root, rel)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.Refresh(nil); err != nil {
+					t.Fatal(err)
+				}
+				want := ExtractRecordFromMarkdown(db.Properties, rel, synced, time.Time{}, time.Time{})
+				if c.prop == title.ID {
+					want.Title = val.Text
+				} else if delete(want.Props, c.prop); !val.IsEmpty() {
+					want.Props[c.prop] = val
+				}
+				for where, got := range map[string]*Record{
+					"document": ExtractRecordFromMarkdown(db.Properties, rel, text, time.Time{}, time.Time{}),
+					"table":    st.RecordByPath(rel),
+				} {
+					if got.Title != want.Title || got.Excerpt != want.Excerpt || !maps.EqualFunc(got.Props, want.Props, Value.Equal) {
+						t.Fatalf("the %s has %q %q %v, not %q %q %v", where, got.Title, got.Excerpt, got.Props, want.Title, want.Excerpt, want.Props)
+					}
+				}
+				return text
+			}
+
+			write(rel, synced)
+			if _, err := st.SetCell(rel, c.prop, c.to); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := check(c.to), strings.Replace(synced, c.old, c.new, 1); got != want {
+				t.Fatalf("the document is\n%s\nnot\n%s", got, want)
+			}
+
+			write(rel, synced)
+			if _, ok := st.Undo(); !ok {
+				t.Fatal("there is nothing to undo")
+			}
+			val := was.Props[c.prop]
+			if c.prop == title.ID {
+				val = TextValue(was.Title)
+			}
+			check(val)
+
+			write(rel, synced)
+			if err := st.FlushRecord(rel); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := vault.Read(root, rel); err != nil || got != synced {
+				t.Fatalf("writing nothing new changed the document: %v\n%s", err, got)
+			}
+		})
+	}
+}
+
+// The other database gets the column for the way back. All that is in its file
+// already stays, and so does what the user set for a column that is there.
+func TestTwoWayRelationKeepsTheOtherFile(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, text string) {
+		t.Helper()
+		if err := vault.Write(root, rel, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tasks := NewDefault("Tasks", SourceConfig{Type: SourceFolder})
+	plain, err := EncodeDatabaseMarkdown(tasks, &QueryResult{Rows: []*Record{{Title: "Alpha", Path: "Tasks/alpha.md"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const yaml, note = "---\naliases: [Work]\n---\n\n", "\n## Mine\n\nWritten by hand.\n"
+	write("Tasks.db.md", yaml+plain+note)
+	write("Tasks/alpha.md", "# Alpha\n")
+	plan := NewDefault("Plan", SourceConfig{Type: SourceFolder})
+	plan.Properties = append(plan.Properties, Property{ID: "p_tasks", Key: "tasks", Name: "Tasks", Type: PropRelation, Relation: &RelationConfig{TargetDB: "Tasks.db.md"}})
+	st := NewStore(root, "Plan.db.md", plan)
+
+	setup := func() Property {
+		t.Helper()
+		back, err := st.SetupTwoWayRelation("p_tasks", "Tasks.db.md", "Plans")
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, err := vault.Read(root, "Tasks.db.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(text, yaml+"# Tasks\n") || !strings.HasSuffix(text, note) || !strings.Contains(SnapshotMarkdown(text), "[Alpha](Tasks/alpha.md)") {
+			t.Fatalf("the file is\n%s", text)
+		}
+		db, err := DecodeDatabaseMarkdown(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prop, at := db.PropertyByID(back)
+		if at < 0 || prop.Relation == nil || prop.Relation.TargetDB != "Plan.db.md" || prop.Relation.SyncedPropID != "p_tasks" {
+			t.Fatalf("the column for the way back is %+v", prop)
+		}
+		return *prop
+	}
+	prop := setup()
+
+	prop.Relation.LimitOne = true
+	other, err := Open(root, "Tasks.db.md", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.UpdateProperty(prop); err != nil {
+		t.Fatal(err)
+	}
+	text, err := other.EncodeMarkdown(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("Tasks.db.md", text)
+	if got := setup(); got.ID != prop.ID || !got.Relation.LimitOne {
+		t.Errorf("the column is %+v %+v now", got, got.Relation)
+	}
+}
+
+// A database file may say null where a row should be: a merge or another
+// program left it there. It is no row, and nothing trips over it.
+func TestNullRowsAreNoRows(t *testing.T) {
+	db := NewDefault("Tasks", SourceConfig{Type: SourceInline})
+	db.InlineRows = []*Record{nil, {ID: "r1", Title: "One"}, nil, {ID: "r2", Title: "Two"}, nil}
+	text, err := EncodeDatabaseMarkdown(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(text, "null") != 3 {
+		t.Fatalf("the file has no null rows:\n%s", text)
+	}
+	for name, do := range map[string]func(t *testing.T, st *Store) error{
+		"set": func(t *testing.T, st *Store) error {
+			_, err := st.SetCell("r2", "prop_title", TextValue("Three"))
+			return err
+		},
+		"create": func(t *testing.T, st *Store) error {
+			_, err := st.CreateRecord("Three", nil, "")
+			return err
+		},
+		"delete": func(t *testing.T, st *Store) error {
+			_, err := st.DeleteRecord("r1")
+			return err
+		},
+		"follow": func(t *testing.T, st *Store) error {
+			st.db.Follow("Tasks.db.md", tasksToPlan)
+			return nil
+		},
+		"delete a column": func(t *testing.T, st *Store) error {
+			_, err := st.DeleteProperty("prop_status")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, err := OpenText(t.TempDir(), "Tasks.db.md", text, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func() {
+				t.Helper()
+				rows := len(st.Records())
+				if res := st.Query(db.ActiveView, QueryOptions{Search: "T"}); slices.Contains(res.Rows, nil) {
+					t.Error("a view has an empty row")
+				}
+				if now := st.Database(); slices.Contains(now.InlineRows, nil) || len(now.InlineRows) != rows || slices.Contains(st.Records(), nil) {
+					t.Errorf("%d records, and in the file %v", rows, now.InlineRows)
+				}
+				if text, err := st.EncodeMarkdown(time.Now()); err != nil || strings.Contains(text, "null") {
+					t.Errorf("encoded: %v\n%s", err, text)
+				}
+			}
+			check()
+			if err := do(t, st); err != nil {
+				t.Fatal(err)
+			}
+			check()
+			for st.History().CanUndo() {
+				st.Undo()
+				check()
+			}
+			for st.History().CanRedo() {
+				st.Redo()
+				check()
+			}
+		})
+	}
+}
+
+// The key of a new column keeps the letters of its name, whatever the
+// language, and stands in the documents of the records.
+func TestKeysOfNewColumns(t *testing.T) {
+	root := t.TempDir()
+	st := NewStore(root, "Tasks.db.md", NewDefault("Tasks", SourceConfig{Type: SourceFolder}))
+	add := func(name string, typ PropertyType) Property {
+		t.Helper()
+		p := Property{ID: "p_" + name, Key: UniquePropertyKey(st.Database(), name), Name: name, Type: typ}
+		if _, dup := st.Database().propertyNamed(p.Key); dup >= 0 {
+			t.Fatalf("the key %q of %s is taken", p.Key, name)
+		}
+		if typ == PropDate {
+			p.Date = &DateConfig{EndKey: p.Key + "_end"}
+		}
+		if err := st.AddProperty(p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, c := range []struct {
+		name, key string
+		typ       PropertyType
+		value     Value
+	}{
+		{"负责人", "负责人", PropText, TextValue("张三")},
+		{"截止日期", "截止日期", PropDate, DateRangeValue("2026-12-01", "2026-12-05", false)},
+		{"Q4 预算（元）", "q4_预算元", PropNumber, NumberValue(3)},
+		{"Größe", "größe", PropMultiSelect, ListValue("a", "b")},
+		{"Due Date", "due_date", PropText, TextValue("later")},
+		{"date", "date_2", PropText, TextValue("again")},
+	} {
+		if p := add(c.name, c.typ); p.Key != c.key {
+			t.Fatalf("the key of %s is %q", c.name, p.Key)
+		}
+		rec, err := st.CreateRecord(c.name, map[string]Value{"p_" + c.name: c.value}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text, err := vault.Read(root, rec.Path); err != nil || !strings.Contains(text, c.key+":") {
+			t.Fatalf("the record has %q, %v", text, err)
+		}
+		again := NewStore(root, "Tasks.db.md", st.Database())
+		if _, err := again.Refresh(nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := again.RecordByPath(rec.Path).Props["p_"+c.name]; !got.Equal(c.value) {
+			t.Fatalf("%s is read as %+v", c.name, got)
+		}
+	}
+	if a, b := add("🎯", PropText), add("🚀", PropText); a.Key == "" || strings.TrimSuffix(b.Key, "_2") == a.Key {
+		t.Fatalf("the keys of names without letters are %q and %q", a.Key, b.Key)
+	}
+}
+
+// A renamed column keeps its key. A new column with the name it had is the one
+// that is meant by it.
+func TestColumnWithTheOldNameOfAnother(t *testing.T) {
+	db := NewDefault("Tasks", SourceConfig{Type: SourceInline})
+	db.Properties = append(db.Properties,
+		Property{ID: "p_old", Key: "负责人", Name: "经办人", Type: PropText},
+		Property{ID: "p_new", Key: "负责人_2", Name: "负责人", Type: PropText})
+	st := NewStore(t.TempDir(), "Tasks.db.md", db)
+	rec, err := st.CreateRecord("One", map[string]Value{"p_old": TextValue("old"), "p_new": TextValue("new")}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for expr, want := range map[string]string{`prop("负责人")`: "new", `prop("经办人")`: "old", `prop("负责人_2")`: "new", `prop("p_old")`: "old"} {
+		if got := EvaluateFormula(st, rec, expr, time.Now()); got.PlainString() != want {
+			t.Errorf("%s is %q, want %q", expr, got.PlainString(), want)
+		}
+	}
+	if _, err := ImportCSVIntoStore(st, strings.NewReader("名称,负责人\nTwo,Ann\n")); err != nil {
+		t.Fatal(err)
+	}
+	if recs := st.Records(); recs[len(recs)-1].Props["p_new"].Text != "Ann" {
+		t.Errorf("the imported row has %+v", recs[len(recs)-1].Props)
+	}
+}
+
+func TestFileBackedCreateAndDeleteRecordBlockUndo(t *testing.T) {
+	root := t.TempDir()
+	db := NewDefault("旅行计划", SourceConfig{Type: SourceFolder})
+	rawDB, err := EncodeDatabaseMarkdown(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Write(root, "旅行计划.db.md", rawDB); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Write(root, "旅行计划/酒店.md", "---\nstatus: 未开始\ndate: 2026-12-20\n---\n\n# 酒店\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Write(root, "旅行计划/机票.md", "---\nstatus: 未开始\ndate: 2026-12-21\n---\n\n# 机票\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(root, "旅行计划.db.md", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Edit a record's date range (like stretching a Gantt bar).
+	if _, err := st.SetCell("旅行计划/酒店.md", "prop_date", DateRangeValue("2026-12-20", "2026-12-25", false)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Create a new file-backed record.
+	created, err := st.CreateRecord("新记录", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Undo must NOT skip CreateRecord and revert the earlier date edit.
+	if paths, ok := st.Undo(); ok || len(paths) > 0 {
+		t.Fatalf("Undo after file-backed CreateRecord unexpectedly succeeded (ok=%v paths=%v)", ok, paths)
+	}
+	if msg := st.UndoBlockedMessage(); !strings.Contains(msg, "新建记录") {
+		t.Fatalf("expected create-record undo barrier message, got %q", msg)
+	}
+	if got := st.Record("旅行计划/酒店.md").Props["prop_date"].Date.End; got != "2026-12-25" {
+		t.Fatalf("earlier date edit was silently reverted: end=%q, want 2026-12-25", got)
+	}
+	// A second Undo must still stay blocked.
+	if paths, ok := st.Undo(); ok || len(paths) > 0 {
+		t.Fatalf("second Undo past CreateRecord barrier unexpectedly succeeded (ok=%v paths=%v)", ok, paths)
+	}
+
+	// 4. Subsequent edits after CreateRecord can still be undone and redone up to the barrier.
+	if _, err := st.SetCell(created.ID, "prop_status", TextValue("进行中")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Undo(); !ok {
+		t.Fatal("expected Undo to revert edit made after CreateRecord")
+	}
+	if got := st.Record(created.ID).Props["prop_status"].Text; got != "" {
+		t.Fatalf("post-create edit not reverted: status=%q", got)
+	}
+	if _, ok := st.Redo(); !ok {
+		t.Fatal("expected Redo to restore edit made after CreateRecord")
+	}
+	if got := st.Record(created.ID).Props["prop_status"].Text; got != "进行中" {
+		t.Fatalf("post-create edit not redone: status=%q", got)
+	}
+	if _, ok := st.Undo(); !ok {
+		t.Fatal("expected Undo to revert redone edit")
+	}
+	if _, ok := st.Undo(); ok {
+		t.Fatal("Undo must stop again at CreateRecord barrier")
+	}
+
+	// 5. Edit another record, then DeleteRecord: Undo must NOT revert the earlier edit.
+	if _, err := st.SetCell("旅行计划/酒店.md", "prop_status", TextValue("已完成")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteRecord("旅行计划/机票.md"); err != nil {
+		t.Fatal(err)
+	}
+	if paths, ok := st.Undo(); ok || len(paths) > 0 {
+		t.Fatalf("Undo after file-backed DeleteRecord unexpectedly succeeded (ok=%v paths=%v)", ok, paths)
+	}
+	if msg := st.UndoBlockedMessage(); !strings.Contains(msg, "最近删除") {
+		t.Fatalf("expected delete-record undo barrier message, got %q", msg)
+	}
+	if got := st.Record("旅行计划/酒店.md").Props["prop_status"].Text; got != "已完成" {
+		t.Fatalf("earlier status edit was silently reverted after DeleteRecord: status=%q, want 已完成", got)
+	}
+
+	// 6. Consecutive barriers coalesce instead of multiplying entries.
+	lenBefore := st.History().Len()
+	if _, err := st.DeleteRecord(created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.History().Len(); got != lenBefore {
+		t.Fatalf("consecutive delete barriers did not coalesce: len %d -> %d", lenBefore, got)
+	}
 }

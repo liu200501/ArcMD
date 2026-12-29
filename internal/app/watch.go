@@ -3,25 +3,28 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/cards"
 	"github.com/Ciao1019/ArcMD/internal/comments"
+	"github.com/Ciao1019/ArcMD/internal/history"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/trashbin"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 )
 
 // errConflict and errMissing stop a save that would overwrite a change made
 // elsewhere, or bring back a file someone moved or deleted, until the user
-// chooses (conflictBar).
+// chooses (offerStrip).
 var (
 	errConflict = errors.New("文件已在其他地方修改")
 	errMissing  = errors.New("文件已被移动或删除")
@@ -36,6 +39,34 @@ type folderWatch struct {
 	root  string
 	alive *atomic.Bool
 	stop  func()
+}
+
+// folderWatchOptions says what of a space's folder is watched. By default, a
+// watch gives up at 8192 files on Windows and Linux, which a folder with
+// pictures soon has.
+var folderWatchOptions = mygo.FileWatchOptions{
+	MaxEntries: 1 << 18,
+	Recursive:  true,
+	// The same folders vault.List leaves out, so that a busy .git
+	// does not wake the window.
+	Ignore: func(p string, isDir bool) bool {
+		slash := filepath.ToSlash(p)
+		name := path.Base(slash)
+		if name == ".arcmd" || strings.HasSuffix(slash, "/.arcmd") {
+			return false
+		}
+		if strings.Contains(slash, "/.arcmd/history") || strings.HasPrefix(slash, ".arcmd/history") ||
+			strings.Contains(slash, "/.arcmd/templates") || strings.HasPrefix(slash, ".arcmd/templates") {
+			return true
+		}
+		if strings.Contains(slash, "/.arcmd/comments") || strings.HasPrefix(slash, ".arcmd/comments") {
+			if isDir {
+				return name == "trash"
+			}
+			return filepath.Ext(name) != ".json"
+		}
+		return strings.HasPrefix(name, ".") || isDir && name == "node_modules"
+	},
 }
 
 // watchFolder is the watchFunc of the running app. The watch starts on a
@@ -54,29 +85,7 @@ func (a *App) watchFolder(root string, changed func([]mygo.FileEvent)) func() {
 				a.win.Update(func() { a.pruneDeadWatches() })
 			}
 		}
-		w, err := mygo.WatchFiles(ctx, root, mygo.FileWatchOptions{
-			Recursive: true,
-			// The same folders vault.List leaves out, so that a busy .git
-			// does not wake the window.
-			Ignore: func(p string, isDir bool) bool {
-				slash := filepath.ToSlash(p)
-				name := path.Base(slash)
-				if name == ".arcmd" || strings.HasSuffix(slash, "/.arcmd") {
-					return false
-				}
-				if strings.Contains(slash, "/.arcmd/history") || strings.HasPrefix(slash, ".arcmd/history") ||
-					strings.Contains(slash, "/.arcmd/templates") || strings.HasPrefix(slash, ".arcmd/templates") {
-					return true
-				}
-				if strings.Contains(slash, "/.arcmd/comments") || strings.HasPrefix(slash, ".arcmd/comments") {
-					if isDir {
-						return name == "trash"
-					}
-					return filepath.Ext(name) != ".json"
-				}
-				return strings.HasPrefix(name, ".") || isDir && name == "node_modules"
-			},
-		})
+		w, err := mygo.WatchFiles(ctx, root, folderWatchOptions)
 		if err != nil {
 			markDead()
 			return
@@ -101,9 +110,9 @@ func (a *App) pruneDeadWatches() {
 	}
 }
 
-// syncWatches keeps a watch on the active space's folder and on the folder
-// of the open document, a favorite of another space perhaps, and stops the
-// others.
+// syncWatches keeps a watch on the active space's folder and on the folders
+// of the documents that show, a favorite of another space perhaps or one in a
+// window of its own, and stops the others.
 func (a *App) syncWatches() {
 	if a.watchFiles == nil {
 		return
@@ -122,6 +131,11 @@ func (a *App) syncWatches() {
 					want[p.doc.space.ID] = p.doc.space
 				}
 			}
+		}
+	}
+	for _, w := range a.windows {
+		if w.doc != nil {
+			want[w.doc.space.ID] = w.doc.space
 		}
 	}
 	type target struct {
@@ -190,6 +204,7 @@ func (a *App) externalChanged(sp *space.Space, rel, full string, events []mygo.F
 		}
 	}
 	a.refreshExternalTree(sp)
+	a.onCloudFilesChanged(sp.ID)
 }
 
 // filesChanged follows changes to the folder of the space with the ID:
@@ -201,14 +216,26 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 	if sp == nil {
 		return
 	}
+	events = a.notRenamed(sp, events)
 	a.invalidateResolvedImages()
 	defer a.modelChanged()
-	for _, d := range a.visibleDocuments() {
-		if d.ed != nil {
+	shown := append(a.visibleDocuments(), nil) // nil is the space's home
+	for _, w := range a.windows {
+		if w.doc != nil {
+			shown = append(shown, w.doc)
+		}
+	}
+	for _, d := range shown {
+		if d != nil && d.ed != nil {
 			d.ed.RefreshResources()
 		}
-		if d.sourcePreviewEd != nil {
+		if d != nil && d.sourcePreviewEd != nil {
 			d.sourcePreviewEd.RefreshResources()
+		}
+		if c := a.coverFor(d); c != nil {
+			for _, ed := range c.editors() {
+				ed.RefreshResources()
+			}
 		}
 	}
 	a.invalidateConflictsCache()
@@ -220,7 +247,7 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 	docs := a.residentDocuments()
 	touched := map[*document]bool{}
 	structural := false
-	removedLocks := false
+	var removed []string
 	var treeNodes []*vault.Node
 	treeLoaded := false
 	cardsTouched, cardMarkdownTouched, cardFullReset := false, false, false
@@ -278,22 +305,14 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 			}
 		}
 		if e.Op == mygo.FileRename && e.OldPath != "" && !strings.HasPrefix(path.Base(e.OldPath), ".") {
-			a.moved(sp, e.OldPath, e.Path)
-		}
-		if e.Op == mygo.FileRemove && !sp.IsExternal() && vault.IsDocument(e.Path) && a.residentDocument(sp.ID, e.Path) == nil {
-			if full, err := vault.Resolve(sp.Root, e.Path); err == nil {
-				if _, err := os.Lstat(full); errors.Is(err, os.ErrNotExist) {
-					// A later file at this path should start unlocked. Atomic
-					// replacements keep their lock because the file still exists.
-					if sp.IsReadOnly(e.Path) {
-						sp.SetReadOnly(e.Path, false)
-						removedLocks = true
-					}
-					if err := comments.ArchiveMissing(sp.Root, e.Path); err != nil {
-						a.notify("清理「%s」的评论存储失败：%v", path.Base(e.Path), err)
-					}
-				}
+			from, to := filepath.ToSlash(e.OldPath), filepath.ToSlash(e.Path)
+			if !a.movedItself(sp, from, to) {
+				a.moved(sp, from, to)
+				a.movedItself(sp, from, to) // no other event is about this one
 			}
+		}
+		if e.Op == mygo.FileRemove && !sp.IsExternal() && vault.IsDocument(e.Path) {
+			removed = append(removed, e.Path)
 		}
 		if e.Op == mygo.FileRemove && attachmentFolder(sp) != "" && within(sp.AttachmentsDir, e.Path) {
 			if folder, ok := folderPath(sp.Root, sp.AttachmentsDir); ok {
@@ -305,8 +324,23 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 			}
 		}
 	}
-	if removedLocks {
-		a.saveState()
+	if len(removed) > 0 {
+		a.forgetMissing(sp, removed)
+	}
+	// Remember invalidations even before the first load. A warm disk cache
+	// cannot distinguish external edits that preserve size and timestamp.
+	if cardMarkdownTouched && (a.cardIndex == nil || len(events) != 1 || !a.indexedCardWrite(sp, events[0])) {
+		if cardFullReset {
+			a.cardIdx.invalidateAll()
+		} else {
+			for _, e := range events {
+				a.cardIdx.invalidatePath(id, e.Path)
+				a.cardIdx.invalidatePath(id, e.OldPath)
+			}
+		}
+		if a.cardIndex != nil {
+			a.refreshCards()
+		}
 	}
 	if cardsTouched && a.cardIndex != nil {
 		cachedAssetChanged := false
@@ -348,13 +382,7 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 				}
 			}
 		}
-		// An in-place cover save already updated the index. Verify the
-		// actual bytes before treating a watch event as our own echo.
-		if cardMarkdownTouched {
-			if len(events) != 1 || !a.indexedCardWrite(sp, events[0]) {
-				a.refreshCards()
-			}
-		} else if cachedAssetChanged {
+		if cachedAssetChanged {
 			if a.isImageViewerActive() {
 				a.cardImgDirty = true
 			} else {
@@ -373,6 +401,7 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 			a.withDocument(d, a.checkDisk)
 		}
 	}
+	a.refreshMerges() // they are about other files, too
 	if attachmentsMoved {
 		a.relinkAttachments(sp, moves)
 	}
@@ -380,6 +409,7 @@ func (a *App) filesChanged(id string, events []mygo.FileEvent) {
 		a.invalidatePageDBCache(id)
 		a.refreshOpenDatabases(id)
 		a.onGitSpaceChanged(id)
+		a.onCloudFilesChanged(id)
 	}
 	if len(touchedCommentSidecars) > 0 {
 		for _, d := range docs {
@@ -429,11 +459,17 @@ func within(rel, p string) bool {
 
 // checkDisk compares the open document's file with what ArcMD last read
 // or wrote. A change replaces a document without unsaved edits; with
-// edits, it waits for the user (conflictBar). A file gone closes a
+// edits, it waits for the user (offerStrip). A file gone closes a
 // document without edits, and keeps one with edits open, unsaved.
 func (a *App) checkDisk() {
-	defer a.modelChanged()
 	d := a.doc
+	defer func() {
+		a.refreshMerges()
+		if d != nil {
+			a.onCloudFilesChanged(d.space.ID)
+		}
+		a.modelChanged()
+	}()
 	if d == nil {
 		return
 	}
@@ -499,6 +535,7 @@ func (a *App) replaceDoc(text string) {
 	}
 	a.search.writeSeq++
 	d.savedSeq = a.search.writeSeq
+	a.carryComments(old, d)
 	a.replaceReferences(old, d)
 	a.refreshSearch()
 }
@@ -506,8 +543,18 @@ func (a *App) replaceDoc(text string) {
 // closeMissing closes the open document whose file is gone.
 func (a *App) closeMissing() {
 	d := a.doc
+	if a.awayFiles(d.space, d.rel)[d.rel] {
+		seen := slices.Contains(a.visibleDocuments(), d) || a.inWindow(d)
+		a.replaceReferences(d, nil)
+		if err := spaceAway(d.space); err != nil {
+			a.notify("读取空间文件夹失败。%v", err)
+		} else if seen {
+			a.notify("「%s」不在现在这个版本里。", d.title())
+		}
+		return
+	}
 	if d.supportsComments() {
-		if err := comments.ArchiveMissing(d.space.Root, d.rel); err != nil {
+		if err := comments.ArchiveMissing(d.space.Root, d.rel, comments.DocumentDigest([]byte(d.diskText))); err != nil {
 			d.missing = true
 			a.notify("清理「%s」的评论存储失败：%v", d.title(), err)
 			return
@@ -518,10 +565,13 @@ func (a *App) closeMissing() {
 	a.state.Forget(d.space.ID, d.rel)
 	a.forgetReadingPositions(d.space.ID, d.rel)
 	a.saveState()
-	a.notify("「%s」已被移动或删除。", d.title())
+	if !a.deletedByChoice(d) {
+		a.notify("「%s」已被移动或删除。", d.title())
+	}
 }
 
-// useDisk drops the edits of a document in conflict for its file.
+// useDisk drops the edits of a document in conflict for its file, but keeps a
+// copy of them.
 func (a *App) useDisk() {
 	d := a.doc
 	if d == nil {
@@ -531,81 +581,114 @@ func (a *App) useDisk() {
 		a.closeMissing()
 		return
 	}
-	if d.conflict {
-		a.replaceDoc(d.diskNow)
+	if !d.conflict {
+		return
 	}
+	tell, ok := a.keepSide(d, true)
+	if !ok {
+		return
+	}
+	a.replaceDoc(d.diskNow)
+	a.dropMerges()
+	tell()
 }
 
-// keepMine writes the edits of a document in conflict over its file, or
-// where its file was.
+// keepSide keeps a copy of the side of the conflict of d that is about to go:
+// the user's with mine, else the file's. It goes into the versions, or into
+// 最近删除 where no versions can be shown; tell says so once the side went. If
+// no copy can be kept, the user is told and has to choose once more: then ok
+// is true all the same.
+func (a *App) keepSide(d *document, mine bool) (tell func(), ok bool) {
+	sp, rel := d.space, d.rel
+	title, versions, bin := i18n.T("「%s」保留了你的修改"), i18n.T("磁盘上的那一份已经存进版本历史"), i18n.T("磁盘上的那一份已经放进「最近删除」")
+	var text string
+	var err error
+	if mine {
+		title, versions, bin = i18n.T("「%s」已换成磁盘上的版本"), i18n.T("你写的内容已经存进版本历史"), i18n.T("你写的内容已经放进「最近删除」")
+		text, err = d.fileText()
+	} else if text, err = readFile(sp, rel); isMissingDocFile(sp, rel, err) {
+		return func() {}, true
+	}
+	title = fmt.Sprintf(title, d.title())
+	switch {
+	case err != nil:
+	case !d.isMDZ() && (!a.cfg.Phone || sp.IsExternal()):
+		err = history.Retain(a.historyRoot(sp), rel, text, time.Now())
+		if err == nil && sp.PromoteExternal(rel) { // else its versions go when it is closed
+			a.saveState()
+			a.refreshExternalTree(sp)
+		}
+		tell = func() { a.tellKept(sp, rel, title, versions, text) }
+	case sp.IsExternal():
+		err = errors.New(i18n.T("MDZ 文件没有版本历史"))
+	default:
+		_, err = a.bin.AddText(sp.ID, sp.Name, rel, text, time.Now())
+		tell = func() { a.toastKept(sp, rel, title, bin, a.openTrash) }
+	}
+	if err == nil {
+		return tell, true
+	}
+	told := d.notKept() != ""
+	d.unkept, d.unkeptOf = saveProblem(err), d.diskNow
+	if trashbin.TooLarge(err) {
+		d.unkept = strings.TrimRight(gitKnown(&gitKeepError{rel, err}), "。.")
+	}
+	a.modelChanged()
+	return func() {}, told
+}
+
+// notKept is what to tell when no copy of a side of the conflict of d can be
+// kept.
+func (d *document) notKept() string {
+	if d.unkept == "" || d.unkeptOf != d.diskNow {
+		return ""
+	}
+	return fmt.Sprintf(i18n.T("另一份留不下副本：%s。再选一次就不保留它"), d.unkept)
+}
+
+// keepMine writes the edits of a document in conflict over its file, of which
+// a copy is kept, or where its file was.
 func (a *App) keepMine() {
 	d := a.doc
 	if d == nil {
 		return
 	}
-	if err := d.write(true); err != nil {
+	var err error
+	tell, ok, back := func() {}, true, false
+	d.inOneTurn(func() {
+		if d.missing {
+			text, gone := readDocSource(d.space, d.rel)
+			back = gone == nil && text != d.diskText
+		} else if d.conflict {
+			tell, ok = a.keepSide(d, false)
+		}
+		if ok && !back {
+			err = d.write(true)
+		}
+	})
+	if back { // another program wrote it: the user hasn't seen that yet
+		a.checkDisk()
+		return
+	}
+	if !ok {
+		return
+	}
+	if err != nil {
 		a.notify("保存 %s 失败。%v", d.title(), err)
 		return
 	}
+	a.dropMerges()
 	if d.isMDZ() {
 		if full, err := resolveFile(d.space, d.rel); err == nil {
 			a.markSelfWrite(full)
 		}
 		a.flushMDZNotice(d)
 	}
+	tell()
 	a.syncSavedSearch(d)
 	if d.space.IsExternal() {
 		a.refreshExternalTree(d.space)
 	} else {
 		a.refreshTree()
 	}
-}
-
-// conflictBar sits over a document whose file changed or went elsewhere
-// while it has unsaved edits. Autosave waits until the user chooses.
-func (a *App) conflictBar() {
-	a.conflictBarFor(a.doc)
-}
-
-func (a *App) documentConflictBars(d *document) {
-	type state struct {
-		conflict, missing bool
-		generation        uint64
-		path              string
-	}
-	ui.DynamicOn(func() state { a.watchModel(); return state{d.conflict, d.missing, a.docConflictGen, d.rel} }, func(state) {
-		a.conflictBarFor(d)
-		a.syncConflictBarFor(d)
-	})
-}
-
-func (a *App) conflictBarFor(d *document) {
-	if d == nil || !d.conflict && !d.missing {
-		return
-	}
-
-	msg := "「" + d.title() + i18n.T("」已在其他地方修改，这里还有未保存的修改。")
-	mine, theirs := i18n.T("保留我的修改"), i18n.T("使用磁盘上的版本")
-	if d.missing {
-		msg = "「" + d.title() + i18n.T("」的文件已被移动或删除，这里还有未保存的修改。")
-		mine, theirs = i18n.T("重新保存到原位置"), i18n.T("放弃修改并关闭")
-	}
-	ui.Row().Key("conflict").Style(s.Padding(10, 16), s.Gap(10), s.Align(s.Center), s.Background(s.Palette.Warning.Alpha(0.14))).Role(ui.RoleStatus).Children(func() {
-		ui.Icon(iconAlert).Style(s.FontSize(15), s.TextColor(s.Palette.Warning))
-		ui.Text(msg).Style(s.Grow(1), s.MinWidth(0))
-		if d.conflict && !d.missing && d.supportsThreeWayMerge() {
-			a.button("merge3", i18n.T("三栏合并…"), sbtnSecondary, false).OnClick(func() {
-				a.activateDocument(d)
-				a.openMergeForDiskConflict(d)
-			})
-		}
-		a.button("theirs", theirs, sbtnSecondary, false).OnClick(func() {
-			a.activateDocument(d)
-			a.useDisk()
-		})
-		a.button("mine", mine, sbtnPrimary, false).OnClick(func() {
-			a.activateDocument(d)
-			a.keepMine()
-		})
-	})
 }

@@ -72,26 +72,28 @@ func isOpenCode(u *url.URL) bool {
 var (
 	ErrNoModel    = errors.New("no model is set")
 	ErrNoKey      = errors.New("no API key is set")
-	ErrBadAddress = errors.New("the address must start with https:// (http:// only for this computer)")
+	ErrBadAddress = errors.New("the address must start with https:// (http:// only for local services)")
 )
 
-// IsLocal reports an address on this computer, which may use plain http
-// and needs no key.
-func IsLocal(base string) bool {
+// IsLocalOrPrivate reports whether base uses localhost, a loopback address,
+// or a private IP literal. It does not resolve hostnames.
+func IsLocalOrPrivate(base string) bool {
 	u, err := url.Parse(strings.TrimSpace(base))
 	if err != nil {
 		return false
 	}
-	host := u.Hostname()
+	return isLocalOrPrivateHost(u.Hostname())
+}
+
+func isLocalOrPrivateHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }
 
-// Check reports why the settings cannot be used, or nil. Documents go to
-// the service, so only https leaves this computer.
+// Check reports why the settings cannot be used, or nil.
 func (s Settings) Check() error {
 	if err := s.CheckService(); err != nil {
 		return err
@@ -106,10 +108,14 @@ func (s Settings) Check() error {
 // whatever the model: enough to list its models.
 func (s Settings) CheckService() error {
 	u, err := url.Parse(strings.TrimSpace(s.BaseURL))
-	if err != nil || u.Host == "" || (u.Scheme != "https" && !(u.Scheme == "http" && IsLocal(s.BaseURL))) {
+	if err != nil || u.Hostname() == "" {
 		return ErrBadAddress
 	}
-	if strings.TrimSpace(s.APIKey) == "" && !IsLocal(s.BaseURL) {
+	localOrPrivate := isLocalOrPrivateHost(u.Hostname())
+	if u.Scheme != "https" && !(u.Scheme == "http" && localOrPrivate) {
+		return ErrBadAddress
+	}
+	if strings.TrimSpace(s.APIKey) == "" && !localOrPrivate {
 		return ErrNoKey
 	}
 	return nil

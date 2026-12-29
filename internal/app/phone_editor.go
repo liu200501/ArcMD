@@ -60,11 +60,11 @@ func (p *phoneUI) page(d *document) {
 			paper := ui.Themed(func() *ui.Theme { p.watchModel(); return p.documentTheme(p.paperDark) }).
 				Key("phone-paper").Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Clip), s.Radius(21), s.Background(s.Palette.Background))
 			paper.Children(func() {
+				p.conflict(d)
 				if d.loadErr != nil || d.source || !phoneTextDocument(d.rel) {
 					p.documentContent(d, ui.Current().Size().Peek().Width)
 					return
 				}
-				p.conflict(d)
 				// Keep the same editor mounted through IME insets, rotation and
 				// theme changes so its composition and selection survive.
 				config := func() editor.Options {
@@ -73,6 +73,7 @@ func (p *phoneUI) page(d *document) {
 						width = ui.Current().Size().Peek().Width - 14
 					}
 					opts := p.editorOptionsFor(width, false, d)
+					opts.Phone = true
 					opts.CompactMargins, opts.ShowWordBadge = true, false
 					opts.Outline, opts.Minimap, opts.SetOutline = false, false, nil
 					opts.Footer, opts.OnAskAssistant, opts.OnCustomizeToolbar = nil, nil, nil
@@ -81,6 +82,7 @@ func (p *phoneUI) page(d *document) {
 					return opts
 				}
 				editor.View(d.ed, ui.Untrack(config))
+				p.watchStores(d, d.editors)
 				type layout struct {
 					width        float32
 					dark, locked bool
@@ -100,6 +102,9 @@ func (p *phoneUI) page(d *document) {
 			var lastAt time.Time
 			var down, swiping bool
 			ui.Box().Key("phone-edge-back").Style(s.Position(s.Absolute), s.Left(-7), s.Top(0), s.Bottom(0), s.Width(26)).
+				HitTest(func(x, y float32, _ ui.Rect) bool {
+					return d.loadErr != nil || d.source || !phoneTextDocument(d.rel) || !d.ed.HitsTouchSelectionHandle(ui.Point{X: x, Y: y})
+				}).
 				DragAxis(s.Horizontal).OnPointer(func(ev ui.PointerEvent) {
 				now := c.Now()
 				switch ev.Kind {
@@ -173,7 +178,7 @@ func (p *phoneUI) editBar(d *document) {
 			p.modelChanged()
 		}).KeepFocus().Checked(active).Style(s.Background(func() s.Color {
 			if active() {
-				return glass(ui.Current().Theme())
+				return glassTone
 			}
 			return s.Transparent
 		}))
@@ -193,7 +198,7 @@ func (p *phoneUI) editBar(d *document) {
 		}).KeepFocus().Checked(active).Style(s.MinHeight(56), s.Radius(12), s.Padding(6, 2), s.Gap(4), s.Justify(s.Center),
 			s.Background(func() s.Color {
 				if active() {
-					return glass(ui.Current().Theme())
+					return glassTone
 				}
 				return s.Transparent
 			}))
@@ -244,7 +249,7 @@ func (p *phoneUI) editBar(d *document) {
 		}).KeepFocus().Expanded(expanded.Get).Style(s.Width(48), s.Height(48), s.NoShrink(true), s.Radius(24), s.Justify(s.Center),
 			s.Background(func() s.Color {
 				if expanded.Get() {
-					return glass(ui.Current().Theme())
+					return glassTone
 				}
 				return s.Transparent
 			}))
@@ -267,8 +272,11 @@ func (p *phoneUI) editBar(d *document) {
 // Present both choices vertically. The desktop merge controls would leave
 // the save action unreachable on a narrow phone.
 func (p *phoneUI) conflict(d *document) {
-	type state struct{ conflict, missing bool }
-	modelView(p.App, func() state { return state{d.conflict, d.missing} }, func() {
+	type state struct {
+		conflict, missing bool
+		notKept           string
+	}
+	modelView(p.App, func() state { return state{d.conflict, d.missing, d.notKept()} }, func() {
 		if !d.conflict && !d.missing {
 			return
 		}
@@ -278,6 +286,9 @@ func (p *phoneUI) conflict(d *document) {
 		}
 		ui.Column().Key("phone-conflict").Role(ui.RoleStatus).Style(s.Padding(12), s.Gap(6), s.Background(s.Palette.Warning.Alpha(.14))).Children(func() {
 			phoneTitle(i18n.T(msg), 14)
+			if text := d.notKept(); text != "" && d.conflict {
+				ui.Text(text).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			}
 			p.button("phone-mine", i18n.T(mine), sbtnPrimary, false).Style(s.Height(48)).OnClick(p.keepMine)
 			p.button("phone-theirs", i18n.T(theirs), sbtnSecondary, false).Style(s.Height(48)).OnClick(func() {
 				p.useDisk()

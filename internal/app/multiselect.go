@@ -339,7 +339,7 @@ func (a *App) modalOwnsKeyboard() bool {
 	return a.palette.open || a.cardModal.open || a.cardPicker.open || a.cardDeleteModal.open || a.cardLightbox.IsOpen() || a.newModal.open || a.webClipModal.open || a.settingsOpen || a.toolbarModal.open || a.replace.open || a.tagRename.open ||
 		a.versions.open || a.cleanupModal.open || a.assetsNameModal.open || a.updates.window || a.updates.communityOpen || a.updates.sponsorOpen ||
 		a.pdfExport != nil || a.imgExport != nil || a.docxExport != nil || a.pluginModalOpen() ||
-		a.gitChanges.open || a.gitPanel.remote.open || a.mergeUI.open || a.unsaved.open || a.qa.historyDeleteID != "" ||
+		a.gitPanel.remote.open || a.unsaved.open || a.qa.historyDeleteID != "" ||
 		a.spaceForm.open || a.renaming != "" || a.tour.open || a.recording != "" ||
 		(a.dbPeek.open && a.dbPeek.mode == dbview.OpenCenterPeek)
 }
@@ -422,6 +422,7 @@ func (a *App) placeEntries(group []string, dir string, index int) {
 }
 
 func (a *App) placeEntriesWithUndo(group []string, dir string, index int, withUndo bool) {
+	group = withoutRecords(group)
 	if len(group) == 0 {
 		return
 	}
@@ -435,7 +436,11 @@ func (a *App) placeEntriesWithUndo(group []string, dir string, index int, withUn
 		return
 	}
 	sp := a.state.ActiveSpace()
-	if sp == nil || !a.flush() {
+	if sp == nil {
+		return
+	}
+	group, ok := a.flushFor(sp, group...)
+	if !ok {
 		return
 	}
 	kids := a.childrenOf(dir)
@@ -514,7 +519,7 @@ func (a *App) placeEntriesWithUndo(group []string, dir string, index int, withUn
 		for i, m := range movedItems {
 			movedPaths[i] = m.to
 		}
-		a.offerUndo(i18n.T("已移到「")+folderName(sp, dir)+"」", countLabel(movedPaths), func() {
+		a.offerUndo(fmt.Sprintf(i18n.T("已移到「%s」"), folderName(sp, dir)), countLabel(movedPaths), func() {
 			if a.state.ActiveSpace() != sp {
 				a.notify("已不在原空间，无法撤销移动。")
 				return
@@ -546,6 +551,7 @@ func (a *App) moveIntoGroup(rel, dir string) {
 // moveGroupAcross moves every item in group from fromID into dir of toID,
 // preserving order and offering a batch undo toast.
 func (a *App) moveGroupAcross(fromID string, group []string, toID, dir string) []string {
+	group = withoutRecords(group)
 	if len(group) == 0 {
 		return nil
 	}
@@ -557,77 +563,80 @@ func (a *App) moveGroupAcross(fromID string, group []string, toID, dir string) [
 		}
 		return []string{to}
 	}
+	items := make([]acrossItem, len(group))
+	for i, rel := range group {
+		items[i] = acrossItem{rel, dir}
+	}
+	return a.moveItemsAcross(fromID, items, toID)
+}
+
+// acrossItem is a file or folder and the folder of another space that it goes to.
+type acrossItem struct{ rel, dir string }
+
+func (a *App) moveItemsAcross(fromID string, items []acrossItem, toID string) []string {
 	src, dst := a.state.Get(fromID), a.state.Get(toID)
-	if src == nil || dst == nil || src == dst || !a.flush() {
+	if src == nil || dst == nil || src == dst {
 		return nil
 	}
-	type crossMoved struct {
-		oldDir string
-		to     string
+	rels := make([]string, len(items))
+	for i, item := range items {
+		rels[i] = item.rel
 	}
-	var movedList []crossMoved
+	if !a.confirmFollow(src, dst, rels, func() { a.moveItemsAcross(fromID, items, toID) }) {
+		return nil
+	}
+	rels, ok := a.flushFor(src, rels...)
+	if !ok {
+		return nil
+	}
+	var back []acrossItem // in the order for undoing it
 	var out []string
+	var moves vault.Moves
+	var moved []relocated
 	follow := false
-	for _, rel := range group {
-		if moving := a.residentDocument(src.ID, rel); moving != nil {
-			rel = moving.rel
-		}
-		oldDir := parentDir(rel)
-		to, copied, err := a.moveWithResources(src, rel, dst, dir)
+	for i, item := range items {
+		rel := rels[i]
+		went, err := a.relocateInto(src, rel, dst, item.dir)
 		if err != nil {
 			a.notify("移动 %s 到「%s」失败。%v", path.Base(rel), dst.Name, err)
 			continue
 		}
-		if copied {
-			if p, err := resolveFile(src, rel); err == nil {
-				if err := a.trashDocOrItem(src, rel, p); err != nil {
-					a.notify("已复制 %s 到「%s」，但未能将原件移到废纸篓。%v", path.Base(rel), dst.Name, err)
-				}
-			}
+		shown, err := a.movedAcross(src, rel, dst, went)
+		if err != nil {
+			a.notify("已复制 %s 到「%s」，但未能将原件移到废纸篓。%v", path.Base(rel), dst.Name, err)
 		}
-		if a.split == nil && a.doc != nil && a.doc.space == src && within(a.doc.rel, rel) {
-			follow = true
+		follow = follow || shown
+		if item.dir != "" {
+			dst.SetExpanded(item.dir, true)
 		}
-		a.state.MovedAcross(fromID, rel, toID, to)
-		if a.dragGrab.active && a.dragGrab.space == fromID && a.dragGrab.rel == rel {
-			a.dragGrab.space, a.dragGrab.rel = toID, to
-		}
-		if src.IsExternal() {
-			delete(src.ExternalFiles, rel)
-		}
-		a.followOpen(fromID, rel, toID, to)
-		a.followCopied(fromID, rel, toID, to)
-		a.followSplitPaths(fromID, rel, toID, to)
-		movedList = append(movedList, crossMoved{oldDir: oldDir, to: to})
-		out = append(out, to)
+		back = append([]acrossItem{{went.disk[0].To, parentDir(rel)}}, back...)
+		out = append(out, went.disk[0].To)
+		moves, moved = append(moves, went.disk...), append(moved, went)
 	}
 	a.clearPicks("")
 	if len(out) == 0 {
 		return nil
 	}
-	if dir != "" {
-		dst.SetExpanded(dir, true)
-	}
 	a.saveState()
 	if a.doc != nil && a.state.IsFavorite(a.doc.space.ID, a.doc.rel) {
 		follow = false
 	}
-	if session := a.sessions[fromID]; session != nil && session.doc != nil && session.doc.space == dst {
-		session.doc = nil
-	}
+	a.leftBehind(fromID, dst)
 	delete(a.pageTrees, fromID)
 	delete(a.pageTrees, toID)
 	a.refreshTree()
+	if src.IsExternal() {
+		for _, went := range moved { // each has the paths below its own folder
+			a.followDatabases(src, dst, dst.Root, went.disk)
+		}
+	} else {
+		a.followDatabases(src, dst, dst.Root, moves)
+	}
 	if follow && a.state.ActiveSpace() != dst {
 		a.followTo(dst)
 	}
 	if !src.IsExternal() {
-		a.offerUndo(i18n.T("已移到空间「")+dst.Name+"」", countLabel(out), func() {
-			for i := len(movedList) - 1; i >= 0; i-- {
-				m := movedList[i]
-				a.moveAcross(toID, m.to, fromID, m.oldDir)
-			}
-		})
+		a.offerUndo(fmt.Sprintf(i18n.T("已移到空间「%s」"), dst.Name), countLabel(out), func() { a.moveItemsAcross(toID, back, fromID) })
 	}
 	return out
 }
@@ -661,7 +670,11 @@ func (a *App) newFolderWithGroup(group []string) {
 		return
 	}
 	sp := a.state.ActiveSpace()
-	if sp == nil || sp.IsExternal() || !a.flush() {
+	if sp == nil || sp.IsExternal() {
+		return
+	}
+	group, ok := a.flushFor(sp, group...)
+	if !ok {
 		return
 	}
 	allPinned := true
@@ -731,14 +744,16 @@ func (a *App) trashGroup(group []string) {
 	if sp == nil {
 		return
 	}
+	now := a.following(sp, group)
+	if !a.confirmLeaveDocs(a.documentsIn(sp, group...), func() { a.trashGroup(now()) }) {
+		return
+	}
+	group = now()
 	if sp.IsExternal() {
 		for _, rel := range group {
 			a.forgetExternal(sp, rel)
 		}
 		a.clearPicks("")
-		return
-	}
-	if !a.flush() {
 		return
 	}
 	// Close or trash the active open document last so the editor does not
@@ -763,7 +778,7 @@ func (a *App) trashGroup(group []string) {
 		}
 		kept, ok, commentArchID, kErr := a.keepDeletedChecked(sp.ID, sp.Name, sp.Root, rel)
 		if kErr != nil {
-			a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), kErr)
+			a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(kErr))
 			continue
 		}
 		a.releasePDFHandles(sp, rel)
@@ -776,7 +791,7 @@ func (a *App) trashGroup(group []string) {
 			if !sp.IsExternal() && commentArchID != "" {
 				comments.DiscardTrashBackup(sp.Root, commentArchID)
 			}
-			a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), err)
+			a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
 			continue
 		}
 		a.recordOSTrashPaths(&kept, ok, itemTrashPath, assetsTrashPath)
@@ -799,9 +814,11 @@ func (a *App) trashGroup(group []string) {
 	a.refreshTree()
 	if len(keptItems) > 0 {
 		a.offerUndo(i18n.T("已移到废纸篓"), countLabel(trashed), func() {
-			for _, it := range keptItems {
-				a.restoreDeleted(it)
-			}
+			a.restoreTogether(func() {
+				for _, it := range keptItems {
+					a.restoreDeleted(it)
+				}
+			})
 		})
 	}
 }
@@ -817,8 +834,6 @@ func (a *App) openPickedInSplit(sp *space.Space, docRels []string) {
 	// Release any newly loaded editors if a later file fails to open or the
 	// user defers replacing the group at the unsaved-changes prompt.
 	defer func() { a.retireClosedDocuments(keep...) }()
-	panes := make([]*splitPane, 0, len(docRels))
-	share := 1 / float32(len(docRels))
 	for _, rel := range docRels {
 		if !vault.IsDocument(rel) {
 			continue
@@ -834,16 +849,8 @@ func (a *App) openPickedInSplit(sp *space.Space, docRels []string) {
 			a.restoreReadingPosition(d)
 		}
 		keep = append(keep, d)
-		panes = append(panes, &splitPane{
-			doc:         d,
-			history:     []place{{sp.ID, rel}},
-			at:          0,
-			factor:      share,
-			shownFactor: share,
-			shownReady:  true,
-		})
 	}
-	if len(panes) < 2 {
+	if len(keep) < 2 {
 		return
 	}
 	leaving := a.replacingSplitDocs(keep)
@@ -852,7 +859,17 @@ func (a *App) openPickedInSplit(sp *space.Space, docRels []string) {
 	}
 	a.suspendSplit()
 	a.syncOpen()
-	group := &splitGroup{panes: panes, active: 0}
+	group := &splitGroup{panes: make([]*splitPane, len(keep))}
+	share := 1 / float32(len(docRels))
+	for i, d := range keep {
+		group.panes[i] = &splitPane{
+			doc:         d,
+			history:     []place{{sp.ID, d.rel}}, // saving may have named it for its title
+			factor:      share,
+			shownFactor: share,
+			shownReady:  true,
+		}
+	}
 	a.split = group
 	a.session(a.state.ActiveSpace().ID).split = group
 	a.focus = false
@@ -885,6 +902,34 @@ func collectFolders(nodes []*vault.Node) []*vault.Node {
 // root folders show their name, nested folders show "Parent / Child".
 func folderMenuLabel(rel string) string {
 	return strings.ReplaceAll(rel, "/", " / ")
+}
+
+// closePicked closes several open documents at once.
+func (a *App) closePicked(sp *space.Space, rels []string) {
+	docs := make([]*document, len(rels))
+	for i, rel := range rels {
+		docs[i] = a.residentDocument(sp.ID, rel)
+	}
+	if !a.autosaveEnabled() && !a.confirmLeaveDocs(docs, func() {
+		for i, d := range docs {
+			rels[i] = d.relOr(rels[i])
+		}
+		a.closePicked(sp, rels)
+	}) {
+		return
+	}
+	// Close the active document last so focus hops once at the end.
+	for _, shown := range [...]bool{false, true} {
+		for i, d := range docs {
+			if rel := d.relOr(rels[i]); a.isShown(sp, rel) == shown {
+				a.closeOpen(sp, rel)
+				delete(a.picks, d.relOr(rel))
+			}
+		}
+	}
+	if len(a.picks) == 0 {
+		a.picksSpace = ""
+	}
 }
 
 // pickedMenu builds the context menu when right-clicking one of several
@@ -936,24 +981,7 @@ func (a *App) pickedMenu(m *editor.PopupMenu, sp *space.Space, rawGroup []string
 		}
 	}
 	if len(openPins) > 0 {
-		menuItem(m, iconCircleX, i18n.T("关闭并保持置顶")).OnClick(func() {
-			// Close the active document last so focus hops once at the end.
-			for _, p := range openPins {
-				if !a.isShown(sp, p) {
-					a.closeOpen(sp, p)
-					delete(a.picks, p)
-				}
-			}
-			for _, p := range openPins {
-				if a.isShown(sp, p) {
-					a.closeOpen(sp, p)
-					delete(a.picks, p)
-				}
-			}
-			if len(a.picks) == 0 {
-				a.picksSpace = ""
-			}
-		})
+		menuItem(m, iconCircleX, i18n.T("关闭并保持置顶")).OnClick(func() { a.closePicked(sp, openPins) })
 	}
 
 	allPinned := true

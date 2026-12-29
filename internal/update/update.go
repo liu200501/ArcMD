@@ -7,8 +7,11 @@
 package update
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -236,6 +239,270 @@ func Lines(notes string) []string {
 		out = out[:len(out)-1]
 	}
 	return out
+}
+
+// MaxCombinedReleases is the maximum number of releases shown together when
+// a user skips multiple versions.
+const MaxCombinedReleases = 20
+
+// ReleaseEntry is one version section parsed from CHANGELOG.md.
+type ReleaseEntry struct {
+	Version string
+	Notes   string
+}
+
+// CompareVersions compares two SemVer 2.0.0 version strings, ignoring leading
+// "v" prefixes and "+build" metadata. It returns -1 if a < b, 0 if a == b, and
+// +1 if a > b.
+func CompareVersions(a, b string) int {
+	aBase, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(a), "v"), "+")
+	bBase, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(b), "v"), "+")
+	aCore, aPre, aHasPre := strings.Cut(aBase, "-")
+	bCore, bPre, bHasPre := strings.Cut(bBase, "-")
+
+	aParts := strings.Split(aCore, ".")
+	bParts := strings.Split(bCore, ".")
+	for i := range max(len(aParts), len(bParts)) {
+		var ap, bp string
+		if i < len(aParts) {
+			ap = aParts[i]
+		}
+		if i < len(bParts) {
+			bp = bParts[i]
+		}
+		if ap == "" {
+			ap = "0"
+		}
+		if bp == "" {
+			bp = "0"
+		}
+		if c := compareIdentifier(ap, bp); c != 0 {
+			return c
+		}
+	}
+	switch {
+	case !aHasPre && !bHasPre:
+		return 0
+	case !aHasPre:
+		return 1
+	case !bHasPre:
+		return -1
+	}
+	aPreParts := strings.Split(aPre, ".")
+	bPreParts := strings.Split(bPre, ".")
+	for i := range min(len(aPreParts), len(bPreParts)) {
+		if c := compareIdentifier(aPreParts[i], bPreParts[i]); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(aPreParts), len(bPreParts))
+}
+
+func compareIdentifier(a, b string) int {
+	aNum := isDigits(a)
+	bNum := isDigits(b)
+	switch {
+	case aNum && bNum:
+		if len(a) <= 18 && len(b) <= 18 {
+			ai, _ := strconv.ParseInt(a, 10, 64)
+			bi, _ := strconv.ParseInt(b, 10, 64)
+			return cmp.Compare(ai, bi)
+		}
+		aTrim := strings.TrimLeft(a, "0")
+		bTrim := strings.TrimLeft(b, "0")
+		if c := cmp.Compare(len(aTrim), len(bTrim)); c != 0 {
+			return c
+		}
+		return cmp.Compare(aTrim, bTrim)
+	case aNum:
+		return -1
+	case bNum:
+		return 1
+	default:
+		return cmp.Compare(a, b)
+	}
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isReleaseVersion(v string) bool {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	base, build, hasBuild := strings.Cut(v, "+")
+	core, pre, hasPre := strings.Cut(base, "-")
+	if !strings.Contains(core, ".") || (hasPre && !isVersionIdentifiers(pre)) || (hasBuild && !isVersionIdentifiers(build)) {
+		return false
+	}
+	for part := range strings.SplitSeq(core, ".") {
+		if !isDigits(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func isVersionIdentifiers(v string) bool {
+	for part := range strings.SplitSeq(v, ".") {
+		if part == "" || strings.ContainsFunc(part, func(r rune) bool {
+			return r != '-' && (r < '0' || r > '9') && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z')
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPrerelease(v string) bool {
+	base, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(v), "v"), "+")
+	return strings.Contains(base, "-")
+}
+
+func changelogFence(line string) (mark byte, width int, tail string) {
+	rest := strings.TrimLeft(line, " ")
+	if len(line)-len(rest) > 3 || len(rest) == 0 || (rest[0] != '`' && rest[0] != '~') {
+		return 0, 0, ""
+	}
+	mark = rest[0]
+	for width < len(rest) && rest[width] == mark {
+		width++
+	}
+	return mark, width, rest[width:]
+}
+
+func headingVersion(s string) string {
+	if rest, ok := strings.CutPrefix(s, "["); ok {
+		s, _, _ = strings.Cut(rest, "]")
+	}
+	return strings.TrimPrefix(strings.TrimSpace(s), "v")
+}
+
+// ParseChangelog parses version sections from CHANGELOG.md, preserving file
+// order (newest first) and ignoring headings inside fenced code blocks.
+// Duplicate versions keep their first occurrence.
+func ParseChangelog(changelog string) []ReleaseEntry {
+	norm := strings.ReplaceAll(changelog, "\r\n", "\n")
+	var entries []ReleaseEntry
+	seen := make(map[string]bool)
+	var section string
+	var body []string
+	flush := func() {
+		if section == "" {
+			return
+		}
+		if !seen[section] {
+			seen[section] = true
+			entries = append(entries, ReleaseEntry{
+				Version: section,
+				Notes:   strings.TrimSpace(strings.Join(body, "\n")),
+			})
+		}
+		section = ""
+		body = nil
+	}
+	var fence byte
+	var width int
+	for _, line := range strings.Split(norm, "\n") {
+		mark, count, tail := changelogFence(line)
+		switch {
+		case width > 0:
+			if mark == fence && count >= width && strings.TrimSpace(tail) == "" {
+				width = 0
+			}
+			if section != "" {
+				body = append(body, line)
+			}
+		case count >= 3 && (mark != '`' || !strings.Contains(tail, "`")):
+			fence, width = mark, count
+			if section != "" {
+				body = append(body, line)
+			}
+		case strings.HasPrefix(line, "## "):
+			flush()
+			if fields := strings.Fields(line[3:]); len(fields) > 0 {
+				ver := headingVersion(fields[0])
+				if isReleaseVersion(ver) {
+					section = ver
+				}
+			}
+		default:
+			if section != "" {
+				body = append(body, line)
+			}
+		}
+	}
+	flush()
+	return entries
+}
+
+// ReleaseVersions returns the ordered list of release versions present in
+// CHANGELOG.md.
+func ReleaseVersions(changelog string) []string {
+	entries := ParseChangelog(changelog)
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.Version
+	}
+	return out
+}
+
+// ReleaseNotesRange returns release notes for upgrading from fromVersion to
+// toVersion, newest first, capped at MaxCombinedReleases. It returns nil if
+// toVersion is empty, missing, or has empty notes.
+func ReleaseNotesRange(changelog, fromVersion, toVersion string) []ReleaseEntry {
+	to := strings.TrimPrefix(strings.TrimSpace(toVersion), "v")
+	if to == "" {
+		return nil
+	}
+	from := strings.TrimPrefix(strings.TrimSpace(fromVersion), "v")
+	entries := ParseChangelog(changelog)
+	var toEntry *ReleaseEntry
+	for i := range entries {
+		if entries[i].Version == to || (isReleaseVersion(entries[i].Version) && isReleaseVersion(to) && CompareVersions(entries[i].Version, to) == 0) {
+			toEntry = &entries[i]
+			break
+		}
+	}
+	if toEntry == nil || strings.TrimSpace(toEntry.Notes) == "" {
+		return nil
+	}
+	if from == "" || !isReleaseVersion(from) || !isReleaseVersion(to) || CompareVersions(from, to) >= 0 {
+		return []ReleaseEntry{*toEntry}
+	}
+	toPre := isPrerelease(to)
+	collected := []ReleaseEntry{*toEntry}
+	for _, e := range entries {
+		if strings.TrimSpace(e.Notes) == "" || !isReleaseVersion(e.Version) {
+			continue
+		}
+		if CompareVersions(e.Version, to) < 0 && CompareVersions(e.Version, from) > 0 {
+			if !toPre && isPrerelease(e.Version) {
+				continue
+			}
+			collected = append(collected, e)
+		}
+	}
+	slices.SortStableFunc(collected, func(a, b ReleaseEntry) int {
+		return CompareVersions(b.Version, a.Version)
+	})
+	collected = slices.CompactFunc(collected, func(a, b ReleaseEntry) bool {
+		return CompareVersions(a.Version, b.Version) == 0
+	})
+	if len(collected) > MaxCombinedReleases {
+		collected = collected[:MaxCombinedReleases]
+	}
+	return collected
 }
 
 // ReleaseNotes returns the Markdown body for version from CHANGELOG.md,

@@ -157,7 +157,9 @@ type App struct {
 
 	// Knowledge cards index, modal/picker state, and virtual image holders (cards.go).
 	cardIndex       *cards.Index
+	cardIdx         cardIndexState
 	cardGen         uint64
+	cardImageGen    uint64
 	cardImgDirty    bool
 	cardUI          cardLibraryState
 	cardModal       cardModalState
@@ -194,6 +196,7 @@ type App struct {
 	wbCache         map[string]cachedWhiteboard
 	noteCache       map[string]cachedNoteSource
 	noteResolved    map[noteResolveKey]resolvedNoteTarget
+	noteRefs        map[string]map[string]noteReferences // space → path → what the file there names
 	noteRevision    uint64
 	noteCacheClock  uint64
 	wbOrder         []string
@@ -209,6 +212,7 @@ type App struct {
 	split           *splitGroup
 	paneNavigation  bool
 	documentContext int
+	selectedDoc     *document // what doc is outside of withDocument
 	splitResizing   bool
 	dockSliding     bool
 	sessions        map[string]*spaceSession
@@ -232,6 +236,9 @@ type App struct {
 	// selfWrites remembers the files ArcMD just wrote, so its own asset
 	// writes do not trigger attachment relinking.
 	selfWrites map[string]time.Time
+	// selfMoves remembers the moves that ArcMD just followed, so their watch
+	// events do not have it follow them again.
+	selfMoves map[selfMove]time.Time
 	// attachmentRelinks keeps at most one background scan per space active.
 	attachmentRelinks map[string]*attachmentRelink
 	// history is the documents shown, as a browser's; at is the one
@@ -291,11 +298,25 @@ type App struct {
 	// rightbar is the right-side panel of search, outline and backlinks
 	// (rightbar.go).
 	rightbar rightbarState
-	// gitPanel is the built-in Git right drawer (gitpanel.go, gitrail.go, gitanim.go).
-	gitPanel gitPanelState
-	// rightPanelShown is the animated width of whichever right-side dock (QA, comments, or Git) is visible.
-	rightPanelShown float32
-	lastRightPanel  uint8
+	// gitPanel is version control (gitpanel.go, gitview.go), and side the
+	// place of its panel right of the document or below it (sidedock.go).
+	gitPanel            gitPanelState
+	gitApplyingManifest bool
+
+	merges      []*docMerge // what two sides changed and the user settles (docmerge.go)
+	keptMerges  []keptMerge // what they decided in an earlier run and did not come back to (docmergekeep.go)
+	keptRead    bool        // keptMerges was read
+	mergeNote   *mergeNote
+	homeReview  *docReview // shows in the place of the space's home
+	reviewAsked int        // grows as a review is asked for, and as the user goes elsewhere
+	reviewReads int        // how often versions were read for a review
+	reviewsOld  int        // the last of these readings that began before something changed
+	side        sideDock
+	// rightPanelShown is the animated width of what is right of the document:
+	// the assistant, the comments or the side panel. lowerPanelShown is the
+	// height of what is below it.
+	rightPanelShown, lowerPanelShown float32
+	lastRightPanel                   uint8
 	// pager is the strip of spaces the sidebar pages along (spaceswitch.go),
 	// and pageTrees the folders of the spaces it shows beside the active
 	// one; now and reduceMotion are this frame's clock and the system's
@@ -344,6 +365,7 @@ type App struct {
 	settingsTab          string
 	settingsSpaceOffline map[string]bool
 	shortcutQuery        string
+	typing               typedText // has the keyboard, or had it last
 	moreMenuOpen         bool
 	codeMaxHBuf          string
 	imageMaxHBuf         string
@@ -360,6 +382,9 @@ type App struct {
 	docTheme    *ui.Theme
 	chromeTheme *ui.Theme
 	paperDark   bool
+	// shade is the set of colors the window came to rest in last; while
+	// paging between spaces, paperShade is already the one it moves to.
+	shade, paperShade shade
 	// pickFiles, when set, asks for pictures in place of the system's
 	// dialog: tests answer it.
 	pickFiles func(done func(paths []string))
@@ -425,8 +450,7 @@ type App struct {
 	// versions is the history window (versions.go); bin keeps what was
 	// deleted recently, which the library lists (trash.go).
 	versions     versionsState
-	gitChanges   gitChangesState
-	mergeUI      threeWayMergeState
+	cloud        cloudPanelState
 	cleanupModal attachmentCleanupModal
 	bin          trashbin.Bin
 	// printFile, when set, takes the PDF to print in place of the system's
@@ -451,6 +475,11 @@ type App struct {
 	updates updateState
 	// tour introduces the sidebar on the first run (tour.go).
 	tour tour
+
+	// underModal is the document that had the keys when a dialog opened over
+	// it, and underModalNew says that it was read again since.
+	underModal    *document
+	underModalNew bool
 
 	runAsync             func(func())
 	remoteImages         remoteImageState
@@ -483,6 +512,8 @@ type App struct {
 	dbPeek             dbPeekState
 	pageDBCache        map[string]*pageDBEntry
 	embedDBs           map[string]*embedDBEntry
+	recordNames        map[place]string          // the titles that files of records get as names, see nameRecords
+	restored           map[*space.Space][]string // the paths that linkRestored gets at the end of restoreTogether
 	dbViewListCache    map[string]*sidebarDBMeta
 	webClipModal       webClipModalState
 	webClipMu          sync.Mutex
@@ -498,6 +529,7 @@ type App struct {
 
 	conflictsCache []persistedConflict
 	conflictsValid bool
+	settledUntold  []persistedConflict // merged while a sync ran, which does not know it
 	docConflictGen uint64
 	docConflict    docConflictSyncCache
 
@@ -536,9 +568,25 @@ func (a *App) trashItemResult(p string) (string, error) {
 	}
 	trashPath, err := mygo.Shell.TrashItemResult(p)
 	if errors.Is(err, errors.ErrUnsupported) {
-		return "", mygo.Shell.TrashItem(p)
+		err = mygo.Shell.TrashItem(p)
 	}
-	return trashPath, err
+	return trashPath, whyNotTrashed(p, err)
+}
+
+// whyNotTrashed returns why a file could not go to the trash. Windows does not
+// say that another program has the file open. Renaming a file to its own name
+// changes nothing, and is refused for that reason too.
+func whyNotTrashed(p string, err error) error {
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	if info, statErr := os.Lstat(p); statErr != nil || !info.Mode().IsRegular() {
+		return err
+	}
+	if busy := os.Rename(p, p); busy != nil {
+		return busy
+	}
+	return err
 }
 
 // New loads ArcMD's state, making the first space and its welcome
@@ -579,6 +627,7 @@ func New(cfg Config) (*App, error) {
 	a.state = st
 	a.configureCommentTrash()
 	a.migrateLegacySpaces()
+	a.findGitWay()
 	if p := a.searchCachePath(); p != "" {
 		if ix, err := search.LoadCache(p); err == nil {
 			a.search.index = ix
@@ -680,7 +729,7 @@ func (a *App) firstRun() error {
 		sp.Theme.Noise = 1
 	}
 	if docs, _ := vault.List(root); len(docs) == 0 {
-		if err := vault.Write(root, "Welcome.md", welcome); err != nil {
+		if err := vault.Write(root, "Welcome.md", i18n.Keys(welcome)); err != nil {
 			return err
 		}
 		if err := vault.Write(root, "Journal/Ideas.md", ideas); err != nil {
@@ -944,6 +993,7 @@ func (a *App) Run() error {
 		// finds text at once.
 		a.search.async = true
 		a.refreshSearch()
+		a.findCloudCopies()
 		_ = a.startAgentIPC()
 		a.win.OnClose(func(event *mygo.CloseEvent) {
 			if !a.closeMain(a.win, runtime.GOOS) {
@@ -1008,6 +1058,7 @@ func (a *App) showMain(w mainWindow) {
 // hideMain flushes autosaved documents and hides the main window without
 // tearing down background services (IPC, file watches, or plugins).
 func (a *App) hideMain(w mainWindow) bool {
+	a.finishEdits()
 	if a.autosaveEnabled() {
 		if !a.flush() {
 			if w != nil {
@@ -1040,6 +1091,9 @@ func (a *App) closeMain(w mainWindow, goos string) bool {
 	if !a.quitting && a.closeToTrayFor(goos) {
 		return a.hideMain(w)
 	}
+	quitting := a.quitting
+	again := func() { a.retryCloseMain(w, goos, quitting) }
+	a.finishEdits()
 	if a.autosaveEnabled() {
 		if !a.flush() {
 			if w != nil {
@@ -1048,8 +1102,7 @@ func (a *App) closeMain(w mainWindow, goos string) bool {
 			return false
 		}
 	} else {
-		quitting := a.quitting
-		if !a.confirmLeaveDocs(a.residentDocuments(), func() { a.retryCloseMain(w, goos, quitting) }) {
+		if !a.confirmLeaveDocs(a.residentDocuments(), again) {
 			if w != nil {
 				a.showMain(w)
 			}
@@ -1061,12 +1114,24 @@ func (a *App) closeMain(w mainWindow, goos string) bool {
 		a.saveState()
 	}
 	a.flushReadingPositions()
+	a.recordMerges()
+	// This comes after everything is saved: when the user logs out, the window
+	// closes whatever the answer is.
+	if a.waitForGit(again) {
+		a.notify("Git 还在改写文件，做完以后会自动关闭。")
+		if w != nil {
+			a.showMain(w)
+		}
+		return false
+	}
 	a.cancelPDF()
 	a.cancelLongImage()
 	a.cancelDOCX()
 	a.clearDBThumbCache("")
 	a.stopAgentIPC()
 	a.closePlugins()
+	a.pluginRunState(cloudSyncPluginID).busy = false // that cuts off a sync
+	a.tellSettled()
 	a.destroyTray()
 	return true
 }
@@ -1204,7 +1269,9 @@ func (a *App) saveState() {
 	a.captureSplits()
 	if err := a.store.Save(a.state); err != nil {
 		a.notify("保存空间设置失败。%v", err)
+		return
 	}
+	a.syncGitSpacesManifestOnSave()
 }
 
 // flush saves the open document now and reports whether it is safe to leave.
@@ -1221,13 +1288,22 @@ func (a *App) flush() bool {
 }
 
 func (a *App) flushCurrent() bool {
+	if !a.saveCurrent() {
+		return false
+	}
+	a.followTitle()
+	return true
+}
+
+// saveCurrent saves the open document under the name it has.
+func (a *App) saveCurrent() bool {
 	if a.doc == nil || a.doc.loadErr != nil {
 		return true
 	}
 	if a.doc.isMDZ() {
 		a.doc.mdz.unmarkAll()
 	} else {
-		a.doc.ed.UnmarkText()
+		a.doc.ed.LeavePreedit()
 	}
 	if err := a.doc.save(); err != nil {
 		if errors.Is(err, errConflict) || errors.Is(err, errMissing) {
@@ -1244,7 +1320,6 @@ func (a *App) flushCurrent() bool {
 		a.flushMDZNotice(a.doc)
 	}
 	a.syncSavedSearch(a.doc)
-	a.followTitle()
 	return true
 }
 
@@ -1299,9 +1374,6 @@ func (a *App) retireClosedDocuments(candidates ...*document) {
 	}
 	if a.versions.open && a.versions.for_ != nil {
 		resident[a.versions.for_] = true
-	}
-	if a.mergeUI.open && a.mergeUI.diskConflictDoc != nil {
-		resident[a.mergeUI.diskConflictDoc] = true
 	}
 	for _, d := range candidates {
 		if d != nil && !resident[d] {
@@ -1459,15 +1531,7 @@ func (a *App) syncTree() {
 	a.treeFor = sp.ID
 	a.tree, a.treeErr = readTree(sp)
 	if a.treeErr == nil {
-		// Pins of what is gone go with it.
-		kept := pinnedNodes(sp, a.tree)
-		if len(kept) != len(sp.Pins) {
-			sp.Pins = sp.Pins[:0]
-			for _, n := range kept {
-				sp.Pins = append(sp.Pins, n.Path)
-			}
-			a.saveState()
-		}
+		a.dropMissingPins(sp, a.tree)
 	}
 	a.docs = a.docs[:0]
 	var walk func([]*vault.Node)
@@ -1491,7 +1555,7 @@ func (a *App) open(rel string) { a.openIn(a.state.ActiveSpace(), rel) }
 // openFavorite shows a favorite where it is, without leaving the active
 // space, as Arc opens a favorite in any space.
 func (a *App) openFavorite(f space.Favorite) {
-	if sp := a.state.Get(f.Space); sp != nil && a.canEnter(sp.Root) {
+	if sp := a.state.Get(f.Space); sp != nil && a.canEnter(sp) {
 		a.clearPicks("")
 		a.openIn(sp, f.Path)
 	}
@@ -1502,8 +1566,12 @@ func (a *App) openFavorite(f space.Favorite) {
 // at once, once the user has answered a prompt to leave the one open now,
 // or in the window that already has it.
 func (a *App) openIn(sp *space.Space, rel string, shown ...func(*document)) {
-	if sp != nil && a.showIn(sp, rel, shown...) {
-		a.recordVisit(place{sp.ID, rel})
+	if sp == nil {
+		return
+	}
+	now := a.following(sp, []string{rel})
+	if a.showIn(sp, rel, shown...) {
+		a.recordVisit(place{sp.ID, now()[0]})
 	}
 }
 
@@ -1529,9 +1597,14 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 	if sp == nil {
 		return false
 	}
-	then := func(*document) {}
-	if len(shown) > 0 {
-		then = shown[0]
+	a.showDraft(sp, rel)
+	then := func(d *document) {
+		a.reviewAsked++
+		d.review, a.homeReview = nil, nil // opened again, it is there to be written
+		a.closeVisitors(d)
+		if len(shown) > 0 {
+			shown[0](d)
+		}
 	}
 	if a.paneNavigation && a.split != nil {
 		a.syncSplit()
@@ -1583,7 +1656,13 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 		if a.noteMissingExternal(sp, rel, err) {
 			return false
 		}
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && a.awayFiles(sp, rel)[rel] {
+			if gone := spaceAway(sp); gone != nil && !restoring {
+				a.notify("读取空间文件夹失败。%v", gone)
+			} else if !restoring {
+				a.notify("「%s」不在现在这个版本里。", docName(vault.Title(rel)))
+			}
+		} else if errors.Is(err, os.ErrNotExist) {
 			a.forgetCopied(sp.ID, rel)
 			a.state.Forget(sp.ID, rel)
 			a.forgetReadingPositions(sp.ID, rel)
@@ -1594,8 +1673,18 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 		}
 		return false
 	}
-	if !a.confirmNavigation(func() { a.openIn(sp, rel, shown...) }) {
+	was := a.residentDocument(sp.ID, rel)
+	if !a.confirmNavigation(func() { a.openIn(sp, was.relOr(rel), shown...) }, place{sp.ID, rel}) {
 		return false
+	}
+	if was != nil && (was.rel != rel || was.diskText != text) {
+		// It was open in the panel of a record, say, and is saved now. That may have
+		// given it the name of its title.
+		rel = was.rel
+		if text, err = readDocSource(sp, rel); err != nil {
+			a.notify("打开 %s 失败。%v", vault.Title(rel), err)
+			return false
+		}
 	}
 	prev := a.doc
 	if a.split != nil && a.doc != nil && !a.paneNavigation {
@@ -1642,6 +1731,7 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 					replacement.previewScroll.SetY(resident.previewScroll.Y())
 				}
 			}
+			a.carryComments(resident, replacement)
 			a.replaceReferences(resident, replacement)
 			resident = replacement
 		}
@@ -1768,7 +1858,7 @@ func (a *App) goHistory(step int) {
 	if !a.confirmLeaveDocs(a.leavingCurrentDoc(), func() { a.goHistory(step) }) {
 		return
 	}
-	for a.canGo(step) {
+	for a.canGo(step) && !a.unsaved.open {
 		a.at += step
 		p := a.history[a.at]
 		if a.state.Get(p.space) == nil {
@@ -1796,6 +1886,10 @@ func (a *App) goHistory(step int) {
 			return
 		}
 	}
+	if a.unsaved.open { // about what was written in the space it went to
+		a.at -= step
+		a.unsaved.proceed = func() { a.goHistory(step) }
+	}
 }
 
 // reload reads the open document from its file again, after saving it.
@@ -1803,12 +1897,17 @@ func (a *App) reload() {
 	if a.doc == nil {
 		return
 	}
-	if a.doc.conflict || a.doc.missing {
+	if d := a.doc; d.missing {
+		if a.checkDisk(); a.doc != d {
+			return
+		}
+	}
+	if a.doc.conflict {
 		// Reloading is what the user asks for: the file wins.
 		a.useDisk()
 		return
 	}
-	if !a.confirmLeaveDocs([]*document{a.doc}, a.reload) {
+	if !a.doc.missing && !a.confirmLeaveDocs([]*document{a.doc}, a.reload) {
 		return
 	}
 	rel, source := a.doc.rel, a.doc.source
@@ -1840,6 +1939,7 @@ func (a *App) reload() {
 	}
 	a.search.writeSeq++
 	next.savedSeq = a.search.writeSeq
+	a.carryComments(a.doc, next)
 	a.replaceReferences(a.doc, next)
 	a.refreshTree()
 	a.refreshSearch()
@@ -1850,6 +1950,7 @@ func (a *App) toggleSource() {
 	if a.doc == nil {
 		return
 	}
+	a.leaveCover(a.doc)
 	a.doc.toggleMode()
 	a.modelChanged()
 }
@@ -1941,25 +2042,7 @@ const untitled = "未命名"
 
 // isUntitled reports whether a document's name is one newDoc gives:
 // 未命名, or 未命名 numbered when that was taken.
-func isUntitled(name string) bool {
-	rest, ok := strings.CutPrefix(name, untitled)
-	if !ok {
-		return false
-	}
-	if rest == "" {
-		return true
-	}
-	n, ok := strings.CutPrefix(rest, " ")
-	if !ok || n == "" {
-		return false
-	}
-	for _, r := range n {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
-}
+func isUntitled(name string) bool { return isNumbered(name, untitled) }
 
 // followTitle names the open document's file for its title once it is
 // saved, while the file is still untitled or has the name this did give
@@ -1970,19 +2053,29 @@ func (a *App) followTitle() {
 	if d == nil || d.isWhiteboard() || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() || d.space.IsExternal() || d.loadErr != nil || d.conflict || d.missing || !vault.IsDocument(d.rel) || d.hasUnsavedChanges() {
 		return
 	}
-	if d.sourceModeComposing() {
+	if d.sourceModeComposing() || a.gitWrites(d.space) {
 		return
 	}
 	if _, composing := d.ed.MarkedRange(); composing {
 		return // renaming now would end the input method's composition
 	}
+	if a.renaming == d.rel && a.renameSpace == d.space.ID {
+		return // a name is being typed for it
+	}
 	name := vault.Title(d.rel)
-	if !isUntitled(name) && name != d.named {
+	record := !isUntitled(name) && name != d.named
+	if record && !a.isNewRecord(d) {
 		return
 	}
 	title := docTitle(d.committedForRead())
+	if record && isUntitledRecord(title) {
+		return
+	}
 	if title == "" || title == name || title == d.namedFor && name == d.named {
 		return // nothing to do, or done for this title already
+	}
+	if _, waits := a.conflictOf(d); waits {
+		return // the conflict is about the file with this name
 	}
 	sp := d.space
 	untitled := isUntitled(name)
@@ -1990,40 +2083,30 @@ func (a *App) followTitle() {
 	if !untitled {
 		sources = a.renameSources(sp, d.rel)
 	}
-	for i := 1; i < 100; i++ {
-		want := title
-		if i > 1 {
-			want = fmt.Sprintf("%s %d", title, i)
-		}
-		to, err := a.renameWithResources(sp, d.rel, want)
-		if errors.Is(err, vault.ErrExists) {
-			continue
-		}
-		if err != nil {
-			// A name the file system refuses: keep the file's, and do not
-			// try this title again.
-			d.named, d.namedFor = name, title
-			return
-		}
-		focus := d.ed.Focused()
-		from := d.rel
-		d.named, d.namedFor = vault.Title(to), title
-		if to != from {
-			a.movedKeepingTree(sp, from, to, !untitled)
-			if !untitled {
-				a.relinkDoc(sp, from, to, sources)
-			}
-		}
-		if d.source {
-			if d.sourceSplit && d.sourcePreviewEd != nil && d.sourceActiveSide == sourceSidePreview {
-				d.sourcePreviewEd.Focus()
-			} else {
-				d.sourceFocusPending = true
-			}
-		} else {
-			d.ed.RequestFocus = focus
-		}
+	to, err := a.renameToTitle(sp, d.rel, title)
+	if err != nil {
+		// A name the file system refuses: keep the file's, and do not
+		// try this title again.
+		d.named, d.namedFor = name, title
 		return
+	}
+	focus := d.ed.Focused()
+	from := d.rel
+	d.named, d.namedFor = vault.Title(to), title
+	if to != from {
+		a.movedKeepingTree(sp, from, to, !untitled)
+		if !untitled {
+			a.relinkDoc(sp, from, to, sources, false)
+		}
+	}
+	if d.source {
+		if d.sourceSplit && d.sourcePreviewEd != nil && d.sourceActiveSide == sourceSidePreview {
+			d.sourcePreviewEd.Focus()
+		} else {
+			d.sourceFocusPending = true
+		}
+	} else {
+		d.ed.RequestFocus = focus
 	}
 }
 
@@ -2151,7 +2234,7 @@ func (a *App) finishRename(openDuplicated bool) {
 	if to != rel {
 		a.moved(sp, rel, to)
 		if vault.IsDocument(rel) {
-			a.relinkDoc(sp, rel, to, sources)
+			a.relinkDoc(sp, rel, to, sources, false)
 		}
 	} else {
 		a.reopenResidentPDFs(sp, rel)
@@ -2180,9 +2263,11 @@ func (a *App) moveInto(rel, dir string) {
 		return
 	}
 	sp := a.state.ActiveSpace()
-	if a.autosaveEnabled() && !a.flush() {
+	now, ok := a.flushFor(sp, rel)
+	if !ok {
 		return
 	}
+	rel = now[0]
 	to, _, err := a.moveWithResources(sp, rel, sp, dir)
 	if err != nil {
 		a.notify("移动 %s 失败。%v", path.Base(rel), err)
@@ -2205,7 +2290,7 @@ func (a *App) moved(sp *space.Space, from, to string) {
 func (a *App) movedAfterRelocate(sp *space.Space, from, to string) {
 	a.movedImpl(sp, from, to, true, false)
 	if to != from && vault.IsDocument(from) {
-		a.relinkDoc(sp, from, to, nil)
+		a.relinkDoc(sp, from, to, nil, true)
 	}
 }
 
@@ -2216,10 +2301,59 @@ func (a *App) movedKeepingTree(sp *space.Space, from, to string, relinkSections 
 }
 
 func (a *App) movedImpl(sp *space.Space, from, to string, refreshTree, relinkSections bool) {
+	root, moves := sp.Root, vault.Moves{{From: from, To: to}}
 	if sp.IsExternal() && from != to {
+		was, now := sp.ExternalFiles[from], sp.ExternalFiles[to]
+		root, moves = filepath.Dir(now), nil
+		if was != "" && filepath.Dir(was) == root {
+			moves = vault.Moves{{From: filepath.Base(was), To: filepath.Base(now)}}
+		}
 		delete(sp.ExternalFiles, from)
 		delete(sp.TemporaryExternal, from)
 	}
+	a.followRenamed(sp, from, to)
+	linked := false
+	a.markSelfMove(sp, from, to)
+	if len(moves) > 0 {
+		var records vault.Moved
+		var went bool
+		if records, went, linked = a.movedRecords(sp, root, moves[0]); went {
+			moves = append(moves, records)
+			if !sp.IsExternal() {
+				a.followRenamed(sp, records.From, records.To)
+				a.markSelfMove(sp, records.From, records.To)
+			}
+		}
+	}
+	a.invalidateResolvedImages()
+	a.invalidateConflictsCache()
+	a.saveState()
+	if refreshTree {
+		a.refreshTree()
+	} else {
+		a.invalidatePageDBCache("")
+		a.renameTreeInPlace(sp, from, to)
+	}
+	a.followDatabases(sp, sp, root, moves)
+	if vault.IsPDF(from) || vault.IsBook(from) || vault.IsWhiteboard(from) {
+		a.relinkShown(sp, root, moves)
+	}
+	if !vault.IsDocument(from) {
+		a.relinkDoc(sp, from, to, nil, !relinkSections)
+	} else if len(moves) > 1 && !sp.IsExternal() {
+		a.relinkDoc(sp, moves[1].From, moves[1].To, nil, linked || !relinkSections)
+	}
+	if relinkSections {
+		a.relinkNoteSectionFiles(noteSectionMove{sp, sp, from, to}, false)
+		if len(moves) > 1 {
+			a.relinkNoteSectionFiles(noteSectionMove{sp, sp, moves[1].From, moves[1].To}, false)
+		}
+	}
+}
+
+// followRenamed has all that is kept by path follow the file or folder of sp
+// that went from from to to.
+func (a *App) followRenamed(sp *space.Space, from, to string) {
 	_ = history.Move(a.historyRoot(sp), from, to)
 	if !sp.IsExternal() {
 		var cErr error
@@ -2236,8 +2370,7 @@ func (a *App) movedImpl(sp *space.Space, from, to string, refreshTree, relinkSec
 		}
 	}
 	a.state.Renamed(sp.ID, from, to)
-	a.invalidateResolvedImages()
-	a.invalidateConflictsCache()
+	delete(a.pageTrees, sp.ID)
 	if a.dragGrab.active && a.dragGrab.space == sp.ID && a.dragGrab.rel == from {
 		a.dragGrab.rel = to
 	}
@@ -2245,19 +2378,7 @@ func (a *App) movedImpl(sp *space.Space, from, to string, refreshTree, relinkSec
 	a.followCopied(sp.ID, from, sp.ID, to)
 	a.followOpen(sp.ID, from, sp.ID, to)
 	a.followSplitPaths(sp.ID, from, sp.ID, to)
-	a.followDatabaseRecordMove(sp, from, to)
 	a.followCardSourceMove(sp, from, to)
-	a.saveState()
-	if refreshTree {
-		a.refreshTree()
-	} else {
-		a.invalidatePageDBCache("")
-		a.renameTreeInPlace(sp, from, to)
-	}
-	a.relinkWhiteboardEmbed(sp, from, to)
-	if relinkSections {
-		a.relinkNoteSectionFiles(noteSectionMove{sp, sp, from, to}, false)
-	}
 }
 
 // renameTreeInPlace updates a single renamed document in the already-read
@@ -2349,12 +2470,17 @@ func (a *App) switchSpaceOnly(id string) bool {
 		return false
 	}
 	next := a.state.Get(id)
-	if next == nil || !a.canEnter(next.Root) || (a.autosaveEnabled() && !a.flush()) {
+	if next == nil || !a.canEnter(next) {
+		return false
+	}
+	a.finishEdits()
+	if a.autosaveEnabled() && !a.flush() {
 		return false
 	}
 	if a.carrying == nil && a.carried == nil {
 		a.clearPicks("")
 	}
+	a.reviewAsked++
 	a.finishSpaceEdit()
 	a.clearPreview()
 	a.closeWhatsNew()
@@ -2376,6 +2502,7 @@ func (a *App) switchSpaceOnly(id string) bool {
 	a.openAfterRename = ""
 	a.syncTree()
 	a.syncGitSpace()
+	a.onCloudSpace()
 	a.ensureSplitRestored(next)
 	a.pager.swipe = 0
 	a.pagerSettle(a.spaceIndex(id), from)
@@ -2459,8 +2586,11 @@ func (a *App) togglePin(sp *space.Space, rel string) {
 		return
 	}
 	if sp.IsPinned(rel) {
-		if d := a.openDocs[place{sp.ID, rel}]; d != nil && d != a.doc && !a.confirmLeaveDocs([]*document{d}, func() { a.togglePin(sp, rel) }) {
-			return
+		if d := a.openDocs[place{sp.ID, rel}]; d != nil && d != a.doc {
+			if !a.confirmLeaveDocs([]*document{d}, func() { a.togglePin(sp, d.rel) }) {
+				return
+			}
+			rel = d.rel
 		}
 		sp.Unpin(rel)
 		a.saveState()
@@ -2508,16 +2638,18 @@ func (a *App) trash(rel string) {
 		a.forgetExternal(sp, rel)
 		return
 	}
+	doc := a.residentDocument(sp.ID, rel)
+	if !a.confirmLeaveDocs(a.documentsIn(sp, rel), func() { a.trash(doc.relOr(rel)) }) {
+		return
+	}
+	rel = doc.relOr(rel)
 	p, err := resolveFile(sp, rel)
 	if err != nil {
 		return
 	}
-	if a.autosaveEnabled() && !a.flush() {
-		return
-	}
 	kept, ok, commentArchID, kErr := a.keepDeletedChecked(sp.ID, sp.Name, sp.Root, rel)
 	if kErr != nil {
-		a.notify("将 %s 移到废纸篓失败：%v", path.Base(rel), kErr)
+		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(kErr))
 		return
 	}
 	a.releasePDFHandles(sp, rel)
@@ -2530,7 +2662,7 @@ func (a *App) trash(rel string) {
 		if !sp.IsExternal() && commentArchID != "" {
 			comments.DiscardTrashBackup(sp.Root, commentArchID)
 		}
-		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), err)
+		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
 		return
 	}
 	a.recordOSTrashPaths(&kept, ok, itemTrashPath, assetsTrashPath)
@@ -2661,6 +2793,7 @@ func (a *App) reloadPlugins() {
 	}
 	a.syncPluginInstances()
 	a.invalidateConflictsCache()
+	a.onCloudSpace()
 }
 
 // defaultSpacesDir returns the parent folder where newly created spaces go by
@@ -2721,7 +2854,7 @@ func (a *App) exportMarkdown() {
 	if a.doc == nil || a.doc.loadErr != nil || a.doc.isWhiteboard() || a.doc.isPDF() || a.doc.isBook() || a.doc.isMDZ() || a.doc.isDatabase() {
 		return
 	}
-	a.doc.ed.UnmarkText()
+	a.doc.ed.LeavePreedit()
 	a.doc.ed.FlushNoteSection()
 	if a.doc.sourcePreviewEd != nil {
 		a.doc.sourcePreviewEd.UnmarkText()
@@ -2769,6 +2902,7 @@ func (a *App) applyLanguage() {
 	if tag == "" {
 		tag = a.systemLanguage
 	}
+	was := i18n.Language()
 	i18n.SetLanguage(tag)
 	templates.English = i18n.English()
 	templates.Traditional = i18n.Traditional()
@@ -2776,6 +2910,12 @@ func (a *App) applyLanguage() {
 		if sp := a.state.Get(space.ExternalID); sp != nil {
 			sp.Name = i18n.T("外部空间")
 		}
+		if i18n.Language() != was {
+			a.translateReviews()
+		}
+	}
+	if p := &a.gitPanel; p.commits != nil && p.commits.filled {
+		a.gitRows(gitCue{quiet: true})
 	}
 	locale := mygoLocaleTag(a.prefs.Language, a.systemLanguages, i18n.Language())
 	if a.setLocale != nil {

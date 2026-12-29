@@ -1,6 +1,8 @@
 package editor
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -267,6 +269,75 @@ func TestPartialEditPreservesUneditedAuthorMarkdown(t *testing.T) {
 	} {
 		if !strings.Contains(exported, want) {
 			t.Fatalf("partial edit lost author formatting %q in:\n%s", want, exported)
+		}
+	}
+}
+
+// The definitions of links are no blocks. They stay in the page when it is
+// edited, each once, and the links still lead somewhere.
+func TestLinkDefinitionsStayWhenAPageIsEdited(t *testing.T) {
+	const docs, plan, note = "[docs]: https://example.com/docs \"The docs\"", "[plan]: ../plan.md", "[//]: # (checked by Lin)"
+	edit := func(old, new string) func(*document.Document) {
+		return func(doc *document.Document) {
+			for _, b := range doc.Blocks {
+				for _, b := range append([]*document.Block{b}, b.Children...) {
+					for i := range b.Runs {
+						b.Runs[i].Text = strings.ReplaceAll(b.Runs[i].Text, old, new)
+					}
+				}
+			}
+		}
+	}
+	for _, c := range []struct {
+		name, source string
+		edit         func(*document.Document)
+		want         string
+	}{
+		{"at the end", "# Page\n\nSee [the docs][docs] and [plan].\n\n" + docs + "\n" + plan + "\n", edit("Page", "My page"),
+			"# My page\n\nSee [the docs][docs] and [plan].\n\n" + docs + "\n" + plan + "\n"},
+		{"the text with the link", "# Page\n\nSee [plan].\n\n" + plan + "\n", edit("See", "Read"),
+			"# Page\n\nRead [plan](../plan.md).\n\n" + plan + "\n"},
+		{"first", "\n" + plan + "\n\n# Page\n\nSee [plan].\n", edit("Page", "My page"),
+			"# My page\n\n" + plan + "\n\nSee [plan].\n"},
+		{"ahead of a text", "# Page\n\nOne\n\n" + plan + "\nSee [plan].\n\nTwo\n", edit("One", "1"),
+			"# Page\n\n1\n\n" + plan + "\n\nSee [plan].\n\nTwo\n"},
+		{"behind a table and an underlined heading", "| a |\n| --- |\n| b |\n" + "\n" + note + "\n\nPage\n====\n" + plan + "\n\nSee [plan].\n", edit("See", "Read"),
+			"| a |\n| --- |\n| b |\n\n" + note + "\n\nPage\n====\n\nRead [plan](../plan.md).\n\n" + plan + "\n"},
+		{"in a section that folds", "# Page\n\n<details>\n<summary>More</summary>\n\n" + plan + "\n\nSee [plan].\n\n</details>\n\nTwo\n", edit("Page", "My page"),
+			"# My page\n\n<details>\n<summary>More</summary>\n\n" + plan + "\n\nSee [plan].\n\n</details>\n\nTwo\n"},
+		{"lines of Windows", "# Page\r\n\r\nSee [plan].\r\n\r\n" + docs + "\r\n" + plan + "\r\n", edit("Page", "My page"),
+			"# My page\r\n\r\nSee [plan].\r\n\r\n" + docs + "\r\n" + plan + "\r\n"},
+		{"in code", "# Page\n\n```\n" + plan + "\n```\n", edit("Page", "My page"), "# My page\n\n```\n" + plan + "\n```\n"},
+		{"between two lists", "# Page\n\n- See [plan]\n- Two\n\n" + plan + "\n" + note + "\n\n1. One\n\nEnd\n", edit("End", "The end"),
+			"# Page\n\n- See [plan]\n- Two\n\n" + plan + "\n" + note + "\n\n1. One\n\nThe end\n"},
+		{"ahead of a list whose first item changes", "# Page\n\n" + plan + "\n\n1. One\n2. [plan]\n\nEnd\n", edit("One", "1"),
+			"# Page\n\n1. 1\n2. [plan](../plan.md)\n\n" + plan + "\n\nEnd\n"},
+		{"in an item that changes", "# Page\n\n1. See [plan].\n\n   " + plan + "\n\n2. And [plan].\n\nThen [plan].\n", edit("See", "Read"),
+			"# Page\n\n1. Read [plan](../plan.md).\n2. And [plan](../plan.md).\n\n" + plan + "\n\nThen [plan].\n"},
+		{"in an item that stays", "# Page\n\n1. See [plan].\n\n   " + plan + "\n\n2. And [plan].\n\nEnd\n", edit("End", "The end"),
+			"# Page\n\n1. See [plan].\n\n   " + plan + "\n\n2. And [plan].\n\nThe end\n"},
+		{"in a quote that changes", "# Page\n\n> See [plan].\n>\n> " + docs + "\n> " + plan + "\n\nThen [plan].\n", edit("See", "Read"),
+			"# Page\n\n> Read [plan](../plan.md).\n\n" + docs + "\n" + plan + "\n\nThen [plan].\n"},
+		{"in a quote that stays", "# Page\n\n> See [plan].\n>\n> " + plan + "\n\nThen [plan].\n", edit("Page", "My page"),
+			"# My page\n\n> See [plan].\n\n" + plan + "\n\nThen [plan].\n"},
+		{"in a list in a quote that changes", "> One\n>\n> - See [plan].\n>\n>   " + plan + "\n> - Two\n\nThen [plan].\n", edit("One", "1"),
+			"> 1\n> \n> - See [plan](../plan.md).\n> - Two\n\n" + plan + "\n\nThen [plan].\n"},
+		{"nothing else", plan + "\n", edit("plan", "x"), ""},
+	} {
+		doc := ImportMarkdown(c.source)
+		c.edit(doc)
+		got := ExportMarkdown(doc)
+		if c.want == "" {
+			if strings.Count(got, "]:") != 1 {
+				t.Errorf("%s: %q", c.name, got)
+			}
+			continue
+		}
+		if got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+		if again := ExportMarkdown(ImportMarkdown(got)); again != got {
+			t.Errorf("%s: read and written again it is %q", c.name, again)
 		}
 	}
 }
@@ -1134,4 +1205,259 @@ func TestIssue388LiteralBracketMathAndLeadingWhitespaceRoundTrip(t *testing.T) {
 			}
 		}
 	})
+}
+
+// An item without text, or with a number other than 1, cannot follow straight
+// after the text of the item it is in: read again, that would be a heading, or
+// have the marker in its text.
+func TestFirstItemBelowAnother(t *testing.T) {
+	item := func(kind, text string, indent, start int) *document.Block {
+		b := document.NewBlock(kind, text)
+		b.Indent, b.Start = indent, start
+		return b
+	}
+	read := func(blocks []*document.Block) (s string) {
+		for _, b := range blocks {
+			s += fmt.Sprintf("%s %d %q\n", b.Kind, b.Indent, b.Text())
+		}
+		return s
+	}
+	for _, parent := range []string{"bullet", "numbered", "task"} {
+		for _, first := range []*document.Block{
+			item("bullet", "", 1, 0), item("numbered", "", 1, 0), item("task", "", 1, 0), item("numbered", "two", 1, 3),
+		} {
+			for _, more := range [][]*document.Block{nil, {item("bullet", "", 2, 0)}, {item(first.Kind, "", 1, 0)}, {item(parent, "last", 0, 0)}} {
+				if len(more) > 0 && more[0].Indent == 2 && first.Text() == "" {
+					continue
+				}
+				doc := ImportMarkdown("Text\n")
+				doc.Blocks = append(doc.Blocks, item(parent, "one", 0, 0), first)
+				doc.Blocks = append(doc.Blocks, more...)
+				text := ExportMarkdown(doc)
+				if got, want := read(ImportMarkdown(text).Blocks), read(doc.Blocks); got != want {
+					t.Errorf("%q is read as\n%swant\n%s", text, got, want)
+				}
+			}
+		}
+	}
+	// Nothing changes where the items can follow each other.
+	for _, text := range []string{"- one\n  - two\n    - three\n- \n- last\n", "1. one\n   1. two\n   2. \n2. last\n", "- one\n  - [ ] two\n"} {
+		doc := ImportMarkdown(text)
+		doc.ImportSource = ""
+		if got := ExportMarkdown(doc); got != text {
+			t.Errorf("%q becomes %q", text, got)
+		}
+	}
+}
+
+// InsertFootnote leaves one without text until the user writes it.
+func TestFootnoteWithoutText(t *testing.T) {
+	for source, want := range map[string]string{
+		"a[^1]\n\n[^1]:\n":                      "a[^1]\n\n[^1]:\n\nnew\n",
+		"a[^1]\n\n[^1]: \n\nb\n":                "a[^1]\n\n[^1]:\n\nb\n\nnew\n",
+		"a[^1] [b]\n\n[^1]:\n\n[b]: c.md\n":     "a[^1] [b]\n\n[^1]:\n\nnew\n\n[b]: c.md\n",
+		"- a[^1]\n\n[^1]:\n[^2]: x\n":           "- a[^1]\n\n[^1]:\n\n[^2]: x\n\nnew\n",
+		"a\n\n[^1]:\n[^2]:\n\n[b]: c.md\n\nb\n": "a\n\n[^1]:\n\n[^2]:\n\n[b]: c.md\n\nb\n\nnew\n",
+	} {
+		doc := ImportMarkdown(source)
+		if got := ExportMarkdown(doc); got != source {
+			t.Errorf("%q is written as %q", source, got)
+		}
+		doc.Blocks = append(doc.Blocks, document.NewBlock("paragraph", "new"))
+		if got := strings.ReplaceAll(ExportMarkdown(doc), ": \n", ":\n"); got != want {
+			t.Errorf("%q with another paragraph is written as %q, want %q", source, got, want)
+		}
+	}
+	for _, source := range []string{"[^1]:", "> [^1]:\n", "- a\n\n  [^1]:\n"} {
+		if got := ExportMarkdown(ImportMarkdown(source)); strings.TrimSpace(got) != strings.TrimSpace(source) {
+			t.Errorf("%q is written as %q", source, got)
+		}
+	}
+}
+
+// typeAt types text ahead of the first mark in the document.
+func typeAt(t *testing.T, e *document.Engine, mark, text string) {
+	t.Helper()
+	for _, l := range e.Doc.Leaves() {
+		if at := strings.Index(l.Block.Text(), mark); at >= 0 {
+			at = l.Start + document.Len(l.Block.Text()[:at])
+			e.Replace(at, at, text)
+			return
+		}
+	}
+	t.Fatalf("no %q in the document", mark)
+}
+
+// Typing in one paragraph leaves every other character of the file alone, also
+// the spaces that a list or a code block begins with.
+func TestIndentedBlocksStayWhenAnotherIsEdited(t *testing.T) {
+	parts := []string{
+		"  - one\n  - two\n    - three", "  1. one\n  2. two", " * one\n\n   more\n * two", "    go build ./...\n\n      go test ./...",
+		"\tgo build\n\tgo test", "  ```go\n  a\n    b\n  ```", "   words", "  > one\n  > two", "  | a | b |\n  |---|---|\n  | 1 | 2 |",
+		"  ## Head", "  <div>\n    raw\n  </div>", "- one\n- two", "10. one\n11. two", "> one", "Words.", "```\ncode\n```", "***",
+	}
+	r := rand.New(rand.NewPCG(7, 13))
+	for range 3000 {
+		var page []string
+		for range r.IntN(3) {
+			page = append(page, parts[r.IntN(len(parts))], "And.")
+		}
+		page = append(page, "The text.")
+		for range r.IntN(3) {
+			page = append(page, parts[r.IntN(len(parts))], "Then.")
+		}
+		source := strings.Join(page, "\n\n") + "\n"
+		if r.IntN(4) == 0 {
+			source = "---\ntitle: x\n---\n\n" + source
+		}
+		e := document.NewEngine(ImportMarkdown(source))
+		typeAt(t, e, "The text.", "Typed. ")
+		if got, want := ExportMarkdown(e.Doc), strings.Replace(source, "The text.", "Typed. The text.", 1); got != want {
+			t.Fatalf("got  %q\nwant %q", got, want)
+		}
+	}
+}
+
+// The parser ends some blocks ahead of the end of their last line. Where such a
+// block is the last one in a quote, a callout, a list or a footnote, the rest of
+// the line stays too, as do the cells of a table that are beyond its header.
+func TestContainersStayWhenAnotherIsEdited(t *testing.T) {
+	const table = "| a | b |\n|---|---|\n"
+	for _, last := range []string{
+		table + "| 1 | 2 | 3 |", table + "| 1 | 2 |", table + "| 1 |  |  ", table + "| 1 |", table + "| 1 | 2 | 3 |\n\nWords.",
+		"a | b\n--|--\n1 | 2 | 3", table + "| 1 | 2 | 3 |\n\nWords.\n\n" + table + "| 4 | 5 | 6 |",
+		"> " + strings.ReplaceAll(table, "\n", "\n> ") + "| 1 | 2 | 3 |",
+		"Head\n---", "Two\nlines\n===", "#tag\n---", "## Head ##", "##", "```go\nx\n```", "$$\nx\n$$", "<div>\nx\n</div>", "    code", "- a\n- b",
+	} {
+		in := func(first, prefix string) string {
+			return first + strings.ReplaceAll(strings.ReplaceAll(last, "\n", "\n"+prefix), "\n"+prefix+"\n", "\n"+strings.TrimRight(prefix, " ")+"\n")
+		}
+		for name, container := range map[string]string{
+			"none": last, "quote": in("> ", "> "), "callout": in("> [!NOTE]\n> ", "> "), "quote goes on": in("> ", "> ") + "\n>\n> After.",
+			"item": in("- item\n\n  ", "  "), "items": in("1. item\n\n   ", "   ") + "\n2. more", "inner item": in("- a\n  - b\n\n    ", "    "),
+			"items apart": in("- a\n\n  ", "  ") + "\n\n\n\n- b", "quote in item": in("- a\n\n  > ", "  > "), "footnote": in("[^1]: note\n\n    ", "    "),
+		} {
+			for _, ending := range []string{"\n", "\r\n"} {
+				source := strings.ReplaceAll("Top[^1].\n\n"+container+"\n\nEnd.\n", "\n", ending)
+				e := document.NewEngine(ImportMarkdown(source))
+				typeAt(t, e, "Top", "The ")
+				typeAt(t, e, "End.", "The ")
+				want := strings.Replace(strings.Replace(source, "Top", "The Top", 1), "End.", "The End.", 1)
+				if got := ExportMarkdown(e.Doc); got != want {
+					t.Errorf("%s:\ngot  %q\nwant %q", name, got, want)
+				}
+			}
+		}
+	}
+}
+
+// What is indented can come to be below a list or a footnote. It stays a block
+// of its own, and does not become a part of that.
+func TestIndentedBlockBelowAList(t *testing.T) {
+	for _, tc := range []struct{ source, want string }{
+		{"- a\n\nGone.\n\n  1. b\n  2. c\n     - d\n", "- a\n1. b\n2. c\n   - d\n"},
+		{"- a\n  - b\n\nGone.\n\n  para\n  more\n", "- a\n  - b\n\npara\n  more\n"},
+		{"10. a\n\nGone.\n\n  * b\n  * c\n", "10. a\n  * b\n  * c\n"},
+		{"- a\n\nGone.\n\n    code\n      more\n", "- a\n\n```\ncode\n  more\n```\n"},
+		{"- a\n\nGone.\n\n  ```\n  code\n    more\n  ```\n", "- a\n\n```\ncode\n  more\n```\n"},
+		{"[^n]: note\n\nGone.\n\n    code\n\nSee[^n]\n", "[^n]: note\n\n```\ncode\n```\n\nSee[^n]\n"},
+		{"Words.\n\nGone.\n\n    code\n", "Words.\n\n    code\n"},
+		{"Gone.\n\n  - a\n  - b\n", "  - a\n  - b\n"},
+		{"Gone.\n\n\n\n  - a\n\n\n\n  - b\n    - c\n", "\n\n  - a\n\n\n\n  - b\n    - c\n"},
+	} {
+		e := document.NewEngine(ImportMarkdown(tc.source))
+		for _, b := range e.Doc.Blocks {
+			if b.Text() == "Gone." {
+				e.DeleteBlock(b.ID)
+				break
+			}
+		}
+		got := ExportMarkdown(e.Doc)
+		if got != tc.want {
+			t.Errorf("%q\ngot  %q\nwant %q", tc.source, got, tc.want)
+		}
+		if !sameDocumentSemantics(ImportMarkdown(got), e.Doc) {
+			t.Errorf("%q is read as something else", got)
+		}
+	}
+	// The same where the block is moved there.
+	e := document.NewEngine(ImportMarkdown("  1. b\n  2. c\n\nWords.\n\n- a\n"))
+	for range 2 {
+		e.MoveBlock(e.Doc.Blocks[0].ID, len(e.Doc.Blocks))
+	}
+	if got := ExportMarkdown(e.Doc); !sameDocumentSemantics(ImportMarkdown(got), e.Doc) {
+		t.Errorf("%q is read as something else", got)
+	}
+}
+
+// A row may have more cells than the header. Markdown shows no more of them
+// than that, but they are the user's, and an edit of the table keeps them.
+func TestTableRowWithMoreCellsThanTheHeader(t *testing.T) {
+	for _, tc := range []struct{ source, want string }{
+		{"| Name | Phone |\n|---|--:|\n| Ann | 1 | on **Mondays** |\n| Bob | 2 |\n",
+			"| Name | Phone |  |\n| --- | ---: | --- |\n| Ann | 1 | on **Mondays** |\n| My Bob | 2 |  |\n"},
+		{"Name | Phone\n---|---\nAnn | 1 | a | b\nBob\n",
+			"| Name | Phone |  |  |\n| --- | --- | --- | --- |\n| Ann | 1 | a | b |\n| My Bob |  |  |  |\n"},
+		{"| Name | Phone |\r\n|---|---|\r\n| Ann | 1 |  | [a\\|b][x] |\r\n| Bob | 2 |\r\n\r\n[x]: https://x.y\r\n",
+			"| Name | Phone |  |  |\r\n| --- | --- | --- | --- |\r\n| Ann | 1 |  | [a\\|b](https://x.y) |\r\n| My Bob | 2 |  |  |\r\n\r\n[x]: https://x.y\r\n"},
+		{"- a\n\n  | Name | Phone |\n  |---|---|\n  | Ann | 1 | x |\n  | Bob | 2 |\n",
+			"- a\n\n| Name | Phone |  |\n| --- | --- | --- |\n| Ann | 1 | x |\n| My Bob | 2 |  |\n"},
+		// Nothing is in those.
+		{"| Name | Phone |\n|---|---|\n| Ann | 1 | |\n| Bob | a \\| b ||\n",
+			"| Name | Phone |\n| --- | --- |\n| Ann | 1 |\n| My Bob | a \\| b |\n"},
+	} {
+		doc := ImportMarkdown(tc.source)
+		if err := doc.Validate(); err != nil {
+			t.Errorf("%q: %v", tc.source, err)
+		}
+		if got := ExportMarkdown(doc); got != tc.source {
+			t.Errorf("not edited: got %q, want %q", got, tc.source)
+		}
+		e := document.NewEngine(doc)
+		typeAt(t, e, "Bob", "My ")
+		got := ExportMarkdown(e.Doc)
+		if got != tc.want {
+			t.Errorf("got  %q\nwant %q", got, tc.want)
+		}
+		if !sameDocumentSemantics(ImportMarkdown(got), e.Doc) {
+			t.Errorf("%q is read as something else", got)
+		}
+	}
+	// The source view finds the cell at its place.
+	source := "> | Name | Phone |\n> |---|---|\n> | Ann | 1 | on Mondays |\n"
+	found := false
+	for b, span := range parseMarkdownWithSpans(source).blockSpans {
+		if b.Text() == "on Mondays" {
+			found = source[span[0]:span[1]] == "on Mondays"
+		}
+	}
+	if !found {
+		t.Error("the cell has another place in the source")
+	}
+}
+
+// Brackets in the text of a link do not end it, and what looks like them
+// elsewhere is written as ever.
+func TestBracketsInLinkTextRoundTrip(t *testing.T) {
+	for _, tc := range []struct{ source, want string }{
+		{"A fact [[1]](https://x.y/a), [[2]](https://x.y/b).", `A fact [\[1&#93;](https://x.y/a), [\[2&#93;](https://x.y/b).`},
+		{`[a\] b](u.md) and [c \[ d](v.md)`, `[a&#93; b](u.md) and [c \[ d](v.md)`},
+		{`[**[1]** x](u.md) \[x] [y&#93;](v.md)`, `[**\[1&#93;** x](u.md) \[x] [y&#93;](v.md)`},
+		{"[`x]`](u.md) [see [[Note]] too](v.md)", "[`x]`](u.md) [see [[Note]] too](v.md)"},
+		{"[[Note]] [[Note|x]] ![a [b] c](a.png) \\[x] y] $a_{[1]}$", "[[Note]] [[Note|x]] ![a \\[b\\] c](a.png) \\[x] y] $a_{[1]}$"},
+		{"See[^1] and [that[^1]](u.md).\n\n[^1]: note", "See[^1] and [that[^1]](u.md).\n\n[^1]: note"},
+	} {
+		e := document.NewEngine(ImportMarkdown("Text. " + tc.source + "\n"))
+		typeAt(t, e, "Text.", "More. ")
+		got := ExportMarkdown(e.Doc)
+		if want := "More. Text. " + tc.want + "\n"; got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+		if strings.Contains(tc.source, "![") {
+			continue
+		}
+		if !sameDocumentSemantics(ImportMarkdown(got), e.Doc) {
+			t.Errorf("%q is read as something else", got)
+		}
+	}
 }
