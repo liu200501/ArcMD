@@ -482,20 +482,33 @@ func ReleaseNotesRange(changelog, fromVersion, toVersion string) []ReleaseEntry 
 	}
 	toPre := isPrerelease(to)
 	collected := []ReleaseEntry{*toEntry}
+	// A re-release such as 2.2.1-re1 is published after the final 2.2.1 but
+	// sorts below it in SemVer. Its range still covers the final release of
+	// the same core version.
+	toCore, _, _ := strings.Cut(to, "-")
+	sameCore := func(v string) bool {
+		core, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(v), "v"), "-")
+		return core == toCore
+	}
 	for _, e := range entries {
 		if strings.TrimSpace(e.Notes) == "" || !isReleaseVersion(e.Version) {
 			continue
 		}
-		if CompareVersions(e.Version, to) < 0 && CompareVersions(e.Version, from) > 0 {
-			if !toPre && isPrerelease(e.Version) {
-				continue
-			}
-			collected = append(collected, e)
+		if CompareVersions(e.Version, to) == 0 || CompareVersions(e.Version, from) <= 0 {
+			continue
 		}
+		below := CompareVersions(e.Version, to) < 0
+		if !below && !(toPre && sameCore(e.Version)) {
+			continue
+		}
+		if !toPre && isPrerelease(e.Version) {
+			continue
+		}
+		collected = append(collected, e)
 	}
-	slices.SortStableFunc(collected, func(a, b ReleaseEntry) int {
-		return CompareVersions(b.Version, a.Version)
-	})
+	// Keep the changelog's own order (newest first): a re-release sits above
+	// the final release of its core version, where SemVer ordering would put
+	// it below.
 	collected = slices.CompactFunc(collected, func(a, b ReleaseEntry) bool {
 		return CompareVersions(a.Version, b.Version) == 0
 	})

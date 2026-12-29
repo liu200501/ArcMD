@@ -248,6 +248,26 @@ func TestParseChangelogAndReleaseVersions(t *testing.T) {
 	}
 }
 
+// A re-release of a finished version (2.2.1-re1) is listed above the final
+// release in the changelog; the range from the previous release still covers
+// the final release and keeps the changelog's order.
+func TestReleaseNotesRangeReRelease(t *testing.T) {
+	changelog := "# Changelog\n\n" +
+		"## 2.2.1-re1\n\nRe release\n\n" +
+		"## 2.2.1\n\nFinal\n\n" +
+		"## 2.2.0\n\nOld\n"
+	got := ReleaseNotesRange(changelog, "2.2.0", "2.2.1-re1")
+	if len(got) != 2 || got[0].Version != "2.2.1-re1" || got[1].Version != "2.2.1" {
+		t.Fatalf("re-release range = %v, want [2.2.1-re1 2.2.1]", got)
+	}
+	// Two re-releases chain in changelog order.
+	more := "# Changelog\n\n## 2.2.1-re2\n\nr2\n\n## 2.2.1-re1\n\nr1\n\n## 2.2.1\n\nFinal\n\n## 2.2.0\n\nOld\n"
+	got = ReleaseNotesRange(more, "2.2.0", "2.2.1-re2")
+	if len(got) != 3 || got[0].Version != "2.2.1-re2" || got[1].Version != "2.2.1-re1" || got[2].Version != "2.2.1" {
+		t.Fatalf("chained re-release range = %v", got)
+	}
+}
+
 func TestReleaseNotesRange(t *testing.T) {
 	changelog := "# Changelog\n\n" +
 		"## 1.2.0\n\nTarget 1.2.0\n\n" +
