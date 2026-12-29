@@ -1186,9 +1186,16 @@ func (a *App) settingsCodeStyle(pal settingsLook) {
 func (a *App) settingsLinkPreview(pal settingsLook) {
 	settingsSection(pal, i18n.T("链接悬停预览"),
 		i18n.T("鼠标停在正文里的链接或本地路径上时，在旁边弹出预览卡片；本地文件不受域名限制。"))
+	// 开关的布尔值表示「启用」，而偏好字段存的是反义的 NoLinkPreview：
+	// 必须先取反再交给开关，否则打开「启用悬停预览」反而会把预览关掉。
+	linkPreviewOn := !a.prefs.NoLinkPreview
 	settingsToggleRow(pal, "link-preview-on", i18n.T("启用悬停预览"),
 		i18n.T("关闭后，悬停链接不再弹出预览卡片。"),
-		&a.prefs.NoLinkPreview, func() { a.savePrefs(); a.modelChanged() })
+		&linkPreviewOn, func() {
+			a.prefs.NoLinkPreview = !linkPreviewOn
+			a.savePrefs()
+			a.modelChanged()
+		})
 	settingsDivider(pal)
 
 	for _, field := range []struct {
