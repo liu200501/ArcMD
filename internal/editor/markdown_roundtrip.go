@@ -46,7 +46,9 @@ func guardDeepSeekFences(text string) (string, []int) {
 		return text, nil
 	}
 	lines := splitMarkdownLineSpans(text)
-	var edits []int
+	// edits are the "d" bytes to blank out; fenceLines are where those lines
+	// start, which is what the import compares a fence node against.
+	var edits, fenceLines []int
 
 	inFence := false
 	var fenceChar byte
@@ -132,7 +134,22 @@ func guardDeepSeekFences(text string) (string, []int) {
 		if fenceLen < 3 {
 			continue
 		}
-		edits = append(edits, ln.start)
+		// Blanking only the "d" would widen an unordered item's content
+		// column from 2 to 3 and knock the following lines out of the item.
+		// Blank the marker with it so the fence reads as a top-level block
+		// (3 spaces). Ordered items and blockquotes keep their text as is.
+		if qd != 0 {
+			continue
+		}
+		switch contentStart {
+		case 0:
+			edits = append(edits, ln.start)
+		case 2:
+			edits = append(edits, ln.start, ln.start+1, ln.start+2)
+		default:
+			continue
+		}
+		fenceLines = append(fenceLines, ln.start)
 		inFence = true
 		fenceQuoteDepth = qd
 	}
@@ -144,7 +161,7 @@ func guardDeepSeekFences(text string) (string, []int) {
 	for _, pos := range edits {
 		out[pos] = ' '
 	}
-	return string(out), edits
+	return string(out), fenceLines
 }
 
 // isDeepSeekFenceLine reports whether lineStart is one of the recorded fence
