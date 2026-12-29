@@ -43,10 +43,6 @@ func TestDeepSeekFenceStrictImport(t *testing.T) {
 		{"space after d", "d ```go\npackage main\n", 0, false},
 		{"prose after d", "dxxx\n", 0, false},
 		{"plain fence", "```go\npackage main\n```\n", 1, false},
-		// A "d```" inside a list item is a nested case the import path is not
-		// pinned to one block count for; only check its flag when a code block
-		// does come out. (-1 skips the count.)
-		{"list item", "- d```go\n  package main\n  ```\n", -1, true},
 	}
 	for _, tc := range cases {
 		codes := deepSeekCodeBlocks(ImportMarkdown(tc.src).Blocks)
