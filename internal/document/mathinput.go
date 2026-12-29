@@ -251,6 +251,7 @@ func (e *Engine) enterCodeFence(leaf Leaf, escaped []int) bool {
 	e.Edit(func() {
 		b.Kind = "code"
 		b.Language = lang
+		b.DeepSeek = e.DefaultCodeDeepSeek
 		b.Runs = nil
 		b.Comments = nil
 		e.Anchor, e.Caret = leaf.Start, leaf.Start

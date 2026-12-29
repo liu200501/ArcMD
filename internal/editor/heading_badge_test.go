@@ -47,7 +47,7 @@ func regionDiffCount(a, b *image.RGBA, r ui.Rect) int {
 	return n
 }
 
-func TestHeadingLevelBadgeHoverAndFoldMorph(t *testing.T) {
+func TestHeadingFoldTriangleAlwaysVisible(t *testing.T) {
 	md := "# 页面标题\n\n## 章节一\n\n正文段落内容。\n\n### 末尾空标题\n"
 	for _, readOnly := range []bool{false, true} {
 		name := "edit"
@@ -83,83 +83,58 @@ func TestHeadingLevelBadgeHoverAndFoldMorph(t *testing.T) {
 				}
 			}
 			if h1Btn == nil || h2Btn == nil || h3Btn == nil {
-				t.Fatalf("expected H1, H2, H3 heading badge slots, got %+v", ed.foldButtons)
+				t.Fatalf("expected H1, H2, H3 heading fold slots, got %+v", ed.foldButtons)
 			}
-			if !h1Btn.foldable || !h2Btn.foldable || !h3Btn.foldable {
-				t.Fatalf("expected all headings to have foldable slots: h1=%v h2=%v h3=%v", h1Btn.foldable, h2Btn.foldable, h3Btn.foldable)
-			}
-
-			// At rest, unfolded H2 slot has no ink.
-			idleImg := tt.Image()
-			if ink := regionInkCount(idleImg, h2Btn.rect); ink != 0 {
-				t.Fatalf("expected unfolded H2 slot empty at rest, got %d ink pixels", ink)
-			}
-
-			// Hovering the H2 text reveals the H2 badge in the shared slot.
-			tt.MoveTo(ui.Point{X: ed.padding + 40, Y: h2Btn.rect.Y + h2Btn.rect.H/2})
-			tt.Frame()
-			badgeImg := tt.Image()
-			if ink := regionInkCount(badgeImg, h2Btn.rect); ink == 0 {
-				t.Fatalf("expected H2 badge visible when hovering heading row")
+			for _, fb := range []*foldButton{h1Btn, h2Btn, h3Btn} {
+				if !fb.foldable || !fb.always {
+					t.Fatalf("expected H%d fold slot to be foldable and always shown: %+v", fb.headingLevel, fb)
+				}
+				if fb.rect.W != marginBtnSize || fb.rect.H != marginBtnSize {
+					t.Fatalf("H%d fold slot = %.0fx%.0f, want %vx%v", fb.headingLevel, fb.rect.W, fb.rect.H, marginBtnSize, marginBtnSize)
+				}
 			}
 
-			// Hovering directly over the H2 badge morphs it into the fold triangle.
+			// At rest, before any hover, every heading's fold triangle is painted.
+			idle := tt.Image()
+			for _, fb := range []*foldButton{h1Btn, h2Btn, h3Btn} {
+				if ink := regionInkCount(idle, fb.rect); ink == 0 {
+					t.Fatalf("expected resting fold triangle for H%d in %+v", fb.headingLevel, fb.rect)
+				}
+			}
+
+			// Hovering the H2 tile deepens its background and shows the pointer.
 			h2Center := ui.Point{X: h2Btn.rect.X + h2Btn.rect.W/2, Y: h2Btn.rect.Y + h2Btn.rect.H/2}
 			tt.MoveTo(h2Center)
 			tt.Frame()
-			morphImg := tt.Image()
-			if diff := regionDiffCount(badgeImg, morphImg, h2Btn.rect); diff == 0 {
-				t.Fatalf("expected hovering directly over H2 badge to morph it into the fold triangle")
+			hot := tt.Image()
+			if tt.Cursor() != style.CursorPointer {
+				t.Fatalf("expected CursorPointer over the fold triangle, got %v", tt.Cursor())
+			}
+			if diff := regionDiffCount(idle, hot, h2Btn.rect); diff == 0 {
+				t.Fatalf("expected the fold tile to change under the pointer")
 			}
 
-			// Clicking the morphed fold triangle folds H2's section.
+			// Clicking the triangle folds H2's section; moving away keeps the
+			// triangle visible while folded.
 			tt.Press(h2Center, 0)
 			tt.Release(h2Center)
 			tt.Frame()
 			if !ed.IsFolded(ed.Doc.Blocks[1]) {
-				t.Fatalf("expected clicking morphed H2 fold icon to fold heading")
+				t.Fatalf("expected clicking the fold triangle to fold heading")
 			}
-
-			// Moving pointer away from folded H2 keeps H2 badge visible at rest.
 			tt.MoveTo(ui.Point{X: 10, Y: 550})
 			tt.Frame()
-			foldedRestImg := tt.Image()
-			if ink := regionInkCount(foldedRestImg, h2Btn.rect); ink == 0 {
-				t.Fatalf("expected folded H2 to show persistent H2 badge at rest")
+			foldedRest := tt.Image()
+			if ink := regionInkCount(foldedRest, h2Btn.rect); ink == 0 {
+				t.Fatalf("expected folded heading to keep its fold triangle at rest")
 			}
 
-			// Hovering back directly on folded H2's badge morphs it to the unfold icon, and clicking unfolds it.
-			tt.MoveTo(h2Center)
-			tt.Frame()
-			foldedHotImg := tt.Image()
-			if diff := regionDiffCount(foldedRestImg, foldedHotImg, h2Btn.rect); diff == 0 {
-				t.Fatalf("expected hovering folded H2 badge to morph into unfold triangle")
-			}
+			// Clicking again, still without hovering first, unfolds it.
 			tt.Press(h2Center, 0)
 			tt.Release(h2Center)
 			tt.Frame()
 			if ed.IsFolded(ed.Doc.Blocks[1]) {
-				t.Fatalf("expected clicking morphed folded H2 icon to unfold heading")
-			}
-
-			// First-line page title H1 shows H1 badge on hover in both edit and read-only modes.
-			tt.MoveTo(ui.Point{X: ed.padding + 40, Y: h1Btn.rect.Y + h1Btn.rect.H/2})
-			tt.Frame()
-			if ink := regionInkCount(tt.Image(), h1Btn.rect); ink == 0 {
-				t.Fatalf("expected page title H1 badge visible on hover")
-			}
-
-			// H3 also shows its H3 badge on row hover and morphs into the fold icon when hovered directly.
-			tt.MoveTo(ui.Point{X: ed.padding + 40, Y: h3Btn.rect.Y + h3Btn.rect.H/2})
-			tt.Frame()
-			h3RowImg := tt.Image()
-			if ink := regionInkCount(h3RowImg, h3Btn.rect); ink == 0 {
-				t.Fatalf("expected H3 badge visible on hover")
-			}
-			tt.MoveTo(ui.Point{X: h3Btn.rect.X + h3Btn.rect.W/2, Y: h3Btn.rect.Y + h3Btn.rect.H/2})
-			tt.Frame()
-			if diff := regionDiffCount(h3RowImg, tt.Image(), h3Btn.rect); diff == 0 {
-				t.Fatalf("expected hovering directly over H3 badge to morph into fold triangle")
+				t.Fatalf("expected clicking the folded heading triangle to unfold it")
 			}
 		})
 	}
@@ -265,9 +240,10 @@ func TestUnifiedMarginButtonsAndFoldedHeadingEllipsis(t *testing.T) {
 	if ink := regionInkCount(restImg, er); ink == 0 {
 		t.Fatalf("expected folded heading trailing ellipsis painted in %+v", er)
 	}
-	h2Corner := restImg.RGBAAt(int(h2Fold.rect.X)+1, int(h2Fold.rect.Y)+1)
-	if h2Corner.R != 255 || h2Corner.G != 255 || h2Corner.B != 255 {
-		t.Fatalf("expected folded H2 badge to have no resting background box, corner=%+v", h2Corner)
+	// The fold triangle stays visible on its own tile, while the trailing dots
+	// stay borderless at rest.
+	if ink := regionInkCount(restImg, h2Fold.rect); ink == 0 {
+		t.Fatalf("expected folded H2 fold triangle painted at rest in %+v", h2Fold.rect)
 	}
 	erCorner := restImg.RGBAAt(int(er.X)+1, int(er.Y)+1)
 	if erCorner.R != 255 || erCorner.G != 255 || erCorner.B != 255 {

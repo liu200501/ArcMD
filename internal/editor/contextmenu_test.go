@@ -1088,7 +1088,7 @@ func TestSlashMenuRightClickStyleAndSubmenus(t *testing.T) {
 	tt.Frame()
 	focus(e, tt)
 
-	// 1. Default "/" layout is compact (<=slashMaxH, zero scroll) with 2×6 quick icons,
+	// 1. Default "/" layout is compact (<=slashMaxH, zero scroll) with 2×7 quick icons,
 	// 5 direct frequent rows (including 折叠块 & 分栏), and 3 cascading submenu triggers.
 	tt.Type("/")
 	tt.Advance(150 * time.Millisecond)
@@ -1099,8 +1099,11 @@ func TestSlashMenuRightClickStyleAndSubmenus(t *testing.T) {
 	if got := slashDefaultMenuHeight(entries); got > slashMaxH {
 		t.Fatalf("default slash menu too tall: %v DIP (want <= %d)", got, slashMaxH)
 	}
-	if len(entries) != 20 {
-		t.Fatalf("expected 20 top-level slash entries (12 quick + 5 direct + 3 submenus), got %d", len(entries))
+	if len(entries) != 21 {
+		t.Fatalf("expected 21 top-level slash entries (13 quick + 5 direct + 3 submenus), got %d", len(entries))
+	}
+	if entries[9].item.kind != "deepseek-code" || entries[9].item.name != "DeepSeek 代码块" {
+		t.Fatalf("expected the quick strip to carry the DeepSeek code block at index 9, got %q (%q)", entries[9].item.name, entries[9].item.kind)
 	}
 	for _, label := range []string{"一级标题", "四级标题", "高亮块", "分隔线", "表格", "折叠块", "分栏", "公式", "链接到文档", "媒体与文档", "图表与白板", "数据库"} {
 		if _, ok := tt.Find(label); !ok {
@@ -1111,25 +1114,26 @@ func TestSlashMenuRightClickStyleAndSubmenus(t *testing.T) {
 		t.Fatalf("expected default slash menu to fit without scroll, got scroll.Y=%v", e.slashScroll.Y())
 	}
 
-	// 2. Quick-strip 2×6 navigation: Right clamps to index 11 (分隔线), Down from Row 1
-	// moves to Row 2, Down from Row 2 jumps straight to 表格 (index 12), and Up mirrors back to 0.
+	// 2. Quick-strip 2×7 navigation: Down from Row 1 moves to Row 2 (task), Right clamps to
+	// the last quick icon (分隔线, index 12), Down from Row 2 jumps straight to 表格 (index 13),
+	// and Up mirrors back to index 7 and then 0.
 	tt.Key(0, ui.KeyDown)
-	if e.slashIndex != 6 || entries[e.slashIndex].item.kind != "bullet" {
-		t.Fatalf("expected KeyDown from H1 to move to Row 2 col 0 (bullet, idx 6), got idx=%d kind=%q", e.slashIndex, entries[e.slashIndex].item.kind)
+	if e.slashIndex != 7 || entries[e.slashIndex].item.kind != "task" {
+		t.Fatalf("expected KeyDown from H1 to move to Row 2 col 0 (task, idx 7), got idx=%d kind=%q", e.slashIndex, entries[e.slashIndex].item.kind)
 	}
 	for range 10 {
 		tt.Key(0, ui.KeyRight)
 	}
-	if e.slashIndex != 11 || entries[e.slashIndex].item.kind != "rule" {
-		t.Fatalf("expected KeyRight to clamp on last quick icon (rule, index 11), got idx=%d kind=%q", e.slashIndex, entries[e.slashIndex].item.kind)
+	if e.slashIndex != 12 || entries[e.slashIndex].item.kind != "rule" {
+		t.Fatalf("expected KeyRight to clamp on last quick icon (rule, index 12), got idx=%d kind=%q", e.slashIndex, entries[e.slashIndex].item.kind)
 	}
 	tt.Key(0, ui.KeyDown)
-	if e.slashIndex != 12 || entries[e.slashIndex].item.name != "表格" {
-		t.Fatalf("expected KeyDown from quick strip Row 2 to jump to 表格 (idx 12), got idx=%d name=%q", e.slashIndex, entries[e.slashIndex].item.name)
+	if e.slashIndex != 13 || entries[e.slashIndex].item.name != "表格" {
+		t.Fatalf("expected KeyDown from quick strip Row 2 to jump to 表格 (idx 13), got idx=%d name=%q", e.slashIndex, entries[e.slashIndex].item.name)
 	}
 	tt.Key(0, ui.KeyUp)
-	if e.slashIndex != 6 {
-		t.Fatalf("expected KeyUp from 表格 to return to quick strip Row 2 (idx 6), got idx=%d", e.slashIndex)
+	if e.slashIndex != 7 {
+		t.Fatalf("expected KeyUp from 表格 to return to quick strip Row 2 (idx 7), got idx=%d", e.slashIndex)
 	}
 	tt.Key(0, ui.KeyUp)
 	if e.slashIndex != 0 || entries[e.slashIndex].item.name != "一级标题" {

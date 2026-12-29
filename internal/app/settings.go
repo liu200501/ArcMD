@@ -1154,6 +1154,31 @@ func (a *App) settingsHeadings(pal settingsLook) {
 		})
 	})
 	a.settingsLinkPreview(pal)
+	a.settingsCodeStyle(pal)
+}
+
+// settingsCodeStyle chooses what a newly created code block looks like: the
+// ordinary code card, or the DeepSeek web-chat card. Existing blocks keep
+// the style they already have.
+func (a *App) settingsCodeStyle(pal settingsLook) {
+	settingsSection(pal, i18n.T("新建代码块的默认风格"),
+		i18n.T("只影响之后新建的代码块，已有代码块保持原样；用「/」菜单里的 DeepSeek 图标可以随时直接插入 DeepSeek 代码块。"))
+	choice := 0
+	if a.prefs.DefaultCodeDeepSeek {
+		choice = 1
+	}
+	ui.Row().Key("code-default-style").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2.5)).Children(func() {
+			ui.Text(i18n.T("新建代码块时使用")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
+			ui.Text(i18n.T("输入 ``` 或从「/」菜单选「代码块」时，按这里的默认风格生成。")).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
+		})
+		settingsSegmented(pal, "code-default-style-choice", i18n.T("新建代码块的默认风格"), &choice, i18n.T("原生代码块"), i18n.T("DeepSeek 代码块")).OnChange(func() {
+			a.prefs.DefaultCodeDeepSeek = choice == 1
+			a.savePrefs()
+			a.modelChanged()
+		})
+	})
+	settingsDivider(pal)
 }
 
 // settingsLinkPreview controls the hover card of links and local paths: on or

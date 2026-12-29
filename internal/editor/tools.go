@@ -61,6 +61,16 @@ func (e *Editor) insertItemAfter(prepare func(), item insertion) {
 		case "toggle":
 			e.Engine.SetKind("toggle", 0)
 			e.Engine.OpenToggle(e.Engine.LeafAt(e.Caret).Block.ID)
+		case "code", "deepseek-code":
+			// The quick-strip DeepSeek icon always makes a DeepSeek card; the
+			// plain code command follows the reader's default code style.
+			e.Engine.SetKind("code", 0)
+			if leaf := e.Engine.LeafAt(e.Caret); leaf.Block != nil && leaf.Block.Kind == "code" {
+				if item.kind == "deepseek-code" || e.defaultCodeDeepSeek {
+					e.Engine.SetDeepSeek(leaf.Block.ID, true)
+				}
+				e.autoDetectCodeLanguage(leaf.Block.ID)
+			}
 		default:
 			e.Engine.SetKind(item.kind, item.level)
 		}

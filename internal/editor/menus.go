@@ -21,7 +21,7 @@ const (
 	menuWidth         = 248
 	slashSubMenuWidth = 196
 	slashMaxH         = 351
-	gridCols          = 6
+	gridCols          = 7
 )
 
 type slashCategorySpec struct {
@@ -65,6 +65,7 @@ var insertions = []insertion{
 	{name: "无序列表", kind: "bullet", search: "bullet unordered list wuxuliebiao wxlb", icon: iconList, tint: "indigo", md: "- 空格", hint: "-"},
 	{name: "任务", kind: "task", search: "todo task renwu rw", icon: iconTodo, tint: "indigo", md: "[] 空格", hint: "[]"},
 	{name: "代码块", kind: "code", search: "code daimakuai dmk", icon: iconCodeBlock, tint: "green", md: "``` 空格", hint: "```"},
+	{name: "DeepSeek 代码块", kind: "deepseek-code", search: "deepseek ds code daimakuai dmk daimakuai 深度求索 网页", icon: iconDeepSeek, tint: "blue"},
 	{name: "引用", kind: "quote", search: "quote yinyong yy cite", icon: iconQuote, tint: "blue", md: "> 空格", hint: ">"},
 	{name: "高亮块", kind: "callout", search: "callout gaoliangkuai glk highlight", icon: iconBulb, tint: "orange"},
 	{name: "分隔线", kind: "rule", search: "divider rule fengexian fgx line", icon: iconRule, tint: "orange", md: "---", hint: "---"},
@@ -108,6 +109,7 @@ var (
 		{kind: "bullet"},
 		{kind: "task"},
 		{kind: "code"},
+		{kind: "deepseek-code"},
 		{kind: "quote"},
 		{kind: "callout"},
 		{kind: "rule"},
@@ -551,11 +553,11 @@ func findSlashSubmenu(entries []slashEntry, id string) (*slashSubmenu, int) {
 	return nil, -1
 }
 
-// slashQuickButton is a 34×28 quick-insert icon button in the slash menu's top
+// slashQuickButton is a 32×28 quick-insert icon button in the slash menu's top
 // 2×6 quick strip. The highlight pill is painted behind the strip by
 // paintGlassMenuPill.
 func (e *Editor) slashQuickButton(key string, it insertion, selected bool, pal glassMenuPalette) ui.Element {
-	btn := ui.ButtonBase().Key(key).Style(mygostyle.Width(34), mygostyle.Height(28)).Style(mygostyle.Radius(contextRowRadius), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer)).Label(it.label()).Tooltip(it.tooltip()).KeepFocus()
+	btn := ui.ButtonBase().Key(key).Style(mygostyle.Width(32), mygostyle.Height(28)).Style(mygostyle.Radius(contextRowRadius), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer)).Label(it.label()).Tooltip(it.tooltip()).KeepFocus()
 	ic := pal.icon
 	if selected {
 		ic = pal.onHighlight
@@ -711,7 +713,7 @@ func (e *Editor) slashMenu(surface ui.Element) {
 											})
 										}
 										for pad := len(grid); pad < start+gridCols; pad++ {
-											ui.Box().Key(pad).Style(mygostyle.Width(34), mygostyle.Height(28))
+											ui.Box().Key(pad).Style(mygostyle.Width(32), mygostyle.Height(28))
 										}
 									})
 								}

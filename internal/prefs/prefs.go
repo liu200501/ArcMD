@@ -235,6 +235,9 @@ type Prefs struct {
 	HeadingSizes []float32 `json:"headingSizes,omitempty"`
 	// NoLinkPreview turns off the hover preview of links and local paths.
 	NoLinkPreview bool `json:"noLinkPreview,omitempty"`
+	// DefaultCodeDeepSeek makes a newly created code block use the DeepSeek
+	// web-chat card style. Existing code blocks keep their own style.
+	DefaultCodeDeepSeek bool `json:"defaultCodeDeepSeek,omitempty"`
 	// LinkPreviewWidth and LinkPreviewHeight size that card in DIPs; 0 keeps
 	// the defaults 360 and 260.
 	LinkPreviewWidth  float32 `json:"linkPreviewWidth,omitempty"`

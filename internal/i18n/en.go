@@ -4387,4 +4387,10 @@ var en = map[string]string{
 	"标题字号":                        "Heading Sizes",
 	"为一级到六级标题分别设置字号，正文立即按新字号重新排版。": "Set a size for each heading level, from Heading 1 to Heading 6; the page reflows right away.",
 	"页面标题按一级标题的字号加 8 px 显示。":       "A document's page title is drawn 8 px larger than Heading 1.",
+	"新建代码块的默认风格":                   "Default style for new code blocks",
+	"只影响之后新建的代码块，已有代码块保持原样；用「/」菜单里的 DeepSeek 图标可以随时直接插入 DeepSeek 代码块。": "Only affects code blocks created from now on; existing ones keep their style. The DeepSeek icon in the / menu inserts a DeepSeek code block at any time.",
+	"新建代码块时使用": "Use for new code blocks",
+	"输入 ``` 或从「/」菜单选「代码块」时，按这里的默认风格生成。": "Used when you type ``` or pick Code Block from the / menu.",
+	"原生代码块":        "Native code block",
+	"DeepSeek 代码块": "DeepSeek code block",
 }

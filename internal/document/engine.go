@@ -16,7 +16,10 @@ type Snapshot struct {
 // Engine applies structural changes atomically and owns one history for every
 // paragraph, table cell and column. Snapshots never alias mutable documents.
 type Engine struct {
-	ReadOnly             bool // The host manages this lock separately from the stored document.
+	ReadOnly bool // The host manages this lock separately from the stored document.
+	// DefaultCodeDeepSeek gives a code block created by typing a ``` fence
+	// (or by the editor's insert command) the DeepSeek web-chat style.
+	DefaultCodeDeepSeek  bool
 	depth                int
 	Doc                  *Document
 	Anchor, Caret        int
@@ -296,6 +299,16 @@ func (e *Engine) SetLanguage(id, language string) {
 	e.Edit(func() {
 		if parent, index := e.find(id); parent != nil && (*parent)[index].Kind == "code" {
 			(*parent)[index].Language = language
+		}
+	})
+}
+
+// SetDeepSeek marks code block id as a DeepSeek web-chat style card, or
+// clears the mark, as one undo step.
+func (e *Engine) SetDeepSeek(id string, on bool) {
+	e.Edit(func() {
+		if parent, index := e.find(id); parent != nil && (*parent)[index].Kind == "code" {
+			(*parent)[index].DeepSeek = on
 		}
 	})
 }

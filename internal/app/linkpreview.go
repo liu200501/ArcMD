@@ -138,15 +138,31 @@ func (a *App) updateLinkPreview() {
 }
 
 // linkPreviewView draws the preview card over everything else while it shows.
+// The region registers at build time whatever the preview state is: the card
+// usually appears long after the view was first built, and a region that
+// returned before binding to the model would never be asked to draw it.
 func (a *App) linkPreviewView() {
-	lp := &a.linkPreview
-	if lp.doc != a.doc {
-		return
+	type previewKey struct {
+		doc     *document
+		url     string
+		data    *linkPreviewData
+		at      ui.Point
+		shown   bool
+		enabled bool
+		shade   shade
 	}
-	if lp.url == "" || !lp.shown || lp.data == nil || a.prefs == nil || !a.prefs.LinkPreviewEnabled() {
-		return
-	}
-	modelView(a, a.currentShade, func() { a.paintLinkPreviewCard() })
+	modelView(a, func() previewKey {
+		lp := &a.linkPreview
+		enabled := a.prefs != nil && a.prefs.LinkPreviewEnabled()
+		if !enabled || lp.doc != a.doc || lp.url == "" || !lp.shown || lp.data == nil {
+			return previewKey{enabled: enabled, shade: a.shade}
+		}
+		return previewKey{doc: lp.doc, url: lp.url, data: lp.data, at: lp.at, shown: true, enabled: enabled, shade: a.shade}
+	}, func(k previewKey) {
+		if k.shown {
+			a.paintLinkPreviewCard()
+		}
+	})
 }
 
 func (a *App) paintLinkPreviewCard() {
@@ -229,6 +245,11 @@ func loadLinkPreviewData(req linkPreviewRequest) *linkPreviewData {
 		}
 		return fetchNetworkPreview(raw, u)
 	}
+	// A local path link is stored as a file:/// URL (or a bare Windows drive
+	// path): read the file it points at before rejecting other schemes.
+	if p, ok := editor.LocalFilePathLink(raw); ok {
+		return localFilePreview(p)
+	}
 	if strings.Contains(raw, "://") || strings.HasPrefix(lower, "mailto:") || strings.HasPrefix(raw, "#") || strings.HasPrefix(raw, "[[") {
 		return nil
 	}
@@ -251,6 +272,12 @@ func localPreviewPath(raw, dir string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
+	}
+	// url.Parse of file:///C:/dir/x yields the path "/C:/dir/x": drop the
+	// leading slash so the drive path counts as absolute on Windows.
+	if len(p) >= 3 && p[0] == '/' && p[2] == ':' &&
+		(p[1] >= 'a' && p[1] <= 'z' || p[1] >= 'A' && p[1] <= 'Z') {
+		p = p[1:]
 	}
 	if !filepath.IsAbs(p) {
 		if dir == "" {

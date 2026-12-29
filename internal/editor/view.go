@@ -491,6 +491,7 @@ type Editor struct {
 	pendingScroll               Place
 	codeMaxHeight               float32
 	imageMaxHeight              float32
+	defaultCodeDeepSeek         bool
 	codeExpanded                map[string]bool
 	imageExpanded               map[string]bool
 	noVisualAutoSpace           bool
@@ -974,12 +975,15 @@ type Options struct {
 	OnHeight func(float32)
 	// Resizing keeps offscreen shaping cached during an interactive resize.
 	// Hosts must clear it on release; the final layout is always exact.
-	Resizing             bool
-	NoAutoPair           bool
-	CodeNoWrap           bool
-	NoCodeAutoFormat     bool
-	CodeMaxHeight        float32
-	ImageMaxHeight       float32
+	Resizing         bool
+	NoAutoPair       bool
+	CodeNoWrap       bool
+	NoCodeAutoFormat bool
+	CodeMaxHeight    float32
+	ImageMaxHeight   float32
+	// DefaultCodeDeepSeek gives a newly created code block the DeepSeek
+	// web-chat card style; existing blocks keep their own style.
+	DefaultCodeDeepSeek  bool
 	FontSize, LineHeight float32
 	// Zoom scales the entire document page proportionally (0.50–2.00; 0 means 1.0).
 	// OnZoom, when set, receives updated zoom values from ⌘/Ctrl+wheel and trackpad pinch.
@@ -1517,6 +1521,8 @@ func View(e *Editor, o Options) ui.Element {
 		e.decodePastedURLs = o.DecodePastedURLs
 		e.noCodeAutoFormat = o.NoCodeAutoFormat
 		e.codeMaxHeight, e.imageMaxHeight = o.CodeMaxHeight, o.ImageMaxHeight
+		e.defaultCodeDeepSeek = o.DefaultCodeDeepSeek
+		e.Engine.DefaultCodeDeepSeek = o.DefaultCodeDeepSeek
 		if e.ReadOnly {
 			o.Attach = nil
 			o.DropFiles = nil
@@ -1788,7 +1794,10 @@ func View(e *Editor, o Options) ui.Element {
 					}
 					hoveredLink := web.id != ""
 					linkURL := ""
-					if inside && !hoveredLink {
+					if inside && !e.dragging && !e.dragActive && !e.printing {
+						// A web link is both a toolbar target and a preview
+						// target: the toolbar keeps its place above the link
+						// and the hover preview card is layered beside it.
 						if span, ok := e.linkAtPoint(px, py, false); ok && safeLinkURL(span.url) {
 							linkURL = span.url
 						}
@@ -3051,17 +3060,18 @@ func (e *Editor) layout(o Options) {
 				fx += float32(b.Indent) * 24 * z
 			}
 			if b.Kind == "toggle" {
-				// A toggle's triangle is its marker, always shown.
-				fx = e.padding + float32(b.Indent)*20*z - z
-				tri = 16 * z
-				w = tri
-				fy = hy + marginBtnSize/2 - tri/2
+				// A toggle's triangle is its marker. It sits in the same 22x22
+				// tile as every other fold control, centred where the old 16px
+				// marker was.
+				cx := e.padding + float32(b.Indent)*20*z - z + 8*z
+				fx = cx - marginBtnSize/2
+				fy = hy
 			}
 			e.foldButtons = append(e.foldButtons, foldButton{
 				id:           b.ID,
 				rect:         ui.Rect{X: fx, Y: fy, W: w, H: tri},
 				folded:       canFold && !e.printing && e.IsFolded(b),
-				always:       b.Kind == "toggle",
+				always:       canFold,
 				headingLevel: headingLevel,
 				foldable:     canFold,
 			})
@@ -4194,48 +4204,31 @@ func (e *Editor) paint(p *ui.Painter, bounds ui.Rect, t *ui.Theme, caret bool) {
 	e.paintReadOnlyNotice(p, bounds, t)
 	for i := sort.Search(len(e.foldButtons), func(i int) bool { return e.indexedFold(i).rect.Y+marginBtnSize >= e.Scroll.Y() }); i < len(e.foldButtons) && e.indexedFold(i).rect.Y <= e.Scroll.Y()+e.viewport; i++ {
 		f := *e.indexedFold(i)
-		if !f.folded && !f.always && f.id != e.hoverID {
-			continue
-		}
 		fr := offset(f.rect)
 		fr.Y += e.ownerVisualDY(f.id)
-		hotPad := float32(1)
-		if f.always {
-			hotPad = 3
-		}
-		hot := f.foldable && e.hovered(f.rect, hotPad)
-		if f.headingLevel > 0 && !hot {
-			// Show clean borderless H1..H6 label both when hovering a heading
-			// row and at rest on a folded heading; hovering directly on the
-			// label reveals the unified 22x22 cube background and morphs into
-			// the fold/unfold triangle below.
-			label := "H" + strconv.Itoa(f.headingLevel)
-			ink := e.page.Caption
-			if f.folded {
-				ink = t.TextMuted
-			}
-			tl := textlayout.ShapeText(label, s.Of(s.Font("system-ui"), s.FontSize(11), s.FontWeight(600)), 0)
-			tw, th := tl.Size()
-			tl.Draw(p, fr.X+(fr.W-tw)/2, fr.Y+(fr.H-th)/2, ink)
-			continue
-		}
 		if !f.foldable {
+			// A heading that cannot fold keeps its level badge. There is no
+			// triangle to show for it.
+			if f.headingLevel > 0 {
+				label := "H" + strconv.Itoa(f.headingLevel)
+				tl := textlayout.ShapeText(label, s.Of(s.Font("system-ui"), s.FontSize(11), s.FontWeight(600)), 0)
+				tw, th := tl.Size()
+				tl.Draw(p, fr.X+(fr.W-tw)/2, fr.Y+(fr.H-th)/2, e.page.Caption)
+			}
 			continue
 		}
-		color := t.TextMuted.Alpha(.72)
-		if f.always {
-			color = e.page.Caption
-		}
+		// Every foldable block keeps its fold triangle at rest: a quiet 22x22
+		// rounded tile with the solid triangle centred inside. The tile deepens
+		// and the triangle brightens while the pointer is over it.
+		hot := e.hovered(f.rect, 3)
+		fill := t.Text.Alpha(.07)
+		color := e.page.Caption
 		if hot {
+			fill = t.Text.Alpha(.14)
 			color = t.Text
 		}
-		iconRect := fr
-		if !f.always {
-			if hot || f.folded {
-				p.Fill(fr, t.Text.Alpha(.07), marginBtnRadius)
-			}
-			iconRect = ui.Rect{X: fr.X + (fr.W-16)/2, Y: fr.Y + (fr.H-16)/2, W: 16, H: 16}
-		}
+		p.Fill(fr, fill, marginBtnRadius)
+		iconRect := ui.Rect{X: fr.X + (fr.W-16)/2, Y: fr.Y + (fr.H-16)/2, W: 16, H: 16}
 		angle := float32(0)
 		if f.folded {
 			angle = -90

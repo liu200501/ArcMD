@@ -134,6 +134,26 @@ func (e *Editor) handleCodeResizeInput(ev canvasinput.Event) bool {
 	return false
 }
 
+// codeNameSeparatorRect is the short vertical rule that separates a code
+// block's language pill from its name box: 「语言 | 名称」.
+func codeNameSeparatorRect(d decoration) ui.Rect {
+	if d.kind != "code" || d.id == "" {
+		return ui.Rect{}
+	}
+	z := codeDecZoom(d)
+	lb := languageButton(d)
+	h := 14 * z
+	return ui.Rect{X: lb.X + lb.W + 6*z, Y: d.rect.Y + (codeHeaderHeight(z)-h)/2, W: max(1, z), H: h}
+}
+
+// codeNameStartX is where the name box begins: just right of the language
+// pill and the rule that follows it.
+func codeNameStartX(d decoration) float32 {
+	z := codeDecZoom(d)
+	sep := codeNameSeparatorRect(d)
+	return sep.X + sep.W + 6*z
+}
+
 // codeNameMaxWidth is the widest the name box can be in document pixels,
 // leaving room for the right-side header actions. It returns zero when the
 // header is too narrow for even the minimum name box.
@@ -142,8 +162,7 @@ func codeNameMaxWidth(d decoration) float32 {
 		return 0
 	}
 	z := codeDecZoom(d)
-	lb := languageButton(d)
-	x := lb.X + lb.W + 6*z
+	x := codeNameStartX(d)
 	right := copyButton(d).X
 	if exp := codeHeaderExpandButton(d); exp.W > 0 && exp.X < right {
 		right = exp.X
@@ -168,8 +187,7 @@ func codeNameBoxRect(d decoration) ui.Rect {
 		return ui.Rect{}
 	}
 	z := codeDecZoom(d)
-	lb := languageButton(d)
-	x := lb.X + lb.W + 6*z
+	x := codeNameStartX(d)
 	avail := codeNameMaxWidth(d)
 	if avail < 56*z {
 		return ui.Rect{}

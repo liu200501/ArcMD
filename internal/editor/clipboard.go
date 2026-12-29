@@ -518,6 +518,13 @@ func (e *Editor) pasteSelection(read func() string) {
 	}
 	e.editImageCaption()
 	e.Buffer.ReplaceText(nil, text)
+	if kind == "code" {
+		// A snippet pasted into a code block that still has no language gets
+		// one guessed from what was pasted.
+		if leaf := e.Engine.LeafAt(e.Caret); leaf.Block != nil {
+			e.autoDetectCodeLanguage(leaf.Block.ID)
+		}
+	}
 }
 
 // Match one escaped non-ASCII UTF-8 character at a time. Keep ASCII escapes

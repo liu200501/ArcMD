@@ -720,6 +720,10 @@ func (e *Editor) paintCodeHeaderLeft(p *ui.Painter, bounds ui.Rect, d decoration
 		p.Icon(iconChevron, ui.Rect{X: startX + tw + gap, Y: lb.Y + (lb.H-chevS)/2, W: chevS, H: chevS}, chevInk)
 	}
 
+	// 「语言 | 名称」: a short rule between the language pill and the name box.
+	if sepDoc := codeNameSeparatorRect(d); sepDoc.W > 0 && codeNameBoxRect(d).W > 0 {
+		p.Fill(ui.Rect{X: sepDoc.X + bounds.X + ddx, Y: sepDoc.Y + bounds.Y + ddy, W: sepDoc.W, H: sepDoc.H}, cc.HeaderMuted.Alpha(0.45), 0)
+	}
 	if boxDoc := codeNameBoxRect(d); boxDoc.W > 0 && d.id != "" {
 		box := ui.Rect{X: boxDoc.X + bounds.X + ddx, Y: boxDoc.Y + bounds.Y + ddy, W: boxDoc.W, H: boxDoc.H}
 		if !(e.codeNameID == d.id && !e.printing) {
