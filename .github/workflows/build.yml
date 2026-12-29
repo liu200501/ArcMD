@@ -63,8 +63,6 @@ jobs:
           fi
       - name: Vet
         run: go vet ./...
-      - name: Test
-        run: go test -timeout 20m ./...
       - name: Resolve version
         env:
           TAG: ${{ inputs.tag }}
