@@ -158,10 +158,12 @@ func (a *App) linkPreviewView() {
 			return previewKey{enabled: enabled, shade: a.shade}
 		}
 		return previewKey{doc: lp.doc, url: lp.url, data: lp.data, at: lp.at, shown: true, enabled: enabled, shade: a.shade}
-	}, func(k previewKey) {
-		if k.shown {
-			a.paintLinkPreviewCard()
+	}, func() {
+		lp := &a.linkPreview
+		if lp.url == "" || !lp.shown || lp.data == nil || lp.doc != a.doc || a.prefs == nil || !a.prefs.LinkPreviewEnabled() {
+			return
 		}
+		a.paintLinkPreviewCard()
 	})
 }
 

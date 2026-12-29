@@ -135,7 +135,7 @@ func TestCodeHeaderLanguageNameSeparator(t *testing.T) {
 	found := false
 	for _, dc := range e.decorations {
 		if dc.kind == "code" && dc.id != "" {
-			d, found = *dc, true
+			d, found = dc, true
 			break
 		}
 	}
@@ -172,7 +172,7 @@ func TestDeepSeekCodeHeaderDoubleClickAndHeightResize(t *testing.T) {
 	found := false
 	for _, dc := range e.decorations {
 		if dc.kind == "code" && dc.id == e.Doc.Blocks[0].ID {
-			d, found = *dc, true
+			d, found = dc, true
 			break
 		}
 	}
