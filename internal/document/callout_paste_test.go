@@ -24,13 +24,14 @@ func calloutPasteFragment(texts ...string) *Document {
 func TestPasteInCalloutWrapsOneParagraphCallout(t *testing.T) {
 	d := calloutTestDoc("开头结尾")
 	e := NewEngine(d)
-	callout := d.Blocks[0]
+	// NewEngine clones the document, so the edited callout is the engine's.
+	callout := e.Doc.Blocks[0]
 	e.SetSelection(Len("开头"), Len("开头"))
 	if !e.PasteInCallout(calloutPasteFragment("A", "B")) {
 		t.Fatal("PasteInCallout refused a caret inside a callout")
 	}
-	if len(d.Blocks) != 1 || d.Blocks[0] != callout {
-		t.Fatalf("the paste left the callout: %d top-level blocks", len(d.Blocks))
+	if len(e.Doc.Blocks) != 1 || e.Doc.Blocks[0] != callout {
+		t.Fatalf("the paste left the callout: %d top-level blocks", len(e.Doc.Blocks))
 	}
 	if !callout.IsQuoteContainer() {
 		t.Fatal("the callout did not become a container")
@@ -54,14 +55,14 @@ func TestPasteInCalloutWrapsOneParagraphCallout(t *testing.T) {
 		}
 	}
 	// The caret stays inside the callout, right after the pasted lines.
-	leaves := d.Leaves()
+	leaves := e.Doc.Leaves()
 	if len(leaves) != len(want) {
 		t.Fatalf("leaves = %d, want %d", len(leaves), len(want))
 	}
 	if e.Caret != leaves[2].End {
 		t.Fatalf("caret = %d, want %d (after the last pasted line)", e.Caret, leaves[2].End)
 	}
-	if err := d.Validate(); err != nil {
+	if err := e.Doc.Validate(); err != nil {
 		t.Fatalf("the callout became invalid: %v", err)
 	}
 }
@@ -70,13 +71,13 @@ func TestPasteInCalloutWrapsOneParagraphCallout(t *testing.T) {
 // gives way to the pasted blocks.
 func TestPasteInCalloutReplacesOnlyTheCaretParagraph(t *testing.T) {
 	d := New()
-	callout := &Block{ID: NewID(), Kind: "callout", Color: "green", Children: []*Block{
+	d.Blocks = []*Block{{ID: NewID(), Kind: "callout", Color: "green", Children: []*Block{
 		NewBlock("paragraph", "一"),
 		NewBlock("paragraph", "two"),
-	}}
-	d.Blocks = []*Block{callout}
+	}}}
 	e := NewEngine(d)
-	leaves := d.Leaves()
+	callout := e.Doc.Blocks[0]
+	leaves := e.Doc.Leaves()
 	e.SetSelection(leaves[1].Start+1, leaves[1].Start+1)
 	if !e.PasteInCallout(calloutPasteFragment("A", "B")) {
 		t.Fatal("PasteInCallout refused a caret inside a callout container")
@@ -93,7 +94,7 @@ func TestPasteInCalloutReplacesOnlyTheCaretParagraph(t *testing.T) {
 	if callout.Color != "green" {
 		t.Fatalf("the container lost its tone: %q", callout.Color)
 	}
-	if err := d.Validate(); err != nil {
+	if err := e.Doc.Validate(); err != nil {
 		t.Fatalf("the container became invalid: %v", err)
 	}
 }
@@ -108,10 +109,10 @@ func TestPasteInCalloutUndoesAsOneStep(t *testing.T) {
 		t.Fatalf("the callout became invalid: %v", err)
 	}
 	e.Undo()
-	if len(d.Blocks) != 1 {
-		t.Fatalf("blocks = %d, want 1", len(d.Blocks))
+	if len(e.Doc.Blocks) != 1 {
+		t.Fatalf("blocks = %d, want 1", len(e.Doc.Blocks))
 	}
-	if got := d.Blocks[0]; got.Kind != "callout" || len(got.Children) != 0 || got.Text() != "x" {
+	if got := e.Doc.Blocks[0]; got.Kind != "callout" || len(got.Children) != 0 || got.Text() != "x" {
 		t.Fatalf("undo did not restore the one-paragraph callout: %+v", got)
 	}
 }
@@ -125,8 +126,8 @@ func TestPasteInCalloutLeavesOtherBlocksAlone(t *testing.T) {
 	if e.PasteInCallout(calloutPasteFragment("a")) {
 		t.Fatal("PasteInCallout accepted a caret outside a callout")
 	}
-	if len(d.Blocks) != 1 || d.Blocks[0].Text() != "text" {
-		t.Fatalf("the document changed: %+v", d.Blocks)
+	if len(e.Doc.Blocks) != 1 || e.Doc.Blocks[0].Text() != "text" {
+		t.Fatalf("the document changed: %+v", e.Doc.Blocks)
 	}
 }
 
@@ -139,7 +140,7 @@ func TestPasteInCalloutRefusesReadOnly(t *testing.T) {
 	if e.PasteInCallout(calloutPasteFragment("a", "b")) {
 		t.Fatal("PasteInCallout accepted a paste in a read-only document")
 	}
-	if got := d.Blocks[0]; len(got.Children) != 0 || got.Text() != "x" {
+	if got := e.Doc.Blocks[0]; len(got.Children) != 0 || got.Text() != "x" {
 		t.Fatalf("a read-only document changed: %+v", got)
 	}
 }

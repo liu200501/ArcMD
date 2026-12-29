@@ -384,7 +384,8 @@ func TestEmptyFoldedHeadingEllipsisTogglesSection(t *testing.T) {
 	doc.Blocks = []*document.Block{document.NewBlock("heading", ""), document.NewBlock("paragraph", "折叠正文。")}
 	doc.Blocks[0].Level = 2
 	ed := FromDocument(doc)
-	ed.Engine.ToggleFold(doc.Blocks[0].ID)
+	// FromDocument clones the document, so the edited heading is the editor's.
+	ed.Engine.ToggleFold(ed.Doc.Blocks[0].ID)
 	th := *ui.LightTheme()
 	th.Background = style.RGB(255, 255, 255)
 
@@ -395,10 +396,10 @@ func TestEmptyFoldedHeadingEllipsisTogglesSection(t *testing.T) {
 	}, 640, 300)
 	tt.Frame()
 
-	if !ed.IsFolded(doc.Blocks[0]) {
+	if !ed.IsFolded(ed.Doc.Blocks[0]) {
 		t.Fatal("empty heading did not fold")
 	}
-	ri, ok := ed.rowIDs[doc.Blocks[0].ID]
+	ri, ok := ed.rowIDs[ed.Doc.Blocks[0].ID]
 	if !ok {
 		t.Fatal("missing empty heading row")
 	}
@@ -417,7 +418,7 @@ func TestEmptyFoldedHeadingEllipsisTogglesSection(t *testing.T) {
 	tt.Press(center, 0)
 	tt.Release(center)
 	tt.Frame()
-	if ed.IsFolded(doc.Blocks[0]) {
+	if ed.IsFolded(ed.Doc.Blocks[0]) {
 		t.Fatal("clicking the empty heading ellipsis did not unfold the section")
 	}
 }
