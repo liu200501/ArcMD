@@ -1234,13 +1234,15 @@ func (a *App) toolbar(compact bool, caption, cardWidth float32, bar ui.TitleBar)
 		ask.OnClick(func() {
 			a.toggleQA()
 		})
-		rb := iconButtonWithTheme(t, "rightbar-btn", iconSearch, i18n.T("右侧栏"), a.withKey(i18n.T("搜索、大纲与反向链接"), "rightbar"), a.state.ActiveSpace() == nil)
-		if a.rightbar.open {
-			rb.Style(style.Background(glass(t)))
+		if !a.sideBesideDoc() {
+			rb := iconButtonWithTheme(t, "rightbar-btn", iconSearch, i18n.T("右侧栏"), a.withKey(i18n.T("搜索、大纲与反向链接"), "rightbar"), a.state.ActiveSpace() == nil)
+			if a.rightbar.open {
+				rb.Style(style.Background(glass(t)))
+			}
+			rb.OnClick(func() {
+				a.toggleRightbar()
+			})
 		}
-		rb.OnClick(func() {
-			a.toggleRightbar()
-		})
 		a.moreMenu()
 	})
 }

@@ -85,6 +85,12 @@ var defaultGitignoreEntries = []string{
 	".git/",
 }
 
+// formerDefaultGitignoreEntries is the list written before .git/ was added.
+var formerDefaultGitignoreEntries = []string{
+	".arcmd/",
+	".DS_Store",
+}
+
 // IsRepo reports whether root itself is a Git repository (it does not walk parent directories).
 func IsRepo(root string) bool {
 	if root == "" {
@@ -420,7 +426,9 @@ func missingDefaults(list []byte) (missing []string) {
 
 // isDefaultList reports whether nobody has changed what EnsureGitignore wrote.
 func isDefaultList(list []byte) bool {
-	return unixLines(list) == strings.Join(defaultGitignoreEntries, "\n")+"\n"
+	text := unixLines(list)
+	return text == strings.Join(defaultGitignoreEntries, "\n")+"\n" ||
+		text == strings.Join(formerDefaultGitignoreEntries, "\n")+"\n"
 }
 
 // EnsureGitignore appends missing default ignore entries without overwriting user rules.

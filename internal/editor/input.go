@@ -283,8 +283,9 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		// enters the text to edit it, as a paragraph's does. The press still
 		// starts a selection so a drag can pick the row's words; pointerup
 		// toggles only when nothing was selected.
+		taskToggle := false
 		if ev.Clicks < 2 {
-			e.armTaskToggle(at, ev.X, ev.Y)
+			taskToggle = e.armTaskToggle(at, ev.X, ev.Y)
 		}
 		if e.clickNumberedMarker(ev.X, ev.Y) {
 			return true
@@ -311,7 +312,7 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 			ev.Mods &^= ui.Shift
 		}
 		e.startTextSelection(ev, at)
-		if e.touch.replaying && ev.Clicks == 1 && !e.ReadOnly {
+		if e.touch.replaying && ev.Clicks == 1 && !e.ReadOnly && !taskToggle {
 			e.touch.tapWantsIME = true
 		}
 		if ev.Mods == 0 && ev.Clicks < 2 {
@@ -366,7 +367,9 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 		return true
 	case canvasinput.PointerUp:
 		if !e.dragging {
-			e.releaseTaskToggle()
+			if e.releaseTaskToggle() {
+				e.touch.tapWantsIME = false
+			}
 			return false
 		}
 		e.dragging = false
@@ -421,7 +424,9 @@ func (e *Editor) input(ev canvasinput.Event, read func() string, write func(stri
 				e.onCommentClick(id, anchor)
 			}
 		}
-		e.releaseTaskToggle()
+		if e.releaseTaskToggle() {
+			e.touch.tapWantsIME = false
+		}
 		return true
 	case canvasinput.Command:
 		return e.command(ev.Text, read, write)

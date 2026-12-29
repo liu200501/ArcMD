@@ -585,6 +585,9 @@ func TestArrowCutsOutOfHeart(t *testing.T) {
 }
 
 func TestUpdatedCardMultiVersionRangeAndSwitcher(t *testing.T) {
+	built := Version
+	Version = newestReleaseNotesVersion(t, arcmd.Changelog)
+	defer func() { Version = built }()
 	versions := update.ReleaseVersions(arcmd.Changelog)
 	if len(versions) < 3 {
 		t.Fatalf("expected at least 3 releases in CHANGELOG.md, got %d", len(versions))

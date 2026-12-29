@@ -778,7 +778,7 @@ func TestBranchMovedByAnotherProgram(t *testing.T) {
 
 	commitFile(t, a, "doc.md", "one\nremote\nthree\nfour\nfive\n", "Remote")
 	push(t, a)
-	writeTestFile(t, b, "3.md", ".arcmd/\n.DS_Store\n")
+	writeTestFile(t, b, "3.md", readTestFile(t, b, ".gitignore"))
 	if res := pull(t, b); len(res.Conflicts) != 1 {
 		t.Fatalf("pull: %+v", res)
 	}
