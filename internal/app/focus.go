@@ -858,7 +858,8 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 				a.modelChanged()
 			}
 		},
-		Reserved: a.reservedKeys(),
+		OnLinkHover: func(h editor.LinkHover) { a.onLinkHover(h) },
+		Reserved:    a.reservedKeys(),
 	}
 	// Only main-window document panes host the comment composer.
 	if !a.canStartComment(d) {

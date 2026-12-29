@@ -470,6 +470,8 @@ type Editor struct {
 	onCommentClick              func(string, ui.Rect)
 	onCommentBlockClick         func(string, ui.Rect)
 	onCommentHover              func(string)
+	onLinkHover                 func(LinkHover)
+	linkHoverURL                string
 	changes                     Changes
 	hasChanges                  bool
 	changeIdx                   changeIndex
@@ -1214,6 +1216,10 @@ type Options struct {
 	OnCommentClick      func(threadID string, anchor ui.Rect)
 	OnCommentBlockClick func(blockID string, anchor ui.Rect)
 	OnCommentHover      func(threadID string)
+	// OnLinkHover reports the link or local path under the pointer as it moves
+	// between links, so the host can show a preview beside it. It receives an
+	// empty LinkHover when the pointer leaves every link.
+	OnLinkHover func(LinkHover)
 	// Changes highlights added, removed, and format-only diffs on the page.
 	Changes Changes
 	// Slots reserves vertical space between top-level blocks for host-provided
@@ -1589,6 +1595,7 @@ func View(e *Editor, o Options) ui.Element {
 		e.onCommentClick = o.OnCommentClick
 		e.onCommentBlockClick = o.OnCommentBlockClick
 		e.onCommentHover = o.OnCommentHover
+		e.onLinkHover = o.OnLinkHover
 		e.setChanges(o.Changes)
 		e.setSlots(o.Slots)
 		e.staticPreview = o.StaticPreviewHeight > 0
@@ -1707,6 +1714,12 @@ func View(e *Editor, o Options) ui.Element {
 					if !inside {
 						e.hoverID = ""
 						e.boardHoverID = ""
+						if e.linkHoverURL != "" {
+							e.linkHoverURL = ""
+							if e.onLinkHover != nil {
+								e.onLinkHover(LinkHover{})
+							}
+						}
 						if e.web.hover.target.id != "" || prevHeaderShown || prevCoverHover || (e.bookmarks.toggle != nil && prevHoverID != "") || e.wikiHover.open || e.wikiHover.name != "" {
 							e.invalidate()
 							return
@@ -1774,9 +1787,25 @@ func View(e *Editor, o Options) ui.Element {
 						web, anchor = e.webAt(px, py)
 					}
 					hoveredLink := web.id != ""
+					linkURL := ""
+					if inside && !hoveredLink {
+						if span, ok := e.linkAtPoint(px, py, false); ok && safeLinkURL(span.url) {
+							linkURL = span.url
+						}
+					}
 					if inside && !hoveredLink {
 						if span, ok := e.linkAtPoint(px, py, false); ok && isLocalFilePathLink(span.url) && safeLinkURL(span.url) {
 							hoveredLink = true
+						}
+					}
+					if e.linkHoverURL != linkURL {
+						e.linkHoverURL = linkURL
+						if e.onLinkHover != nil {
+							if linkURL == "" {
+								e.onLinkHover(LinkHover{})
+							} else {
+								e.onLinkHover(LinkHover{URL: linkURL, Pointer: e.pointerWindow})
+							}
 						}
 					}
 					if inside && !hoveredLink {

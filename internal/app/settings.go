@@ -1153,6 +1153,168 @@ func (a *App) settingsHeadings(pal settingsLook) {
 			a.resetHeadingSizes()
 		})
 	})
+	a.settingsLinkPreview(pal)
+}
+
+// settingsLinkPreview controls the hover card of links and local paths: on or
+// off, its size, and the domains a network preview may fetch from.
+func (a *App) settingsLinkPreview(pal settingsLook) {
+	settingsSection(pal, i18n.T("链接悬停预览"),
+		i18n.T("鼠标停在正文里的链接或本地路径上时，在旁边弹出预览卡片；本地文件不受域名限制。"))
+	settingsToggleRow(pal, "link-preview-on", i18n.T("启用悬停预览"),
+		i18n.T("关闭后，悬停链接不再弹出预览卡片。"),
+		&a.prefs.NoLinkPreview, func() { a.savePrefs(); a.modelChanged() })
+	settingsDivider(pal)
+
+	for _, field := range []struct {
+		key, label, aria string
+		value, lo, hi    float32
+		set              func(float32)
+	}{
+		{"link-preview-width", i18n.T("预览窗口宽度"), i18n.T("预览窗口宽度"),
+			a.prefs.EffectiveLinkPreviewWidth(), prefs.MinLinkPreviewWidth, prefs.MaxLinkPreviewWidth, a.setLinkPreviewWidth},
+		{"link-preview-height", i18n.T("预览窗口高度"), i18n.T("预览窗口高度"),
+			a.prefs.EffectiveLinkPreviewHeight(), prefs.MinLinkPreviewHeight, prefs.MaxLinkPreviewHeight, a.setLinkPreviewHeight},
+	} {
+		f := field
+		ui.Row().Key(f.key+"-row").Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+			ui.Text(f.label).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text), style.Grow(1), style.MinWidth(0))
+			a.linkPreviewStepper(pal, f.key, f.aria, f.value, f.lo, f.hi, f.set)
+		})
+		settingsDivider(pal)
+	}
+
+	domains := a.prefs.EffectiveLinkPreviewDomains()
+	ui.Column().Key("link-preview-domains").Style(style.Padding(14, 0, 10, 0), style.Gap(7)).Children(func() {
+		ui.Text(i18n.T("允许预览的域名")).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text))
+		ui.Text(i18n.T("只有这些域名（含子域名）的网络链接会被抓取预览；本地文件始终可以预览。")+
+			i18n.T("域名以「.」开头表示只匹配子域名。")).
+			Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.muted))
+		for _, d := range domains {
+			domain := d
+			ui.Row().Key("link-preview-domain:"+domain).Style(style.Height(30), style.Padding(0, 8), style.Gap(8), style.Align(style.Center), style.Radius(8), style.Background(pal.wellBg)).Children(func() {
+				ui.Text(domain).Style(style.FontSize(12.5), style.TextColor(pal.text), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+				settingsBtn(pal, "link-preview-domain-rm:"+domain, i18n.T("移除"), sbtnGhost, false).OnClick(func() {
+					a.removeLinkPreviewDomain(domain)
+				})
+			})
+		}
+		if len(domains) == 0 {
+			ui.Text(i18n.T("白名单为空：网络链接不会被抓取预览。")).Style(style.FontSize(12), style.TextColor(pal.muted))
+		}
+		ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+			settingsInputStyle(a.textInput(&a.linkPreview.domainInput), pal).
+				Placeholder(i18n.T("例如 github.com 或 .example.com")).
+				Style(style.Grow(1), style.MinWidth(0)).Label(i18n.T("添加预览域名"))
+			settingsBtn(pal, "link-preview-domain-add", i18n.T("添加"), sbtnSecondary, false).OnClick(func() {
+				a.addLinkPreviewDomain()
+			})
+		})
+		ui.Row().Style(style.Align(style.Center)).Children(func() {
+			settingsBtn(pal, "link-preview-domains-reset", i18n.T("恢复默认域名"), sbtnGhost, false).OnClick(func() {
+				a.prefs.LinkPreviewDomains = nil
+				a.savePrefs()
+				a.modelChanged()
+			})
+		})
+	})
+}
+
+// linkPreviewStepper is a − / value / + control for the card's size.
+func (a *App) linkPreviewStepper(pal settingsLook, key, aria string, value, lo, hi float32, apply func(float32)) {
+	ui.Row().Key(key).Style(style.Height(32), style.Padding(3), style.Gap(2), style.Radius(9.5),
+		style.Background(pal.segTrackBg), style.BorderWidth(1), style.BorderColor(pal.segTrackRim), style.Align(style.Center)).Children(func() {
+		step := func(suffix, label string, icon *ui.SVG, disabled bool, delta float32) {
+			btn := ui.ButtonBase().Key(key+":"+suffix).Style(style.Width(28), style.Height(26)).
+				Style(style.Radius(6.5), style.Align(style.Center), style.Justify(style.Center)).
+				Focusable().Role(ui.RoleButton).Label(label).Disabled(disabled)
+			ink := pal.text.Alpha(0.84)
+			if disabled {
+				ink = pal.muted.Alpha(0.40)
+			} else {
+				btn.Style(style.Cursor(style.CursorPointer), style.Background(pal.segThumbBg),
+					style.BorderWidth(1), style.BorderColor(pal.segThumbRim))
+				btn.Style(style.Hover(style.Background(pal.btnHover), style.BorderWidth(1), style.BorderColor(pal.btnHoverBorder), style.TextColor(pal.text)))
+			}
+			btn.Children(func() { ui.Icon(icon).Style(style.FontSize(13), style.TextColor(ink)) })
+			btn.OnClick(func() { apply(max(lo, min(hi, value+delta))) })
+		}
+		step("dec", i18n.T("减小")+aria, iconMinus, value <= lo+0.001, -8)
+		ui.Textf("%d px", int(value)).Style(style.Width(58), style.FontSize(13), style.FontWeight(600),
+			style.TextColor(pal.text), style.TextAlign(style.Center), style.NoWrap(true))
+		step("inc", i18n.T("增大")+aria, iconPlus, value >= hi-0.001, 8)
+	})
+}
+
+func (a *App) setLinkPreviewWidth(w float32) {
+	if a.prefs == nil {
+		return
+	}
+	w = prefs.NormalizeLinkPreviewWidth(w)
+	stored := w
+	if stored == prefs.DefaultLinkPreviewWidth {
+		stored = 0
+	}
+	if a.prefs.LinkPreviewWidth == stored {
+		return
+	}
+	a.prefs.LinkPreviewWidth = stored
+	a.savePrefs()
+	a.modelChanged()
+}
+
+func (a *App) setLinkPreviewHeight(h float32) {
+	if a.prefs == nil {
+		return
+	}
+	h = prefs.NormalizeLinkPreviewHeight(h)
+	stored := h
+	if stored == prefs.DefaultLinkPreviewHeight {
+		stored = 0
+	}
+	if a.prefs.LinkPreviewHeight == stored {
+		return
+	}
+	a.prefs.LinkPreviewHeight = stored
+	a.savePrefs()
+	a.modelChanged()
+}
+
+// addLinkPreviewDomain stores what the reader typed in the domain field.
+func (a *App) addLinkPreviewDomain() {
+	d := prefs.NormalizeLinkPreviewDomain(a.linkPreview.domainInput)
+	if d == "" || a.prefs == nil {
+		return
+	}
+	list := append([]string(nil), a.prefs.EffectiveLinkPreviewDomains()...)
+	for _, have := range list {
+		if strings.EqualFold(have, d) {
+			a.linkPreview.domainInput = ""
+			a.modelChanged()
+			return
+		}
+	}
+	a.prefs.LinkPreviewDomains = append(list, d)
+	a.linkPreview.domainInput = ""
+	a.savePrefs()
+	a.modelChanged()
+}
+
+// removeLinkPreviewDomain drops one host from the whitelist, keeping the rest.
+func (a *App) removeLinkPreviewDomain(d string) {
+	if a.prefs == nil {
+		return
+	}
+	list := a.prefs.EffectiveLinkPreviewDomains()
+	out := make([]string, 0, len(list))
+	for _, have := range list {
+		if !strings.EqualFold(have, d) {
+			out = append(out, have)
+		}
+	}
+	a.prefs.LinkPreviewDomains = out
+	a.savePrefs()
+	a.modelChanged()
 }
 
 // setHeadingSize gives one heading level its own size, in whole DIPs, and the

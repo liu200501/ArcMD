@@ -63,6 +63,28 @@ const (
 	DefaultAssistantWidth float32 = 380
 )
 
+// Link preview bounds and defaults in DIPs; 0 in prefs.json means the default.
+const (
+	MinLinkPreviewWidth      float32 = 200
+	MaxLinkPreviewWidth      float32 = 720
+	DefaultLinkPreviewWidth  float32 = 360
+	MinLinkPreviewHeight     float32 = 140
+	MaxLinkPreviewHeight     float32 = 560
+	DefaultLinkPreviewHeight float32 = 260
+)
+
+// DefaultLinkPreviewDomains are the hosts a network preview may fetch from
+// until the reader edits the list. A leading dot matches subdomains only, so
+// ".githubusercontent.com" covers raw. and objects. without covering an
+// unrelated "evilgithubusercontent.com".
+var DefaultLinkPreviewDomains = []string{
+	"github.com",
+	".githubusercontent.com",
+	"img.shields.io",
+	"upload.wikimedia.org",
+	"images.unsplash.com",
+}
+
 // Right-side panel (search, outline, backlinks) width bounds and default in
 // DIPs; 0 in prefs.json means DefaultRightbarWidth.
 const (
@@ -211,6 +233,16 @@ type Prefs struct {
 	// keeps their defaults, 26, 22, 20, 18, 16 and 16. A document's first H1, its
 	// page title, is drawn 8 DIP larger than H1, so 34 by default.
 	HeadingSizes []float32 `json:"headingSizes,omitempty"`
+	// NoLinkPreview turns off the hover preview of links and local paths.
+	NoLinkPreview bool `json:"noLinkPreview,omitempty"`
+	// LinkPreviewWidth and LinkPreviewHeight size that card in DIPs; 0 keeps
+	// the defaults 360 and 260.
+	LinkPreviewWidth  float32 `json:"linkPreviewWidth,omitempty"`
+	LinkPreviewHeight float32 `json:"linkPreviewHeight,omitempty"`
+	// LinkPreviewDomains are hosts a network preview may fetch from. A nil list
+	// keeps DefaultLinkPreviewDomains; an empty list fetches nothing, so a reader
+	// can close the network side completely.
+	LinkPreviewDomains []string `json:"linkPreviewDomains"`
 	// The side panel sits right of the document, or below it with PanelPlace
 	// PanelBottom, and keeps a size for each place.
 	PanelPlace     string  `json:"panelPlace,omitempty"`
@@ -1019,6 +1051,107 @@ func (p *Prefs) EffectiveRightbarWidth() float32 {
 	return NormalizeRightbarWidth(p.RightbarWidth)
 }
 
+// LinkPreviewEnabled reports whether hovering a link or a local path shows a
+// preview card.
+func (p *Prefs) LinkPreviewEnabled() bool { return p == nil || !p.NoLinkPreview }
+
+// NormalizeLinkPreviewWidth clamps a hover card's width to the allowed range,
+// returning DefaultLinkPreviewWidth for invalid or non-positive values.
+func NormalizeLinkPreviewWidth(w float32) float32 {
+	return normalizeLinkPreviewSize(w, MinLinkPreviewWidth, MaxLinkPreviewWidth, DefaultLinkPreviewWidth)
+}
+
+// NormalizeLinkPreviewHeight clamps a hover card's height to the allowed range.
+func NormalizeLinkPreviewHeight(h float32) float32 {
+	return normalizeLinkPreviewSize(h, MinLinkPreviewHeight, MaxLinkPreviewHeight, DefaultLinkPreviewHeight)
+}
+
+func normalizeLinkPreviewSize(v, lo, hi, def float32) float32 {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v <= 0 {
+		return def
+	}
+	d := float32(math.Round(float64(v)))
+	return min(hi, max(lo, d))
+}
+
+// EffectiveLinkPreviewWidth returns the hover card's width (360 when unset).
+func (p *Prefs) EffectiveLinkPreviewWidth() float32 {
+	if p == nil {
+		return DefaultLinkPreviewWidth
+	}
+	return NormalizeLinkPreviewWidth(p.LinkPreviewWidth)
+}
+
+// EffectiveLinkPreviewHeight returns the hover card's height (260 when unset).
+func (p *Prefs) EffectiveLinkPreviewHeight() float32 {
+	if p == nil {
+		return DefaultLinkPreviewHeight
+	}
+	return NormalizeLinkPreviewHeight(p.LinkPreviewHeight)
+}
+
+// EffectiveLinkPreviewDomains returns the hosts a network preview may fetch
+// from: the reader's list when set, DefaultLinkPreviewDomains when unset.
+func (p *Prefs) EffectiveLinkPreviewDomains() []string {
+	if p == nil || p.LinkPreviewDomains == nil {
+		return append([]string(nil), DefaultLinkPreviewDomains...)
+	}
+	return p.LinkPreviewDomains
+}
+
+// LinkPreviewAllows reports whether host is covered by domains: a domain
+// matches itself and its subdomains, a leading dot matches subdomains only.
+func LinkPreviewAllows(host string, domains []string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return false
+	}
+	for _, raw := range domains {
+		d := NormalizeLinkPreviewDomain(raw)
+		if d == "" {
+			continue
+		}
+		if strings.HasPrefix(d, ".") {
+			if strings.HasSuffix(host, d) && len(host) > len(d) {
+				return true
+			}
+			continue
+		}
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeLinkPreviewDomain turns what a reader typed (a bare host, a URL or
+// a leading-dot pattern) into the stored form: lower case, no scheme, path,
+// port or trailing dot. An unusable entry returns "".
+func NormalizeLinkPreviewDomain(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndexByte(s, '@'); i >= 0 {
+		s = s[i+1:]
+	}
+	if i := strings.LastIndexByte(s, ':'); i > 0 {
+		if port := s[i+1:]; port != "" && strings.IndexFunc(port, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+			s = s[:i]
+		}
+	}
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || s == "." {
+		return ""
+	}
+	return s
+}
+
 func (p *Prefs) normalize() {
 	if p.AI.Protocol != "responses" && p.AI.Protocol != "chat-completions" && p.AI.Protocol != "anthropic" {
 		p.AI.Protocol = ""
@@ -1126,6 +1259,33 @@ func (p *Prefs) normalize() {
 		}
 	}
 	p.HeadingSizes = normalizeHeadingSizes(p.HeadingSizes)
+	if p.LinkPreviewWidth != 0 {
+		if w := NormalizeLinkPreviewWidth(p.LinkPreviewWidth); w == DefaultLinkPreviewWidth {
+			p.LinkPreviewWidth = 0
+		} else {
+			p.LinkPreviewWidth = w
+		}
+	}
+	if p.LinkPreviewHeight != 0 {
+		if h := NormalizeLinkPreviewHeight(p.LinkPreviewHeight); h == DefaultLinkPreviewHeight {
+			p.LinkPreviewHeight = 0
+		} else {
+			p.LinkPreviewHeight = h
+		}
+	}
+	if p.LinkPreviewDomains != nil {
+		cleaned := make([]string, 0, len(p.LinkPreviewDomains))
+		seen := make(map[string]bool, len(p.LinkPreviewDomains))
+		for _, raw := range p.LinkPreviewDomains {
+			d := NormalizeLinkPreviewDomain(raw)
+			if d == "" || seen[d] {
+				continue
+			}
+			seen[d] = true
+			cleaned = append(cleaned, d)
+		}
+		p.LinkPreviewDomains = cleaned
+	}
 	if !(p.FontSize >= 12 && p.FontSize <= 28) {
 		p.FontSize = 0
 	}

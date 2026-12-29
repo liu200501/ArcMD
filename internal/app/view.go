@@ -282,6 +282,7 @@ func (a *App) windowContents(c *ui.Context, lookRev *ui.Signal[uint64]) {
 	a.navMorphOverlayView()
 	a.fileDropOverlayView()
 	a.previewView()
+	a.linkPreviewView()
 	a.modalView(func() bool { return a.palette.open }, a.paletteView)
 	a.modalView(func() bool { return a.cardModal.open }, a.cardModalView)
 	a.modalView(func() bool { return a.cardPicker.open }, a.cardPickerView)
@@ -441,6 +442,7 @@ func (a *App) maintainWindow(c *ui.Context) {
 	a.syncPeekBodyEdits()
 	a.syncTree()
 	a.updatePreview(c)
+	a.updateLinkPreview()
 	a.syncWatches()
 	if a.captureSplits() {
 		a.saveState()

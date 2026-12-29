@@ -2735,6 +2735,26 @@ var en = map[string]string{
 	"调整侧栏宽度":        "Resize right panel",
 	"右侧栏：恢复默认宽度":    "Right panel: Reset Width",
 
+	// Link hover preview
+	"链接悬停预览": "Link hover preview",
+	"鼠标停在正文里的链接或本地路径上时，在旁边弹出预览卡片；本地文件不受域名限制。": "Hovering a link or local path in the page shows a preview card beside it; local files are not limited by domain.",
+	"启用悬停预览": "Enable hover preview",
+	"关闭后，悬停链接不再弹出预览卡片。": "When off, hovering a link no longer opens a preview card.",
+	"预览窗口宽度":  "Preview card width",
+	"预览窗口高度":  "Preview card height",
+	"允许预览的域名": "Allowed preview domains",
+	"只有这些域名（含子域名）的网络链接会被抓取预览；本地文件始终可以预览。": "Only network links on these domains (and subdomains) are fetched; local files always preview.",
+	"域名以「.」开头表示只匹配子域名。":                   "A leading dot matches subdomains only.",
+	"白名单为空：网络链接不会被抓取预览。":                  "The list is empty: network links are not fetched.",
+	"添加预览域名":                       "Add preview domain",
+	"例如 github.com 或 .example.com": "e.g. github.com or .example.com",
+	"恢复默认域名":                       "Reset default domains",
+	"该域名不在预览白名单里":                  "This domain is not on the preview whitelist",
+	"无法预览":                         "Cannot preview",
+	"找不到这个文件":                      "File not found",
+	"网络请求失败":                       "Network request failed",
+	"（没有可显示的文本）":                   "(no text to show)",
+
 	// Sidebar copy path
 	"复制相对路径":       "Copy Relative Path",
 	"复制绝对路径":       "Copy Absolute Path",

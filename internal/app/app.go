@@ -356,6 +356,9 @@ type App struct {
 	// preview is the card a folder or a document shows when the pointer
 	// rests on it (preview.go).
 	preview preview
+	// linkPreview is the card a link or a local path shows when the pointer
+	// rests on it (linkpreview.go).
+	linkPreview linkPreview
 	// overview shows every space at once, as Zen's.
 	library        library
 	spaceForm      spaceForm
