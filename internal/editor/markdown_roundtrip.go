@@ -31,7 +31,10 @@ func parseMarkdownWithBracketMathGuard(text string) (*parser.Document, string, [
 // space so MyGo's CommonMark block scanner, which only opens a fence on a
 // backtick or tilde, reads the block as an ordinary fenced code block. The
 // rewrite is one byte for one byte, so every byte offset stays valid. It
-// returns the rewritten text and the original offsets of the rewritten "d"s.
+// returns the rewritten text and the original offsets of the lines it rewrote.
+// A line is identified by where it starts, not by the "d" inside it, because
+// the parser reports a fence at its first backtick and that column differs
+// between top-level fences, list items and blockquotes.
 //
 // A line only matches when its container prefix (blockquote markers, list
 // markers, indentation) is followed by "d" and then three or more backticks
@@ -129,7 +132,7 @@ func guardDeepSeekFences(text string) (string, []int) {
 		if fenceLen < 3 {
 			continue
 		}
-		edits = append(edits, ln.start+contentStart)
+		edits = append(edits, ln.start)
 		inFence = true
 		fenceQuoteDepth = qd
 	}
@@ -144,23 +147,29 @@ func guardDeepSeekFences(text string) (string, []int) {
 	return string(out), edits
 }
 
-// isDeepSeekFenceOffset reports whether offsets holds pos. The offsets are the
-// opening fences' "d" in ascending order, so a binary search keeps the check
+// isDeepSeekFenceLine reports whether lineStart is one of the recorded fence
+// lines. The starts are in ascending order, so a binary search keeps the check
 // cheap for documents with many code blocks.
-func isDeepSeekFenceOffset(pos int, offsets []int) bool {
-	lo, hi := 0, len(offsets)
+func isDeepSeekFenceLine(lineStart int, starts []int) bool {
+	lo, hi := 0, len(starts)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		switch {
-		case offsets[mid] < pos:
+		case starts[mid] < lineStart:
 			lo = mid + 1
-		case offsets[mid] > pos:
+		case starts[mid] > lineStart:
 			hi = mid
 		default:
 			return true
 		}
 	}
 	return false
+}
+
+// lineStartAt is the byte offset where the line holding pos begins in text.
+func lineStartAt(text string, pos int) int {
+	pos = max(0, min(pos, len(text)))
+	return strings.LastIndexByte(text[:pos], '\n') + 1
 }
 
 // mapBracketGuardOrigOffset translates a byte offset in parseText back to the

@@ -43,11 +43,17 @@ func TestDeepSeekFenceStrictImport(t *testing.T) {
 		{"space after d", "d ```go\npackage main\n", 0, false},
 		{"prose after d", "dxxx\n", 0, false},
 		{"plain fence", "```go\npackage main\n```\n", 1, false},
+		// A fence inside a list item is reported by the parser at the item's
+		// content column, so the import check matches the whole line.
+		{"list item", "- d```go\n  package main\n  ```\n", -1, true},
 	}
 	for _, tc := range cases {
 		codes := deepSeekCodeBlocks(ImportMarkdown(tc.src).Blocks)
 		if tc.codes >= 0 && len(codes) != tc.codes {
 			t.Fatalf("%s: %d code blocks, want %d", tc.name, len(codes), tc.codes)
+		}
+		if tc.codes < 0 && len(codes) == 0 {
+			t.Fatalf("%s: no code block came out", tc.name)
 		}
 		for _, b := range codes {
 			if b.DeepSeek != tc.deep {

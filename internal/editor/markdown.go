@@ -469,11 +469,13 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 				b.Language, b.Folded, b.CodeName, b.CodeHeight, b.CodeNameWidth = splitCodeInfo(node.Info())
 				b.Runs = []document.Run{{Text: strings.TrimSuffix(parsed.Lines(index), "\n")}}
 				// A node's offset is in parseText, where the bracket guard may have
-				// lengthened an earlier "\["; the DeepSeek fence offsets are in the
-				// body's own coordinates. A fence node starts on its first backtick
-				// and the guard recorded the "d" just before that.
-				b.DeepSeek = node.Fenced &&
-					isDeepSeekFenceOffset(mapBracketGuardOrigOffset(node.Start, bracketEdits)-1, deepSeekFences)
+				// lengthened an earlier "\["; the DeepSeek fence lines are in the
+				// body's own coordinates. Compare whole lines rather than the "d"
+				// byte, so a fence inside a list item or blockquote matches too.
+				b.DeepSeek = node.Fenced && isDeepSeekFenceLine(
+					lineStartAt(text, mapBracketGuardOrigOffset(node.Start, bracketEdits)),
+					deepSeekFences,
+				)
 			case parser.ThematicBreak:
 				b.Kind = "rule"
 				b.Runs = []document.Run{{Text: ""}}
