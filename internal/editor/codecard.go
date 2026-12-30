@@ -114,7 +114,6 @@ func codeLabelWidth(text string, size float32) float32 {
 }
 
 func codeHeaderRect(d decoration) ui.Rect {
-	z := codeDecZoom(d)
 	return ui.Rect{X: d.rect.X, Y: d.rect.Y, W: d.rect.W, H: codeHeaderHeightDec(d)}
 }
 
@@ -561,7 +560,6 @@ func (e *Editor) codeCardHoverTarget(d decoration) float32 {
 }
 
 func (e *Editor) codeVisualMetrics(d decoration) (cardH, openT, hoverT float32) {
-	z := codeDecZoom(d)
 	cardH = d.rect.H
 	if d.codeFolded {
 		openT = 0
