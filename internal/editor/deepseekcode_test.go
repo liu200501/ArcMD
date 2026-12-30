@@ -179,9 +179,10 @@ func TestDeepSeekVersionMigrationKeepsOlderDocuments(t *testing.T) {
 	}
 }
 
-// TestDeepSeekCardLayoutNoGutterNoWrap checks the card's layout: no
-// traffic-light dots, no line-number gutter, and unwrapped lines by default.
-func TestDeepSeekCardLayoutNoGutterNoWrap(t *testing.T) {
+// TestDeepSeekCardLayoutNoGutterWraps checks the card's layout after the
+// official chat-demo redesign: no traffic-light dots, no line-number gutter,
+// 13px/22px text with 16px padding, and ordinary soft wrapping.
+func TestDeepSeekCardLayoutNoGutterWraps(t *testing.T) {
 	e, tt := newTester("d```go\nfunc main() {}\n```\n\n```go\nfunc main() {}\n```\n")
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	tt.Frame()
@@ -200,16 +201,22 @@ func TestDeepSeekCardLayoutNoGutterNoWrap(t *testing.T) {
 	if codeHasWindowDots(d) {
 		t.Fatal("DeepSeek card drew traffic-light dots")
 	}
-	if !d.codeNoWrap || !e.isCodeNoWrap(deep) {
-		t.Fatal("DeepSeek card should not wrap lines by default")
+	if d.codeNoWrap || e.isCodeNoWrap(deep) {
+		t.Fatal("DeepSeek card should soft-wrap like the official pre-wrap block")
 	}
 	if e.isCodeNoWrap(plain) {
-		t.Fatal("a plain code block inherited the DeepSeek no-wrap default")
+		t.Fatal("a plain code block inherited a no-wrap default")
 	}
 
 	deepMetrics := e.blockMetrics(deep, 740, false)
 	plainMetrics := e.blockMetrics(plain, 740, false)
 	if deepMetrics.left >= plainMetrics.left {
 		t.Fatalf("DeepSeek left inset = %g, want it under the plain gutter %g", deepMetrics.left, plainMetrics.left)
+	}
+	if deepMetrics.left != 16 || deepMetrics.top != 56 {
+		t.Fatalf("DeepSeek padding = left %g top %g, want 16 and 56", deepMetrics.left, deepMetrics.top)
+	}
+	if deepMetrics.font.Size != 13 {
+		t.Fatalf("DeepSeek code size = %g, want 13", deepMetrics.font.Size)
 	}
 }
