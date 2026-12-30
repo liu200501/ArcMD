@@ -87,8 +87,11 @@ func deepSeekCopyRectState(d decoration, copied bool) ui.Rect {
 }
 
 func (e *Editor) deepSeekIsCopied(d decoration) bool {
-	now := ui.Current().Now()
-	return d.id == e.copiedID && !e.copiedAt.IsZero() && now.Sub(e.copiedAt) >= 0 && now.Sub(e.copiedAt) < 1500*time.Millisecond
+	if d.id != e.copiedID || e.copiedAt.IsZero() {
+		return false
+	}
+	now := e.touchNow()
+	return !now.IsZero() && now.Sub(e.copiedAt) >= 0 && now.Sub(e.copiedAt) < 1500*time.Millisecond
 }
 
 func (e *Editor) deepSeekCopyRect(d decoration) ui.Rect {
