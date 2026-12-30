@@ -843,9 +843,10 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		m.left, m.right, m.top, m.bottom = 20*z, 20*z, 16*z, 16*z+m.gap
 		if b.Kind == "code" {
 			if b.DeepSeek {
-				// The DeepSeek card has no line-number gutter, so its text starts
-				// at a plain inset and ends above the bottom edge.
-				m.left, m.right, m.top, m.bottom = 18*z, 18*z, 48*z, 14*z+m.gap
+				// Official chat-demo CodeBlock: 13px/22px code font, 16px padding,
+				// starting below the 40px banner. No line-number gutter.
+				m.font = textlayout.Font{Family: deepSeekCodeFont, Size: 13 * z, LineHeight: 22.0 / 13}
+				m.left, m.right, m.top, m.bottom = 16*z, 16*z, 56*z, 16*z+m.gap
 			} else if isNormalCodeBlock(b) {
 				m.left, m.right, m.top, m.bottom = max(float32(48), 56*z), 18*z, 48*z, 14*z+m.gap
 			} else {
@@ -1195,7 +1196,7 @@ func (e *Editor) recordExactHeight(id string, width, height float32, font textla
 func (e *Editor) estimateBlockHeight(b *document.Block, font textlayout.Font, shapeWidth float32) float32 {
 	if e.isCodeFolded(b) {
 		z := e.zoomFactor()
-		return codeFoldedCardHeight(z) + 8*z
+		return codeFoldedCardHeightFor(b, z) + 8*z
 	}
 	lineH := font.Size * font.LineHeight
 	fHash := fontStamp(font)

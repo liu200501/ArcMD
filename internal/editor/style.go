@@ -192,24 +192,18 @@ type CodeTokens struct {
 	Constant, Decorator, Operator                    s.Color
 }
 
-// DeepSeekCodeStyle holds the tokens of a DeepSeek-style code block, the web
-// chat card a "d```" fence marks: it keeps its own dark palette whatever the
-// page's paper, so its fill, header, ink and syntax colors stay in one set on
-// a light and a dark theme alike.
+// DeepSeekCodeStyle holds the tokens of a DeepSeek-style code block, rendered
+// after deepseek-ai/chat-demo's CodeBlock: the light set follows light paper,
+// the dark set dark paper, in one set chosen by the host.
 type DeepSeekCodeStyle struct {
-	Fill          s.Color    // Card body background
-	HeaderFill    s.Color    // Header bar background
-	HeaderDivider s.Color    // 1px hairline under the header bar
-	Ink           s.Color    // Language label and control text
-	Muted         s.Color    // Folded preview and quiet controls
-	Border        s.Color    // Card outline at rest
-	BorderHover   s.Color    // Card outline under the pointer
-	PillFill      s.Color    // Control pill fill at rest
-	PillHover     s.Color    // Control pill fill under the pointer
-	CopiedFill    s.Color    // "已复制" pill fill
-	CopiedInk     s.Color    // "已复制" pill text and check
-	Text          s.Color    // Fallback code text ink
-	Tokens        CodeTokens // Syntax colors on the dark card
+	Fill       s.Color    // Card body background
+	HeaderFill s.Color    // Header bar background (same as Fill on light)
+	Ink        s.Color    // label-primary: language, name, code text
+	Muted      s.Color    // label-secondary: placeholder, copy label, grip
+	Hover      s.Color    // interactive-bg-hover
+	Active     s.Color    // interactive-bg-active
+	Text       s.Color    // Fallback code text ink
+	Tokens     CodeTokens // Syntax colors of the chosen set
 }
 
 // Callout is the look of a callout's tone.

@@ -13,6 +13,11 @@ import (
 )
 
 func (e *Editor) isCodeCompactEligible(b *document.Block) bool {
+	// A DeepSeek card never gets the global max-height fold or the extra
+	// "expand" footer row: it is only limited by a user-dragged height.
+	if b != nil && b.DeepSeek {
+		return false
+	}
 	return e.codeMaxHeight > 0 && !e.printing && b != nil && b.Kind == "code" && !isMermaidBlock(b) && !isWhiteboardBlock(b)
 }
 
@@ -27,7 +32,7 @@ func (e *Editor) applyCodeCompact(r *row, top, bottom, gap, contentH float32) fl
 	if e.isCodeFolded(b) {
 		r.codeFolded = true
 		r.codeViewH = 0
-		total = codeFoldedCardHeight(e.zoomFactor()) + gap
+		total = codeFoldedCardHeightFor(b, e.zoomFactor()) + gap
 		r.rect.H = total
 		return total
 	}
@@ -41,11 +46,15 @@ func (e *Editor) applyCodeCompact(r *row, top, bottom, gap, contentH float32) fl
 		}
 		if customH > 0 {
 			if customH < contentH-1 {
-				r.codeExpandable = true
-				footerExtra := 28 * z
 				r.codeCompact = true
 				r.codeViewH = customH
-				total = top + r.codeViewH + bottom + footerExtra
+				total = top + r.codeViewH + bottom
+				if !b.DeepSeek {
+					// Other cards show an "expand" footer under the clipped area;
+					// the DeepSeek card scrolls instead and has no footer.
+					r.codeExpandable = true
+					total += 28 * z
+				}
 				r.rect.H = total
 				return total
 			}
@@ -269,7 +278,7 @@ func (e *Editor) handleCompactScrollInput(ev canvasinput.Event) bool {
 		}
 	}
 
-	if ev.Kind == canvasinput.PointerDown && ev.Button == 0 && (e.codeMaxHeight > 0 || e.imageMaxHeight > 0) {
+	if ev.Kind == canvasinput.PointerDown && ev.Button == 0 {
 		for di := range e.visibleDecorations(20) {
 			d := *e.indexedDecoration(di)
 			if d.kind != "code" || d.id == "" {

@@ -188,6 +188,27 @@ func (a *App) paintLinkPreviewCard() {
 		y = lp.at.Y - h - 14
 	}
 	y = max(12, min(y, win.Height-h-12))
+	// Anchor the preview to the link toolbar when it is showing: directly above
+	// the bar by default, or -- when the page has no room above -- below the
+	// link, with the bar first and the preview right under it. The pointer
+	// position is only a fallback for hosts that draw no toolbar.
+	if lp.doc != nil && lp.doc.ed != nil {
+		if bar, above, ok := lp.doc.ed.LinkBarPlacement(); ok {
+			const gap, margin = float32(8), float32(12)
+			x = max(margin, min(bar.X, win.Width-w-margin))
+			if above {
+				y = bar.Y - gap - h
+				if y < margin {
+					y = margin
+				}
+			} else {
+				y = bar.Y + bar.H + gap
+				if y+h > win.Height-margin {
+					y = max(margin, win.Height-margin-h)
+				}
+			}
+		}
+	}
 
 	ui.Overlay(func() {
 		card := ui.Column().Key("link-preview").Style(

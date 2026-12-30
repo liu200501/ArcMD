@@ -19,8 +19,18 @@ func codeResizeEdgeRect(d decoration) ui.Rect {
 		return ui.Rect{}
 	}
 	z := codeDecZoom(d)
-	if d.rect.H <= codeHeaderHeight(z) {
+	if d.rect.H <= codeHeaderHeightDec(d) {
 		return ui.Rect{}
+	}
+	if d.codeDeepSeek {
+		// Official resize zone: 9px tall strip along the bottom edge, inset 8px
+		// from both sides.
+		return ui.Rect{
+			X: d.rect.X + 8*z,
+			Y: d.rect.Y + d.rect.H - 9*z,
+			W: max(0, d.rect.W-16*z),
+			H: 9 * z,
+		}
 	}
 	return ui.Rect{
 		X: d.rect.X + 8*z,
@@ -140,6 +150,9 @@ func codeNameSeparatorRect(d decoration) ui.Rect {
 	if d.kind != "code" || d.id == "" {
 		return ui.Rect{}
 	}
+	if d.codeDeepSeek {
+		return deepSeekSeparatorRect(d)
+	}
 	z := codeDecZoom(d)
 	lb := languageButton(d)
 	h := 14 * z
@@ -160,6 +173,9 @@ func codeNameStartX(d decoration) float32 {
 func codeNameMaxWidth(d decoration) float32 {
 	if d.kind != "code" || d.id == "" {
 		return 0
+	}
+	if d.codeDeepSeek {
+		return deepSeekNameAvail(d)
 	}
 	z := codeDecZoom(d)
 	x := codeNameStartX(d)
@@ -185,6 +201,9 @@ func codeNameMaxWidth(d decoration) float32 {
 func codeNameBoxRect(d decoration) ui.Rect {
 	if d.kind != "code" || d.id == "" {
 		return ui.Rect{}
+	}
+	if d.codeDeepSeek {
+		return deepSeekNameBoxRect(d)
 	}
 	z := codeDecZoom(d)
 	x := codeNameStartX(d)
@@ -395,8 +414,19 @@ func (e *Editor) codeNameEditor(surface ui.Element) {
 		W: e.codeNameAt.W,
 		H: e.codeNameAt.H,
 	}
+	isDS := false
+	if blk := e.blockByID(id); blk != nil && blk.DeepSeek {
+		isDS = true
+	}
+	ds := e.deepSeekStyle()
 	w := max(anchor.W, 160*z)
 	h := max(anchor.H, 26*z)
+	if isDS {
+		// The DeepSeek name field is exactly the 24px name box, borderless,
+		// filled with the interactive hover tint.
+		w = anchor.W
+		h = anchor.H
+	}
 	x := anchor.X
 	if win := c.Size().Peek().Width; win > 0 && x+w > win-8 {
 		x = max(8, win-8-w)
@@ -404,9 +434,7 @@ func (e *Editor) codeNameEditor(surface ui.Element) {
 	y := anchor.Y - (h-anchor.H)/2
 	var inp *ui.TextInputElement
 	themedOverlay(func() {
-		// A row gives the field its horizontal direction, so Grow(1) widens
-		// the input to the box instead of collapsing it to zero width.
-		ui.Row().Style(
+		rowStyle := s.Of(
 			s.Position(s.Absolute),
 			s.Left(x),
 			s.Top(y),
@@ -418,20 +446,52 @@ func (e *Editor) codeNameEditor(surface ui.Element) {
 			s.Radius(6*z),
 			s.Padding(0, 8*z),
 			s.Align(s.Center),
-		).Children(func() {
-			inp = uimenu.TextInput(&e.codeNameDraft).Placeholder(i18n.T("命名"))
-			inp.Label(i18n.T("代码块名称"))
-			inp.Style(
+		)
+		inputStyle := s.Of(
+			s.Grow(1),
+			s.MinWidth(0),
+			s.MinHeight(0),
+			s.Height(max(18*z, h-2*z)),
+			s.FontSize(12*z),
+			s.TextColor(e.page.CodeCard.HeaderInk),
+			s.Background(s.Transparent),
+			s.BorderWidth(0),
+			s.Padding(0),
+		)
+		if isDS {
+			rowStyle = s.Of(
+				s.Position(s.Absolute),
+				s.Left(x),
+				s.Top(y),
+				s.Width(w),
+				s.Height(h),
+				s.Background(ds.Hover),
+				s.BorderWidth(0),
+				s.Radius(dsNameRadius*z),
+				s.Padding(0, dsNamePadX*z),
+				s.Align(s.Center),
+			)
+			inputStyle = s.Of(
 				s.Grow(1),
 				s.MinWidth(0),
 				s.MinHeight(0),
-				s.Height(max(18*z, h-2*z)),
+				s.Height(h),
+				s.Font(deepSeekCodeFont),
 				s.FontSize(12*z),
-				s.TextColor(e.page.CodeCard.HeaderInk),
+				s.TextColor(ds.Ink),
+				s.PlaceholderColor(ds.Muted),
+				s.CaretColor(ds.Ink),
 				s.Background(s.Transparent),
 				s.BorderWidth(0),
 				s.Padding(0),
-			).AutoFocus()
+			)
+		}
+		// A row gives the field its horizontal direction, so Grow(1) widens
+		// the input to the box instead of collapsing it to zero width.
+		ui.Row().Style(rowStyle).Children(func() {
+			inp = uimenu.TextInput(&e.codeNameDraft).Placeholder(i18n.T("命名"))
+			inp.Label(i18n.T("代码块名称"))
+			inp.Style(inputStyle).AutoFocus()
 		})
 		if inp == nil {
 			return

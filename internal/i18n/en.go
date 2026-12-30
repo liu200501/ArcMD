@@ -12,6 +12,7 @@ var en = map[string]string{
 	"卡片视图":          "Card view",
 	"请先统一链接文字的格式":   "Use one text style for the entire link first",
 	"请在普通段落中使用卡片视图": "Card view is available in plain paragraphs",
+	"本地链接仅支持链接视图":   "Local links only support the link view",
 
 	"更多颜色":    "More colors",
 	"自定义字色":   "Text color",

@@ -115,7 +115,36 @@ func codeLabelWidth(text string, size float32) float32 {
 
 func codeHeaderRect(d decoration) ui.Rect {
 	z := codeDecZoom(d)
-	return ui.Rect{X: d.rect.X, Y: d.rect.Y, W: d.rect.W, H: codeHeaderHeight(z)}
+	return ui.Rect{X: d.rect.X, Y: d.rect.Y, W: d.rect.W, H: codeHeaderHeightDec(d)}
+}
+
+// codeHeaderHeightDec is the banner height of a decoration: 40px for the
+// DeepSeek (chat-demo) card, 36px for every other code card.
+func codeHeaderHeightDec(d decoration) float32 {
+	z := codeDecZoom(d)
+	if d.codeDeepSeek {
+		return dsHeaderH * z
+	}
+	return codeHeaderHeight(z)
+}
+
+// codeHeaderHeightForBlock is codeHeaderHeightDec for callers that only have
+// the block (folded row handles, caret placement).
+func codeHeaderHeightForBlock(b *document.Block, z float32) float32 {
+	if b != nil && b.DeepSeek {
+		return dsHeaderH * z
+	}
+	return codeHeaderHeight(z)
+}
+
+// codeFoldedCardHeightFor is the visible height of a folded code card: only
+// the 40px DeepSeek banner remains, while other cards also keep their oneline
+// preview strip.
+func codeFoldedCardHeightFor(b *document.Block, z float32) float32 {
+	if b != nil && b.DeepSeek {
+		return dsHeaderH * z
+	}
+	return codeFoldedCardHeight(z)
 }
 
 func codeHasWindowDots(d decoration) bool {
@@ -127,30 +156,26 @@ func codeHasWindowDots(d decoration) bool {
 }
 
 // defaultDeepSeekStyle is the DeepSeek card's dark palette for a page that
-// leaves it empty, as the zero Page of tests and other hosts does.
+// leaves it empty, as the zero Page of tests and other hosts does. It is
+// deepseek-ai/chat-demo's dark panel: body #1B1B1C, banner #2C2C2E.
 var defaultDeepSeekStyle = DeepSeekCodeStyle{
-	Fill:          s.Hex("#1E1F24"),
-	HeaderFill:    s.Hex("#26282E"),
-	HeaderDivider: s.Hex("#FFFFFF12"),
-	Ink:           s.Hex("#E8EAED"),
-	Muted:         s.Hex("#9AA0A8"),
-	Border:        s.Hex("#33363D"),
-	BorderHover:   s.Hex("#4A4E58"),
-	PillFill:      s.Hex("#FFFFFF0F"),
-	PillHover:     s.Hex("#FFFFFF1A"),
-	CopiedFill:    s.Hex("#22C55E24"),
-	CopiedInk:     s.Hex("#4ADE80"),
-	Text:          s.Hex("#E6E8EB"),
+	Fill:       s.Hex("#1B1B1C"),
+	HeaderFill: s.Hex("#2C2C2E"),
+	Ink:        s.Hex("#F9FAFB"),
+	Muted:      s.Hex("#CFD3D6"),
+	Hover:      s.Hex("#FFFFFF14"),
+	Active:     s.Hex("#FFFFFF24"),
+	Text:       s.Hex("#F9FAFB"),
 	Tokens: CodeTokens{
-		Comment:   s.Hex("#6E7681"),
-		Keyword:   s.Hex("#FF7B72"),
-		String:    s.Hex("#7EE787"),
-		Number:    s.Hex("#D2A8FF"),
-		Type:      s.Hex("#79C0FF"),
-		Function:  s.Hex("#C084FC"),
-		Constant:  s.Hex("#FFA657"),
-		Decorator: s.Hex("#F472B6"),
-		Operator:  s.Hex("#9CA3AF"),
+		Comment:   s.Hex("#8DA1B9"),
+		Keyword:   s.Hex("#E9AE7E"),
+		String:    s.Hex("#91D076"),
+		Number:    s.Hex("#E6D37A"),
+		Type:      s.Hex("#6CB8E6"),
+		Function:  s.Hex("#C699E3"),
+		Constant:  s.Hex("#E6D37A"),
+		Decorator: s.Hex("#F4ADF4"),
+		Operator:  s.Hex("#E9AE7E"),
 	},
 }
 
@@ -176,24 +201,23 @@ func (e *Editor) deepSeekPage() Page {
 }
 
 // deepSeekCardStyle maps the DeepSeek palette onto the window-card tokens so
-// that the shared header, fold, badge, wrap and copy controls draw in the
-// dark card's own colors instead of the page's window chrome.
+// that any shared chrome that still reads them stays in the card's own colors.
 func deepSeekCardStyle(ds DeepSeekCodeStyle) CodeCardStyle {
 	return CodeCardStyle{
-		BorderHover:    ds.BorderHover,
+		BorderHover:    ds.Hover,
 		HeaderFill:     ds.HeaderFill,
-		HeaderDivider:  ds.HeaderDivider,
+		HeaderDivider:  ds.HeaderFill,
 		HeaderInk:      ds.Ink,
 		HeaderMuted:    ds.Muted,
-		PillFill:       ds.PillFill,
-		PillHover:      ds.PillHover,
-		ActivePillFill: ds.PillFill,
+		PillFill:       ds.Hover,
+		PillHover:      ds.Active,
+		ActivePillFill: ds.Active,
 		ActivePillInk:  ds.Ink,
-		BadgeFill:      ds.PillFill,
-		CopiedFill:     ds.CopiedFill,
-		CopiedInk:      ds.CopiedInk,
+		BadgeFill:      ds.Hover,
+		CopiedFill:     ds.Hover,
+		CopiedInk:      ds.Ink,
 		LineNumber:     ds.Muted,
-		PreviewHover:   ds.PillFill,
+		PreviewHover:   ds.Hover,
 	}
 }
 
@@ -207,7 +231,7 @@ func (e *Editor) codePalette(d decoration) (Page, CodeCardStyle) {
 	ds := e.deepSeekStyle()
 	pg := e.deepSeekPage()
 	pg.CodeFill = ds.Fill
-	pg.CodeBorder = ds.Border
+	pg.CodeBorder = ds.HeaderFill
 	return pg, deepSeekCardStyle(ds)
 }
 
@@ -333,6 +357,9 @@ func (e *Editor) handleCodeCardPointer(d decoration, x, y float32, clicks int) b
 	in := func(r ui.Rect) bool {
 		return r.W > 0 && r.H > 0 && x >= r.X && x <= r.X+r.W && y >= r.Y && y <= r.Y+r.H
 	}
+	if d.codeDeepSeek {
+		return e.handleDeepSeekCodePointer(d, x, y, clicks, in)
+	}
 	if in(codeFoldButton(d)) {
 		e.ToggleCodeFold(d.id)
 		return true
@@ -409,6 +436,12 @@ func (e *Editor) codeCardCursor(x, y float32) (s.CursorShape, bool) {
 	for i := range e.decorationSpace.between(y-28, y+28) {
 		d := *e.indexedDecoration(i)
 		if d.kind != "code" || d.id == "" {
+			continue
+		}
+		if d.codeDeepSeek {
+			if shape, ok := e.deepSeekCodeCursor(d, x, y); ok {
+				return shape, true
+			}
 			continue
 		}
 		if in(codeFoldButton(d)) {
@@ -542,7 +575,7 @@ func (e *Editor) codeVisualMetrics(d decoration) (cardH, openT, hoverT float32) 
 		return cardH, openT, hoverT
 	}
 	if cm, ok := e.motion.codeCards[d.id]; ok {
-		cardH = max(codeHeaderHeight(z), d.rect.H+cm.dh)
+		cardH = max(codeHeaderHeightDec(d), d.rect.H+cm.dh)
 		openT = min(1, max(0, cm.open))
 		hoverT = min(1, max(0, cm.hover))
 	}
@@ -553,6 +586,10 @@ func (e *Editor) codeVisualMetrics(d decoration) (cardH, openT, hoverT float32) 
 // bar, traffic-light dots, fold chevron, language selector pill, folded single-line
 // preview, and gutter line numbers before selection and syntax text are drawn.
 func (e *Editor) paintCodeCardDecoration(p *ui.Painter, bounds ui.Rect, d decoration, ddx, ddy float32) {
+	if d.codeDeepSeek {
+		e.paintDeepSeekDecoration(p, bounds, d, ddx, ddy)
+		return
+	}
 	pg, cc := e.codePalette(d)
 	z := codeDecZoom(d)
 	rad := codeCardRadius(z)
@@ -769,6 +806,10 @@ func (e *Editor) paintCodeHeaderLeft(p *ui.Painter, bounds ui.Rect, d decoration
 // and tall-block bottom fade + expand footer pill above code text.
 func (e *Editor) paintCodeCardOverlay(p *ui.Painter, bounds ui.Rect, d decoration, t *ui.Theme) {
 	if e.printing || d.id == "" {
+		return
+	}
+	if d.codeDeepSeek {
+		e.paintDeepSeekOverlay(p, bounds, d, t)
 		return
 	}
 	_, cc := e.codePalette(d)

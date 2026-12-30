@@ -665,6 +665,7 @@ func (a *App) editorOptionsFor(width float32, focus bool, d *document) editor.Op
 		CodeMaxHeight:       a.prefs.CodeMaxHeight,
 		ImageMaxHeight:      a.prefs.ImageMaxHeight,
 		DefaultCodeDeepSeek: a.prefs.DefaultCodeDeepSeek,
+		LinkPreviewHeight:   a.prefs.EffectiveLinkPreviewHeight(),
 		EmojiSuggest:        suggestEmoji,
 		Resizing:            a.splitResizing || a.qa.resizing || a.dockSliding || a.sidebarResize.dragging || a.side.resizing,
 		Width:               width,

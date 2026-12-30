@@ -472,6 +472,9 @@ type Editor struct {
 	onCommentHover              func(string)
 	onLinkHover                 func(LinkHover)
 	linkHoverURL                string
+	linkBarRect                 ui.Rect
+	linkBarAbove                bool
+	linkPreviewH                float32
 	changes                     Changes
 	hasChanges                  bool
 	changeIdx                   changeIndex
@@ -983,7 +986,10 @@ type Options struct {
 	ImageMaxHeight   float32
 	// DefaultCodeDeepSeek gives a newly created code block the DeepSeek
 	// web-chat card style; existing blocks keep their own style.
-	DefaultCodeDeepSeek  bool
+	DefaultCodeDeepSeek bool
+	// LinkPreviewHeight is the host's preview card height, so the hover
+	// toolbar can flip below the link when the preview does not fit above.
+	LinkPreviewHeight    float32
 	FontSize, LineHeight float32
 	// Zoom scales the entire document page proportionally (0.50–2.00; 0 means 1.0).
 	// OnZoom, when set, receives updated zoom values from ⌘/Ctrl+wheel and trackpad pinch.
@@ -1523,6 +1529,7 @@ func View(e *Editor, o Options) ui.Element {
 		e.codeMaxHeight, e.imageMaxHeight = o.CodeMaxHeight, o.ImageMaxHeight
 		e.defaultCodeDeepSeek = o.DefaultCodeDeepSeek
 		e.Engine.DefaultCodeDeepSeek = o.DefaultCodeDeepSeek
+		e.linkPreviewH = o.LinkPreviewHeight
 		if e.ReadOnly {
 			o.Attach = nil
 			o.DropFiles = nil
@@ -3223,7 +3230,7 @@ func (e *Editor) blockHandleY(y float32, r row) float32 {
 		return y + cardEmbedLayoutOf(r.noteSection.cardSize).headerH/2 - half
 	}
 	if r.codeFolded {
-		return y + codeHeaderHeight(e.zoomFactor())/2 - half
+		return y + codeHeaderHeightForBlock(r.leaf.Block, e.zoomFactor())/2 - half
 	}
 	if r.picture != nil {
 		if r.picture.bounds.H < marginBtnSize {
@@ -3675,7 +3682,7 @@ func (e *Editor) BoundsForRange(r ui.TextInputRange) (ui.Rect, ui.TextInputRange
 	}
 	if row.codeFolded {
 		z := e.zoomFactor()
-		rect := ui.Rect{X: row.rect.X + 16*z, Y: row.rect.Y + codeHeaderHeight(z) + 6*z, W: 2, H: 20 * z}
+		rect := ui.Rect{X: row.rect.X + 16*z, Y: row.rect.Y + codeHeaderHeightForBlock(row.leaf.Block, z) + 6*z, W: 2, H: 20 * z}
 		return rect, ui.TextInputRange{Start: row.leaf.Start + local, End: row.leaf.Start + local}, true
 	}
 	rect := row.layout.Caret(local)
@@ -4094,7 +4101,7 @@ func (e *Editor) paint(p *ui.Painter, bounds ui.Rect, t *ui.Theme, caret bool) {
 						continue
 					}
 					if openT < 0.999 || math.Abs(float64(cardH-dc.rect.H)) > 0.5 {
-						hh := codeHeaderHeight(codeDecZoom(dc))
+						hh := codeHeaderHeightDec(dc)
 						cardClip = ui.Rect{
 							X: dc.rect.X + 1,
 							Y: dc.rect.Y + hh,

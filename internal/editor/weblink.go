@@ -97,9 +97,15 @@ type webTarget struct {
 	display   document.LinkDisplay
 	digest    [16]byte
 	mixed     bool
+	// local marks an absolute local file path link. It shares the hover
+	// toolbar with web links, but only its link view stays available.
+	local bool
 }
 
 func (w webTarget) view() linkView {
+	if w.local {
+		return viewURL
+	}
 	if w.display.Card {
 		return viewCard
 	}
@@ -116,10 +122,14 @@ func (w webTarget) domainOnlyCard() bool {
 }
 
 func webTargetAt(l document.Leaf, s linkSpan) webTarget {
-	if l.Block == nil || !webURL(s.url) || s.start < l.Start || s.end > l.End || s.start >= s.end {
+	if l.Block == nil || s.start < l.Start || s.end > l.End || s.start >= s.end {
 		return webTarget{}
 	}
-	w := webTarget{id: l.Block.ID, from: s.start - l.Start, to: s.end - l.Start, url: s.url}
+	local := !webURL(s.url) && isLocalFilePathLink(s.url)
+	if !webURL(s.url) && !local {
+		return webTarget{}
+	}
+	w := webTarget{id: l.Block.ID, from: s.start - l.Start, to: s.end - l.Start, url: s.url, local: local}
 	runs := document.SliceRuns(l.Block.Runs, w.from, w.to)
 	if len(runs) == 0 {
 		return webTarget{}
@@ -135,7 +145,11 @@ func webTargetAt(l document.Leaf, s linkSpan) webTarget {
 	w.mixed = len(runs) > 1
 	w.digest = document.RunsDigest(runs)
 	w.display = runs[0].Style.Web.Display()
-	w.display.Card = isWebCard(l.Block)
+	if local {
+		// A local path link only ever shows its link view.
+		w.display = document.LinkDisplay{}
+	}
+	w.display.Card = !local && isWebCard(l.Block)
 	return w
 }
 func (w webTarget) resolve(e *Editor) (document.Leaf, linkSpan, bool) {
@@ -150,6 +164,9 @@ func (w webTarget) resolve(e *Editor) (document.Leaf, linkSpan, bool) {
 // Converting a mixed-format label to a different string loses its marks.
 // Title and card can share the original runs without flattening the label.
 func (w webTarget) preservesMarks(v linkView) bool {
+	if w.local {
+		return v == viewURL
+	}
 	if !w.mixed {
 		return true
 	}

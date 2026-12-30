@@ -1160,32 +1160,50 @@ func pageStyleWith(dark bool, cfg *prefs.StyleConfig) editor.Page {
 var cardColors = editor.DefaultCardKindColors()
 
 // deepSeekPageStyle are the tokens of a DeepSeek-style code block, the card a
-// "d```" fence marks. The web chat keeps that card dark on light and dark
-// paper alike, so both page styles share this one set.
-func deepSeekPageStyle() editor.DeepSeekCodeStyle {
+// "d```" fence marks, after deepseek-ai/chat-demo's CodeBlock.module.css and
+// highlight.css: the dark panel is #1B1B1C with a #2C2C2E banner, the light
+// panel #F9FAFB all over. On light paper the light set is used.
+func deepSeekPageStyle(dark bool) editor.DeepSeekCodeStyle {
+	if dark {
+		return editor.DeepSeekCodeStyle{
+			Fill:       style.Hex("#1B1B1C"),
+			HeaderFill: style.Hex("#2C2C2E"),
+			Ink:        style.Hex("#F9FAFB"),
+			Muted:      style.Hex("#CFD3D6"),
+			Hover:      style.Hex("#FFFFFF14"),
+			Active:     style.Hex("#FFFFFF24"),
+			Text:       style.Hex("#F9FAFB"),
+			Tokens: editor.CodeTokens{
+				Comment:   style.Hex("#8DA1B9"),
+				Keyword:   style.Hex("#E9AE7E"),
+				String:    style.Hex("#91D076"),
+				Number:    style.Hex("#E6D37A"),
+				Type:      style.Hex("#6CB8E6"),
+				Function:  style.Hex("#C699E3"),
+				Constant:  style.Hex("#E6D37A"),
+				Decorator: style.Hex("#F4ADF4"),
+				Operator:  style.Hex("#E9AE7E"),
+			},
+		}
+	}
 	return editor.DeepSeekCodeStyle{
-		Fill:          style.Hex("#1E1F24"),
-		HeaderFill:    style.Hex("#26282E"),
-		HeaderDivider: style.Hex("#FFFFFF12"),
-		Ink:           style.Hex("#E8EAED"),
-		Muted:         style.Hex("#9AA0A8"),
-		Border:        style.Hex("#33363D"),
-		BorderHover:   style.Hex("#4A4E58"),
-		PillFill:      style.Hex("#FFFFFF0F"),
-		PillHover:     style.Hex("#FFFFFF1A"),
-		CopiedFill:    style.Hex("#22C55E24"),
-		CopiedInk:     style.Hex("#4ADE80"),
-		Text:          style.Hex("#E6E8EB"),
+		Fill:       style.Hex("#F9FAFB"),
+		HeaderFill: style.Hex("#F9FAFB"),
+		Ink:        style.Hex("#0F1115"),
+		Muted:      style.Hex("#61666B"),
+		Hover:      style.Hex("#2631480F"),
+		Active:     style.Hex("#2631481A"),
+		Text:       style.Hex("#0F1115"),
 		Tokens: editor.CodeTokens{
-			Comment:   style.Hex("#6E7681"),
-			Keyword:   style.Hex("#FF7B72"),
-			String:    style.Hex("#7EE787"),
-			Number:    style.Hex("#D2A8FF"),
-			Type:      style.Hex("#79C0FF"),
-			Function:  style.Hex("#C084FC"),
-			Constant:  style.Hex("#FFA657"),
-			Decorator: style.Hex("#F472B6"),
-			Operator:  style.Hex("#9CA3AF"),
+			Comment:   style.Hex("#A0A1A7"),
+			Keyword:   style.Hex("#A626A4"),
+			String:    style.Hex("#50A14F"),
+			Number:    style.Hex("#B76B01"),
+			Type:      style.Hex("#B76B01"),
+			Function:  style.Hex("#4078F2"),
+			Constant:  style.Hex("#B76B01"),
+			Decorator: style.Hex("#50A14F"),
+			Operator:  style.Hex("#4078F2"),
 		},
 	}
 }
@@ -1320,7 +1338,7 @@ func pageStyle(dark bool) editor.Page {
 			Decorator: style.Hex("#C026D3"),
 			Operator:  style.Hex("#57606A"),
 		},
-		DeepSeek: deepSeekPageStyle(),
+		DeepSeek: deepSeekPageStyle(false),
 		// Keyed as document.CalloutColors: the GitHub alert tones in
 		// Feishu's light callout fills, borders and text colors.
 		Callouts: map[string]editor.Callout{
@@ -1514,7 +1532,7 @@ func darkPageStyle() editor.Page {
 			Decorator: style.Hex("#F472B6"),
 			Operator:  style.Hex("#9CA3AF"),
 		},
-		DeepSeek: deepSeekPageStyle(),
+		DeepSeek: deepSeekPageStyle(true),
 		Callouts: map[string]editor.Callout{
 			"":       {Fill: style.Hex("#222D44"), Border: style.Hex("#2F4880"), Icon: style.Hex("#5B93FF")},
 			"green":  {Fill: style.Hex("#22342A"), Border: style.Hex("#2F5C38"), Icon: style.Hex("#51C443")},

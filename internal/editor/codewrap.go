@@ -23,11 +23,8 @@ func (e *Editor) isCodeNoWrap(b *document.Block) bool {
 	if ov, ok := e.codeWrapOverride[b.ID]; ok {
 		return ov
 	}
-	if b.DeepSeek {
-		// A DeepSeek-style block keeps the web chat's unwrapped lines: long
-		// lines scroll sideways instead of folding under the card's width.
-		return true
-	}
+	// DeepSeek cards use the official pre-wrap / break-all layout, which wraps
+	// like normal code blocks; no special unwrapped mode.
 	return e.codeNoWrap
 }
 
@@ -58,7 +55,7 @@ func (e *Editor) hintWidthFor(b *document.Block, shapeWidth float32) float32 {
 }
 
 func wrapButton(d decoration) ui.Rect {
-	if d.kind != "code" || d.codeFolded {
+	if d.kind != "code" || d.codeFolded || d.codeDeepSeek {
 		return ui.Rect{}
 	}
 	z := codeDecZoom(d)

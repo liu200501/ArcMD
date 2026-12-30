@@ -33,6 +33,18 @@ func (e *Editor) dismissWebHover() {
 	e.invalidate()
 }
 
+// LinkBarPlacement reports the window rectangle of the hovered link's toolbar
+// and whether the preview card goes above it (false: below, bar first). It is
+// valid only while that hover's toolbar is actually showing (or its view menu
+// is open).
+func (e *Editor) LinkBarPlacement() (rect ui.Rect, previewAbove, ok bool) {
+	h := e.web.hover
+	if h.target.id == "" || (!h.bar && !h.menu) || e.linkBarRect.W <= 0 {
+		return ui.Rect{}, false, false
+	}
+	return e.linkBarRect, e.linkBarAbove, true
+}
+
 // Use the same hit region for the immediate cursor and the delayed toolbar.
 // The toolbar can linger while the pointer crosses the gap above a link.
 func (e *Editor) webAt(x, y float32) (webTarget, ui.Rect) {
@@ -249,6 +261,13 @@ func (e *Editor) drawWebPanel(st linkPanel) {
 	clamp := func(x, width float32) float32 { return max(st.left, min(st.right-width, x)) }
 	anchor := st.anchor
 	pal := glassMenuColors(c.Theme(), e.page)
+	addressText := w.url
+	if w.local {
+		if p, ok := LocalFilePathLink(w.url); ok {
+			addressText = p
+		}
+	}
+	e.linkBarRect = ui.Rect{}
 	themedOverlay(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).PassThrough(true).OnPressOutside(func() { e.dismissWebHover() }).Children(func() {
 			if st.bar {
@@ -261,18 +280,42 @@ func (e *Editor) drawWebPanel(st linkPanel) {
 				addressWidth := min(float32(206), max(0, st.right-left-controls-4))
 				width := controls + addressWidth + 4
 				// Align to the link start, centering only within wider links and cards.
-				x, y := clamp(anchor.X+max(0, (anchor.W-width)/2), width), anchor.Y-44
-				if y < 8 {
-					y = min(st.windowH-46, anchor.Y+anchor.H+6)
+				x := clamp(anchor.X+max(0, (anchor.W-width)/2), width)
+				// The preview card sits directly above the bar. When there is
+				// no room above for the whole preview, the bar moves below
+				// the link so that the bar comes first and the preview after.
+				yTop := anchor.Y - 44
+				yBelow := min(st.windowH-46, anchor.Y+anchor.H+6)
+				const gap, margin = float32(8), float32(12)
+				previewH := e.linkPreviewH
+				fitsAbove := yTop >= 8 && (previewH <= 0 || yTop-gap-previewH >= margin)
+				fitsBelow := yBelow >= 8 && (previewH <= 0 || yBelow+38+gap+previewH <= st.windowH-margin)
+				above := true
+				y := yTop
+				switch {
+				case fitsAbove:
+				case fitsBelow:
+					y, above = yBelow, false
+				case yTop >= 8 && yBelow >= 8:
+					if yTop-gap-margin >= st.windowH-margin-(yBelow+38+gap) {
+						y = yTop
+					} else {
+						y, above = yBelow, false
+					}
+				case yBelow >= 8:
+					y, above = yBelow, false
+				default:
+					y = max(8, yTop)
 				}
 				anchor = ui.Rect{X: x, Y: y, W: width, H: 38}
+				e.linkBarRect, e.linkBarAbove = anchor, above
 				bar, _ := e.glassPopover(ui.Row().Key("web-link-bar").Style(s.Position(s.Absolute), s.Left(x), s.Top(y), s.Width(width), s.Height(38), s.Padding(6), s.Align(s.Center), s.Gap(4)))
 				bar.OnHover(func(in bool) { e.web.hover.over = in; e.updateAfter(0) })
 				bar.Children(func() {
 					if addressWidth > 0 {
-						address := ui.ButtonBase().Key("web-address").Label(w.url).KeepFocus().Style(s.Width(addressWidth), s.Height(26), s.Padding(0, 6), s.Align(s.Center), s.Radius(6), s.Cursor(s.CursorPointer), s.Hover(s.Background(pal.highlight)))
+						address := ui.ButtonBase().Key("web-address").Label(addressText).KeepFocus().Style(s.Width(addressWidth), s.Height(26), s.Padding(0, 6), s.Align(s.Center), s.Radius(6), s.Cursor(s.CursorPointer), s.Hover(s.Background(pal.highlight)))
 						address.Children(func() {
-							ui.Text(w.url).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.FontSize(13), s.TextColor(pal.text))
+							ui.Text(addressText).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.FontSize(13), s.TextColor(pal.text))
 						})
 						address.OnClick(func() {
 							if _, _, ok := w.resolve(e); ok && e.openLink != nil {
@@ -283,7 +326,7 @@ func (e *Editor) drawWebPanel(st linkPanel) {
 					}
 					markButton(e.page, "web-copy", iconCopy, i18n.T("复制链接地址"), false).Label(i18n.T("复制链接地址")).OnClick(func() {
 						if _, _, ok := w.resolve(e); ok {
-							c.WriteClipboard(w.url)
+							c.WriteClipboard(addressText)
 							c.Toast(i18n.T("已复制链接地址"))
 						}
 					})
@@ -341,7 +384,11 @@ func (e *Editor) drawWebPanel(st linkPanel) {
 					}
 					item := ui.ButtonBase().Key("web-view-"+label).Label(label).KeepFocus().Disabled(disabled).Style(s.Height(GlassMenuRowHeight), s.Align(s.Center), s.Gap(9), s.Padding(0, 10), s.Radius(GlassMenuRowRadius), s.Cursor(s.CursorPointer))
 					if !w.preservesMarks(v) {
-						item.Tooltip(i18n.T("请先统一链接文字的格式"))
+						if w.local {
+							item.Tooltip(i18n.T("本地链接仅支持链接视图"))
+						} else {
+							item.Tooltip(i18n.T("请先统一链接文字的格式"))
+						}
 					} else if disabled {
 						item.Tooltip(i18n.T("请在普通段落中使用卡片视图"))
 					}
