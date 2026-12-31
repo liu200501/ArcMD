@@ -532,17 +532,19 @@ func (e *Editor) paintWhiteboardRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.
 		ew, eh := r.boardError.Size()
 		r.boardError.Draw(p, box.X+(box.W-ew)/2, box.Y+(box.H-eh)/2, t.Danger)
 		if caretSelected {
-			p.Border(box, t.Accent, 2, 8)
+			errRad := e.page.CornerRadius(8)
+			p.Border(box, t.Accent, 2, errRad)
 		}
 		if rangeSelected {
-			p.Fill(box, t.Selection, 8)
+			p.Fill(box, t.Selection, e.page.CornerRadius(8))
 		}
 		return true
 	}
 
 	wb := e.page.Whiteboard
 	if r.boardEmbed || hovered || caretSelected {
-		p.Fill(box, wb.Canvas, 10)
+		cardRad := e.page.CornerRadius(10)
+		p.Fill(box, wb.Canvas, cardRad)
 		border := e.page.CodeBorder
 		strokeW := float32(1)
 		switch {
@@ -552,7 +554,7 @@ func (e *Editor) paintWhiteboardRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.
 		case hovered:
 			border = t.Accent.Alpha(0.45)
 		}
-		p.Border(box, border, strokeW, 10)
+		p.Border(box, border, strokeW, e.page.CornerRadius(10))
 	}
 	if r.boardScene != nil && len(r.boardScene.Elements) > 0 {
 		PaintSceneFit(p, box, r.boardScene, wb, t, 20)
@@ -566,12 +568,13 @@ func (e *Editor) paintWhiteboardRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.
 		badge := textlayout.ShapeText(path.Base(r.leaf.Block.URL), style.Of(style.Font("system-ui"), style.FontSize(11), style.FontWeight(500)), 0)
 		bw, bh := badge.Size()
 		pill := ui.Rect{X: box.X + 10, Y: box.Y + box.H - bh - 14, W: min(box.W-20, bw+14), H: bh + 6}
-		p.Fill(pill, wb.IslandFill, 6)
-		p.Border(pill, wb.IslandBorder, 1, 6)
+		pillRad := e.page.CornerRadius(6)
+		p.Fill(pill, wb.IslandFill, pillRad)
+		p.Border(pill, wb.IslandBorder, 1, pillRad)
 		badge.Draw(p, pill.X+7, pill.Y+3, e.page.Caption)
 	}
 	if rangeSelected {
-		p.Fill(box, t.Selection, 10)
+		p.Fill(box, t.Selection, e.page.CornerRadius(10))
 	}
 	return true
 }
@@ -1151,7 +1154,7 @@ func (e *Editor) boardControls(o Options, r row, bounds func() ui.Rect, m *edito
 	ui.Effect(func() {
 		if hitHover.Get() || pillsHover.Get() {
 			e.boardHoverID = id
-			e.hoverID = r.leaf.Owner
+			e.hoverID = e.hoverIDForLeaf(r.leaf)
 		} else if e.boardHoverID == id {
 			e.boardHoverID = ""
 		}

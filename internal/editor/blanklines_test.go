@@ -335,11 +335,14 @@ func TestBlankLinesSafetyBoundariesAndContainers(t *testing.T) {
 	// 4. Toggle (<details>) preserves blank lines inside its folded body.
 	toggleMD := "<details open>\n<summary>展开详情</summary>\n\n第一行\n\n\n第二行\n\n</details>\n"
 	toggleDoc := ImportMarkdown(toggleMD)
-	if got := blockKindsAndTexts(toggleDoc.Blocks); strings.Join(got, "|") != "toggle:展开详情|paragraph:第一行|paragraph:|paragraph:第二行" {
-		t.Fatalf("toggle blocks = %v", got)
+	if len(toggleDoc.Blocks) != 1 || toggleDoc.Blocks[0].Kind != "toggle" || toggleDoc.Blocks[0].Text() != "展开详情" {
+		t.Fatalf("toggle blocks = %v", blockKindsAndTexts(toggleDoc.Blocks))
 	}
-	if toggleDoc.Blocks[2].Indent != 1 {
-		t.Fatalf("blank paragraph inside toggle Indent = %d; want 1", toggleDoc.Blocks[2].Indent)
+	if got := blockKindsAndTexts(toggleDoc.Blocks[0].Children); strings.Join(got, "|") != "paragraph:第一行|paragraph:|paragraph:第二行" {
+		t.Fatalf("toggle children = %v", got)
+	}
+	if toggleDoc.Blocks[0].Children[1].Indent != 0 {
+		t.Fatalf("blank paragraph inside toggle Indent = %d; want 0", toggleDoc.Blocks[0].Children[1].Indent)
 	}
 	freshToggle := toggleDoc.Clone()
 	freshToggle.ImportSource = ""
@@ -737,25 +740,31 @@ func TestBlankLinesRawSpacerFastPathUndoTrailingNeighborsAndFragments(t *testing
 func TestBlankLinesToggleBoundariesPartsAndEnterGuards(t *testing.T) {
 	// 1. Toggle (<details>) preserves leading, trailing, and sole-empty blank lines.
 	for _, tc := range []struct {
-		name string
-		md   string
-		want string
+		name         string
+		md           string
+		wantTitle    string
+		wantChildren string
 	}{
 		{
-			name: "leading and trailing blank lines inside toggle",
-			md:   "<details open>\n<summary>详情</summary>\n\n\n第一行\n\n\n</details>\n",
-			want: "toggle:详情|paragraph:|paragraph:第一行|paragraph:",
+			name:         "leading and trailing blank lines inside toggle",
+			md:           "<details open>\n<summary>详情</summary>\n\n\n第一行\n\n\n</details>\n",
+			wantTitle:    "详情",
+			wantChildren: "paragraph:|paragraph:第一行|paragraph:",
 		},
 		{
-			name: "sole empty line inside open toggle",
-			md:   "<details open>\n<summary>空展开</summary>\n\n\n</details>\n",
-			want: "toggle:空展开|paragraph:",
+			name:         "sole empty line inside open toggle",
+			md:           "<details open>\n<summary>空展开</summary>\n\n\n</details>\n",
+			wantTitle:    "空展开",
+			wantChildren: "paragraph:",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := ImportMarkdown(tc.md)
-			if got := strings.Join(blockKindsAndTexts(doc.Blocks), "|"); got != tc.want {
-				t.Fatalf("imported blocks = %q; want %q", got, tc.want)
+			if len(doc.Blocks) != 1 || doc.Blocks[0].Kind != "toggle" || doc.Blocks[0].Text() != tc.wantTitle {
+				t.Fatalf("imported top blocks = %v; want toggle:%s", blockKindsAndTexts(doc.Blocks), tc.wantTitle)
+			}
+			if got := strings.Join(blockKindsAndTexts(doc.Blocks[0].Children), "|"); got != tc.wantChildren {
+				t.Fatalf("imported children = %q; want %q", got, tc.wantChildren)
 			}
 			fresh := doc.Clone()
 			fresh.ImportSource = ""

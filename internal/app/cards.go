@@ -19,6 +19,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/uistate"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/wiki"
@@ -636,6 +637,9 @@ func (a *App) saveCardModal() bool {
 	a.syncSavedCard(sp, saved, oldRel)
 
 	isNew := m.isNew
+	if isNew {
+		a.telemetryInc(telemetry.FeatCardsCreate)
+	}
 	insertInto := m.insertInto
 	*m = cardModalState{}
 	a.cardUI.selectedID = saved.ID
@@ -880,19 +884,33 @@ func cardSelectionLocator(doc *model.Document, blockID string) string {
 	if doc == nil || blockID == "" {
 		return ""
 	}
+	var enclosingToggle *model.Block
+	var targetList []*model.Block
 	idx := -1
-	for i, blk := range doc.Blocks {
-		if blk != nil && blk.ID == blockID {
-			idx = i
-			break
+	var findTarget func([]*model.Block, *model.Block) bool
+	findTarget = func(blocks []*model.Block, toggle *model.Block) bool {
+		for i, blk := range blocks {
+			if blk == nil {
+				continue
+			}
+			if blk.ID == blockID {
+				targetList, idx, enclosingToggle = blocks, i, toggle
+				return true
+			}
+			if blk.Kind == "toggle" && len(blk.Children) > 0 {
+				if findTarget(blk.Children, blk) {
+					return true
+				}
+			}
 		}
+		return false
 	}
-	if idx < 0 {
+	if !findTarget(doc.Blocks, nil) || idx < 0 {
 		return ""
 	}
-	// 1. Prefer the block itself if heading, otherwise nearest preceding heading.
+	// 1. Prefer the block itself if heading, otherwise nearest preceding heading in the same scope.
 	for i := idx; i >= 0; i-- {
-		blk := doc.Blocks[i]
+		blk := targetList[i]
 		if blk != nil && blk.Kind == "heading" {
 			if name := model.HeadingName(blk.Text()); name != "" {
 				return "#" + name
@@ -901,7 +919,7 @@ func cardSelectionLocator(doc *model.Document, blockID string) string {
 	}
 	// 2. Otherwise prefer self or enclosing foldable block (toggle / nested list / foldable code).
 	foldable := doc.FoldableBlocks()
-	target := doc.Blocks[idx]
+	target := targetList[idx]
 	if target != nil && foldable[target.ID] && target.Kind != "heading" {
 		if lbl := cardFoldableBlockLabel(target); lbl != "" {
 			return "block=" + lbl
@@ -909,7 +927,7 @@ func cardSelectionLocator(doc *model.Document, blockID string) string {
 	}
 	if target != nil && target.Indent > 0 {
 		for i := idx - 1; i >= 0; i-- {
-			blk := doc.Blocks[i]
+			blk := targetList[i]
 			if blk == nil || blk.Kind == "heading" {
 				break
 			}
@@ -919,6 +937,11 @@ func cardSelectionLocator(doc *model.Document, blockID string) string {
 				}
 				break
 			}
+		}
+	}
+	if enclosingToggle != nil {
+		if lbl := cardFoldableBlockLabel(enclosingToggle); lbl != "" {
+			return "block=" + lbl
 		}
 	}
 	// 3. Final fallback: meaningful block excerpt (>= 2 runes to avoid noisy 1-char anchors).

@@ -2,6 +2,7 @@ package app
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/editor"
@@ -12,9 +13,10 @@ import (
 )
 
 const (
-	petDisplaySize = float32(72)
-	petMargin      = float32(16)
-	petHitPadX     = float32(20)
+	petDisplaySize   = float32(72)
+	petMargin        = float32(16)
+	petHitPadX       = float32(20)
+	petDefaultBottom = float32(48)
 
 	petSleepDelay      = 35 * time.Second
 	petWriteActiveDur  = 24 * time.Second
@@ -153,6 +155,18 @@ var petPokePhrases = []string{
 
 func (a *App) petEnabled() bool {
 	return a.prefs == nil || !a.prefs.PetHidden
+}
+
+// petShows reports whether the pet is on the page. It leaves while a conflict
+// or changes show there, whose texts and buttons it would sit on.
+func (a *App) petShows() bool {
+	if !a.petEnabled() || a.tour.open {
+		return false
+	}
+	if a.doc == nil {
+		return a.coverFor(nil) == nil
+	}
+	return !slices.ContainsFunc(a.visibleDocuments(), func(d *document) bool { return a.coverFor(d) != nil })
 }
 
 func (a *App) petNow() time.Time {
@@ -444,6 +458,8 @@ func (a *App) petBasePos(winW, winH float32) (x, y float32) {
 		y = minY + a.prefs.PetPosY*(maxY-minY)
 		return min(max(x, minX), maxX), min(max(y, minY), maxY)
 	}
+	// Keep the default seat and stroll above the word count without limiting drag positions.
+	maxY = max(minY, winH-petDisplaySize-petDefaultBottom)
 	if a.focus { // no panel shows
 		return maxX, maxY
 	}
@@ -604,7 +620,7 @@ func (p *beaverPet) bubbleLayout(msg string) *textlayout.TextLayout {
 // Paint-only frames advance sprite playback between layout updates.
 func (a *App) petView() {
 	c := ui.Current()
-	if !a.petEnabled() || a.tour.open {
+	if !a.petShows() {
 		return
 	}
 

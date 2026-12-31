@@ -669,3 +669,56 @@ func TestStyleConfigPollDoesNotBumpModelWhenUnchanged(t *testing.T) {
 		t.Fatalf("expected #FAF8F5 paper after reload, got %+v", got)
 	}
 }
+
+func TestStyleConfigIssue677RadiusAlignTableStyle(t *testing.T) {
+	a, tt := newTestApp(t)
+	stylePath := a.styleConfigPath()
+	raw := `{
+		"radius": 0,
+		"textAlign": "justify",
+		"tableStyle": "three-line"
+	}`
+	if err := os.WriteFile(stylePath, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(stylePath, ts, ts); err != nil {
+		t.Fatal(err)
+	}
+	a.reloadStyleConfigAction()
+	tt.Frame()
+
+	if a.chromeTheme.Radius != 0 || a.documentTheme(false).Radius != 0 {
+		t.Fatalf("expected radius 0 on themes, got chrome=%v doc=%v", a.chromeTheme.Radius, a.documentTheme(false).Radius)
+	}
+	if !a.shade.hasRadius || a.shade.radius != 0 {
+		t.Fatalf("expected shade to track radius=0, got %+v", a.shade)
+	}
+	pg := a.exportPageStyle(false)
+	if pg.Radius == nil || *pg.Radius != 0 || pg.TextAlign != "justify" || pg.TableStyle != "three-line" {
+		t.Fatalf("unexpected exportPageStyle: %+v", pg)
+	}
+	if err := vault.Write(root(a), "Issue677.md", "# 标题\n\n第一段文字。\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.open("Issue677.md")
+	settle(tt)
+	a.exportHTML()
+	data, err := os.ReadFile(filepath.Join(root(a), "Issue677.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(data)
+	for _, want := range []string{
+		"pre, img { border-radius: 0px; }",
+		"code { border-radius: 0px; }",
+		"h1, h2, h3, h4, h5, h6, pre { text-align: left; }",
+		"<h1>标题</h1>",
+		`<p style="text-align:justify">第一段文字。</p>`,
+		`<table data-style="three-line">`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("exported HTML missing %q:\n%s", want, html)
+		}
+	}
+}

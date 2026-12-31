@@ -107,6 +107,17 @@ func (e *Editor) insertEmptyParagraphAt(index int) {
 	e.RequestFocus, e.reveal, e.vertical = true, true, false
 }
 
+func (e *Editor) insertEmptyParagraphAfter(id string) {
+	e.UnmarkText()
+	e.clearBlocks()
+	e.tableSel = tableSelection{}
+	e.colorOpen = false
+	e.closeLangPicker()
+	e.Engine.InsertAfter(id, document.NewBlock("paragraph", ""))
+	e.sync()
+	e.RequestFocus, e.reveal, e.vertical = true, true, false
+}
+
 func (e *Editor) paintEndParagraph(p *ui.Painter, bounds ui.Rect) {
 	r, ok := e.hoveredEndParagraph()
 	if !ok {

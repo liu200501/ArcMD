@@ -142,7 +142,7 @@ func TestBlankLinesQACitationAndSourceModeSync(t *testing.T) {
 	fmMD := "---\ntitle: 第一段\n---\n\n\n第一段\n\n\n\n第二段\n"
 	fmDoc := editor.ImportMarkdown(fmMD)
 	// Caret at rune 5 (inside YAML frontmatter) must report atOrBeforeFirst=true.
-	if _, beforeFirst := markdownBlockAtRuneOffsetWithFirst(fmDoc, fmMD, 5); !beforeFirst {
+	if _, beforeFirst := editor.MarkdownBlockAtRuneOffset(fmDoc, fmMD, 5); !beforeFirst {
 		t.Fatal("caret inside YAML frontmatter should report atOrBeforeFirst=true")
 	}
 	// Monotonic rune offsets across leading blank, 第一段, two blank lines, and 第二段.
@@ -152,8 +152,8 @@ func TestBlankLinesQACitationAndSourceModeSync(t *testing.T) {
 		if off <= prevOff {
 			t.Fatalf("block[%d] (%s:%q) rune offset = %d; want > %d", i, fmDoc.Blocks[i].Kind, fmDoc.Blocks[i].Text(), off, prevOff)
 		}
-		if gotID := markdownBlockAtRuneOffset(fmDoc, fmMD, off); gotID != fmDoc.Blocks[i].ID {
-			t.Fatalf("markdownBlockAtRuneOffset(%d) = %q; want block[%d] %q", off, gotID, i, fmDoc.Blocks[i].ID)
+		if gotID, _ := editor.MarkdownBlockAtRuneOffset(fmDoc, fmMD, off); gotID != fmDoc.Blocks[i].ID {
+			t.Fatalf("MarkdownBlockAtRuneOffset(%d) = %q; want block[%d] %q", off, gotID, i, fmDoc.Blocks[i].ID)
 		}
 		prevOff = off
 	}

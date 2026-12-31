@@ -45,7 +45,7 @@ func TestBlockBackgroundMarkdownRoundTrip(t *testing.T) {
 	toggle.Folded = false
 	toggle.Background = "light-orange"
 	toggleChild := document.NewBlock("paragraph", "折叠体内子块不受背景影响")
-	toggleChild.Indent = 1
+	toggle.Children = []*document.Block{toggleChild}
 
 	cols := document.Columns()
 	cols.Children[0].Children[0].Runs = []document.Run{{Text: "左栏段落"}}
@@ -59,7 +59,7 @@ func TestBlockBackgroundMarkdownRoundTrip(t *testing.T) {
 	fn.Background = "gray"
 
 	doc := document.New()
-	doc.Blocks = []*document.Block{h2, plain, para, b0, b1, n0, task, quote, toggle, toggleChild, cols, fn}
+	doc.Blocks = []*document.Block{h2, plain, para, b0, b1, n0, task, quote, toggle, cols, fn}
 
 	md := ExportMarkdown(doc)
 	for _, want := range []string{
@@ -88,12 +88,12 @@ func TestBlockBackgroundMarkdownRoundTrip(t *testing.T) {
 				i, b.Kind, b.Background, b.Indent, b.Align, b.Text(), a.Kind, a.Background, a.Indent, a.Align, a.Text())
 		}
 	}
-	if got.Blocks[9].Background != "" {
-		t.Fatalf("toggle child inherited toggle background: %q", got.Blocks[9].Background)
+	if len(got.Blocks[8].Children) != 1 || got.Blocks[8].Children[0].Background != "" {
+		t.Fatalf("toggle child inherited toggle background: %+v", got.Blocks[8].Children)
 	}
-	if got.Blocks[10].Children[0].Children[0].Background != "red" || got.Blocks[10].Children[1].Children[0].Background != "light-blue" {
+	if got.Blocks[9].Children[0].Children[0].Background != "red" || got.Blocks[9].Children[1].Children[0].Background != "light-blue" {
 		t.Fatalf("column child backgrounds lost: left=%q right=%q",
-			got.Blocks[10].Children[0].Children[0].Background, got.Blocks[10].Children[1].Children[0].Background)
+			got.Blocks[9].Children[0].Children[0].Background, got.Blocks[9].Children[1].Children[0].Background)
 	}
 	if got.Blocks[5].Start != 3 {
 		t.Fatalf("numbered block Start = %d, want 3", got.Blocks[5].Start)
@@ -267,10 +267,10 @@ func TestBlockBackgroundHTMLClipboardAndVectorPDF(t *testing.T) {
 	tg.Folded = false
 	tg.Background = "orange"
 	tgChild := document.NewBlock("paragraph", "折叠体内子段落")
-	tgChild.Indent = 1
+	tg.Children = []*document.Block{tgChild}
 
 	doc := document.New()
-	doc.Blocks = []*document.Block{p, q, li, liChild, tg, tgChild}
+	doc.Blocks = []*document.Block{p, q, li, liChild, tg}
 
 	if !rich(&document.Document{Format: "arcmd", Version: document.CurrentVersion, Blocks: []*document.Block{p}}) {
 		t.Fatal("tinted paragraph must be considered rich for clipboard export")

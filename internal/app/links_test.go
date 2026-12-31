@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
+	"github.com/Ciao1019/ArcMD/internal/search"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
 )
@@ -27,6 +29,60 @@ func writePage(t *testing.T, a *App, rel, markdown string) {
 		t.Fatal(err)
 	}
 	a.refreshTree()
+}
+
+func TestIssue666RenamedWikilinkAliasKeepsEscapedHash(t *testing.T) {
+	for _, target := range []string{"Holiday", "Tour", "旅行"} {
+		for _, opened := range []bool{false, true} {
+			name := target + "-closed"
+			if opened {
+				name = target + "-open"
+			}
+			t.Run(name, func(t *testing.T) {
+				a, tt := newTestApp(t)
+				sp := a.state.ActiveSpace()
+				writePage(t, a, "Trip.md", "# Details\n")
+				writePage(t, a, "Host.md", "[[Trip|Shown \\#Alias]]\n")
+				if opened {
+					a.open("Host.md")
+					settle(tt)
+				}
+				renameTo(a, tt, "Trip.md", target)
+				inFile(t, a, "Host.md", "[["+target+"|Shown \\#Alias]]")
+				ix := search.Refresh(nil, []search.Root{{Space: sp.ID, Path: sp.Root}}, extractText)
+				home := buildSpaceHomeData(sp, ix, time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC), "")
+				for _, tag := range home.tags {
+					if strings.EqualFold(tag.Name, "Alias") {
+						t.Fatalf("space home contains spurious tag %q", tag.Name)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestIssue666RenamingMultipleWikilinksKeepsEscapedHashes(t *testing.T) {
+	const body = "[[Trip|one \\#Alias]] 途中 \\#Between #Real [[Trip|two \\#末尾]]\n"
+	for _, target := range []string{"Holiday", "Tour", "旅行", "X"} {
+		for _, opened := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s-open=%t", target, opened), func(t *testing.T) {
+				a, tt := newTestApp(t)
+				sp := a.state.ActiveSpace()
+				writePage(t, a, "Trip.md", "# Details\n")
+				writePage(t, a, "Host.md", body)
+				if opened {
+					a.open("Host.md")
+					settle(tt)
+				}
+				renameTo(a, tt, "Trip.md", target)
+				inFile(t, a, "Host.md", strings.ReplaceAll(body, "Trip", target))
+				ix := search.Refresh(nil, []search.Root{{Space: sp.ID, Path: sp.Root}}, extractText)
+				if tags, ok := ix.TagsOf(sp.ID, "Host.md"); !ok || len(tags) != 1 || tags[0] != "Real" {
+					t.Fatalf("tags after rename = %v, want only Real", tags)
+				}
+			})
+		}
+	}
 }
 
 func headingBlock(t *testing.T, d *document, text string) *model.Block {
@@ -545,5 +601,68 @@ func TestLinksThatCannotNameAHashStay(t *testing.T) {
 	settle(tt)
 	if a.doc.space.ID == other.ID || a.doc.rel != "外面.md" {
 		t.Errorf("the link opens %s", a.doc.rel)
+	}
+}
+
+// While two documents share a title, [[Trip]] may have been written for
+// either. Renaming one of them leaves it alone, and links that say which one
+// they mean follow.
+func TestRenameLeavesLinksOfANamesake(t *testing.T) {
+	a, tt := newTestApp(t)
+	writePage(t, a, "Trip.md", "# Trip\n")
+	writePage(t, a, "Host.md", "# Host\n\n[[Trip]] [[Trip#Details|Shown]]\n")
+	writePage(t, a, "Index.md", "# Index\n\n[[Journal/Trip]]\n")
+	settle(tt)
+	a.newDoc("Journal")
+	tt.Frame()
+	for _, text := range []string{"Trip", " Draft"} {
+		tt.Type(text)
+		saveSettle(tt)
+	}
+	if a.doc.rel != "Journal/Trip Draft.md" {
+		t.Fatalf("renamed to %s", a.doc.rel)
+	}
+	inFile(t, a, "Host.md", "[[Trip]] [[Trip#Details|Shown]]")
+	inFile(t, a, "Index.md", "[[Journal/Trip Draft]]")
+
+	// Without a namesake the links follow.
+	renameTo(a, tt, "Trip.md", "Voyage")
+	inFile(t, a, "Host.md", "[[Voyage]] [[Voyage#Details|Shown]]")
+}
+
+// A document in a third space can take over a link between two others.
+func TestRenameLeavesLinksOfANamesakeInAnotherSpace(t *testing.T) {
+	a, tt := newTestApp(t)
+	host := a.state.Add("Host", t.TempDir())
+	other := a.state.Add("Other", t.TempDir())
+	if err := vault.Write(host.Root, "Host.md", "[[Trip]] [[Plan]]\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Write(other.Root, "Trip.md", "# Trip"); err != nil {
+		t.Fatal(err)
+	}
+	writePage(t, a, "Trip.md", "# Trip\n")
+	writePage(t, a, "Plan.md", "# Plan\n")
+	settle(tt)
+	renameTo(a, tt, "Trip.md", "Trip Draft")
+	renameTo(a, tt, "Plan.md", "Plan Draft")
+	if got, err := vault.Read(host.Root, "Host.md"); err != nil || got != "[[Trip]] [[Plan Draft]]\n" {
+		t.Errorf("links from another space: %q (%v)", got, err)
+	}
+}
+
+// Taking a name that is in use keeps the links to both documents apart,
+// whichever of the two comes first.
+func TestRenameThroughANamesake(t *testing.T) {
+	for _, dir := range []string{"A", "Z"} {
+		a, tt := newTestApp(t)
+		writePage(t, a, dir+"/Draft.md", "# Draft\n")
+		writePage(t, a, "M/Trip.md", "# Trip\n")
+		writePage(t, a, "Host.md", "# Host\n\n[[Draft#Details|Shown]] [[Trip]]\n")
+		settle(tt)
+		renameTo(a, tt, dir+"/Draft.md", "Trip")
+		inFile(t, a, "Host.md", "[["+dir+"/Trip#Details|Shown]] [[Trip]]")
+		renameTo(a, tt, dir+"/Trip.md", "Final")
+		inFile(t, a, "Host.md", "[["+dir+"/Final#Details|Shown]] [[Trip]]")
 	}
 }

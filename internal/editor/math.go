@@ -298,19 +298,20 @@ func (e *Editor) paintMath(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) {
 
 	if !r.mathHidden && r.mathPanel > 0 {
 		card := ui.Rect{X: x, Y: y + mathMargin, W: r.rect.W, H: r.mathPanel}
-		p.Shadow(card, 12, 0, 4, 16, 0, e.page.MathShadow)
-		p.Fill(card, e.page.Popover, 12)
+		mRad := e.page.CornerRadius(12)
+		p.Shadow(card, mRad, 0, 4, 16, 0, e.page.MathShadow)
+		p.Fill(card, e.page.Popover, mRad)
 		border := e.page.MathBorder
 		if r.mathError != nil {
 			border = t.Danger.Alpha(0.5)
 		}
-		p.Border(card, border, 1, 12)
+		p.Border(card, border, 1, mRad)
 
 		wellY := bounds.Y + r.y + dy - mathFenceH - mathPaddingY
 		wellH := (card.Y + card.H - 10) - wellY
 		if r.rect.W > 24 && wellH > 12 {
 			well := ui.Rect{X: x + 10, Y: wellY, W: r.rect.W - 20, H: wellH}
-			p.Fill(well, e.page.CodeFill, 8)
+			p.Fill(well, e.page.CodeFill, e.page.CornerRadius(8))
 			fence := textlayout.ShapeText("$$", style.Of(style.Font("monospace"), style.FontSize(11.5), style.FontWeight(600)), 0)
 			_, fh := fence.Size()
 			fence.Draw(p, well.X+10, well.Y+(mathFenceH-fh)/2+2, e.page.Caption)

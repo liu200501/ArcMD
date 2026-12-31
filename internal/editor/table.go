@@ -796,7 +796,8 @@ func (e *Editor) paintTables(p *ui.Painter, bounds ui.Rect) {
 
 // The pinned copy shares the original table's selection and handle painting.
 func (e *Editor) paintTableOverlay(p *ui.Painter, bounds ui.Rect, only string) {
-	pg := e.page
+	// The iterator captures pg on every scroll frame, even without a table.
+	pg := &e.page
 	for i := range e.visibleDecorations(24) {
 		d := *e.indexedDecoration(i)
 		if only != "" && d.id != only {
@@ -823,7 +824,7 @@ func (e *Editor) paintTableOverlay(p *ui.Painter, bounds ui.Rect, only string) {
 			if e.tableDanger {
 				fill = pg.DangerCell
 			}
-			p.Clip(offset(d.rect), tableCornerRadius(d.tableStyle), func() {
+			p.Clip(offset(d.rect), tableCornerRadius(d.tableStyle, e.page), func() {
 				for _, idx := range sel.indices() {
 					var r ui.Rect
 					if sel.rows && idx < len(d.rows)-1 {
@@ -839,7 +840,7 @@ func (e *Editor) paintTableOverlay(p *ui.Painter, bounds ui.Rect, only string) {
 		}
 		if id, r, ok := e.cellRange(); ok && id == d.id {
 			cells := ui.Rect{X: d.cols[r.Col0], Y: d.rows[r.Row0], W: d.cols[r.Col1+1] - d.cols[r.Col0], H: d.rows[r.Row1+1] - d.rows[r.Row0]}
-			p.Clip(offset(d.rect), tableCornerRadius(d.tableStyle), func() {
+			p.Clip(offset(d.rect), tableCornerRadius(d.tableStyle, e.page), func() {
 				if !e.tableCellSel.focusOnly {
 					p.Fill(offset(cells), pg.CellSelected, 0)
 				}
@@ -1759,7 +1760,7 @@ func (e *Editor) tableToolbarState() tableToolbarKey {
 			canSort:         !sel.rows && e.Doc.CanSortTable(sel.id),
 			hasHeader:       document.TableHasHeader(table),
 			hasHeaderCol:    document.TableHasHeaderCol(table),
-			tableStyle:      document.NormalizeTableStyle(table.TableStyle),
+			tableStyle:      e.effectiveTableStyle(table.TableStyle),
 			hasCustomWidths: document.TableHasCustomSize(table),
 			hasCustomRowH:   tableHasCustomRowHeight(table),
 			style:           e.Engine.CellsStyle(sel.id, lines),
@@ -2242,12 +2243,12 @@ type tableStyleColors struct {
 	stripe          style.Color
 }
 
-func tableCornerRadius(ts string) float32 {
+func tableCornerRadius(ts string, pg Page) float32 {
 	switch document.NormalizeTableStyle(ts) {
 	case document.TableStyleHorizontal, document.TableStyleThreeLine:
 		return 0
 	default:
-		return 8
+		return pg.CornerRadius(8)
 	}
 }
 
@@ -2359,18 +2360,18 @@ func (e *Editor) paintTableOuterFrame(p *ui.Painter, r ui.Rect, d decoration, t 
 		p.Line(r.X, r.Y+1, r.X+r.W, r.Y+1, 2, pal.threeStrong)
 		p.Line(r.X, r.Y+r.H-1, r.X+r.W, r.Y+r.H-1, 2, pal.threeStrong)
 	default:
-		p.Border(r, pal.line, 1, 8)
+		p.Border(r, pal.line, 1, e.page.CornerRadius(8))
 	}
 }
 
 func (e *Editor) tableStyleButton(surface ui.Element, prefix, tableID, cur string) {
 	c := ui.Current()
-	cur = document.NormalizeTableStyle(cur)
+	cur = e.effectiveTableStyle(cur)
 	was := e.tableStyleOpen
 	shown := ui.NewSignal(was)
 	parts := ui.MenuBase(shown)
 	b := parts.Trigger
-	b.Key(prefix+":style").Style(style.Width(34), style.Height(24), style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(e.page.Hover))).Label(i18n.T("表格样式")).Tooltip(i18n.T("表格样式")).KeepFocus()
+	b.Key(prefix+":style").Style(style.Width(34), style.Height(24), style.Radius(e.page.CornerRadius(4)), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(e.page.Hover))).Label(i18n.T("表格样式")).Tooltip(i18n.T("表格样式")).KeepFocus()
 	if was {
 		b.Style(style.Background(e.page.Hover))
 	}
@@ -2378,7 +2379,7 @@ func (e *Editor) tableStyleButton(surface ui.Element, prefix, tableID, cur strin
 	GlassPopupPage(parts, opts, func() Page { return e.page }, nil, nil, func(m *PopupMenu) {
 		for _, item := range tableStyleItems() {
 			GlassCheckMenuItem(m, item.icon, item.label, cur == item.value).OnClick(func() {
-				e.Engine.SetTableStyle(tableID, item.value)
+				e.setTableStyleFromMenu(tableID, item.value)
 				e.sync()
 				e.Focus()
 			})

@@ -414,7 +414,7 @@ func (a *App) gitRemoteModalView() {
 	}
 	const width = 412 - 2*20
 	a.spaceModalWithDismiss("git-remote-modal", &rm.open, a.closeGitRemoteModal, func(t *ui.Theme) {
-		pal, look := gitDialogColors(t, a.look), settingsColors(t, a.look)
+		pal, look := gitDialogColors(t, a.look), a.settingsColors(t, a.look)
 		// The dialog has the color of the space, not that of the settings.
 		look.segTrackBg, look.segTrackRim, look.segThumbBg, look.muted = pal.track, pal.line, pal.thumb, pal.dim
 		fx := newGitFX(a, func(time.Time) {})

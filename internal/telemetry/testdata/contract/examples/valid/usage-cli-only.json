@@ -1,0 +1,12 @@
+{
+  "day": "2026-12-31",
+  "install_id": "7d444840-9dc0-41d1-b245-5ffdce74fad2",
+  "install_kind": "fresh",
+  "app_version": "1.0.3",
+  "os": "linux",
+  "arch": "amd64",
+  "locale": "en",
+  "update_mode": "other",
+  "launches": { "mcp": "1" },
+  "features": { "mcp.call": "21+" }
+}

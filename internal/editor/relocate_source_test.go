@@ -66,6 +66,27 @@ func TestRelocateSourceChangesOnlyAddresses(t *testing.T) {
 	}
 }
 
+func TestRenameInProseKeepsEscapedAliasesBetweenTargets(t *testing.T) {
+	const source = "[[Trip|one \\#A]] \\#Between <!-- keep --> #Real [[长标题#页|two \\#B]] [[Trip|\\#C]]\n"
+	const want = "[[旅行🌴|one \\#A]] \\#Between <!-- keep --> #Real [[X#页|two \\#B]] [[旅行🌴|\\#C]]\n"
+	ed := New(source)
+	ed.RenameInProse(func(text string) string {
+		next, _ := wiki.RenameMany(text, [][2]string{{"Trip", "旅行🌴"}, {"长标题", "X"}})
+		return next
+	})
+	if got := ExportMarkdown(ed.Doc); got != want {
+		t.Fatalf("renamed = %q, want %q", got, want)
+	}
+	ed.Engine.Undo()
+	if got := ExportMarkdown(ed.Doc); got != source {
+		t.Fatalf("undo = %q", got)
+	}
+	ed.Engine.Redo()
+	if got := ExportMarkdown(ed.Doc); got != want {
+		t.Fatalf("redo = %q", got)
+	}
+}
+
 func TestRenameInProseKeepsTheRest(t *testing.T) {
 	source := "* [[Plan]], [site](https://a.example \"Its title\")\n* `[[Plan]]`\n\n<ruby>漢<rt>かん</rt></ruby> [[Plan|p]]\n\n~~~\n[[Plan]]\n~~~\n"
 	ed := New(source)

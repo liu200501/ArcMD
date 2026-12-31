@@ -10,6 +10,7 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -267,10 +268,10 @@ func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, ru
 					continue
 				}
 				// Fallback to literal TeX span if layout failed.
-				ui.Spans([]ui.Span{{
+				ui.Spans(textlayout.KeycapSpans([]ui.Span{{
 					Text:  "$" + run.math + "$",
 					Style: style.Of(style.Font("monospace"), style.FontSize(max(11, fontSize-1.5)*scale), style.TextColor(ink), style.Background(style.Palette.Text.Alpha(0.06)), style.Radius(4)),
-				}}).Key(i)
+				}})).Key(i)
 				runePos += utf8.RuneCountInString(run.math) + 2
 				continue
 			}
@@ -291,7 +292,7 @@ func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, ru
 					style.BaselineShift(4),
 				).Tooltip(run.footnote)
 				pill.Children(func() {
-					ui.Text("["+run.footnote+"]").Style(style.FontSize(max(9.5, fontSize*0.72)*scale), style.FontWeight(600), style.TextColor(style.Palette.Accent), style.NoWrap(true))
+					qaPlainText("["+run.footnote+"]").Style(style.FontSize(max(9.5, fontSize*0.72)*scale), style.FontWeight(600), style.TextColor(style.Palette.Accent), style.NoWrap(true))
 				})
 				runePos++
 				continue
@@ -392,7 +393,7 @@ func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, ru
 					spans = []ui.Span{base}
 					idx += qaRunChars(run)
 				}
-				return spans
+				return textlayout.KeycapSpans(spans)
 			}
 			// MyGo composes the span itself. Keep the glyphs and the link action together.
 			span := ui.Spans(styledSpans).Key(i)
@@ -411,6 +412,12 @@ func (a *App) qaMarkdownText(key, spaceID string, s *qaSession, turn *qaTurn, ru
 		}
 	}).Key(key).Style(style.FontSize(fontSize*scale), style.LineHeight(1.72), style.LetterSpacing(0.28*scale), style.TextColor(ink)).Selectable()
 	return para
+}
+
+// qaPlainText is ui.Text for words of the assistant in bold or monospace text,
+// where Windows does not find the font of 1️⃣ on its own.
+func qaPlainText(text string) ui.Element {
+	return ui.Spans(textlayout.KeycapSpans([]ui.Span{{Text: text}}))
 }
 
 func qaWebLink(raw string) bool {
@@ -643,7 +650,7 @@ func qaMarkdownCode(b *qaBlock, reading qaReadingStyle) {
 					if empty {
 						ui.Text(i18n.T("空代码块")).Style(style.FontSize(12*reading.scale), style.TextColor(pg.Placeholder), style.SingleLine(true))
 					} else {
-						ui.Text(previewLine).Style(style.Font("monospace"), style.MinWidth(0), style.Shrink(1), style.FontSize(12*reading.scale), style.TextColor(pg.CodeCard.HeaderMuted), style.SingleLine(true))
+						qaPlainText(previewLine).Style(style.Font("monospace"), style.MinWidth(0), style.Shrink(1), style.FontSize(12*reading.scale), style.TextColor(pg.CodeCard.HeaderMuted), style.SingleLine(true))
 					}
 				})
 				preview.OnClick(func() {

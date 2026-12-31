@@ -35,7 +35,7 @@ func mapCodePreviewLayout(text, language string, pg Page, limit float32) mapCode
 
 func mapCodeLayoutBounded(text, language string, pg Page, limit float32) (*textlayout.TextLayout, float32, float32) {
 	font := textlayout.Font{Family: "monospace", Size: 12, LineHeight: 1.25}
-	spans := codeSpansFor("", language, strings.ReplaceAll(text, "\t", "    "), pg, nil)
+	spans := CodeSpansFor(language, strings.ReplaceAll(text, "\t", "    "), pg)
 
 	l := textlayout.ShapeRichText(spans, font.Style(), limit)
 	_, h := l.Size()

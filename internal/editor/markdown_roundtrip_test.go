@@ -365,6 +365,23 @@ func TestWikilinksTagsAndBracketsRoundTripCleanly(t *testing.T) {
 	}
 }
 
+func TestWikilinkAliasEscapesSurviveRenameAndExport(t *testing.T) {
+	for _, target := range []string{"Holiday", "Tour", "旅行"} {
+		t.Run(target, func(t *testing.T) {
+			ed := New("[[Trip|Shown \\#Alias and #Real]]\n")
+			if !ed.RenameInProse(func(s string) string {
+				return strings.Replace(s, "Trip", target, 1)
+			}) {
+				t.Fatal("RenameInProse did not report a change")
+			}
+			want := "[[" + target + "|Shown \\#Alias and #Real]]\n"
+			if got := ExportMarkdown(ed.Doc); got != want {
+				t.Fatalf("export = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestBlockSemanticHashMatchesSemanticsAndLargeExport(t *testing.T) {
 	pairs := [][2]*document.Block{
 		{

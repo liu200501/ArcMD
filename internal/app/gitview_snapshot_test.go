@@ -55,7 +55,44 @@ var gitShots = []gitShot{
 		d.tt.RightClickAt(d.spot("Ideas"))
 		d.settle()
 	}},
-	{"askpull", newGitDemo, func(d *gitDemo) { d.changes(3); d.named(); d.show(); d.a.gitPull(); d.settle() }},
+	{"askpull", newGitDemo, func(d *gitDemo) { d.changes(3); d.named(); d.show(); d.askToCommit(); d.settle() }},
+	{"pulled", newGitDemo, func(d *gitDemo) { d.pulled("Welcome.md"); d.a.gitPull(); settleGit(d.tt) }},
+	{"pulljoined", newGitDemo, func(d *gitDemo) { d.pulled(gitDemoMinutes); d.a.gitPull(); settleGit(d.tt) }},
+	{"pullconf", newGitDemo, func(d *gitDemo) { d.changes(3); d.push(); d.theirs(); d.show(); d.pull() }},
+	{"pullconfact", newGitDemo, func(d *gitDemo) {
+		d.changes(3)
+		d.push()
+		d.theirs()
+		d.a.gitPanel.activity = true
+		d.show()
+		d.pull()
+	}},
+	{"pullpage", newGitDemo, func(d *gitDemo) {
+		d.changes(3)
+		d.push()
+		d.theirs()
+		d.show()
+		d.pull()
+		d.a.gitResolve(gitDemoMinutes)
+		settleMerge(d.tt)
+	}},
+	{"pullone", newGitDemo, func(d *gitDemo) { d.twoSteps() }},
+	{"pullaside", newGitDemo, func(d *gitDemo) {
+		d.twoSteps()
+		d.a.gitReview(d.repoRel(gitDemoMinutes), d.a.gitPanel.snap.PendingMerge.Work)
+		settleMerge(d.tt)
+	}},
+	{"pulltwo", newGitDemo, func(d *gitDemo) {
+		d.twoSteps()
+		d.a.gitResolve(gitDemoPicture)
+		settleMerge(d.tt)
+		d.must(d.tt.Click("采用远端"))
+		settleGit(d.tt)
+	}},
+	{"pullundone", newGitDemo, func(d *gitDemo) {
+		d.twoSteps()
+		d.inTerminal()
+	}},
 	{"askback", newGitDemo, func(d *gitDemo) {
 		d.changes(3)
 		d.named()

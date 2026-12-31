@@ -148,3 +148,33 @@ func TestGroupedCodeRoundTrip(t *testing.T) {
 		t.Fatalf("code changed on reload: %q", out)
 	}
 }
+
+func TestGroupedTextColors(t *testing.T) {
+	for _, kind := range []string{"callout", "quote"} {
+		t.Run(kind, func(t *testing.T) {
+			e, tt := newTester("MMMMMMMM\n\nMMMMMMMM")
+			focus(e, tt)
+			e.SetSelection(0, e.Len())
+			e.SetBlockKind(kind, 0)
+			e.SetSelection(9, e.Len())
+			color := "red"
+			e.Engine.SetTextColor(&color, nil)
+			e.SetSelection(e.Len(), e.Len())
+			tt.Frame()
+			if len(e.rows) != 2 {
+				t.Fatalf("got %d rows, want 2", len(e.rows))
+			}
+			want := e.cacheTheme.Text
+			if kind == "quote" {
+				want = e.page.Caption
+			}
+			img := tt.Image()
+			if countAccentPixelsTol(img, e.rows[0].rect, want, 8) == 0 {
+				t.Errorf("default text did not use %v", want)
+			}
+			if countAccentPixelsTol(img, e.rows[1].rect, e.page.TextColors[color], 8) == 0 {
+				t.Error("explicit red text lost its color")
+			}
+		})
+	}
+}

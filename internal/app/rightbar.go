@@ -20,11 +20,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// rightbarState is the right-side panel: full-text search, the open
-// document's outline, and its backlinks, each a tab.
+// rightbarState is the single unified right sidebar. It aggregates full-text
+// search, outline, backlinks, comments, the assistant, version control and the
+// changes page as tabs over the same panel.
 type rightbarState struct {
 	open  bool
-	tab   string // "search", "outline", "backlinks"
+	tab   string // "search", "outline", "backlinks", "comments", "ask", "git", "cloud"
 	shown float32
 	width float32
 	// dragging is a live press on the panel's left edge; dragOriginX and
@@ -75,21 +76,159 @@ const (
 	rightbarNudge float32 = 16
 )
 
-func (a *App) toggleRightbar() {
-	a.rightbar.open = !a.rightbar.open
-	if a.rightbar.open {
-		if a.rightbar.tab == "" {
-			a.rightbar.tab = "search"
-		}
-		a.rightbar.focus = a.rightbar.tab == "search"
+func rightbarTabValid(tab string) bool {
+	switch tab {
+	case "search", "outline", "backlinks", "comments", "ask", "git", "cloud":
+		return true
+	default:
+		return false
 	}
+}
+
+// deactivateRightbarTab clears the state owned by a tab when the sidebar hands
+// its slot to another page or closes.
+func (a *App) deactivateRightbarTab(tab string) {
+	switch tab {
+	case "ask":
+		a.qa.open = false
+	case "comments":
+		if a.doc != nil {
+			a.doc.commentsOpen = false
+			a.doc.commentsPopoverOpen = false
+			a.doc.commentsPopoverThreadID = ""
+			a.doc.commentsPopoverBlockID = ""
+		}
+	case "git":
+		if a.gitPanel.open {
+			a.closeGitPanel()
+		}
+	case "cloud":
+		if a.cloud.open {
+			a.closeCloudPanel()
+		}
+	}
+}
+
+func (a *App) closeRightbar() {
+	tab := a.rightbar.tab
+	a.rightbar.open = false
+	a.deactivateRightbarTab(tab)
 	a.modelChanged()
 }
 
-// openRightbarTab opens the panel on a tab.
+// toggleRightbarTab opens a unified tab, or closes the sidebar when that tab is
+// already showing. Every toolbar sidebar button routes through this so they all
+// land on the same aggregated page.
+func (a *App) toggleRightbarTab(tab string) {
+	if !rightbarTabValid(tab) {
+		tab = "search"
+	}
+	if a.rightbar.open && a.rightbar.tab == tab {
+		a.closeRightbar()
+		return
+	}
+	a.openRightbarTab(tab)
+}
+
+func (a *App) toggleRightbar() {
+	if a.rightbar.open {
+		a.closeRightbar()
+		return
+	}
+	tab := a.rightbar.tab
+	if !rightbarTabValid(tab) {
+		tab = "search"
+	}
+	a.openRightbarTab(tab)
+}
+
+// openRightbarTab opens the single right sidebar on a page. All sidebar
+// features live here as tabs now, so opening one closes the old page's state
+// without closing or replacing the shared sidebar itself.
 func (a *App) openRightbarTab(tab string) {
+	if !rightbarTabValid(tab) {
+		tab = "search"
+	}
+	if a.rightbar.open && a.rightbar.tab == tab {
+		a.rightbar.focus = tab == "search"
+		a.modelChanged()
+		return
+	}
+	prev := a.rightbar.tab
+	if !rightbarTabValid(prev) {
+		prev = ""
+	}
+	if prev != "" && prev != tab && a.rightbar.open {
+		a.deactivateRightbarTab(prev)
+	}
+	a.leaveToSidePanel()
 	a.rightbar.open = true
 	a.rightbar.tab = tab
+	switch tab {
+	case "ask":
+		if a.gitPanel.open {
+			a.closeGitPanel()
+		}
+		if a.cloud.open {
+			a.closeCloudPanel()
+		}
+		if a.doc != nil {
+			a.doc.commentsOpen = false
+			a.doc.commentsPopoverOpen = false
+		}
+		a.qa.open = true
+		a.qa.focusInput = true
+	case "comments":
+		if a.gitPanel.open {
+			a.closeGitPanel()
+		}
+		if a.cloud.open {
+			a.closeCloudPanel()
+		}
+		a.qa.open = false
+		if d := a.doc; d != nil && d.supportsComments() {
+			d.commentsOpen = true
+			d.commentsPopoverOpen = false
+			d.commentsPopoverThreadID = ""
+			d.commentsPopoverBlockID = ""
+			if d.commentsFilter == "" {
+				d.commentsFilter = "open"
+			}
+		}
+	case "git":
+		a.qa.open = false
+		if a.doc != nil {
+			a.doc.commentsOpen = false
+		}
+		if a.cloud.open {
+			a.closeCloudPanel()
+		}
+		if a.gitRoot() != "" || a.state.ActiveSpace() != nil {
+			a.openGitPanel()
+		}
+	case "cloud":
+		a.qa.open = false
+		if a.doc != nil {
+			a.doc.commentsOpen = false
+		}
+		if a.gitPanel.open {
+			a.closeGitPanel()
+		}
+		if a.state.ActiveSpace() != nil && !a.cfg.Phone {
+			a.openCloudPanel()
+		}
+	default:
+		a.qa.open = false
+		if a.doc != nil {
+			a.doc.commentsOpen = false
+		}
+		if a.gitPanel.open {
+			a.closeGitPanel()
+		}
+		if a.cloud.open {
+			a.closeCloudPanel()
+		}
+	}
 	a.rightbar.focus = tab == "search"
 	a.modelChanged()
 }
@@ -100,12 +239,11 @@ func (a *App) searchInFolder(sp *space.Space, rel string) {
 	if sp == nil {
 		return
 	}
-	a.rightbar.open = true
-	a.rightbar.tab = "search"
 	a.rightbar.allSpaces = false
 	a.rightbar.folder = rel
 	a.rightbar.query = ""
 	a.rightbar.resultsKey = ""
+	a.openRightbarTab("search")
 	a.rightbar.focus = true
 	a.modelChanged()
 }
@@ -651,9 +789,8 @@ func (a *App) rightbarView(targetW, shown func() float32) {
 				ui.DynamicOn(func() string { a.watchModel(); return a.rightbar.tab }, func(string) {
 					a.rightbarTabs(t)
 				})
-				ui.Spacer()
 				closeBtn := ui.Box().Role(ui.RoleButton).Key("rightbar-close").Focusable().Label(i18n.T("关闭侧栏")).Tooltip(i18n.T("关闭侧栏"))
-				closeBtn.Style(style.Width(26), style.Height(26), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(look.hover)))
+				closeBtn.Style(style.Width(26), style.Height(26), style.NoShrink(true), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(look.hover)))
 				closeBtn.Children(func() {
 					ui.Icon(iconX).Style(style.FontSize(15), style.TextColor(look.muted))
 				})
@@ -666,10 +803,86 @@ func (a *App) rightbarView(targetW, shown func() float32) {
 					a.rightbarOutline()
 				case "backlinks":
 					a.rightbarBacklinks()
+				case "comments":
+					a.rightbarCommentsPage()
+				case "ask":
+					a.rightbarAskPage()
+				case "git":
+					a.rightbarSidePage(sideGit, targetW, shown)
+				case "cloud":
+					a.rightbarSidePage(sideCloud, targetW, shown)
 				default:
 					a.rightbarSearch()
 				}
 			})
+		})
+	})
+}
+
+func (a *App) rightbarEmptyPage(msg string) {
+	ui.Box().Style(style.Grow(1), style.MinHeight(0), style.Align(style.Center), style.Justify(style.Center), style.Padding(24)).Children(func() {
+		ui.Text(msg).Style(style.FontSize(12.5), style.TextColor(style.Palette.TextMuted), style.TextAlign(style.Center))
+	})
+}
+
+func (a *App) rightbarCommentsPage() {
+	d := a.doc
+	if d == nil || !d.supportsComments() {
+		a.rightbarEmptyPage(i18n.T("当前文档没有批注"))
+		return
+	}
+	a.commentsPageColumn(d, nil, nil, a.closeRightbar, true)
+}
+
+func (a *App) rightbarAskPage() {
+	sp := a.state.ActiveSpace()
+	if sp == nil {
+		a.rightbarEmptyPage(i18n.T("没有打开的空间"))
+		return
+	}
+	a.qaPageColumn(sp.ID, sp.Name, nil, nil, a.closeRightbar, true)
+}
+
+func (a *App) rightbarSidePage(kind sideKind, targetW, shown func() float32) {
+	if kind == sideGit && a.gitRoot() == "" && a.state.ActiveSpace() == nil {
+		a.rightbarEmptyPage(i18n.T("当前没有可用的 Git 仓库"))
+		return
+	}
+	if kind == sideCloud && (a.state.ActiveSpace() == nil || a.cfg.Phone) {
+		a.rightbarEmptyPage(i18n.T("当前没有可同步的空间"))
+		return
+	}
+	key := "git"
+	if kind == sideCloud {
+		key = "cloud"
+	}
+	w := float32(rightbarWidth)
+	if targetW != nil {
+		if tw := targetW(); tw > 0 {
+			w = tw
+		}
+	}
+	w = max(120, w-14)
+	h := max(120, ui.Current().Size().Get().Height-140)
+	modelView(a, a.currentShade, func() {
+		f := a.newEmbeddedSideFrame(kind, w, h)
+		l := &sideLayout{f: f, embedded: true}
+		layer := ui.Box().Key("rightbar-side-"+key).Style(style.Grow(1), style.MinHeight(0), style.MinWidth(0), style.Overflow(style.Clip))
+		l.layer = layer
+		layer.Children(func() {
+			pal := gitColors(a.paperDark)
+			if kind == sideCloud {
+				a.cloudView(l, pal)
+			} else {
+				a.gitView(l, pal)
+			}
+			l.ask = ui.Box().Key("rightbar-side-ask-" + key).PassThrough(true)
+			a.gitQuestionPopup(l)
+		})
+		layer.Placer(embeddedSidePlacer{l: l})
+		l.loop = ui.OnFrame(func(ui.Frame) bool {
+			layer.Relayout()
+			return l.moving()
 		})
 	})
 }
@@ -680,12 +893,21 @@ func (a *App) rightbarTabs(t *ui.Theme) {
 		{"search", i18n.T("搜索")},
 		{"outline", i18n.T("大纲")},
 		{"backlinks", i18n.T("反向链接")},
+		{"comments", i18n.T("批注")},
+		{"ask", i18n.T("问答")},
+		{"git", i18n.T("版本控制")},
+		{"cloud", i18n.T("变更")},
 	}
-	ui.Row().Style(style.Gap(2), style.Align(style.Center)).Children(func() {
+	row := ui.Row().Key("rightbar-tabs").Style(
+		style.Gap(2), style.Align(style.Center),
+		style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(26),
+		style.Overflow(style.Clip),
+	)
+	row.Children(func() {
 		for _, tab := range tabs {
 			id := tab.id
 			active := a.rightbar.tab == id
-			b := ui.ButtonBase().Key("rightbar-tab:"+id).Style(style.Height(26), style.Padding(0, 9), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(tab.label)
+			b := ui.ButtonBase().Key("rightbar-tab:"+id).Style(style.Height(26), style.Padding(0, 8), style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Shrink(1), style.MinWidth(0), style.Overflow(style.Clip)).Label(tab.label).Tooltip(tab.label)
 			if active {
 				b.Style(style.Background(look.active))
 			} else {
@@ -701,12 +923,10 @@ func (a *App) rightbarTabs(t *ui.Theme) {
 						return 600
 					}
 					return 500
-				}()), style.TextColor(ink), style.NoWrap(true))
+				}()), style.TextColor(ink), style.SingleLine(true), style.MinWidth(0), style.Shrink(1))
 			})
 			b.OnClick(func() {
-				a.rightbar.tab = id
-				a.rightbar.focus = id == "search"
-				a.modelChanged()
+				a.openRightbarTab(id)
 			})
 		}
 	})

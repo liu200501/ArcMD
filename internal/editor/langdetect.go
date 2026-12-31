@@ -249,18 +249,42 @@ func guessCodeLanguage(text string) string {
 	return best
 }
 
-// autoDetectCodeLanguage gives code block id a fence language when it has
-// none yet and its text looks like a known language. A language the reader
-// picked by hand is never replaced.
+// autoDetectCodeLanguage detects a code block's language from its current
+// text. It only replaces a language that was itself detected automatically;
+// one picked by hand is never overwritten. Detection runs again after a large
+// replacement (select-all paste, replacing a snippet), so JSON replaced by
+// Python becomes python instead of keeping the old empty-only result.
 func (e *Editor) autoDetectCodeLanguage(id string) {
+	e.detectCodeLanguage(id, false)
+}
+
+// autoDetectCodeLanguageForce re-detects after a whole-snippet paste or
+// replacement, replacing even a language picked by hand or inherited from an
+// earlier paste.
+func (e *Editor) autoDetectCodeLanguageForce(id string) {
+	e.detectCodeLanguage(id, true)
+}
+
+func (e *Editor) detectCodeLanguage(id string, force bool) {
 	if e.ReadOnly || id == "" {
 		return
 	}
 	b := e.blockByID(id)
-	if b == nil || b.Kind != "code" || b.Language != "" {
+	if b == nil || b.Kind != "code" {
 		return
 	}
-	if lang := guessCodeLanguage(b.Text()); lang != "" {
+	if b.Language != "" && !force && !e.autoCodeLangs[id] {
+		return
+	}
+	lang := guessCodeLanguage(b.Text())
+	if lang == "" {
+		return
+	}
+	if lang != b.Language {
 		e.Engine.SetLanguage(id, lang)
 	}
+	if e.autoCodeLangs == nil {
+		e.autoCodeLangs = map[string]bool{}
+	}
+	e.autoCodeLangs[id] = true
 }

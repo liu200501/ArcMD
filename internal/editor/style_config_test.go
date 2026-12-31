@@ -310,8 +310,8 @@ func TestQuickActionsAndCustomizeToolbarMenu(t *testing.T) {
 	assertSingleUndo("InsertToggleBlock", "# 标题", func(e *Editor) {
 		e.InsertToggleBlock()
 	}, func(e *Editor) {
-		if len(e.Doc.Blocks) < 3 || e.Doc.Blocks[1].Kind != "toggle" || e.Doc.Blocks[2].Indent != 1 {
-			t.Fatalf("expected open toggle with indented child below H1, got %+v", e.Doc.Blocks)
+		if len(e.Doc.Blocks) != 2 || e.Doc.Blocks[1].Kind != "toggle" || len(e.Doc.Blocks[1].Children) != 1 || e.Doc.Blocks[1].Children[0].Indent != 0 {
+			t.Fatalf("expected open toggle with child below H1, got %+v", e.Doc.Blocks)
 		}
 	})
 
@@ -389,9 +389,9 @@ func TestQuickActionsAndCustomizeToolbarMenu(t *testing.T) {
 		t.Fatalf("second ToggleQuickAnnotation did not clear annotation: %+v", ed.Doc.Blocks[0].Runs[0].Style)
 	}
 
-	// More menu ("更多格式") exposes "自定义工具栏…" and invokes OnCustomizeToolbar.
-	if err := tt.Click("更多格式"); err != nil {
-		t.Fatalf("click 更多格式: %v", err)
+	// More menu ("格式") exposes "自定义工具栏…" and invokes OnCustomizeToolbar.
+	if err := tt.Click("格式"); err != nil {
+		t.Fatalf("click 格式: %v", err)
 	}
 	if err := uitest.ChooseMenuItem(tt, "自定义工具栏…"); err != nil {
 		t.Fatalf("choose 自定义工具栏… from menu %v: %v", uitest.Menu(tt), err)
@@ -399,5 +399,180 @@ func TestQuickActionsAndCustomizeToolbarMenu(t *testing.T) {
 	tt.Frame()
 	if !customizeCalled {
 		t.Fatal("OnCustomizeToolbar callback was not invoked")
+	}
+}
+
+func TestStyleConfigRadiusTextAlignAndTableStyle(t *testing.T) {
+	zero := float32(0)
+	theme := ui.LightTheme()
+	base := pageOf(Page{}, theme)
+
+	for i, mutate := range []func(*Page){
+		func(p *Page) { r := float32(0); p.Radius = &r },
+		func(p *Page) { p.TextAlign = "justify" },
+		func(p *Page) { p.TableStyle = document.TableStyleThreeLine },
+	} {
+		p := clonePage(base)
+		mutate(&p)
+		if samePage(base, p) {
+			t.Fatalf("mutation %d ignored by samePage", i)
+		}
+		if !samePage(p, clonePage(p)) {
+			t.Fatalf("mutation %d lost by clonePage", i)
+		}
+	}
+
+	pg := Page{
+		Radius:     &zero,
+		TextAlign:  "justify",
+		TableStyle: document.TableStyleThreeLine,
+	}
+	if pg.CornerRadius(12) != 0 || pg.CornerRadius(8) != 0 || pg.CornerRadius(4) != 0 {
+		t.Fatalf("expected CornerRadius to return 0 when Radius=0")
+	}
+	four := float32(4)
+	if (Page{Radius: &four}).CornerRadius(12) != 4 || (Page{Radius: &four}).CornerRadius(2) != 2 {
+		t.Fatalf("expected CornerRadius to cap at min(def, override)")
+	}
+	if (Page{}).CornerRadius(12) != 12 {
+		t.Fatalf("expected nil Radius to preserve built-in radius")
+	}
+
+	md := "# 标题保持左对齐\n\n" +
+		"Keep a copy of this folder on your device so changes sync automatically across every workspace.\n\n" +
+		"单行段落\n\n" +
+		"显式左对齐段落\n\n" +
+		"- 列表项保持两端对齐设置\n\n" +
+		"```go\nfmt.Println(\"code\")\n```\n\n" +
+		"| A | B |\n| --- | --- |\n| 1 | 2 |\n\n" +
+		"| C | D |\n| --- | --- |\n| 3 | 4 |\n"
+	ed := FromDocument(ImportMarkdown(md))
+	ed.Engine.FocusBlock(ed.Doc.Blocks[3].ID)
+	ed.Engine.Align("left")
+	ed.layout(Options{Width: 460, Theme: theme, FontSize: 16, Page: pg})
+
+	// Heading, code, explicit left stay non-justified; prose paragraphs/list inherit justify.
+	headingBlk := ed.Doc.Blocks[0]
+	paraBlk := ed.Doc.Blocks[1]
+	singleBlk := ed.Doc.Blocks[2]
+	leftBlk := ed.Doc.Blocks[3]
+	listBlk := ed.Doc.Blocks[4]
+	codeBlk := ed.Doc.Blocks[5]
+	tblDefault := ed.Doc.Blocks[6]
+	tblGrid := ed.Doc.Blocks[7]
+
+	if got := ed.effectiveBlockAlign(headingBlk, false); got != "" {
+		t.Fatalf("heading should ignore default TextAlign, got %q", got)
+	}
+	if got := ed.effectiveBlockAlign(codeBlk, false); got != "" {
+		t.Fatalf("code block should ignore default TextAlign, got %q", got)
+	}
+	if got := ed.effectiveBlockAlign(leftBlk, false); got != "left" {
+		t.Fatalf("explicit left should override default TextAlign, got %q", got)
+	}
+	if got := ed.effectiveBlockAlign(paraBlk, false); got != "justify" {
+		t.Fatalf("paragraph should inherit justify, got %q", got)
+	}
+	if got := ed.effectiveBlockAlign(listBlk, false); got != "justify" {
+		t.Fatalf("list item should inherit justify, got %q", got)
+	}
+
+	// Verify multi-line justify stretches non-last lines and leaves last/single lines left-aligned.
+	paraRow := ed.rows[ed.rowIDs[paraBlk.ID]]
+	lines := paraRow.layout.Lines()
+	if len(lines) < 2 {
+		t.Fatalf("expected wrapped paragraph lines, got %d", len(lines))
+	}
+	shapeW := ed.bodyWidth()
+	if end0 := lines[0].Rect.X + lines[0].Rect.W; end0 < shapeW-1.5 {
+		t.Fatalf("justified first line right edge = %v; want ~%v", end0, shapeW)
+	}
+	last := lines[len(lines)-1]
+	if last.Rect.X != 0 || last.Rect.W >= shapeW-1.5 {
+		t.Fatalf("last line should remain left-aligned, got X=%v W=%v shapeW=%v", last.Rect.X, last.Rect.W, shapeW)
+	}
+	singleLines := ed.rows[ed.rowIDs[singleBlk.ID]].layout.Lines()
+	if len(singleLines) != 1 || singleLines[0].Rect.X != 0 || singleLines[0].Rect.W >= shapeW-1.5 {
+		t.Fatalf("single line should remain left-aligned, got %+v", singleLines)
+	}
+
+	// Default table inherits three-line; menu override to "默认网格" persists explicit "grid".
+	if got := ed.effectiveTableStyle(tblDefault.TableStyle); got != document.TableStyleThreeLine {
+		t.Fatalf("default table style = %q; want three-line", got)
+	}
+	ed.setTableStyleFromMenu(tblGrid.ID, document.TableStyleDefault)
+	if tblGrid.TableStyle != document.TableStyleGrid {
+		t.Fatalf("menu default grid override stored %q; want grid", tblGrid.TableStyle)
+	}
+	if got := ed.effectiveTableStyle(tblGrid.TableStyle); got != document.TableStyleDefault {
+		t.Fatalf("explicit grid table effective style = %q; want default", got)
+	}
+
+	// Markdown round-trip preserves explicit grid override without polluting default table.
+	exportedMD := ExportMarkdown(ed.Doc)
+	if !strings.Contains(exportedMD, `data-style="grid"`) {
+		t.Fatalf("exported Markdown missing data-style=\"grid\":\n%s", exportedMD)
+	}
+	reloaded := ImportMarkdown(exportedMD)
+	if reloaded.Blocks[7].TableStyle != document.TableStyleGrid {
+		t.Fatalf("reloaded table lost explicit grid style: %+v", reloaded.Blocks[7])
+	}
+
+	// HTML export applies default justify (not heading/code/explicit left) and effective tableStyle.
+	htmlTheme := HTMLTheme{
+		Light: HTMLStyle{Theme: theme, Page: pageOf(pg, theme)},
+		Dark:  HTMLStyle{Theme: ui.DarkTheme(), Page: pageOf(pg, ui.DarkTheme())},
+	}
+	htmlOut := ExportHTMLPage(ed.Doc, htmlTheme)
+	for _, want := range []string{
+		`<h1>标题保持左对齐</h1>`,
+		`<p style="text-align:justify">Keep a copy`,
+		`<li style="text-align:justify">列表项保持两端对齐设置</li>`,
+		`<p>显式左对齐段落</p>`,
+		`<table data-style="three-line">`,
+		`<table>`,
+	} {
+		if !strings.Contains(htmlOut, want) {
+			t.Fatalf("ExportHTMLPage missing %q:\n%s", want, htmlOut)
+		}
+	}
+	if strings.Contains(htmlOut, `data-style="grid"`) {
+		t.Fatalf("ExportHTMLPage leaked data-style=\"grid\":\n%s", htmlOut)
+	}
+
+	// Vector PDF export runs cleanly with square corners, justify, and three-line tables.
+	pw := pdf.NewWriter(io.Discard, "issue677")
+	vp := pw.NewVectorPage(595, 842)
+	ed.ExportVectorPage(vp, Options{Width: 794, Theme: theme, Page: pg}, 0, 1000, 0, 1, []float32{0}, 794, 1123, 48)
+
+	// Structured callout containers must not inherit justify onto nested headings.
+	coChildH := document.NewBlock("heading", "提示内标题")
+	coChildH.Level = 2
+	coChildP := document.NewBlock("paragraph", "提示内正文")
+	co := &document.Block{ID: document.NewID(), Kind: "callout", Children: []*document.Block{coChildH, coChildP}}
+	coDoc := &document.Document{Format: "arcmd", Version: document.CurrentVersion, Blocks: []*document.Block{co}}
+	if got := pg.EffectiveBlockAlign(co, false); got != "" {
+		t.Fatalf("structured callout container inherited align %q; want empty", got)
+	}
+	coHTML := ExportHTMLPage(coDoc, htmlTheme)
+	for _, want := range []string{
+		`<blockquote><h2>提示内标题</h2><p style="text-align:justify">提示内正文</p></blockquote>`,
+	} {
+		if !strings.Contains(coHTML, want) {
+			t.Fatalf("structured callout ExportHTMLPage missing %q:\n%s", want, coHTML)
+		}
+	}
+
+	// Table header cells reflect TableHeaderAlign in effectiveLeafAlign.
+	hdrPg := Page{TableHeaderAlign: "center", TableAlign: "left"}
+	hdrEd := FromDocument(ImportMarkdown("| H1 | H2 |\n| --- | --- |\n| v1 | v2 |\n"))
+	hdrEd.layout(Options{Width: 460, Theme: theme, Page: hdrPg})
+	hdrCell := hdrEd.Doc.Blocks[0].Children[0].Children[0]
+	bodyCell := hdrEd.Doc.Blocks[0].Children[1].Children[0]
+	if got := hdrEd.effectiveLeafAlign(hdrCell); got != "center" {
+		t.Fatalf("effectiveLeafAlign(header cell) = %q; want center", got)
+	}
+	if got := hdrEd.effectiveLeafAlign(bodyCell); got != "left" {
+		t.Fatalf("effectiveLeafAlign(body cell) = %q; want left", got)
 	}
 }

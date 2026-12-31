@@ -123,7 +123,7 @@ type imagePairSnapshot struct {
 func (e *Editor) Committed() *document.Document {
 	p, ok := e.pendingImagePair()
 	if !ok {
-		return e.Buffer.Committed()
+		return e.Engine.FoldedSnapshot(e.Buffer.Committed())
 	}
 	if p.image.doc != nil && (p.image.rev == e.Revision() || e.Composing()) {
 		return p.image.doc
@@ -132,13 +132,13 @@ func (e *Editor) Committed() *document.Document {
 	start, runs := e.typedImageRuns(l, p.end+1)
 	if runs == nil {
 		p.image.doc = nil
-		return e.Buffer.Committed()
+		return e.Engine.FoldedSnapshot(e.Buffer.Committed())
 	}
 	comments := document.ShiftComments(l.Block.Comments, start-l.Start, p.end+1-l.Start, 1, runsU16Len(runs))
 	snapshot := e.Doc.Clone()
 	replaceBlockLeafByID(snapshot.Blocks, l.Block.ID, runs, comments)
 	p.image.doc, p.image.rev = snapshot, e.Revision()
-	return snapshot
+	return e.Engine.FoldedSnapshot(snapshot)
 }
 
 func (e *Editor) pendingImagePair() (autoPair, bool) {

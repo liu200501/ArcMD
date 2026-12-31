@@ -14,6 +14,62 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestMouseWheelReversesInShortDocument(t *testing.T) {
+	e, tt := newTester(strings.Repeat("A line of text.\n\n", 60))
+	at := ui.Point{X: 350, Y: 290}
+	tt.MoveTo(at)
+	tt.Scroll(at, 0, 500)
+	tt.Advance(time.Second)
+	rev, layout := e.mount.revision.Peek(), e.rowsLaid
+	// Reverse while the preceding notches are still moving the page.
+	// Each turn starts at the visible row, discarding the old destination.
+	const notch = 99
+	var from float32
+	for _, dy := range []float32{notch, notch, notch, -notch, -notch, notch} {
+		from = e.Scroll.Y()
+		tt.Wheel(at, 0, dy, false, 0)
+		if step := e.Scroll.Y() - from; step*dy <= 0 || abs32(step) >= notch {
+			t.Fatalf("wheel %v at %v moved %v on its first frame", dy, from, step)
+		}
+	}
+	tt.Advance(time.Second)
+	if y := e.Scroll.Y(); abs32(y-(from+notch)) > 1 {
+		t.Fatalf("last reversal from %v settled at %v, want %v", from, y, from+notch)
+	}
+	if e.mount.revision.Peek() != rev || e.rowsLaid != layout {
+		t.Fatal("scrolling plain paragraphs invalidated the editor or repeated layout")
+	}
+}
+
+func TestMouseWheelSlowsIntoDocumentEdges(t *testing.T) {
+	e, tt := newTester(strings.Repeat("A line of text.\n\n", 60))
+	at := ui.Point{X: 350, Y: 290}
+	tt.MoveTo(at)
+	// A default Windows notch is three lines of 33 DIP. With only half
+	// a notch left, the glide should ease over the remaining distance.
+	const notch = 99
+	for _, dy := range []float32{notch, -notch} {
+		edge := e.Scroll.MaxY()
+		if dy < 0 {
+			edge = 0
+		}
+		start := edge - dy/2
+		tt.Scroll(at, 0, start-e.Scroll.Y())
+		tt.Advance(time.Second)
+		tt.Wheel(at, 0, dy, false, 0)
+		first := e.Scroll.Y()
+		tt.Frame()
+		second := e.Scroll.Y()
+		if (first-start)*dy <= 0 || (second-first)*dy <= 0 || (edge-second)*dy <= 0 {
+			t.Errorf("wheel from %v to %v stopped abruptly: first frames %v, %v", start, edge, first, second)
+		}
+		tt.Advance(time.Second)
+		if y := e.Scroll.Y(); y != edge {
+			t.Errorf("wheel settled at %v, want %v", y, edge)
+		}
+	}
+}
+
 func TestMouseWheelLeavesDocumentEdges(t *testing.T) {
 	for _, pages := range []struct {
 		name       string

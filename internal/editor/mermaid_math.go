@@ -59,11 +59,13 @@ func shapeMermaidLabel(text string, size float32, bold bool, align int, maxW flo
 	}
 	baseStyle := style.Of(style.Font(mermaid.FontFamily), style.FontSize(size), style.FontWeight(weight))
 	textStyle := style.Of(style.FontSize(size), style.FontWeight(style.Weight(weight)))
-	shape := ui.TextShape{Width: maxW, Align: shapeAlign}
+	shape := func(spans []ui.Span) *textlayout.TextLayout {
+		return textlayout.ShapeRichTextWith(textlayout.KeycapSpans(spans), baseStyle, ui.TextShape{Width: maxW, Align: shapeAlign})
+	}
 
 	spans := mermaid.ScanMathSpans(text)
 	if len(spans) == 0 {
-		l := textlayout.ShapeRichTextWith([]ui.Span{{Text: text, Style: textStyle}}, baseStyle, shape)
+		l := shape([]ui.Span{{Text: text, Style: textStyle}})
 		return &mermaidLabel{layout: l, visibleText: text}
 	}
 
@@ -129,7 +131,7 @@ func shapeMermaidLabel(text string, size float32, bold bool, align int, maxW flo
 		pos = sp.End
 	}
 	if len(objs) == 0 {
-		l := textlayout.ShapeRichTextWith([]ui.Span{{Text: text, Style: textStyle}}, baseStyle, shape)
+		l := shape([]ui.Span{{Text: text, Style: textStyle}})
 		return &mermaidLabel{layout: l, visibleText: text}
 	}
 	if pos < len(text) {
@@ -138,7 +140,7 @@ func shapeMermaidLabel(text string, size float32, bold bool, align int, maxW flo
 		vis.WriteString(seg)
 	}
 
-	l := textlayout.ShapeRichTextWith(uiSpans, baseStyle, shape)
+	l := shape(uiSpans)
 	for _, ro := range l.Objects() {
 		for i := range objs {
 			if ro.Index == objs[i].index {

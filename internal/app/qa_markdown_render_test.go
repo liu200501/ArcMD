@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/acp"
+	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown/parser"
 )
 
@@ -699,5 +702,75 @@ func TestQAMarkdownWideTableScrollsInNarrowSidebar(t *testing.T) {
 	settle(tt)
 	if got := qaTextBounds(t, tt, "FirstCol"); got.X != first.X {
 		t.Fatalf("first column moved from %v to %v", first, got)
+	}
+}
+
+// Windows has to be told the font of 1️⃣ where text is not regular. Else it draws
+// the digit and puts a box over it.
+func TestQAKeycapEmojiAreWhole(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows needs the font named")
+	}
+	const keycap = "1\ufe0f\u20e3"
+	a, tt := newTestApp(t)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.SetScale(2)
+	tt.Resize(1100, 1000)
+	a.qaSession(a.state.ActiveSpace().ID).turns = []*qaTurn{{
+		question: "x",
+		answer: strings.ReplaceAll("K regular\n\n**K bold**\n\n`K code`\n\n<kbd>K key</kbd>\n\n## K heading\n\n| K cell |\n| --- |\n| x |\n\n"+
+			"<details><summary>K summary</summary>\n\nx\n\n</details>\n\nx[^Knote]\n\n[^Knote]: x\n\n```\nK folded\n```", "K", keycap),
+	}, {
+		question: "x",
+		running:  true,
+		pendingQuestion: &qaPendingQuestion{
+			parsed:   &acp.ParsedQuestion{Questions: []acp.QuestionItem{{Header: keycap + " header", Question: keycap + " question"}}},
+			selected: [][]string{nil},
+			custom:   []string{""},
+		},
+	}}
+	a.toggleQA()
+	tt.Frame()
+	tt.Frame()
+	if err := tt.Click("折叠代码"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	img := tt.Image()
+	// Only the two sides of the emoji's frame are as high as all of the text. A
+	// box over the digit is no higher than the digit itself and the letters.
+	whole := func(text string) bool {
+		r := qaTextBounds(t, tt, keycap+text)
+		x0, y0, x1, y1 := int(2*r.X), int(2*r.Y), int(2*(r.X+r.W)), int(2*(r.Y+r.H))
+		gray := func(x, y int) int { return int(color.GrayModel.Convert(img.At(x, y)).(color.Gray).Y) }
+		paper, darkest := gray(x1-1, y0), 255
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				darkest = min(darkest, gray(x, y))
+			}
+		}
+		ink := make([]int, x1-x0) // in every column
+		for i := range ink {
+			for y := y0; y < y1; y++ {
+				if gray(x0+i, y) < (paper+darkest)/2 {
+					ink[i]++
+				}
+			}
+		}
+		sides, high := 0, slices.Max(ink)*9/10
+		for i, n := range ink {
+			if n > high && (i == 0 || ink[i-1] <= high) {
+				sides++
+			}
+		}
+		return sides == 2
+	}
+	if !whole(" regular") {
+		t.Skip("no font here has the emoji")
+	}
+	for _, text := range []string{" bold", " code", " key", " heading", " cell", " summary", "note", " folded", " header", " question"} {
+		if !whole(text) {
+			t.Errorf("the emoji in %q is a digit and a box", keycap+text)
+		}
 	}
 }

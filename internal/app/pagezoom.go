@@ -158,11 +158,16 @@ func (a *App) showPageZoomButton(d *document) bool {
 // page zoom differs from 100%, staying hidden at 100% to keep the bar calm.
 func (a *App) pageZoomButton(d *document) ui.Element {
 	c := ui.Current()
-	pct := pageZoomPercent(a.pageZoomFor(d))
+	percent := func() int {
+		a.watchModel()
+		return pageZoomPercent(a.pageZoomFor(d))
+	}
 	t := ui.Untrack(func() *ui.Theme { return c.Theme() })
-	tip := a.withKey(fmt.Sprintf(i18n.T("页面缩放：%d%%"), pct), "zoom-reset")
+	tip := func() string {
+		return a.withKey(fmt.Sprintf(i18n.T("页面缩放：%d%%"), percent()), "zoom-reset")
+	}
 	b := a.menuButton(func(m *editor.PopupMenu) { a.pageZoomMenuFor(d, m) })
-	b.Key("page-zoom").Style(s.Height(28), s.Padding(0, 8, 0, 8), s.Radius(7), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
+	b.Key("page-zoom").Style(s.Height(28), s.Padding(0, 8, 0, 8), s.Radius(a.uiRadius(7)), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
 		Label(i18n.T("页面缩放")).Tooltip(tip)
 	b.Style(s.Hover(s.Background(hoverFill(t))))
 	if !a.inWindow(d) && a.split == nil {
@@ -171,7 +176,7 @@ func (a *App) pageZoomButton(d *document) ui.Element {
 		b.Style(s.Background(s.Palette.Accent.Alpha(.14)))
 	}
 	b.Children(func() {
-		ui.Textf("%d%%", pct).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(s.Palette.Text), s.NoWrap(true))
+		ui.Text(func() string { return fmt.Sprintf("%d%%", percent()) }).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(s.Palette.Text), s.NoWrap(true))
 	})
 	return b
 }

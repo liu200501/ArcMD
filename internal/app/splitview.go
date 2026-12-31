@@ -148,14 +148,15 @@ func (a *App) splitLayout(s *splitGroup, bar ui.TitleBar, caption float32) {
 func (a *App) splitPaneView(s *splitGroup, pane *splitPane, index int, width func() float32, caption float32) {
 	c := ui.Current()
 	d := pane.doc
-	card := ui.Themed(func() *ui.Theme { a.watchModel(); return a.documentTheme(a.paperDark) }).Key("card").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Radius(10), style.Overflow(style.Clip)).Label(fmt.Sprintf(i18n.T("分屏 %d"), index+1))
+	card := ui.Themed(func() *ui.Theme { a.watchModel(); return a.documentTheme(a.paperDark) }).Key("card").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip)).Label(fmt.Sprintf(i18n.T("分屏 %d"), index+1))
 	card.Style(style.Dynamic(func() style.Attr {
 		a.watchModel()
 		t := spaceTheme(a.baseTheme(c), a.look)
+		rad := a.uiRadius(10)
 		if d == nil {
-			return style.Of(style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 4, Spread: 0, Color: cardShadow(t)}), style.Background(splitEmpty(t)))
+			return style.Of(style.Radius(rad), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 4, Spread: 0, Color: cardShadow(t)}), style.Background(splitEmpty(t)))
 		}
-		return style.Of(style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 4, Spread: 0, Color: cardShadow(t)}))
+		return style.Of(style.Radius(rad), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 4, Spread: 0, Color: cardShadow(t)}))
 	}))
 	a.splitDropTargetFor(card, index)
 	card.Children(func() {
@@ -178,7 +179,7 @@ func (a *App) splitPaneView(s *splitGroup, pane *splitPane, index int, width fun
 			w := rawW - caption
 			k := barState{
 				wide: w >= 260, icon: w >= 325, format: w >= 480, at: pane.at, history: len(pane.history),
-				options: a.optionsRevision, width: int(rawW), dark: a.look.Dark, darkness: int(a.look.darkness*100 + 0.5), paperDark: a.paperDark,
+				options: a.toolbarRevision(d), width: int(rawW), dark: a.look.Dark, darkness: int(a.look.darkness*100 + 0.5), paperDark: a.paperDark,
 			}
 			if d != nil {
 				k.rel = d.rel
@@ -211,7 +212,7 @@ func (a *App) splitPaneView(s *splitGroup, pane *splitPane, index int, width fun
 	})
 	card.DrawOver(func(p *ui.Painter, r ui.Rect) {
 		if a.split == s && s.active == index {
-			p.Border(r, splitFocus(spaceTheme(a.baseTheme(c), a.look)), 2, 10)
+			p.Border(r, splitFocus(spaceTheme(a.baseTheme(c), a.look)), 2, a.uiRadius(10))
 		}
 	})
 }
@@ -241,7 +242,7 @@ func (a *App) paneToolbar(s *splitGroup, pane *splitPane, index int, width, capt
 				run(func() { a.goHistory(1) })
 			})
 		}
-		address := ui.Row().Key("pane-address").Style(style.Grow(1), style.MinWidth(0), style.Height(28), style.Padding(0, 6, 0, 6), style.Gap(6), style.Radius(6), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).Label(fmt.Sprintf(i18n.T("分屏 %d 文档路径"), index+1))
+		address := ui.Row().Key("pane-address").Style(style.Grow(1), style.MinWidth(0), style.Height(28), style.Padding(0, 6, 0, 6), style.Gap(6), style.Radius(a.uiRadius(6)), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleButton).Label(fmt.Sprintf(i18n.T("分屏 %d 文档路径"), index+1))
 		address.Style(style.Hover(style.Background(style.Palette.Text.Alpha(0.05))))
 		address.Children(func() {
 			name := i18n.T("搜索或打开文档…")
@@ -278,7 +279,8 @@ func (a *App) paneToolbar(s *splitGroup, pane *splitPane, index int, width, capt
 		ui.Show(func() bool {
 			return d != nil && full() && width >= 480 && d.loadErr == nil && (!d.source || len(a.activeToolbarItems()) > 0)
 		}, func() {
-			a.documentCornerWidth(d, width)
+			// The pane keeps its navigation, address, options and close controls.
+			a.documentCornerWidth(d, width-216)
 		})
 		ui.Show(full, func() {
 			a.iconMenuButton("options", iconSplit, fmt.Sprintf(i18n.T("分屏 %d 选项"), index+1), i18n.T("分屏选项"), false, func(m *editor.PopupMenu) { a.splitMenu(m, index) }).Style(style.Width(26), style.Height(26))
@@ -454,7 +456,7 @@ func (a *App) splitDivider(s *splitGroup, index int, rect func() ui.Rect, sizes 
 		hb := handle.Bounds()
 		ui.Overlay(func() {
 			scrim := a.pageStyle(a.paperDark)
-			pill := ui.Box().Key(fmt.Sprintf("split-pill-%d", index)).Style(style.Position(style.Absolute), style.Left(hb.X+hb.W/2-38), style.Top(hb.Y+hb.H/2-12), style.Height(24), style.MinWidth(76), style.Padding(0, 8, 0, 8), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Background(scrim.Scrim))
+			pill := ui.Box().Key(fmt.Sprintf("split-pill-%d", index)).Style(style.Position(style.Absolute), style.Left(hb.X+hb.W/2-38), style.Top(hb.Y+hb.H/2-12), style.Height(24), style.MinWidth(76), style.Padding(0, 8, 0, 8), style.Radius(a.uiRadius(6)), style.Align(style.Center), style.Justify(style.Center), style.Background(scrim.Scrim))
 			if snappedNow() {
 				pill.Style(style.BorderWidth(1), style.BorderColor(style.Palette.Accent.Alpha(0.9)))
 			}
@@ -593,7 +595,7 @@ func (a *App) splitSidebarRow(sp *space.Space, live bool) {
 			if p.doc != nil {
 				name = p.doc.title()
 			}
-			cell := ui.Row().Key(fmt.Sprintf("pane:%p", p)).Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(0, 4, 0, 4), style.Gap(4), style.Radius(6), style.Align(style.Center)).Focusable().Role(ui.RoleButton).Label(fmt.Sprintf(i18n.T("打开分屏 %d：%s"), i+1, name)).Tooltip(name)
+			cell := ui.Row().Key(fmt.Sprintf("pane:%p", p)).Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Padding(0, 4, 0, 4), style.Gap(4), style.Radius(a.uiRadius(6)), style.Align(style.Center)).Focusable().Role(ui.RoleButton).Label(fmt.Sprintf(i18n.T("打开分屏 %d：%s"), i+1, name)).Tooltip(name)
 			if live {
 				cell.Style(style.Cursor(style.CursorPointer))
 			}

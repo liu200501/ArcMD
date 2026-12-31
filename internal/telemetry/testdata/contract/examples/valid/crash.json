@@ -1,0 +1,17 @@
+{
+  "crash_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "day": "2026-12-31",
+  "app_version": "1.0.3",
+  "os": "linux",
+  "os_version": "24.04",
+  "arch": "amd64",
+  "display": "wayland",
+  "kind": "panic",
+  "message": "index_out_of_range",
+  "frames": [
+    { "func": "runtime.goPanicIndex", "file": "runtime/panic.go", "line": 115 },
+    { "func": "github.com/Ciao1019/ArcMD/internal/editor.(*Editor).layout", "file": "github.com/Ciao1019/ArcMD/internal/editor/layout.go", "line": 412 },
+    { "func": "github.com/egoist/mygo/ui.(*Window).frame.func1", "file": "github.com/egoist/mygo@v1.0.0-beta.15/ui/window.go", "line": 88 }
+  ],
+  "ops": ["open_doc", "toggle_mindmap"]
+}

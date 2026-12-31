@@ -56,19 +56,36 @@ func (e *Editor) insertItemAfter(prepare func(), item insertion) {
 			e.InsertMermaidQuadrant()
 		case "mermaid-xychart":
 			e.InsertMermaidXYChart()
+		case "mermaid-gitgraph":
+			e.InsertMermaidGitGraph()
+		case "mermaid-mindmap":
+			e.InsertMermaidMindmap()
+		case "mermaid-gantt":
+			e.InsertMermaidGantt()
+		case "mermaid-class":
+			e.InsertMermaidClass()
+		case "mermaid-journey":
+			e.InsertMermaidJourney()
+		case "mermaid-c4":
+			e.InsertMermaidC4()
+		case "mermaid-radar":
+			e.InsertMermaidRadar()
+		case "mermaid-kanban":
+			e.InsertMermaidKanban()
+		case "mermaid-packet":
+			e.InsertMermaidPacket()
 		case "whiteboard":
 			e.InsertWhiteboard()
 		case "toggle":
 			e.Engine.SetKind("toggle", 0)
 			e.Engine.OpenToggle(e.Engine.LeafAt(e.Caret).Block.ID)
 		case "code", "deepseek-code":
-			// The quick-strip DeepSeek icon always makes a DeepSeek card; the
-			// plain code command follows the reader's default code style.
+			// The two slash-menu entries stay distinct: the plain code item
+			// always makes a native code block, the DeepSeek item a DeepSeek
+			// card. The default style setting only applies to ``` fences.
 			e.Engine.SetKind("code", 0)
 			if leaf := e.Engine.LeafAt(e.Caret); leaf.Block != nil && leaf.Block.Kind == "code" {
-				if item.kind == "deepseek-code" || e.defaultCodeDeepSeek {
-					e.Engine.SetDeepSeek(leaf.Block.ID, true)
-				}
+				e.Engine.SetDeepSeek(leaf.Block.ID, item.kind == "deepseek-code")
 				e.autoDetectCodeLanguage(leaf.Block.ID)
 			}
 		default:
@@ -116,20 +133,31 @@ func (e *Editor) insertItemAfter(prepare func(), item insertion) {
 // handle beside each block, and everything from the command bar.
 func (e *Editor) Corner(setReadOnly func(bool)) {
 	ui.Row().Key("page-corner").Style(mygostyle.Gap(2), mygostyle.Align(mygostyle.Center)).Children(func() {
-		// The lock and the format menu keep their places in both modes, so
-		// the toolbar never shifts under the pointer: read-only dims the
-		// format menu rather than taking it away.
-		if !e.ReadOnly {
-			e.moreMenu()
-		} else {
-			toolButton("more", iconFormat, i18n.T("只读时不能修改格式"), false).Disabled(true).Style(mygostyle.Opacity(.4))
-		}
-		icon, tip := e.lockLook()
-		toolButton("reading-lock", icon, tip, e.ReadOnly).OnClick(func() {
-			setReadOnly(!e.ReadOnly)
-		})
+		e.FormatButton()
+		e.ReadOnlyButton(setReadOnly)
 	})
 }
+
+// FormatButton anchors the native format popup to its current position.
+func (e *Editor) FormatButton() {
+	if !e.ReadOnly {
+		e.moreMenu()
+	} else {
+		toolButton("more", iconFormat, i18n.T("只读时不能修改格式"), false).Disabled(true).Style(mygostyle.Opacity(.4))
+	}
+}
+
+// ReadOnlyButton keeps the same lock semantics in every document window.
+func (e *Editor) ReadOnlyButton(setReadOnly func(bool)) {
+	icon, tip := e.lockLook()
+	toolButton("reading-lock", icon, tip, e.ReadOnly).OnClick(func() { setReadOnly(!e.ReadOnly) })
+}
+
+// FormatIcon is shared with the toolbar preview and overflow menu.
+func FormatIcon() *ui.SVG { return iconFormat }
+
+// CustomizeToolbarIcon identifies the same action in both menus.
+func CustomizeToolbarIcon() *ui.SVG { return iconSliders }
 
 func (e *Editor) lockLook() (icon *ui.SVG, tip string) {
 	if e.ReadOnly {
@@ -142,7 +170,7 @@ func (e *Editor) lockLook() (icon *ui.SVG, tip string) {
 // something else than the text of the editor.
 func (e *Editor) CornerAtRest() {
 	ui.Row().Key("page-corner").Style(mygostyle.Gap(2), mygostyle.Align(mygostyle.Center), mygostyle.Opacity(.38)).Children(func() {
-		toolButton("more", iconFormat, i18n.T("更多格式"), false).Disabled(true)
+		toolButton("more", iconFormat, i18n.T("格式"), false).Disabled(true)
 		icon, tip := e.lockLook()
 		toolButton("reading-lock", icon, tip, false).Disabled(true)
 	})
@@ -155,9 +183,14 @@ func (e *Editor) CornerAtRest() {
 func (e *Editor) moreMenu() {
 	c := ui.Current()
 	parts := ui.MenuBase(ui.NewSignal(false))
-	styleToolButton(parts.Trigger, "more", iconFormat, i18n.T("更多格式"), false)
+	styleToolButton(parts.Trigger, "more", iconFormat, i18n.T("格式"), false)
 	opts := GlassPopoverMenuButtonOptions(ui.Untrack(func() *ui.Theme { return c.Theme() }), e.page, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideBottom, Align: mygostyle.End, Offset: 4}})
-	GlassPopup(parts, opts, func() mygostyle.Color { return e.page.MenuAccent }, func(m *PopupMenu) {
+	GlassPopup(parts, opts, func() mygostyle.Color { return e.page.MenuAccent }, e.FormatMenu())
+}
+
+// FormatMenu builds the same context-sensitive actions for a submenu.
+func (e *Editor) FormatMenu() func(*PopupMenu) {
+	return func(m *PopupMenu) {
 		leaf := e.Engine.LeafAt(e.Caret)
 		style := e.Engine.CurrentStyle()
 		GlassSubmenuItem(m, iconType, i18n.T("文字"), func(sub *PopupMenu) {
@@ -205,8 +238,9 @@ func (e *Editor) moreMenu() {
 					name, value string
 				}{iconAlignJustify, i18n.T("两端对齐"), "justify"})
 			}
+			effAlign := e.effectiveLeafAlign(leaf.Block)
 			for _, a := range alignOpts {
-				on := leaf.Block.Align == a.value || a.value == "left" && leaf.Block.Align == ""
+				on := effAlign == a.value || a.value == "left" && effAlign == ""
 				GlassCheckMenuItem(sub, a.icon, a.name, on).OnClick(func() {
 					e.Engine.Align(a.value)
 					e.Focus()
@@ -265,6 +299,33 @@ func (e *Editor) moreMenu() {
 			})
 			GlassMenuItem(sub, iconXYChart, i18n.T("柱状折线图")).OnClick(func() {
 				e.InsertMermaidXYChart()
+			})
+			GlassMenuItem(sub, iconGitGraph, i18n.T("Git 分支图")).OnClick(func() {
+				e.InsertMermaidGitGraph()
+			})
+			GlassMenuItem(sub, iconMapBothSides, i18n.T("思维导图")).OnClick(func() {
+				e.InsertMermaidMindmap()
+			})
+			GlassMenuItem(sub, iconGantt, i18n.T("甘特图")).OnClick(func() {
+				e.InsertMermaidGantt()
+			})
+			GlassMenuItem(sub, iconClassDiagram, i18n.T("类图")).OnClick(func() {
+				e.InsertMermaidClass()
+			})
+			GlassMenuItem(sub, iconJourney, i18n.T("用户旅程图")).OnClick(func() {
+				e.InsertMermaidJourney()
+			})
+			GlassMenuItem(sub, iconC4, i18n.T("C4 架构图")).OnClick(func() {
+				e.InsertMermaidC4()
+			})
+			GlassMenuItem(sub, iconRadar, i18n.T("雷达图")).OnClick(func() {
+				e.InsertMermaidRadar()
+			})
+			GlassMenuItem(sub, iconKanban, i18n.T("看板图")).OnClick(func() {
+				e.InsertMermaidKanban()
+			})
+			GlassMenuItem(sub, iconPacket, i18n.T("协议报文图")).OnClick(func() {
+				e.InsertMermaidPacket()
 			})
 			GlassMenuItem(sub, iconBookmark, i18n.T("脚注")).OnClick(func() {
 				e.InsertFootnote()
@@ -332,12 +393,12 @@ func (e *Editor) moreMenu() {
 						e.sync()
 						e.Focus()
 					})
-					curStyle := document.NormalizeTableStyle(table.TableStyle)
+					curStyle := e.effectiveTableStyle(table.TableStyle)
 					GlassSubmenuItem(sub, tableStyleIcon(curStyle), i18n.T("表格样式"), func(stMenu *PopupMenu) {
 						for _, item := range tableStyleItems() {
 							stVal := item.value
 							GlassCheckMenuItem(stMenu, item.icon, item.label, curStyle == stVal).OnClick(func() {
-								e.Engine.SetTableStyle(table.ID, stVal)
+								e.setTableStyleFromMenu(table.ID, stVal)
 								e.sync()
 								e.Focus()
 							})
@@ -364,7 +425,8 @@ func (e *Editor) moreMenu() {
 							{iconAlignCenter, i18n.T("居中对齐"), "center"},
 							{iconAlignRight, i18n.T("右对齐"), "right"},
 						} {
-							checked := leaf.Block.Align == item.val || (item.val == "left" && leaf.Block.Align == "")
+							eff := e.effectiveLeafAlign(leaf.Block)
+							checked := eff == item.val || (item.val == "left" && eff == "")
 							GlassCheckMenuItem(ha, item.icon, item.label, checked).OnClick(func() {
 								e.Engine.SetCellAlign(table.ID, cellRange, item.val)
 								e.sync()
@@ -420,11 +482,11 @@ func (e *Editor) moreMenu() {
 		}
 		if e.onCustomizeToolbar != nil {
 			m.Separator()
-			GlassMenuItem(m, iconFormat, i18n.T("自定义工具栏…")).OnClick(func() {
+			GlassMenuItem(m, iconSliders, i18n.T("自定义工具栏…")).OnClick(func() {
 				e.onCustomizeToolbar()
 			})
 		}
-	})
+	}
 }
 
 func (e *Editor) highlightDotColor(name string) mygostyle.Color {
@@ -449,85 +511,34 @@ func (e *Editor) calloutDotColor(tone string) mygostyle.Color {
 	return e.page.Marker
 }
 
-// calloutEmoji are the icons a callout can take.
-var calloutEmoji = []string{"💡", "👍", "🌟", "🎉", "📌", "📚", "✏️", "✍️", "❤️", "📍", "🥖", "⚽", "🎹", "🎼", "⛱️", "🎨", "🥇", "🏆", "🎁", "🌅",
-	"🏕️", "🏖️", "🏝️", "🚅", "🥛", "🌰", "🍰", "🍞", "🦄", "🐵"}
-
-// emojiGrid lets a callout take an emoji as its icon, or go back to its
-// color's icon; done runs after a pick.
-func (e *Editor) emojiGrid(id string, done func()) {
-	c := ui.Current()
-	b := e.blockByID(id)
-	if b == nil {
-		return
-	}
-	pick := func(emoji string) {
-		e.Engine.SetEmoji(id, emoji)
-		e.Focus()
-		done()
-	}
-	items := append([]string{""}, calloutEmoji...)
-	ui.Column().Style(mygostyle.Gap(2)).Children(func() {
-		for row := 0; row < len(items); row += 8 {
-			ui.Row().Key(row).Style(mygostyle.Justify(mygostyle.SpaceBetween)).Children(func() {
-				for _, emoji := range items[row:min(row+8, len(items))] {
-					label := i18n.T("使用颜色图标")
-					if emoji != "" {
-						label = i18n.T("图标：") + emoji
-					}
-					cell := ui.ButtonBase().Key("emoji:"+emoji).Style(mygostyle.Width(26), mygostyle.Height(26)).Style(mygostyle.Radius(4), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer)).Label(label).Tooltip(label).KeepFocus()
-					if b.Emoji == emoji {
-						cell.Style(mygostyle.Background(e.page.TurnActive))
-					} else {
-						cell.Style(mygostyle.Hover(mygostyle.Background(e.page.Hover)))
-					}
-					cell.Children(func() {
-						if emoji == "" {
-							ui.Icon(calloutIcon(b.Color)).Style(mygostyle.FontSize(16), mygostyle.TextColor(e.calloutHue(b.Color, c.Theme())))
-						} else {
-							ui.Text(emoji).Style(mygostyle.FontSize(17))
-						}
-					})
-					cell.OnClick(func() {
-						pick(emoji)
-					})
-				}
-				for i := len(items); i < row+8; i++ {
-					ui.Box().Key(i).Style(mygostyle.Width(26), mygostyle.Height(26))
-				}
-			})
-		}
-	})
-}
-
 // colorSwatches lets a callout's color be picked: a round swatch per tone,
 // named for assistive technology and tooltips; done runs after a pick.
 func (e *Editor) colorSwatches(id string, done func()) {
-	c := ui.Current()
-	t := c.Theme()
 	b := e.blockByID(id)
 	if b == nil {
 		return
 	}
+	e.calloutSwatches(func() string { return b.Color }, func(tone string) {
+		e.Engine.SetColor(id, tone)
+		e.Focus()
+		done()
+	})
+}
+
+func (e *Editor) calloutSwatches(current func() string, pick func(string)) {
+	t := ui.Current().Theme()
 	ui.Row().Style(mygostyle.Gap(6)).Children(func() {
 		for _, tone := range document.CalloutColors {
 			hue := e.calloutHue(tone, t)
 			name := CalloutName(tone)
 			s := ui.ButtonBase().Key("swatch:"+tone).Style(mygostyle.Width(28), mygostyle.Height(28)).Style(mygostyle.Radius(14), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer), mygostyle.Background(hue.Alpha(.14)), mygostyle.BorderWidth(1), mygostyle.BorderColor(hue.Alpha(.4))).Label(i18n.T("高亮块颜色：") + name).Tooltip(name).
 				KeepFocus()
-			if b.Color == tone {
-				s.Style(mygostyle.BorderWidth(2), mygostyle.BorderColor(hue))
-			} else {
-				s.Style(mygostyle.Hover(mygostyle.Background(hue.Alpha(.24))))
-			}
+			s.Style(mygostyle.When(func() bool { return current() == tone }, mygostyle.BorderWidth(2), mygostyle.BorderColor(hue)),
+				mygostyle.When(func() bool { return current() != tone }, mygostyle.Hover(mygostyle.Background(hue.Alpha(.24)))))
 			s.Children(func() {
 				ui.Icon(calloutIcon(tone)).Style(mygostyle.FontSize(14), mygostyle.TextColor(hue))
 			})
-			s.OnClick(func() {
-				e.Engine.SetColor(id, tone)
-				e.Focus()
-				done()
-			})
+			s.OnClick(func() { pick(tone) })
 		}
 	})
 }
@@ -601,6 +612,7 @@ func (e *Editor) OpenBlockMenu(id, sub string) {
 func (e *Editor) OpenColorPicker(id string) {
 	for _, d := range e.decorations {
 		if d.kind == "callout" && d.id == id {
+			e.colorPicker = newEmojiPickerState(d.tone, d.label)
 			e.colorOpen, e.colorID, e.colorAt = true, id, calloutIconRect(d)
 		}
 	}
@@ -717,7 +729,15 @@ func toolButton(key string, icon *ui.SVG, tip string, on bool) ui.Element {
 }
 
 func styleToolButton(button ui.Element, key string, icon *ui.SVG, tip string, on bool) ui.Element {
-	b := button.Key(key).Style(mygostyle.Width(30), mygostyle.Height(30)).Style(mygostyle.Radius(7), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer)).Label(tip).Tooltip(tip).KeepFocus()
+	rad := float32(7)
+	if t := ui.Current().Theme(); t != nil {
+		if t.Radius == 0 {
+			rad = 0
+		} else if t.Radius < 6 {
+			rad = min(rad, t.Radius)
+		}
+	}
+	b := button.Key(key).Style(mygostyle.Width(30), mygostyle.Height(30)).Style(mygostyle.Radius(rad), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer)).Label(tip).Tooltip(tip).KeepFocus()
 	hover := hoverSignal(b)
 	color := func() mygostyle.Color {
 		if on {
@@ -846,20 +866,7 @@ func (e *Editor) popups(surface ui.Element) {
 			W: e.colorAt.W,
 			H: e.colorAt.H,
 		}
-		x, y, maxH := placeMenu(anchor, 230, 220, 6, windowW, windowH)
-		themedOverlay(func() {
-			panel := ui.Column().Key("callout-colors").Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(x), mygostyle.Top(y), mygostyle.Width(230))
-			e.popover(panel).Children(func() {
-				ui.ScrollView().Key("callout-colors-scroll").Style(mygostyle.MaxHeight(max(72, maxH-2))).Children(func() {
-					ui.Column().Style(mygostyle.Padding(10), mygostyle.Gap(6)).Children(func() {
-						ui.Text(i18n.T("高亮块颜色")).Style(mygostyle.FontSize(12), mygostyle.TextColor(mygostyle.Palette.Text))
-						e.colorSwatches(e.colorID, func() { e.colorOpen = false })
-						ui.Text(i18n.T("图标")).Style(mygostyle.FontSize(12), mygostyle.TextColor(mygostyle.Palette.Text), mygostyle.Margin(6, 0, 0, 0))
-						e.emojiGrid(e.colorID, func() { e.colorOpen = false })
-					})
-				})
-			})
-		})
+		e.calloutPicker(anchor, windowW, windowH)
 	}
 }
 
@@ -948,7 +955,7 @@ func (e *Editor) wordCornerBadge(rightOffset float32) {
 	reached := goal > 0 && words >= goal
 	parts := ui.MenuBase(ui.NewSignal(false))
 	b := parts.Trigger
-	b.Key("word-count").Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Right(14+rightOffset), mygostyle.Bottom(10), mygostyle.Height(24), mygostyle.Padding(0, 8, 0, 8), mygostyle.Radius(6), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer)).Label(count).
+	b.Key("word-count").Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Right(14+rightOffset), mygostyle.Bottom(10), mygostyle.Height(24), mygostyle.Padding(0, 8, 0, 8), mygostyle.Radius(e.page.CornerRadius(6)), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer)).Label(count).
 		Tooltip(i18n.T("字数（中文按字、英文按词）· 点击设置字数目标")).KeepFocus()
 	b.Style(mygostyle.Hover(mygostyle.Background(mygostyle.Palette.Text.Alpha(.06))))
 	b.Children(func() {

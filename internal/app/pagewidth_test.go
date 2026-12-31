@@ -29,6 +29,11 @@ func TestPageWidthButtonAndModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
+	if err := tt.Click("页面显示"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+
 	for _, item := range []string{"窄", "标准", "较宽", "全宽"} {
 		if !tt.HasText(item) {
 			t.Fatalf("more menu missing %q: %q", item, tt.Texts())
@@ -138,6 +143,11 @@ func TestPageWidthMoreMenuSettingsPaletteAndFocus(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
+	if err := tt.Click("页面显示"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+
 	if err := tt.Click("全宽"); err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +325,11 @@ func TestPageWidthSnapshot(t *testing.T) {
 					t.Fatal(err)
 				}
 				tt.Frame()
+				if err := tt.Click("页面显示"); err != nil {
+					t.Fatal(err)
+				}
+				settle(tt)
+
 			}
 			savePNG(t, filepath.Join(dir, "page-width-"+tc.name+".png"), tt)
 			if tc.menu {

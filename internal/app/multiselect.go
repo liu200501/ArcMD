@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Ciao1019/ArcMD/internal/comments"
 	"github.com/Ciao1019/ArcMD/internal/dbview"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
@@ -336,7 +335,7 @@ func (a *App) modalBlocksLibraryEsc() bool {
 }
 
 func (a *App) modalOwnsKeyboard() bool {
-	return a.palette.open || a.cardModal.open || a.cardPicker.open || a.cardDeleteModal.open || a.cardLightbox.IsOpen() || a.newModal.open || a.webClipModal.open || a.settingsOpen || a.toolbarModal.open || a.replace.open || a.tagRename.open ||
+	return a.palette.open || a.cardModal.open || a.cardPicker.open || a.cardDeleteModal.open || a.cardLightbox.IsOpen() || a.newModal.open || a.webClipModal.open || a.settingsOpen || a.telemetry.previewOpen || a.toolbarModal.open || a.replace.open || a.tagRename.open ||
 		a.versions.open || a.cleanupModal.open || a.assetsNameModal.open || a.updates.window || a.updates.communityOpen || a.updates.sponsorOpen ||
 		a.pdfExport != nil || a.imgExport != nil || a.docxExport != nil || a.pluginModalOpen() ||
 		a.gitPanel.remote.open || a.unsaved.open || a.qa.historyDeleteID != "" ||
@@ -782,15 +781,9 @@ func (a *App) trashGroup(group []string) {
 			continue
 		}
 		a.releasePDFHandles(sp, rel)
-		itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, p)
+		itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, p, kept, commentArchID)
 		if err != nil {
 			a.reopenResidentPDFs(sp, rel)
-			if ok {
-				a.bin.Forget(kept)
-			}
-			if !sp.IsExternal() && commentArchID != "" {
-				comments.DiscardTrashBackup(sp.Root, commentArchID)
-			}
 			a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
 			continue
 		}

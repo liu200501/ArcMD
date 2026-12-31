@@ -22,7 +22,6 @@ import (
 // kept in the local credential store, then the model, chosen from the
 // list the service gives when asked, or typed.
 func (a *App) settingsAI(pal settingsLook) {
-	settingsLead(pal, fmt.Sprintf(i18n.T("在问答面板（%s）里向当前空间提问。模型会搜索、阅读空间里的文档后回答并标出出处，不建立向量索引。"), a.keyLabel("ask")))
 	ai := &a.prefs.AI
 	if ai.BaseURL == "" && ai.Provider != agent.Custom {
 		ai.BaseURL = aiPreset(ai.Provider).BaseURL
@@ -40,122 +39,167 @@ func (a *App) settingsAI(pal settingsLook) {
 			ui.Row().Style(style.MinWidth(0), style.Gap(8), style.Align(style.Center)).Children(control)
 		})
 	}
-	row("address", "Base URL", i18n.T("模型服务的 API 根地址"), func() {
-		settingsInputStyle(a.textInput(&ai.BaseURL), pal).Placeholder("https://api.example.com/v1").Style(style.Grow(1), style.MinWidth(0)).Label(i18n.T("服务地址")).OnChange(func() {
 
-			ai.Provider = agent.Custom
-			for _, p := range agent.Presets {
-				if p.BaseURL != "" && strings.TrimSpace(ai.BaseURL) == p.BaseURL {
-					ai.Provider = p.ID
+	backends := []string{prefs.AIBackendAPI, prefs.AIBackendACP}
+	backendNames := []string{i18n.T("API 直连"), i18n.T("本地 Agent (ACP)")}
+	modelView(a, func() string { return ai.EffectiveBackend() }, func() {
+		cur := ai.EffectiveBackend()
+		leadText := fmt.Sprintf(i18n.T("在问答面板（%s）里向当前空间提问。模型会搜索、阅读空间里的文档后回答并标出出处，不建立向量索引。"), a.keyLabel("ask"))
+		if cur == prefs.AIBackendACP {
+			leadText = i18n.T("仅连接可信的本地 Agent。「仅问答」限制 ArcMD 提供的工具，Agent 自身仍可按本机权限访问文件、运行命令或联网。")
+		}
+		ui.Row().Key("ai-lead-bar").Style(style.Padding(8, 0, 10, 0), style.Gap(12), style.Align(style.Center), style.Wrap(true)).Children(func() {
+			ui.Text(leadText).Style(style.FontSize(12.5), style.LineHeight(1.45), style.TextColor(pal.muted), style.Grow(1), style.Shrink(1), style.MinWidth(180))
+			at := max(0, slices.Index(backends, cur))
+			settingsSegmented(pal, "backend-choice", i18n.T("连接方式"), &at, backendNames...).OnChange(func() {
+				if backends[at] == prefs.AIBackendACP {
+					ai.Backend = prefs.AIBackendACP
+					if ai.ACPPreset == "" {
+						ai.ACPPreset = "claude-code-acp"
+					}
+				} else {
+					a.resetACP()
+					ai.Backend = ""
 				}
-			}
-			a.dropStaleModels()
-			a.savePrefs()
-		})
-		a.settingsMenuBtn(pal, "presets", i18n.T("常用服务"), func(m *editor.PopupMenu) {
-			for _, p := range agent.Presets {
-				if p.BaseURL == "" {
-					continue
-				}
-				menuChoiceItem(m, p.Name, ai.Provider == p.ID).OnClick(func() {
-					ai.Provider, ai.BaseURL = p.ID, p.BaseURL
-					a.dropStaleModels()
-					a.savePrefs()
-				})
-			}
-		})
-	})
-	sep()
-
-	type keyState struct {
-		key            string
-		localOrPrivate bool
-	}
-	modelView(a, func() keyState { return keyState{a.qa.key, agent.IsLocalOrPrivate(a.qaSettings().BaseURL)} }, func() {
-		row("key", "API Key", i18n.T("保存在本机配置目录"), func() {
-			switch {
-			case a.qa.key != "":
-				ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(7), style.Align(style.Center)).Children(func() {
-					ui.Box().Style(style.Width(6.5), style.Height(6.5)).Style(style.Radius(3.5), style.Background(pal.okDot), style.NoShrink(true))
-					ui.Text(i18n.T("已保存")+" ••••"+lastRunes(a.qa.key, 4)).Style(style.FontSize(12.5), style.TextColor(pal.muted), style.NoWrap(true))
-				})
-				settingsBtn(pal, "remove", i18n.T("移除"), sbtnDanger, false).OnClick(func() {
-					a.removeAIKey()
-				})
-			default:
-				placeholder := i18n.T("粘贴 API Key")
-				if agent.IsLocalOrPrivate(a.qaSettings().BaseURL) {
-					placeholder = i18n.T("本地服务可以不填")
-				}
-				in := settingsInputStyle(a.textInput(&a.qa.keyInput).Password(true), pal).Placeholder(placeholder)
-				in.Key("field").Style(style.Grow(1), style.MinWidth(0)).Label(i18n.T("粘贴 API Key"))
-				in.OnSubmit(func() {
-					a.saveAIKey()
-				})
-				settingsBtn(pal, "save", i18n.T("保存"), sbtnPrimary, false).Disabled(func() bool { a.watchModel(); return strings.TrimSpace(a.qa.keyInput) == "" }).OnClick(func() {
-					a.saveAIKey()
-				})
-			}
-		})
-	})
-
-	sep()
-	type modelState struct {
-		note, service, provider string
-		manual, disabled        bool
-	}
-	modelView(a, func() modelState {
-		return modelState{a.modelsNote(), a.qa.modelsFor, ai.Provider, a.qa.manualModel, a.modelListSettings().CheckService() != nil}
-	}, func() {
-		row("model", i18n.T("模型名称"), a.modelsNote(), func() {
-			model := ui.NewSignal(ai.Model)
-			if len(a.qa.models) > 0 && !a.qa.manualModel {
-				options := a.qa.models
-				if ai.Model != "" && !slices.Contains(options, ai.Model) {
-					options = append([]string{ai.Model}, options...)
-				}
-				ui.Combobox(model, options).OnChange(func() { ai.Model = model.Peek(); a.savePrefs() }).
-					Placeholder(i18n.T("选择模型")).Key("choice").Style(style.Height(32), style.Radius(8.5), style.Grow(1), style.MinWidth(0)).
-					Label(i18n.T("选择模型"))
-			} else {
-				placeholder := aiPreset(ai.Provider).Example
-				if placeholder == "" {
-					placeholder = i18n.T("模型名称")
-				}
-				settingsInputStyle(a.textInput(&ai.Model), pal).Placeholder(placeholder).Style(style.Grow(1), style.MinWidth(0)).Label(i18n.T("输入模型名称")).OnChange(a.savePrefs)
-			}
-			if len(a.qa.models) > 0 {
-				label := i18n.T("手动输入")
-				if a.qa.manualModel {
-					label = i18n.T("从列表选择")
-				}
-				settingsBtn(pal, "manual", label, sbtnSecondary, false).OnClick(func() {
-					a.qa.manualModel = !a.qa.manualModel
-				})
-			}
-			label := i18n.T("获取模型")
-			if a.qa.modelsBusy {
-				label = i18n.T("获取中…")
-			}
-			settingsBtn(pal, "fetch", label, sbtnSecondary, a.qa.modelsBusy || a.modelListSettings().CheckService() != nil).
-				Tooltip(i18n.T("从服务拉取可用的模型列表")).OnClick(func() {
-				a.fetchModels()
+				a.savePrefs()
 			})
 		})
 	})
-
 	sep()
-	protocols := []string{"", agent.ProtocolChat, agent.ProtocolResponses, agent.ProtocolAnthropic}
-	names := []string{i18n.T("自动选择"), "Chat Completions", "Responses", "Anthropic"}
-	modelView(a, func() [2]string { return [2]string{ai.Protocol, a.qaSettings().EffectiveProtocol()} }, func() {
-		effective := names[slices.Index(protocols, a.qaSettings().EffectiveProtocol())]
-		row("protocol", i18n.T("接口协议"), fmt.Sprintf(i18n.T("当前使用 %s，流式输出"), effective), func() {
-			at := max(0, slices.Index(protocols, ai.Protocol))
-			settingsSegmented(pal, "choice", i18n.T("接口协议"), &at, names...).OnChange(func() {
-				ai.Protocol = protocols[at]
+
+	modelView(a, func() string { return ai.EffectiveBackend() }, func() {
+		if ai.EffectiveBackend() == prefs.AIBackendACP {
+			a.settingsACP(pal, sep, row)
+			return
+		}
+		row("address", "Base URL", i18n.T("模型服务的 API 根地址"), func() {
+			settingsInputStyle(a.textInput(&ai.BaseURL), pal).Placeholder("https://api.example.com/v1").Style(style.Grow(1), style.MinWidth(0)).Label(i18n.T("服务地址")).OnChange(func() {
+
+				ai.Provider = agent.Custom
+				for _, p := range agent.Presets {
+					if p.BaseURL != "" && strings.TrimSpace(ai.BaseURL) == p.BaseURL {
+						ai.Provider = p.ID
+					}
+				}
 				a.dropStaleModels()
 				a.savePrefs()
 			})
+			a.settingsMenuBtn(pal, "presets", i18n.T("常用服务"), func(m *editor.PopupMenu) {
+				for _, p := range agent.Presets {
+					if p.BaseURL == "" {
+						continue
+					}
+					menuChoiceItem(m, p.Name, ai.Provider == p.ID).OnClick(func() {
+						ai.Provider, ai.BaseURL = p.ID, p.BaseURL
+						a.dropStaleModels()
+						a.savePrefs()
+					})
+				}
+			})
+		})
+		sep()
+
+		type keyState struct {
+			key            string
+			localOrPrivate bool
+		}
+		modelView(a, func() keyState { return keyState{a.qa.key, agent.IsLocalOrPrivate(a.qaSettings().BaseURL)} }, func() {
+			row("key", "API Key", i18n.T("保存在本机配置目录"), func() {
+				switch {
+				case a.qa.key != "":
+					ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Gap(7), style.Align(style.Center)).Children(func() {
+						ui.Box().Style(style.Width(6.5), style.Height(6.5)).Style(style.Radius(3.5), style.Background(pal.okDot), style.NoShrink(true))
+						ui.Text(i18n.T("已保存")+" ••••"+lastRunes(a.qa.key, 4)).Style(style.FontSize(12.5), style.TextColor(pal.muted), style.NoWrap(true))
+					})
+					settingsBtn(pal, "remove", i18n.T("移除"), sbtnDanger, false).OnClick(func() {
+						a.removeAIKey()
+					})
+				default:
+					placeholder := i18n.T("粘贴 API Key")
+					if agent.IsLocalOrPrivate(a.qaSettings().BaseURL) {
+						placeholder = i18n.T("本地服务可以不填")
+					}
+					in := settingsInputStyle(a.textInput(&a.qa.keyInput).Password(true), pal).Placeholder(placeholder)
+					in.Key("field").Style(style.Grow(1), style.MinWidth(0)).Label(i18n.T("粘贴 API Key"))
+					in.OnSubmit(func() {
+						a.saveAIKey()
+					})
+					settingsBtn(pal, "save", i18n.T("保存"), sbtnPrimary, false).Disabled(func() bool { a.watchModel(); return strings.TrimSpace(a.qa.keyInput) == "" }).OnClick(func() {
+						a.saveAIKey()
+					})
+				}
+			})
+		})
+
+		sep()
+		type modelState struct {
+			note, service, provider string
+			manual, disabled        bool
+		}
+		modelView(a, func() modelState {
+			return modelState{a.modelsNote(), a.qa.modelsFor, ai.Provider, a.qa.manualModel, a.modelListSettings().CheckService() != nil}
+		}, func() {
+			row("model", i18n.T("模型名称"), a.modelsNote(), func() {
+				model := ui.NewSignal(ai.Model)
+				if len(a.qa.models) > 0 && !a.qa.manualModel {
+					options := a.qa.models
+					if ai.Model != "" && !slices.Contains(options, ai.Model) {
+						options = append([]string{ai.Model}, options...)
+					}
+					ui.Combobox(model, options).OnChange(func() { ai.Model = model.Peek(); a.savePrefs() }).
+						Placeholder(i18n.T("选择模型")).Key("choice").Style(style.Height(32), style.Radius(8.5), style.Grow(1), style.MinWidth(0)).
+						Label(i18n.T("选择模型"))
+				} else {
+					placeholder := aiPreset(ai.Provider).Example
+					if placeholder == "" {
+						placeholder = i18n.T("模型名称")
+					}
+					settingsInputStyle(a.textInput(&ai.Model), pal).Placeholder(placeholder).Style(style.Grow(1), style.MinWidth(0)).Label(i18n.T("输入模型名称")).OnChange(a.savePrefs)
+				}
+				if len(a.qa.models) > 0 {
+					label := i18n.T("手动输入")
+					if a.qa.manualModel {
+						label = i18n.T("从列表选择")
+					}
+					settingsBtn(pal, "manual", label, sbtnSecondary, false).OnClick(func() {
+						a.qa.manualModel = !a.qa.manualModel
+					})
+				}
+				label := i18n.T("获取模型")
+				if a.qa.modelsBusy {
+					label = i18n.T("获取中…")
+				}
+				settingsBtn(pal, "fetch", label, sbtnSecondary, a.qa.modelsBusy || a.modelListSettings().CheckService() != nil).
+					Tooltip(i18n.T("从服务拉取可用的模型列表")).OnClick(func() {
+					a.fetchModels()
+				})
+			})
+		})
+
+		sep()
+		protocols := []string{"", agent.ProtocolChat, agent.ProtocolResponses, agent.ProtocolAnthropic}
+		names := []string{i18n.T("自动选择"), "Chat Completions", "Responses", "Anthropic"}
+		modelView(a, func() [2]string { return [2]string{ai.Protocol, a.qaSettings().EffectiveProtocol()} }, func() {
+			effective := names[slices.Index(protocols, a.qaSettings().EffectiveProtocol())]
+			row("protocol", i18n.T("接口协议"), fmt.Sprintf(i18n.T("当前使用 %s，流式输出"), effective), func() {
+				at := max(0, slices.Index(protocols, ai.Protocol))
+				settingsSegmented(pal, "choice", i18n.T("接口协议"), &at, names...).OnChange(func() {
+					ai.Protocol = protocols[at]
+					a.dropStaleModels()
+					a.savePrefs()
+				})
+			})
+		})
+
+		modelView(a, func() string {
+			if err := a.qa.modelsErr; err != nil {
+				return err.Error()
+			}
+			return ""
+		}, func() {
+			if err := a.qa.modelsErr; err != nil {
+				ui.Text(i18n.T("获取模型列表失败：")+qaErrorText(err)).Key("models-error").Style(style.FontSize(12), style.TextColor(pal.errInk), style.Padding(4, 0)).Selectable()
+			}
 		})
 	})
 
@@ -213,18 +257,7 @@ func (a *App) settingsAI(pal settingsLook) {
 		})
 	})
 
-	modelView(a, func() string {
-		if err := a.qa.modelsErr; err != nil {
-			return err.Error()
-		}
-		return ""
-	}, func() {
-		if err := a.qa.modelsErr; err != nil {
-			ui.Text(i18n.T("获取模型列表失败：")+qaErrorText(err)).Key("models-error").Style(style.FontSize(12), style.TextColor(pal.errInk), style.Padding(4, 0)).Selectable()
-		}
-	})
-
-	settingsCallout(pal, "ai-privacy", iconLock, i18n.T("提问时，问题和模型读到的文档片段会发送给上面的服务；服务地址须为 https（本地服务除外）。ArcMD 不会把文档发到别处。"))
+	settingsCallout(pal, "ai-privacy", iconLock, i18n.T("提问时，问题和模型读到的文档片段会发送给上面的服务或本地 Agent；远程服务地址须为 https（本地服务除外）。ArcMD 不会把文档发到别处。"))
 	a.settingsLocalAgents(pal, sep, row)
 	a.settingsWebClipper(pal, sep, row)
 }

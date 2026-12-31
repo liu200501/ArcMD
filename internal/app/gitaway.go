@@ -31,6 +31,13 @@ func (a *App) gitWrites(sp *space.Space) bool {
 	return p.running[root] > 0 && busy != gitPushing
 }
 
+// gitTook reports whether it is an operation of the panel that takes files of sp
+// away: one that runs, or one that ended and has the documents follow it.
+func (a *App) gitTook(sp *space.Space) bool {
+	root, _ := a.gitPlaceOf(sp)
+	return a.gitWrites(sp) || root != "" && root == a.gitPanel.follows
+}
+
 // spaceAway is why the folder of sp can not be read, as when it is on a drive
 // that is not connected.
 func spaceAway(sp *space.Space) error {

@@ -67,7 +67,7 @@ func linkInSource(source string, find func(string) []document.ProseLink) string 
 			was = strings.ReplaceAll(was, `\|`, "|")
 		}
 		if links := find(was); len(links) == 1 {
-			label := formatMarkdownLeafRun(document.Run{Text: links[0].Text}, true, true, false, false)
+			label := formatMarkdownLeafRun(document.Run{Text: links[0].Text}, true, true, false, false, nil)
 			next := "[" + label + "](" + formatMarkdownDest(links[0].URL) + ")"
 			edits = append(edits, sourceEdit{from: m[0], to: m[1], at: m[0] + 2, next: next, link: was})
 		}

@@ -22,7 +22,7 @@ func isUntitledRecord(name string) bool {
 // isNewRecord reports whether d is a record that was edited here and whose file
 // has no name of its own yet. Looking at a record names no file.
 func (a *App) isNewRecord(d *document) bool {
-	if !isUntitledRecord(vault.Title(d.rel)) || d.ed.Version()+d.sourceVersion == 0 {
+	if !isUntitledRecord(vault.Title(d.rel)) || d.ed.Version()+d.sourceVersion == d.loadedVersion {
 		return false
 	}
 	store, _, _ := a.owningDatabaseFor(d)
@@ -41,43 +41,58 @@ func (a *App) nameRecords(sp *space.Space, store *database.Store, rels []string)
 		if rec == nil || !isUntitledRecord(vault.Title(rec.Path)) {
 			continue
 		}
-		if a.recordNames == nil {
-			a.recordNames = map[place]string{}
-		}
-		a.recordNames[place{sp.ID, rec.Path}] = rec.Title
+		a.nameLater(place{sp.ID, rec.Path}, rec.Title)
 	}
 }
 
-// giveRecordNames renames the files that nameRecords was told of, once nothing
-// is written in the views on the screen, which show the records by their files.
-func (a *App) giveRecordNames() {
-	if len(a.recordNames) == 0 {
+// nameLater has the file at p get the name of its title as soon as that can be
+// done, also when its page does not show any more.
+func (a *App) nameLater(p place, title string) {
+	if a.names == nil {
+		a.names = map[place]string{}
+	}
+	a.names[p] = title
+}
+
+// giveNames renames the files that nameLater was told of, once nothing is
+// written in the views on the screen, which show records by their files.
+func (a *App) giveNames() {
+	now := a.gitClockNow()
+	if len(a.names) == 0 {
+		return
+	}
+	if now.Before(a.namesAgain) {
+		a.wakeModelAfter(a.namesAgain.Sub(now)) // something else woke the window
 		return
 	}
 	if a.writesInDatabase() {
 		a.wakeModelAfter(time.Second)
 		return
 	}
-	for p, title := range a.recordNames {
+	for p, title := range a.names {
+		if a.residentDocument(p.space, p.rel) != nil {
+			continue // followTitle does it once the page is saved
+		}
 		sp := a.state.Get(p.space)
 		title = cleanDocTitle(title)
 		if sp == nil || title == "" || isUntitledRecord(title) || sp.IsReadOnly(p.rel) || statBelow(sp.Root, p.rel) == nil {
-			delete(a.recordNames, p)
+			delete(a.names, p)
 			continue
 		}
 		if a.gitWrites(sp) || a.renaming == p.rel && a.renameSpace == p.space {
 			continue
 		}
-		if a.residentDocument(p.space, p.rel) != nil {
-			delete(a.recordNames, p) // followTitle does it once the page is saved
-			continue
-		}
 		if _, waits := a.conflictOf(&document{space: sp, rel: p.rel}); waits {
 			continue
 		}
-		delete(a.recordNames, p)
 		sources := a.renameSources(sp, p.rel)
-		if to, err := a.renameToTitle(sp, p.rel, title); err == nil && to != p.rel {
+		to, err := a.renameToTitle(sp, p.rel, title)
+		if gitHeldFile(err) != "" { // Windows renames no file that is being read
+			a.namesAgain = now.Add(time.Second)
+			a.wakeModelAfter(time.Second)
+			return
+		}
+		if delete(a.names, p); err == nil && to != p.rel {
 			a.movedKeepingTree(sp, p.rel, to, true)
 			a.relinkDoc(sp, p.rel, to, sources, false)
 		}

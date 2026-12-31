@@ -159,6 +159,26 @@ func (e *Editor) paintChangeNote(p *ui.Painter, bounds ui.Rect, r row, dx, dy fl
 // blockBand is where the content of a top-level block starts and ends,
 // without the room around it.
 func (e *Editor) blockBand(id string) (top, bottom float32, ok bool) {
+	if b := e.blockByID(id); b != nil && b.Kind == "toggle" && len(b.Children) > 0 {
+		if r, found := e.BlockRect(id); found {
+			top, bottom = r.Y, r.Y+max(0, r.H-8*e.zoomFactor())
+			if i, hasRow := e.rowIDs[id]; hasRow {
+				for j := i; j < len(e.rows); j++ {
+					row := *e.indexedRow(j)
+					if row.leaf.Owner != id {
+						break
+					}
+					band := e.changeBlockVisualRect(row)
+					top = min(top, band.Y)
+					bottom = max(bottom, band.Y+band.H)
+					if note, ok := e.rowNotes[row.leaf.Block.ID]; ok {
+						bottom = max(bottom, row.y+note.rect.Y+note.rect.H)
+					}
+				}
+			}
+			return top, bottom, true
+		}
+	}
 	if i, found := e.decorationIDs[id]; found {
 		r := e.indexedDecoration(i).rect
 		return r.Y, r.Y + r.H, true

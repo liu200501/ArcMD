@@ -51,6 +51,30 @@ func TestPetDefaultEnabledOnNewApp(t *testing.T) {
 	}
 }
 
+func TestPetDefaultLeavesWordCountClickable(t *testing.T) {
+	a, tt := newPetTestApp(t)
+	openWritingDocForPet(t, a, tt, "Hello")
+	settle(tt)
+	pet, ok := tt.AccessNamed("小海狸伙伴")
+	if !ok {
+		t.Fatal("missing pet")
+	}
+	badge, ok := tt.Find("1 字")
+	if !ok {
+		t.Fatalf("missing word count: %q", tt.Texts())
+	}
+	if pet.Bounds.Y+pet.Bounds.H > badge.Y {
+		t.Fatalf("pet must sit above word count: pet=%+v badge=%+v", pet.Bounds, badge)
+	}
+	if err := tt.Click("1 字"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if !tt.HasText("字数目标") {
+		t.Fatal("word count click did not open the goal menu")
+	}
+}
+
 func TestPetIdleSmoothHeadTurn(t *testing.T) {
 	a, tt := newPetTestApp(t)
 	openWritingDocForPet(t, a, tt, "# 环顾四周\n\n")

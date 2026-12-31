@@ -15,6 +15,7 @@ cmd/arcmd ──▶ internal/app ──▶ internal/space       spaces and space
     │              │      ├──▶ internal/pdf / pdfdoc / bookdoc   vector PDF writer & PDF/EPUB/HTML readers
     │              │      ├──▶ internal/agent / spacefs          read-only Space Q&A loop & Markdown projection
     │              │      ├──▶ internal/plugin      marketplace catalog, install, wazero WASM sandbox
+    │              │      ├──▶ internal/telemetry   privacy-first usage stats, pings, optout & Go crash reports
     │              │      └──▶ internal/fuzzy / search           command bar ranking & incremental index
     ├──▶ internal/agentmcp     stdio MCP server, SKILL.md installer & rich format guide
     ├──▶ internal/clipper      browser Web Clipper Native Messaging framing, host manifests & image validation
@@ -63,6 +64,7 @@ cannot show the compositor's decorations.
 | `database.go`, `newmodal.go` | Database workspace host, side/center peek drawers, sidebar view tree, unified new-item modal |
 | `agentctl*.go` | Local CLI/MCP loopback IPC server and live/headless Space, Markdown, whiteboard & database controllers |
 | `clipper.go` | Web Clipper control endpoints (`clip.ping/context/check_url/upload_asset/save/ai`) and Settings › AI host installer UI |
+| `telemetry.go` | Desktop anonymous telemetry lifecycle, Settings › Privacy toggles, JSON preview modal & `telemetry.*` IPC handlers |
 | `theme.go` | Design tokens: the space-tinted theme and chrome colors |
 
 ### Window
@@ -110,11 +112,14 @@ spans and cell backgrounds) and multi-column layouts (`<div class="arcmd-columns
 round-trip losslessly through `internal/editor/markdown.go` while degrading
 cleanly in other Markdown readers. Unmodified top-level blocks retain their
 original author Markdown bytes via `ImportSource` chunk matching. Legacy
-`.arcmd` JSON files (format `"arcmd"`, version `21` with v1–v20 migration and
+`.arcmd` JSON files (format `"arcmd"`, version `22` with v1–v21 migration and
 stable block IDs) remain supported in place for backwards compatibility.
 Saving a file with structured callouts requires at least v20. Link cards and
 custom labels retained while displaying a URL require v21, even inside a
-callout. Ordinary links do not raise the file version.
+callout. Ordinary links do not raise the file version. Toggle disclosures store
+their summary text on the `toggle` block and their body blocks in `Children`,
+requiring v22 when saved (v8–v21 flat indented toggles migrate automatically on
+decode).
 `internal/document` contains
 the model, validation, cloning, structural editing and one shared undo history.
 It uses the standard library and can be tested without the UI toolkit.
@@ -491,6 +496,12 @@ restarts, and are cleared when the document is removed. Temporary external
 files keep their locks in memory until promoted. The engine rejects text and
 structural transactions, composition, undo and redo while locked. Selection,
 copy, search and navigation remain available.
+
+The built-in assistant, MCP clients, the CLI and the web clipper cannot change a
+locked document or whiteboard either. `lockedForControl` refuses before anything
+is written, and compares files rather than paths, so another spelling, a link or
+an export over the document is refused too. Renaming, moving and deleting it stay
+possible, as in the window.
 
 A locked document that is a record of a database keeps its values there as well.
 The host gives each `database.Store` a `RecordGuard`, which the store asks before

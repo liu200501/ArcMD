@@ -70,10 +70,9 @@ func TestReloadPreservesReadingLock(t *testing.T) {
 	before.ed.SetReadOnly(true)
 	writeElsewhere(t, a, "Welcome.md", "# From disk")
 	w.fire(t, a, tt, written("Welcome.md"))
-	if a.doc == before || !strings.Contains(a.doc.text(), "From disk") || !a.doc.ed.ReadOnly {
+	if a.doc != before || !strings.Contains(a.doc.text(), "From disk") || !a.doc.ed.ReadOnly {
 		t.Fatal("the file watch must refresh the text without unlocking the editor")
 	}
-	before = a.doc
 	a.reload()
 	tt.Frame()
 	if a.doc == before || !a.doc.ed.ReadOnly {
@@ -354,7 +353,7 @@ func TestReloadingWithoutAFile(t *testing.T) {
 	}
 	tt.Key(ui.Cmd, ui.KeyR) // now there is one, and the file wins
 	settle(tt)
-	if a.doc == nil || a.doc == d || !strings.Contains(a.doc.text(), "Back.") {
+	if a.doc == nil || a.doc.missing || strings.Contains(a.doc.text(), "mine") || !strings.Contains(a.doc.text(), "Back.") {
 		t.Fatalf("it does not show the file: %q", tt.Texts())
 	}
 }

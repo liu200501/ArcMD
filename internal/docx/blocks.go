@@ -130,18 +130,11 @@ func (e *exporter) renderBlocks(bw *blockWriter, bs []*document.Block, availWidt
 			bw.writeTable(table)
 
 		case "toggle":
-			var inner []*document.Block
-			for i+1 < len(bs) && bs[i+1] != nil && bs[i+1].Kind != "heading" && bs[i+1].Indent > b.Indent {
-				clone := *bs[i+1]
-				clone.Indent -= b.Indent + 1
-				inner = append(inner, &clone)
-				i++
-			}
 			bw.writeParagraph(e.renderToggleSummary(b, availWidthDxa, baseIndentDxa, rels, inFootnote))
 			childIndentDxa := baseIndentDxa + (b.Indent+1)*360
 			childAvailDxa := max(1440, availWidthDxa-(b.Indent+1)*360)
-			if len(inner) > 0 {
-				if err := e.renderBlocks(bw, inner, childAvailDxa, childIndentDxa, rels, inFootnote); err != nil {
+			if len(b.Children) > 0 {
+				if err := e.renderBlocks(bw, b.Children, childAvailDxa, childIndentDxa, rels, inFootnote); err != nil {
 					return err
 				}
 			}
@@ -267,6 +260,16 @@ func (e *exporter) renderHeading(b *document.Block, availWidthDxa, baseIndentDxa
 	return p.String()
 }
 
+func (e *exporter) proseAlign(b *document.Block) string {
+	if b == nil {
+		return ""
+	}
+	if b.Align != "" {
+		return b.Align
+	}
+	return e.opts.DefaultTextAlign
+}
+
 func (e *exporter) renderParagraph(b *document.Block, availWidthDxa, baseIndentDxa int, rels *relsTable, inFootnote bool) string {
 	indLeft := baseIndentDxa + b.Indent*360
 	pp := paraProps{
@@ -274,7 +277,7 @@ func (e *exporter) renderParagraph(b *document.Block, availWidthDxa, baseIndentD
 		shdFill:    e.blockFillHex(b.Background),
 		hasIndLeft: indLeft > 0,
 		indLeftDxa: indLeft,
-		align:      b.Align,
+		align:      e.proseAlign(b),
 	}
 	var p bytes.Buffer
 	p.WriteString(`<w:p>`)
@@ -305,7 +308,7 @@ func (e *exporter) renderListItem(b *document.Block, lvl, numID, availWidthDxa, 
 		indLeftDxa:    leftDxa,
 		hasIndHanging: true,
 		indHangingDxa: 360,
-		align:         b.Align,
+		align:         e.proseAlign(b),
 	}
 
 	var p bytes.Buffer
@@ -356,7 +359,7 @@ func (e *exporter) renderQuote(b *document.Block, availWidthDxa, baseIndentDxa i
 		indLeftDxa:  leftDxa,
 		hasIndRight: true,
 		indRightDxa: 120,
-		align:       b.Align,
+		align:       e.proseAlign(b),
 	}
 	var p bytes.Buffer
 	p.WriteString(`<w:p>`)
@@ -464,7 +467,7 @@ func (e *exporter) renderCallout(group []*document.Block, availWidthDxa, baseInd
 			hasAfter:  true,
 			afterDxa:  after,
 			lineDxa:   288,
-			align:     cb.Align,
+			align:     e.proseAlign(cb),
 		})
 		e.renderInlineRuns(&p, cb.Runs, inlineContext{
 			rels:        rels,
@@ -1067,7 +1070,7 @@ func (e *exporter) renderTableBlock(b *document.Block, availWidthDxa, baseIndent
 	}
 	hasHeader := document.TableHasHeader(b)
 	hasHeaderCol := document.TableHasHeaderCol(b)
-	tableStyle := document.NormalizeTableStyle(b.TableStyle)
+	tableStyle := document.ResolveTableStyle(b.TableStyle, e.opts.DefaultTableStyle)
 
 	var buf bytes.Buffer
 	buf.WriteString(`<w:tbl><w:tblPr>`)
@@ -2043,7 +2046,7 @@ func (e *exporter) renderUnreferencedFootnotes(bw *blockWriter) error {
 			hasAfter:  true,
 			afterDxa:  60,
 			lineDxa:   240,
-			align:     fn.Align,
+			align:     e.proseAlign(fn),
 		})
 		writeStyledTextRun(&p, "["+fn.NoteLabel+"] ", runProps{
 			bold:     true,

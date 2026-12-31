@@ -68,6 +68,8 @@ type Options struct {
 	FontFamily          string
 	LatinFontFamily     string
 	CodeFontFamily      string
+	DefaultTextAlign    string
+	DefaultTableStyle   string
 	Cancelled           func() bool
 	MathOMML            func(src string, display bool) (string, error)
 	RenderMathPNG       func(src string, display bool) (*RenderedMedia, error)

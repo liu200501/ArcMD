@@ -287,7 +287,8 @@ func (f *glassMenuPanelFrame) resolveTarget(panelRect ui.Rect, childHighlighted 
 		}
 	}
 	rad := f.hiRadius
-	if rad <= 0 {
+	// An explicit zero in style.json requests square corners.
+	if rad < 0 {
 		rad = contextRowRadius
 	}
 	return glassMenuPillTarget{

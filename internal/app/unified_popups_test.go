@@ -69,7 +69,7 @@ func TestMenusUseNeutralHighlightAndDialogsShareSpaceAccent(t *testing.T) {
 				name, row string
 				open      func() error
 			}{
-				{"format menu", "段落", func() error { return tt.Click("更多格式") }},
+				{"format menu", "段落", func() error { return tt.Click("格式") }},
 				{"more menu", "打印…", func() error { return tt.Click("更多") }},
 				{"sidebar menu", "重命名…", func() error { return tt.RightClick("Ideas") }},
 				{"space menu", "排序方式", func() error {

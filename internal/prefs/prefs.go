@@ -4,6 +4,8 @@
 package prefs
 
 import (
+	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -146,6 +148,7 @@ var AutoSpaceModes = []string{AutoSpaceVisual, AutoSpaceInsert, AutoSpaceOff}
 
 // Prefs are the preferences.
 type Prefs struct {
+	RecentEmoji         []string            `json:"recentEmoji,omitempty"`
 	Version             int                 `json:"version"`
 	FontSize            float32             `json:"fontSize,omitempty"`
 	AssistantFontSize   float32             `json:"assistantFontSize,omitempty"`
@@ -170,6 +173,9 @@ type Prefs struct {
 	// DefaultCenterAlign starts newly created blank documents center-aligned,
 	// so following paragraphs inherit the centered layout as they are written.
 	DefaultCenterAlign bool `json:"defaultCenterAlign,omitempty"`
+	// ToolbarVersion distinguishes an intentionally empty unified toolbar
+	// from an older toolbar whose fixed actions were never stored.
+	ToolbarVersion int `json:"toolbarVersion,omitempty"`
 	// ToolbarItems lists quick actions and group separators in display order.
 	ToolbarItems       []string     `json:"toolbarItems,omitempty"`
 	InlineColorPresets ColorPresets `json:"inlineColorPresets,omitempty"` // User presets by slot.
@@ -315,6 +321,20 @@ type Prefs struct {
 	// a check finds one. When false (default), ArcMD notifies the user first
 	// and downloads only after they confirm in the update dialog.
 	AutoDownloadUpdate bool `json:"autoDownloadUpdate,omitempty"`
+	// NoAutoCheckUpdate stops automatic background update checks and the
+	// associated ID-less active ping. Manual checks still work.
+	NoAutoCheckUpdate bool `json:"noAutoCheckUpdate,omitempty"`
+	// TelemetryOptIn records that the user explicitly turned on anonymous usage
+	// statistics. Usage reporting stays off by default: nothing is collected or
+	// uploaded unless both TelemetryOptIn is true and TelemetryDisabled is false.
+	TelemetryOptIn bool `json:"telemetryOptIn,omitempty"`
+	// TelemetryDisabled disables anonymous usage statistics (default disabled).
+	TelemetryDisabled bool `json:"telemetryDisabled,omitempty"`
+	// CrashReportOptIn records that the user explicitly turned on sanitized Go
+	// crash reporting. Crash reporting stays off by default.
+	CrashReportOptIn bool `json:"crashReportOptIn,omitempty"`
+	// CrashReportDisabled disables sanitized Go crash reporting (default disabled).
+	CrashReportDisabled bool `json:"crashReportDisabled,omitempty"`
 	// AutoUpdatePlugins checks the official plugin catalog in the background
 	// and automatically installs newer versions of installed plugins that do
 	// not request additional permissions.
@@ -394,13 +414,37 @@ const (
 	AISendCmdEnter AISendShortcut = "cmd-enter"
 )
 
-// AI selects a model service, its streaming protocol, and assistant preferences.
+// AI backends selecting between direct HTTP model APIs and local ACP coding agents.
+const (
+	AIBackendAPI = "api"
+	AIBackendACP = "acp"
+)
+
+// AI selects a model service (or local ACP coding agent), its streaming protocol,
+// and assistant preferences.
 type AI struct {
+	// Backend is "" / "api" for direct HTTP model services (default), or "acp"
+	// for a local Agent Client Protocol subprocess.
+	Backend string `json:"backend,omitempty"`
 	// Provider is a preset's ID (agent.Presets), "custom" for another.
 	Provider string `json:"provider,omitempty"`
 	Protocol string `json:"protocol,omitempty"`
 	BaseURL  string `json:"baseURL,omitempty"`
 	Model    string `json:"model,omitempty"`
+
+	// ACP configuration fields (used when Backend == "acp"). API keys for ACP
+	// presets stay in prefs.Secrets rather than prefs.json.
+	ACPPreset  string   `json:"acpPreset,omitempty"`
+	ACPCommand string   `json:"acpCommand,omitempty"`
+	ACPArgs    []string `json:"acpArgs,omitempty"`
+	// Environment overrides may contain tokens. Only the random credential
+	// reference may appear in prefs.json or serialized preferences.
+	ACPEnv        map[string]string `json:"-"`
+	ACPEnvRef     string            `json:"acpEnvRef,omitempty"`
+	ACPAuthMethod string            `json:"acpAuthMethod,omitempty"`
+	ACPModel      string            `json:"acpModel,omitempty"`
+	ACPEffort     string            `json:"acpEffort,omitempty"`
+
 	// WritePolicy controls whether non-destructive assistant write actions ask
 	// before mutating space files: "" or "ask" prompts every write (default),
 	// while "auto" runs normal writes automatically (destructive ops still ask).
@@ -408,6 +452,33 @@ type AI struct {
 	// SendShortcut controls how Enter vs Cmd/Ctrl+Enter sends assistant prompts:
 	// "" or "enter" (default), "multiline", or "cmd-enter".
 	SendShortcut AISendShortcut `json:"sendShortcut,omitempty"`
+}
+
+// IsZero reports whether every persisted AI preference is at its zero default,
+// supporting encoding/json's omitzero tag even with slice and map fields.
+func (a AI) IsZero() bool {
+	return a.Backend == "" &&
+		a.Provider == "" &&
+		a.Protocol == "" &&
+		a.BaseURL == "" &&
+		a.Model == "" &&
+		a.ACPPreset == "" &&
+		a.ACPCommand == "" &&
+		len(a.ACPArgs) == 0 &&
+		len(a.ACPEnv) == 0 && a.ACPEnvRef == "" &&
+		a.ACPAuthMethod == "" &&
+		a.ACPModel == "" &&
+		a.ACPEffort == "" &&
+		a.WritePolicy == "" &&
+		a.SendShortcut == ""
+}
+
+// EffectiveBackend returns AIBackendACP when Backend is "acp", otherwise AIBackendAPI.
+func (a AI) EffectiveBackend() string {
+	if a.Backend == AIBackendACP {
+		return AIBackendACP
+	}
+	return AIBackendAPI
 }
 
 // EffectiveWritePolicy returns AIWriteAuto when WritePolicy is "auto",
@@ -436,9 +507,17 @@ type Store struct{ Path string }
 // Load reads the preferences; none yet are the defaults. A newer version
 // is refused rather than overwritten.
 func (s Store) Load() (*Prefs, error) {
+	return s.load(false)
+}
+
+func (s Store) load(upgradeToolbar bool) (*Prefs, error) {
 	data, err := os.ReadFile(s.Path)
 	if errors.Is(err, os.ErrNotExist) {
-		return &Prefs{Version: CurrentVersion}, nil
+		p := &Prefs{Version: CurrentVersion}
+		if upgradeToolbar {
+			return s.upgradeToolbar(p, nil)
+		}
+		return p, nil
 	}
 	if err != nil {
 		return nil, err
@@ -450,22 +529,99 @@ func (s Store) Load() (*Prefs, error) {
 	if p.Version > CurrentVersion || p.Version < 1 {
 		return nil, fmt.Errorf("prefs: unsupported version %d", p.Version)
 	}
+	if err := p.checkToolbarVersion(); err != nil {
+		return nil, err
+	}
+	if ref := p.AI.ACPEnvRef; ref != "" {
+		raw, err := s.secrets().Get("acp-env-" + ref)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("prefs: ACP environment: %w", err)
+		}
+		if err == nil {
+			if err := json.Unmarshal(raw, &p.AI.ACPEnv); err != nil {
+				return nil, fmt.Errorf("prefs: invalid ACP environment: %w", err)
+			}
+		}
+	} else if bytes.Contains(data, []byte(`"acpEnv"`)) {
+		// Read the pre-credential format. The next successful Save migrates it.
+		var legacy struct {
+			AI struct {
+				Env map[string]string `json:"acpEnv"`
+			} `json:"ai"`
+		}
+		if err := json.Unmarshal(data, &legacy); err != nil {
+			return nil, fmt.Errorf("prefs: %w", err)
+		}
+		p.AI.ACPEnv = legacy.AI.Env
+	}
+	// Upgrade before the legacy filter drops any already present actions.
+	if upgradeToolbar && p.ToolbarVersion == 0 {
+		return s.upgradeToolbar(&p, data)
+	}
 	p.normalize()
 	return &p, nil
 }
 
+func (s Store) secrets() Secrets {
+	return Secrets{Dir: filepath.Join(filepath.Dir(s.Path), "credentials")}
+}
+
+// Stage changed environment values under a new reference. A failed prefs
+// write must leave the old configuration and its credentials usable together.
+func (s Store) stageACPEnv(ai AI) (string, error) {
+	if len(ai.ACPEnv) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(ai.ACPEnv)
+	if err != nil {
+		return "", err
+	}
+	secrets := s.secrets()
+	if ref := ai.ACPEnvRef; ref != "" {
+		prev, err := secrets.Get("acp-env-" + ref)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if bytes.Equal(prev, raw) {
+			return ref, nil
+		}
+	}
+	ref := rand.Text()
+	return ref, secrets.Set("acp-env-"+ref, raw)
+}
+
 // Save writes the preferences.
 func (s Store) Save(p *Prefs) error {
-	p.normalize()
-	p.Version = CurrentVersion
-	data, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
+	if err := p.checkToolbarVersion(); err != nil {
 		return err
 	}
+	p.normalize()
+	p.Version = CurrentVersion
 	if err := os.MkdirAll(filepath.Dir(s.Path), 0o755); err != nil {
 		return err
 	}
-	return fsutil.WriteFileAtomic(s.Path, append(data, '\n'), 0o644)
+	old := p.AI.ACPEnvRef
+	next, err := s.stageACPEnv(p.AI)
+	if err != nil {
+		return fmt.Errorf("prefs: ACP environment: %w", err)
+	}
+	saved := *p
+	saved.AI.ACPEnvRef = next
+	data, err := json.MarshalIndent(&saved, "", "  ")
+	if err == nil {
+		err = fsutil.WriteFileAtomic(s.Path, append(data, '\n'), 0o644)
+	}
+	if err != nil {
+		if next != "" && next != old {
+			_ = s.secrets().Delete("acp-env-" + next)
+		}
+		return err
+	}
+	p.AI.ACPEnvRef = next
+	if old != "" && old != next {
+		return s.secrets().Delete("acp-env-" + old)
+	}
+	return nil
 }
 
 func (p *Prefs) ReadingSize() float32 {
@@ -1156,8 +1312,39 @@ func NormalizeLinkPreviewDomain(raw string) string {
 }
 
 func (p *Prefs) normalize() {
+	if p.AI.Backend != AIBackendACP {
+		p.AI.Backend = ""
+	}
 	if p.AI.Protocol != "responses" && p.AI.Protocol != "chat-completions" && p.AI.Protocol != "anthropic" {
 		p.AI.Protocol = ""
+	}
+	p.AI.ACPPreset = strings.TrimSpace(p.AI.ACPPreset)
+	p.AI.ACPCommand = strings.TrimSpace(p.AI.ACPCommand)
+	p.AI.ACPAuthMethod = strings.TrimSpace(p.AI.ACPAuthMethod)
+	p.AI.ACPModel = strings.TrimSpace(p.AI.ACPModel)
+	switch strings.ToLower(strings.TrimSpace(p.AI.ACPEffort)) {
+	case "off", "low", "medium", "high", "xhigh", "max", "ultra":
+		p.AI.ACPEffort = strings.ToLower(strings.TrimSpace(p.AI.ACPEffort))
+	default:
+		p.AI.ACPEffort = ""
+	}
+	if len(p.AI.ACPArgs) == 0 {
+		p.AI.ACPArgs = nil
+	}
+	if len(p.AI.ACPEnv) > 0 {
+		cleaned := make(map[string]string, len(p.AI.ACPEnv))
+		for k, v := range p.AI.ACPEnv {
+			if tk := strings.TrimSpace(k); tk != "" {
+				cleaned[tk] = v
+			}
+		}
+		if len(cleaned) == 0 {
+			p.AI.ACPEnv = nil
+		} else {
+			p.AI.ACPEnv = cleaned
+		}
+	} else {
+		p.AI.ACPEnv = nil
 	}
 	if p.AI.WritePolicy != AIWriteAsk && p.AI.WritePolicy != AIWriteAuto {
 		p.AI.WritePolicy = ""
@@ -1311,7 +1498,11 @@ func (p *Prefs) normalize() {
 	}
 	p.CodeMaxHeight = sanitizeMaxHeight(p.CodeMaxHeight)
 	p.ImageMaxHeight = sanitizeMaxHeight(p.ImageMaxHeight)
-	p.ToolbarItems = NormalizeToolbarItems(p.ToolbarItems)
+	if p.ToolbarVersion == 0 {
+		p.ToolbarItems = NormalizeToolbarItems(p.ToolbarItems)
+	} else {
+		p.ToolbarItems = normalizeToolbarItems(p.ToolbarItems, IsDocumentToolbarItem)
+	}
 	if d := strings.TrimSpace(p.SpacesDir); d != "" {
 		d = filepath.Clean(d)
 		if filepath.IsAbs(d) {
@@ -1344,13 +1535,17 @@ func clampUnitFloat32(v float32) float32 {
 // NormalizeToolbarItems copies the supported items in order. Actions occur at
 // most once, while a separator can mark any number of group boundaries.
 func NormalizeToolbarItems(items []string) []string {
+	return normalizeToolbarItems(items, IsValidToolbarItem)
+}
+
+func normalizeToolbarItems(items []string, valid func(string) bool) []string {
 	if len(items) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(items))
 	out := make([]string, 0, len(items))
 	for _, id := range items {
-		if !IsValidToolbarItem(id) {
+		if !valid(id) {
 			continue
 		}
 		if _, dup := seen[id]; dup && id != ToolbarSeparator {

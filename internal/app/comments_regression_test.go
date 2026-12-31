@@ -3,8 +3,10 @@ package app
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -702,6 +704,76 @@ func TestInlineCommentsWhenTheFileChanges(t *testing.T) {
 			t.Errorf("the reply is %q", got)
 		}
 	})
+}
+
+// Who writes a comment goes on writing it, in the middle of a word too, while the
+// document changes under it.
+func TestWritingACommentWhileTheDocumentChanges(t *testing.T) {
+	const before, after = "# Note\n\nThe target word is here.\n", "# Note\n\nAdded above.\n\nThe target word is here.\n"
+	at := ui.Rect{X: 500, Y: 200, W: 40, H: 20}
+	for _, what := range []struct {
+		name string
+		open func(t *testing.T, a *App, tt *ui.Tester) // with the keyboard in its field
+		want []string                                  // the comment and the replies to it
+	}{
+		{"a comment", func(t *testing.T, a *App, tt *ui.Tester) {
+			a.startCommentDraft(a.doc, editor.CommentSelection{BlockID: a.doc.ed.Doc.Blocks[1].ID, Start: 4, End: 10, Quote: "target", AnchorRect: at})
+		}, []string{"first half, 世界"}},
+		{"a reply", func(t *testing.T, a *App, tt *ui.Tester) {
+			addInlineTestNote(t, a, 1, 4, 10)
+			a.toggleCommentsPanel()
+			a.selectCommentThread(a.doc, a.doc.comments.Threads[0].ID)
+			settle(tt)
+			if err := tt.Click("回复…"); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"review note", "first half, 世界"}},
+		{"a change of one", func(t *testing.T, a *App, tt *ui.Tester) {
+			addInlineTestNote(t, a, 1, 4, 10)
+			th := a.doc.comments.Threads[0]
+			a.openCommentPopoverForThread(a.doc, th.ID, at)
+			a.startEditComment(a.doc, th.ID, th.Replies[0].ID, th.Replies[0].Body)
+			settle(tt)
+			tt.Key(ui.Cmd, ui.KeyA)
+		}, []string{"first half, 世界"}},
+	} {
+		for _, agent := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, agent %v", what.name, agent), func(t *testing.T) {
+				a, tt := inlineTestDoc(t, before)
+				what.open(t, a, tt)
+				settle(tt)
+				tt.Type("first half, ")
+				tt.Compose("shi'jie", 7)
+				if agent {
+					if err := a.commitMarkdownForControl(a.state.ActiveSpace(), "Note.md", after); err != nil {
+						t.Fatal(err)
+					}
+					settle(tt)
+				} else {
+					writtenElsewhere(t, a, tt, "Note.md", after)
+				}
+				tt.Type("世界")
+				tt.Frame()
+				tt.Key(0, ui.KeyEnter)
+				settle(tt)
+				dc, err := comments.Load(root(a), "Note.md")
+				if err != nil || len(dc.Threads) != 1 {
+					t.Fatalf("the file has %+v, %v", dc, err)
+				}
+				var got []string
+				for _, r := range dc.Threads[0].Replies {
+					got = append(got, r.Body)
+				}
+				if !slices.Equal(got, what.want) || a.doc.text() != after {
+					t.Errorf("the comments are %q, and the text is\n%s", got, a.doc.text())
+				}
+				anchor := a.doc.comments.Threads[0].Anchor
+				if leaf, ok := a.doc.ed.Engine.LeafByID(anchor.BlockID); !ok || comments.SliceUTF16(leaf.Block.Text(), anchor.Start, anchor.End) != "target" {
+					t.Errorf("it is on %+v", anchor)
+				}
+			})
+		}
+	}
 }
 
 // Another program takes a file away and puts it back as it was, as some that

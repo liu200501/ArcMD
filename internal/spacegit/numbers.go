@@ -3,7 +3,6 @@ package spacegit
 import (
 	"cmp"
 	"maps"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -143,16 +142,20 @@ func (m merged) numberApart(made func(rels []string) map[string]time.Time) (reco
 }
 
 // numberDecided gives records new numbers once the user has decided about all
-// files of the merge pm: the numbers of those were not known when it began. The
-// index lists what is to be committed, and undo takes back what this changes.
-func numberDecided(root string, repo *git.Repository, wt *git.Worktree, pm *PendingMerge, locked []string) (records []database.Renumbered, undo func(), err error) {
+// files of the merge pm: the numbers of those were not known when it began. files
+// are what came of it. undo takes back what this changes.
+func numberDecided(root string, repo *git.Repository, wt *git.Worktree, pm *PendingMerge, files map[string]object.TreeEntry, locked []string) (records []database.Renumbered, undo func(), err error) {
 	local, theirs := plumbing.NewHash(pm.LocalHash), plumbing.NewHash(pm.RemoteHash)
 	upstream := reachable(repo, root+"\x00upstream", []plumbing.Hash{theirs})
 	base, err := commonFiles(repo, mergeBases(repo, local, upstream))
 	if err != nil {
 		return nil, nil, err
 	}
-	mine, err := commitFiles(repo, local)
+	ours := local
+	if pm.Uncommitted {
+		ours = plumbing.NewHash(pm.Work)
+	}
+	mine, err := commitFiles(repo, ours)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -165,13 +168,11 @@ func numberDecided(root string, repo *git.Repository, wt *git.Worktree, pm *Pend
 	if err != nil {
 		return nil, nil, err
 	}
-	m := merged{repo: repo, base: base, mine: mine, their: their, files: map[string]object.TreeEntry{}, locked: locked}
-	for _, e := range listed.Entries {
-		is := object.TreeEntry{Name: path.Base(e.Name), Mode: e.Mode, Hash: e.Hash}
-		m.files[e.Name] = is
+	m := merged{repo: repo, base: base, mine: mine, their: their, files: files, locked: locked}
+	for rel, is := range files {
 		// What was made since the merge began was made here.
-		if mine[e.Name].Hash.IsZero() && their[e.Name].Hash.IsZero() {
-			mine[e.Name] = is
+		if mine[rel].Hash.IsZero() && their[rel].Hash.IsZero() {
+			mine[rel] = is
 		}
 	}
 	before := maps.Clone(m.files)
@@ -205,6 +206,14 @@ func numberDecided(root string, repo *git.Repository, wt *git.Worktree, pm *Pend
 		return nil, nil, err
 	}
 	refreshTables(root, repo, tables, changes)
+	if pm.Work != "" {
+		// The automatic commit is built from files, independently of the
+		// user's index. Include the new table snapshots as well as the records.
+		for _, ch := range changes {
+			files[ch.rel] = ch.to
+		}
+		return records, back, nil
+	}
 	undo = func() {
 		_ = repo.Storer.SetIndex(listed)
 		back()

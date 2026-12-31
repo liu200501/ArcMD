@@ -59,6 +59,47 @@ func TestNewDocumentIsNamedByItsTitle(t *testing.T) {
 	}
 }
 
+// What another program writes in a new document does not end that the title names its
+// file. The file keeps its name when that program changes the title, though, as it
+// knows the file by that.
+func TestNewDocumentIsNamedByItsTitleAfterAnotherProgramWrote(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Frame()
+	tt.Type("Trip")
+	settle(tt)
+	writtenElsewhere(t, a, tt, "Trip.md", "# Trip\n\nPack.\n")
+	tt.Type(" Plan")
+	settle(tt)
+	if got := a.doc.rel; got != "Trip Plan.md" {
+		t.Fatalf("file %q after the title grew", got)
+	}
+	writtenElsewhere(t, a, tt, "Trip Plan.md", "# Journey\n\nPack.\n")
+	a.flush()
+	settle(tt)
+	if got := a.doc.rel; got != "Trip Plan.md" {
+		t.Fatalf("file %q after another program changed the title", got)
+	}
+	a.doc.ed.SetSelection(7, 7)
+	tt.Type(" 2026")
+	settle(tt)
+	if got := mustRead(t, root(a), "Journey 2026.md"); a.doc.rel != "Journey 2026.md" || got != "# Journey 2026\n\nPack.\n" {
+		t.Errorf("file %q after the title changed, with %q", a.doc.rel, got)
+	}
+
+	// The number that a title taken already got stays, too.
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Frame()
+	tt.Type("Journey 2026")
+	settle(tt)
+	writtenElsewhere(t, a, tt, "Journey 2026 2.md", "# Journey 2026\n\nPack.\n")
+	a.flush()
+	settle(tt)
+	if got := a.doc.rel; got != "Journey 2026 2.md" {
+		t.Errorf("file %q, though its title is the same", got)
+	}
+}
+
 func TestNewDocumentFromLibraryWaitsForUnsavedDecision(t *testing.T) {
 	a, tt := newTestApp(t)
 	a.prefs.NoAutosave = true

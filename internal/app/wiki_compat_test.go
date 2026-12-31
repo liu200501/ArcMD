@@ -25,6 +25,21 @@ func TestWikiCompatibilityHomePending(t *testing.T) {
 	}
 }
 
+func TestSpaceHomeTagsExcludeEscapedHash(t *testing.T) {
+	a, _ := newTestApp(t)
+	sp := a.state.ActiveSpace()
+	writePage(t, a, "Notes.md", `\#escaped #real`)
+	a.refreshSearch()
+	data := buildSpaceHomeData(sp, a.liveIndex(), time.Now(), "")
+	var got []string
+	for _, tc := range data.tags {
+		got = append(got, tc.Name)
+	}
+	if !slices.Equal(got, []string{"real"}) {
+		t.Fatalf("home tags = %v, want [real]", got)
+	}
+}
+
 func TestWikiCompatibilityBoardMentions(t *testing.T) {
 	a, _ := newTestApp(t)
 	sp := a.state.ActiveSpace()

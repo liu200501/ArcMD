@@ -44,6 +44,7 @@ type inlineObject struct {
 	imgDescent        float32
 	hasImage          bool
 	rect              ui.Rect
+	gap               float32 // After the object, outside rect.
 	scale             float32
 	script            bool
 	editing           bool
@@ -64,6 +65,7 @@ type textLayout struct {
 	*textlayout.TextLayout
 	objects   []inlineObject
 	slashes   []escapeStop
+	pads      map[int]float32 // The gaps by offset, in em, once trailingPad needs them.
 	hasImages bool
 }
 
@@ -534,6 +536,7 @@ func (e *Editor) shapeInline(b *document.Block, spans []ui.Span, font textlayout
 	sort.Slice(l.objects, func(i, j int) bool { return l.objects[i].start < l.objects[j].start })
 	var visible []ui.Span
 	pos, delta := 0, 0
+	seen, seenTo := 0, 0 // spans[:seen] end at seenTo.
 	markers := e.escapeMarkers(b, text)
 	appendText := func(end int) {
 		for len(markers) > 0 && markers[0] < end {
@@ -583,6 +586,14 @@ func (e *Editor) shapeInline(b *document.Block, spans []ui.Span, font textlayout
 				span.ObjectDescent = max(0, h-base-shift)
 			}
 		}
+		for ; seenTo < o.end; seen++ {
+			seenTo += document.Len(spans[seen].Text)
+		}
+		if !o.script { // Its label has the gap already.
+			// The object takes the place of the character with the gap.
+			o.gap = style.Resolve(spans[seen-1].Style).LetterSpacing()
+			span.ObjectWidth += o.gap
+		}
 
 		visible = append(visible, span)
 		pos = o.end
@@ -599,6 +610,7 @@ func (e *Editor) shapeInline(b *document.Block, spans []ui.Span, font textlayout
 		for i := range l.objects {
 			if o.Index == l.objects[i].index {
 				l.objects[i].rect = o.Rect
+				l.objects[i].rect.W -= l.objects[i].gap
 				break
 			}
 		}
@@ -873,11 +885,11 @@ func (e *Editor) paintInline(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 			} else if svg := o.imageRes.SVGFor(t.Dark); svg != nil {
 				p.Image(svg, snapSVGRect(dst), ui.Contain)
 			} else if o.imageRes.Loading {
-				rad := min(float32(4), min(dst.W, dst.H)/4)
+				rad := e.page.CornerRadius(min(float32(4), min(dst.W, dst.H)/4))
 				p.Fill(dst, e.page.CodeFill, rad)
 				p.Border(dst, e.page.CodeBorder, 1, rad)
 			} else {
-				rad := min(float32(5), dst.H/2)
+				rad := e.page.CornerRadius(min(float32(5), dst.H/2))
 				p.Fill(dst, e.page.InlineFill, rad)
 				p.Border(dst, e.page.CodeBorder, 1, rad)
 				ink := e.page.Caption
@@ -907,8 +919,9 @@ func (e *Editor) paintInline(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 				if o.hasErr {
 					border = t.Danger.Alpha(0.55)
 				}
-				p.Fill(frame, fill, 5)
-				p.Border(frame, border, 1, 5)
+				mRad := e.page.CornerRadius(5)
+				p.Fill(frame, fill, mRad)
+				p.Border(frame, border, 1, mRad)
 				if o.placeholder && len(o.box.Ops) == 0 {
 					fx := e.cachedTextLayout("fx", textlayout.Font{Family: mathFont, Size: 12, Italic: true})
 					fw, fh := fx.Size()
@@ -1035,13 +1048,14 @@ func (e *Editor) paintInlineMathPopover(p *ui.Painter, bounds ui.Rect, t *ui.The
 		source := ui.Rect{X: pop.X + inset, Y: pop.Y, W: pop.W - 2*inset, H: popH}
 		e.inlineScroll.layout(r.leaf.Block.ID, o.start, o.source, localCaret, cr.X, textWidth, source.W, e.dragging && e.selectionDrag.inlineMath)
 
-		p.Shadow(pop, 8, 0, 4, 14, 0, e.page.MathShadow)
-		p.Fill(pop, e.page.Popover, 8)
+		popRad := e.page.CornerRadius(8)
+		p.Shadow(pop, popRad, 0, 4, 14, 0, e.page.MathShadow)
+		p.Fill(pop, e.page.Popover, popRad)
 		border := e.page.MathBorder
 		if o.hasErr && strings.TrimSpace(o.source) != "" {
 			border = t.Danger.Alpha(0.55)
 		}
-		p.Border(pop, border, 1, 8)
+		p.Border(pop, border, 1, popRad)
 
 		textX := source.X - e.inlineScroll.offset
 		textY := pop.Y + (pop.H-sh)/2

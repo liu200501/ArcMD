@@ -191,7 +191,7 @@ func (e *Editor) exportVectorDecorations(
 		x, y, w, h := px(d.rect.X), py(d.rect.Y), pw(d.rect.W), ph(d.rect.H)
 		switch d.kind {
 		case "code":
-			rad := 12 * sc
+			rad := float64(pg.CornerRadius(12)) * sc
 			vp.FillRect(x, y, w, h, rad, pdfRGBA(pg.CodeFill))
 			const headerH = float32(36)
 			if d.rect.H > headerH+2 {
@@ -215,8 +215,9 @@ func (e *Editor) exportVectorDecorations(
 			e.exportVectorLineNumbers(vp, d, pg, top, bottom, sx, sy, px, py)
 
 		case "raw":
-			vp.FillRect(x, y, w, h, 8*sc, pdfRGBA(pg.CodeFill))
-			vp.StrokeRect(x, y, w, h, 8*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
+			rawRad := float64(pg.CornerRadius(8)) * sc
+			vp.FillRect(x, y, w, h, rawRad, pdfRGBA(pg.CodeFill))
+			vp.StrokeRect(x, y, w, h, rawRad, 1*sc, pdfRGBA(pg.CodeBorder), false)
 			if d.label != "" {
 				vp.DrawText(d.label, px(d.rect.X+20), py(d.rect.Y+20), 0, 11*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(pg.Caption))
 			}
@@ -225,17 +226,19 @@ func (e *Editor) exportVectorDecorations(
 			if !d.mermaidHidden {
 				cardH := max(60, d.rect.H-2*mermaidMargin)
 				cardY := d.rect.Y + mermaidMargin
-				vp.FillRect(px(d.rect.X), py(cardY), pw(d.rect.W), ph(cardH), 12*sc, pdfRGBA(pg.Popover))
+				cardRad := float64(pg.CornerRadius(12)) * sc
+				vp.FillRect(px(d.rect.X), py(cardY), pw(d.rect.W), ph(cardH), cardRad, pdfRGBA(pg.Popover))
 				border := pg.MathBorder
 				if idx, ok := e.rowIDs[d.id]; ok && e.indexedRow(idx).mermaidError != nil {
 					border = t.Danger.Alpha(0.5)
 				}
-				vp.StrokeRect(px(d.rect.X), py(cardY), pw(d.rect.W), ph(cardH), 12*sc, 1*sc, pdfRGBA(border), false)
+				vp.StrokeRect(px(d.rect.X), py(cardY), pw(d.rect.W), ph(cardH), cardRad, 1*sc, pdfRGBA(border), false)
 				wellY := d.rect.Y + d.mermaidWellOff
 				wellH := (cardY + cardH - 10) - wellY
 				if d.rect.W > 24 && wellH > 12 {
-					vp.FillRect(px(d.rect.X+10), py(wellY), pw(d.rect.W-20), ph(wellH), 8*sc, pdfRGBA(pg.CodeFill))
-					vp.StrokeRect(px(d.rect.X+10), py(wellY), pw(d.rect.W-20), ph(wellH), 8*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
+					wellRad := float64(pg.CornerRadius(8)) * sc
+					vp.FillRect(px(d.rect.X+10), py(wellY), pw(d.rect.W-20), ph(wellH), wellRad, pdfRGBA(pg.CodeFill))
+					vp.StrokeRect(px(d.rect.X+10), py(wellY), pw(d.rect.W-20), ph(wellH), wellRad, 1*sc, pdfRGBA(pg.CodeBorder), false)
 					vp.DrawText("Mermaid", px(d.rect.X+22), py(wellY+22), 0, 14*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(t.Text))
 					e.exportVectorLineNumbers(vp, d, pg, top, bottom, sx, sy, px, py)
 				}
@@ -243,8 +246,9 @@ func (e *Editor) exportVectorDecorations(
 
 		case "callout":
 			look := pg.Callouts[d.tone]
-			vp.FillRect(x, y, w, h, 8*sc, pdfRGBA(look.Fill))
-			vp.StrokeRect(x, y, w, h, 8*sc, 1*sc, pdfRGBA(look.Border), false)
+			coRad := float64(pg.CornerRadius(8)) * sc
+			vp.FillRect(x, y, w, h, coRad, pdfRGBA(look.Fill))
+			vp.StrokeRect(x, y, w, h, coRad, 1*sc, pdfRGBA(look.Border), false)
 			icon := calloutIconRect(d)
 			if d.label != "" {
 				if containsColorEmoji(d.label) {
@@ -260,17 +264,17 @@ func (e *Editor) exportVectorDecorations(
 		case "block-bg":
 			if fill, ok := pg.CellFills[d.bg]; ok && fill.A > 0 {
 				bgRect, rad := blockBackgroundPaintRect(d.rect, 1, d.inColumn)
-				vp.FillRect(px(bgRect.X), py(bgRect.Y), pw(bgRect.W), ph(bgRect.H), float64(rad)*sc, pdfRGBA(fill))
+				vp.FillRect(px(bgRect.X), py(bgRect.Y), pw(bgRect.W), ph(bgRect.H), float64(pg.CornerRadius(rad))*sc, pdfRGBA(fill))
 			}
 
 		case "quote":
 			if d.bg != "" {
 				if fill, ok := pg.CellFills[d.bg]; ok && fill.A > 0 {
 					bgRect, rad := blockBackgroundPaintRect(d.rect, 1, d.inColumn)
-					vp.FillRect(px(bgRect.X), py(bgRect.Y), pw(bgRect.W), ph(bgRect.H), float64(rad)*sc, pdfRGBA(fill))
+					vp.FillRect(px(bgRect.X), py(bgRect.Y), pw(bgRect.W), ph(bgRect.H), float64(pg.CornerRadius(rad))*sc, pdfRGBA(fill))
 				}
 			}
-			vp.FillRect(x, y, 2*sx, h, 1*sc, pdfRGBA(pg.QuoteBar))
+			vp.FillRect(x, y, 2*sx, h, float64(pg.CornerRadius(1))*sc, pdfRGBA(pg.QuoteBar))
 
 		case "rule":
 			vp.Line(x, py(d.rect.Y+12.5), x+w, py(d.rect.Y+12.5), 1*sc, pdfRGBA(pg.Rule), false)
@@ -280,7 +284,7 @@ func (e *Editor) exportVectorDecorations(
 			hdrFill := tableCellShowsHeaderFill(d)
 			stripe := tableCellShowsStripeFill(d, pg)
 			if hdrFill || stripe || pg.CellFills[d.tone].A > 0 {
-				rad := float64(tableCornerRadius(d.tableStyle)) * sc
+				rad := float64(tableCornerRadius(d.tableStyle, pg)) * sc
 				vp.PushClip(px(d.table.X), py(d.table.Y), pw(d.table.W), ph(d.table.H), rad)
 				if hdrFill {
 					vp.FillRect(x, y, w, h, 0, pdfRGBA(pg.TableHeader))
@@ -306,7 +310,7 @@ func (e *Editor) exportVectorDecorations(
 				vp.Line(x, y+1*sy, x+w, y+1*sy, 2*sc, pdfRGBA(pal.threeStrong), false)
 				vp.Line(x, y+h-1*sy, x+w, y+h-1*sy, 2*sc, pdfRGBA(pal.threeStrong), false)
 			default:
-				vp.StrokeRect(x, y, w, h, 8*sc, 1*sc, pdfRGBA(pal.line), false)
+				vp.StrokeRect(x, y, w, h, float64(pg.CornerRadius(8))*sc, 1*sc, pdfRGBA(pal.line), false)
 			}
 		}
 	}
@@ -559,8 +563,9 @@ func (e *Editor) exportVectorNoteSection(
 ) {
 	box := r.rect
 	box.H -= 8
-	vp.FillRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc, pdfRGBA(t.Background))
-	vp.PushClip(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc)
+	cardRad := float64(pg.CornerRadius(10)) * sc
+	vp.FillRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), cardRad, pdfRGBA(t.Background))
+	vp.PushClip(px(box.X), py(box.Y), pw(box.W), ph(box.H), cardRad)
 	if pg.CodeCard.HeaderFill.A > 0 {
 		vp.FillRect(px(box.X), py(box.Y), pw(box.W), ph(36), 0, pdfRGBA(pg.CodeCard.HeaderFill))
 	}
@@ -570,13 +575,13 @@ func (e *Editor) exportVectorNoteSection(
 	if section.err != "" {
 		vp.DrawText(section.err, px(box.X+14), py(box.Y+56), 0, 13*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(t.TextMuted))
 		vp.PopClip()
-		vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
+		vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), cardRad, 1*sc, pdfRGBA(pg.CodeBorder), false)
 		return
 	}
 	child := section.editor
 	if child == nil {
 		vp.PopClip()
-		vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
+		vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), cardRad, 1*sc, pdfRGBA(pg.CodeBorder), false)
 		return
 	}
 	offsetY := box.Y + 36
@@ -591,7 +596,7 @@ func (e *Editor) exportVectorNoteSection(
 	child.exportVectorDecorations(vp, t, child.page, childTop, childBottom, sx, sy, sc, childPX, childPY, pw, ph)
 	child.exportVectorRows(vp, section.options, t, child.page, childTop, childBottom, childTops, paperH, paperMargin, originX+box.X, sx, sy, sc, childPX, childPY, pw, ph)
 	vp.PopClip()
-	vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
+	vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), cardRad, 1*sc, pdfRGBA(pg.CodeBorder), false)
 }
 
 func i18nErrorText(_ *textlayout.TextLayout, msg string) string { return msg }
@@ -629,11 +634,12 @@ func (e *Editor) exportVectorImage(
 			}, max(1, int(math.Ceil(float64(fb.W)))), max(1, int(math.Ceil(float64(fb.H)))), 2)
 		}
 	}
+	imgRad := float64(pg.CornerRadius(8)) * sc
 	if raw != nil {
-		vp.DrawImage(raw, px(fb.X), py(fb.Y), pw(fb.W), ph(fb.H), 8*sc)
+		vp.DrawImage(raw, px(fb.X), py(fb.Y), pw(fb.W), ph(fb.H), imgRad)
 		return
 	}
-	vp.StrokeRect(px(fb.X), py(fb.Y), pw(fb.W), ph(fb.H), 8*sc, 1*sc, pdfRGBA(pg.Caption), true)
+	vp.StrokeRect(px(fb.X), py(fb.Y), pw(fb.W), ph(fb.H), imgRad, 1*sc, pdfRGBA(pg.Caption), true)
 	name := f.name
 	if name == "" {
 		name = imageName(r.leaf.Block.URL)
@@ -700,9 +706,10 @@ func (e *Editor) exportVectorMarker(
 		vp.DrawText(label, px(r.x-6-w), py(cy+5.5), float64(w)*sx, 16*sy, pdf.TextStyle{Family: pdf.FontSans}, col)
 	case "task":
 		bx, by := r.x-24, cy-8
+		taskRad := float64(pg.CornerRadius(4)) * sc
 		if r.leaf.Block.Checked {
-			vp.FillRect(px(bx), py(by), 16*sx, 16*sy, 4*sc, pdfRGBA(pg.Marker.Alpha(0.10)))
-			vp.StrokeRect(px(bx), py(by), 16*sx, 16*sy, 4*sc, 1.2*sc, col, false)
+			vp.FillRect(px(bx), py(by), 16*sx, 16*sy, taskRad, pdfRGBA(pg.Marker.Alpha(0.10)))
+			vp.StrokeRect(px(bx), py(by), 16*sx, 16*sy, taskRad, 1.2*sc, col, false)
 			segs := []pdf.PathSegment{
 				{Op: 0, X0: px(bx + 4.2), Y0: py(by + 8.3)},
 				{Op: 1, X0: px(bx + 6.9), Y0: py(by + 11.1)},
@@ -710,8 +717,8 @@ func (e *Editor) exportVectorMarker(
 			}
 			vp.DrawPath(segs, [4]uint8{}, col, 1.6*sc, false)
 		} else {
-			vp.FillRect(px(bx), py(by), 16*sx, 16*sy, 4*sc, pdfRGBA(t.Background))
-			vp.StrokeRect(px(bx), py(by), 16*sx, 16*sy, 4*sc, 1*sc, pdfRGBA(pg.TaskBorder), false)
+			vp.FillRect(px(bx), py(by), 16*sx, 16*sy, taskRad, pdfRGBA(t.Background))
+			vp.StrokeRect(px(bx), py(by), 16*sx, 16*sy, taskRad, 1*sc, pdfRGBA(pg.TaskBorder), false)
 		}
 	}
 }
@@ -1164,7 +1171,7 @@ func (e *Editor) exportVectorRowText(
 	}
 
 	baseColor := t.Text
-	if r.quoteItem != nil || r.leaf.Block.Kind == "image" {
+	if r.inBlockquote || r.leaf.Block.Kind == "image" {
 		baseColor = pg.Caption
 	}
 
@@ -1236,7 +1243,7 @@ func (e *Editor) exportVectorRowText(
 			}
 			rects := r.layout.SelectionRects(ui.TextInputRange{Start: a, End: z})
 			if k := len(rects) - 1; k >= 0 && z == kr.end && kr.trimLast {
-				rects[k].W -= e.trailingPadAtBlock(r.leaf.Block, kr.end, font.Size)
+				rects[k].W -= e.trailingPad(r, kr.end, font.Size)
 			}
 			for _, rc := range rects {
 				if rc.W < 1 || rc.H <= 0 {
@@ -1246,7 +1253,7 @@ func (e *Editor) exportVectorRowText(
 				faceW := rc.W + 7
 				faceH := min(rc.H-1, max(15, font.Size*0.84*1.55))
 				faceY := r.y + rc.Y + (rc.H-faceH)/2 - 0.5
-				rad := 4.5 * sc
+				rad := float64(pg.CornerRadius(4.5)) * sc
 				vp.FillRect(px(faceX), py(faceY+1.5), pw(faceW), ph(faceH), rad, pdfRGBA(pg.CodeBorder))
 				vp.FillRect(px(faceX), py(faceY), pw(faceW), ph(faceH), rad, pdfRGBA(pg.Popover))
 				vp.StrokeRect(px(faceX), py(faceY), pw(faceW), ph(faceH), rad, 1*sc, pdfRGBA(pg.CodeBorder), false)
@@ -1288,6 +1295,12 @@ func (e *Editor) exportVectorRowText(
 					}
 					decX0, decX1 := rc.X, rc.X+rc.W
 					glyphRuns := r.layout.GlyphRuns(ui.TextInputRange{Start: chunk.start, End: chunk.end})
+					if chunk.emoji && len(glyphRuns) > 0 {
+						// rects are around whole characters, and this can be one
+						// of the two letters of a flag.
+						last := glyphRuns[len(glyphRuns)-1]
+						rc.X, rc.W = glyphRuns[0].X, last.X+last.W-glyphRuns[0].X
+					}
 					hasRTL := false
 					for _, gr := range glyphRuns {
 						if gr.RTL {
@@ -1664,7 +1677,7 @@ func (e *Editor) exportVectorAnnotations(
 		color := e.annotationColor(run.variant, run.color)
 		rects := r.layout.SelectionRects(ui.TextInputRange{Start: run.start, End: run.end})
 		if k := len(rects) - 1; k >= 0 {
-			rects[k].W -= e.trailingPadAtBlock(r.leaf.Block, run.end, size)
+			rects[k].W -= e.trailingPad(r, run.end, size)
 		}
 		for i, rect := range rects {
 			if rect.W < 1 {

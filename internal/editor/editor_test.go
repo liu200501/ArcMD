@@ -733,6 +733,10 @@ func TestCalloutIconPicksColor(t *testing.T) {
 	if err := tt.Click("高亮块颜色：" + CalloutName("yellow")); err != nil {
 		t.Fatal(err)
 	}
+	if !e.colorOpen || e.Doc.Blocks[0].Color != "" || e.colorPicker.tone.Peek() != "yellow" {
+		t.Fatal("color should only be previewed")
+	}
+	tt.Key(0, ui.KeyEnter)
 	if e.Doc.Blocks[0].Color != "yellow" || e.colorOpen {
 		t.Fatal("pick", e.Doc.Blocks[0].Color, e.colorOpen)
 	}
@@ -1178,12 +1182,19 @@ func TestCalloutEmoji(t *testing.T) {
 	if err := tt.Click("图标：🎉"); err != nil {
 		t.Fatal(err)
 	}
+	if !e.colorOpen || e.Doc.Blocks[0].Emoji != "" {
+		t.Fatal("emoji should only be previewed")
+	}
+	tt.Key(0, ui.KeyEnter)
 	if e.Doc.Blocks[0].Emoji != "🎉" {
 		t.Fatal("emoji", e.Doc.Blocks[0].Emoji)
 	}
 	e.OpenColorPicker(e.Doc.Blocks[0].ID)
 	tt.Frame()
-	tt.Click("使用颜色图标")
+	if err := tt.Click("恢复默认图标"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
 	if e.Doc.Blocks[0].Emoji != "" || e.Doc.Blocks[0].Color != "green" {
 		t.Fatal("back to color icon")
 	}

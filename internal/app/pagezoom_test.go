@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/dbview"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/prefs"
@@ -84,6 +85,115 @@ func TestPageZoomWheelSetting(t *testing.T) {
 	if a.pageZoom() != 1.3 {
 		t.Fatalf("wheel zoom after re-enabling = %v", a.pageZoom())
 	}
+}
+
+func TestPageZoomDisableBlocksModifiedPinchAndLiveViews(t *testing.T) {
+	t.Run("modified pinch in markdown doc", func(t *testing.T) {
+		a, tt := newTestApp(t)
+		if err := vault.Write(root(a), "Pinch.md", makeLongMarkdown("Pinch", 40)); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshTree()
+		a.open("Pinch.md")
+		settle(tt)
+		a.prefs.DisableWheelZoom = true
+		a.savePrefs()
+		settle(tt)
+
+		at := ui.Point{X: 800, Y: 360}
+		tt.HoldModifiers(ui.Cmd)
+		tt.Pinch(at, 1.25)
+		tt.HoldModifiers(0)
+		settle(tt)
+		if a.pageZoom() != 1.0 {
+			t.Fatalf("Cmd+Pinch zoomed to %v while wheel zoom disabled", a.pageZoom())
+		}
+
+		tt.Pinch(at, 1.25)
+		settle(tt)
+		if a.pageZoom() != 1.25 {
+			t.Fatalf("unmodified Pinch zoomed to %v, want 1.25", a.pageZoom())
+		}
+	})
+
+	t.Run("source split preview updates live", func(t *testing.T) {
+		a, tt := newTestApp(t)
+		if err := vault.Write(root(a), "Split.md", makeLongMarkdown("Split", 60)); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshTree()
+		a.open("Split.md")
+		settle(tt)
+		a.toggleSource()
+		a.toggleSourceSplit(a.doc)
+		settle(tt)
+
+		a.prefs.DisableWheelZoom = true
+		a.savePrefs()
+		settle(tt)
+
+		prevRect, ok := tt.Find("文档")
+		if !ok {
+			t.Fatal("missing source split preview editor")
+		}
+		at := ui.Point{X: prevRect.X + prevRect.W/2, Y: prevRect.Y + min(float32(200), prevRect.H/2)}
+		before := a.pageZoom()
+		tt.Wheel(at, 0, -120, false, ui.Cmd)
+		settle(tt)
+		if a.pageZoom() != before {
+			t.Fatalf("source split preview zoomed %v -> %v while wheel zoom disabled", before, a.pageZoom())
+		}
+
+		a.prefs.DisableWheelZoom = false
+		a.savePrefs()
+		settle(tt)
+		tt.Wheel(at, 0, -120, false, ui.Cmd)
+		settle(tt)
+		if a.pageZoom() <= before {
+			t.Fatalf("source split preview did not zoom after re-enabling: %v -> %v", before, a.pageZoom())
+		}
+	})
+
+	t.Run("database record peek updates live", func(t *testing.T) {
+		a, tt := newTestApp(t)
+		_, dbRel := seedAppDatabase(t, a, "Tasks")
+		if err := vault.Write(root(a), "Tasks/spec.md",
+			"---\nstatus: 未开始\n---\n\n"+makeLongMarkdown("Spec", 40),
+		); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshTree()
+		a.open(dbRel)
+		settle(tt)
+		store := a.doc.dbView.Store
+		rec := store.RecordByPath("Tasks/spec.md")
+		if rec == nil {
+			t.Fatal("missing Tasks/spec.md record")
+		}
+		a.openRecordPeek(a.doc, store, a.state.ActiveSpace(), rec, dbview.OpenSidePeek)
+		settle(tt)
+
+		a.prefs.DisableWheelZoom = true
+		a.savePrefs()
+		settle(tt)
+
+		at := ui.Point{X: 1120, Y: 480}
+		before := a.pageZoomFor(a.dbPeek.doc)
+		tt.Wheel(at, 0, -120, false, ui.Cmd)
+		settle(tt)
+		if got := a.pageZoomFor(a.dbPeek.doc); got != before {
+			t.Fatalf("db peek editor zoomed %v -> %v while wheel zoom disabled", before, got)
+		}
+
+		a.prefs.DisableWheelZoom = false
+		a.savePrefs()
+		settle(tt)
+		tt.Wheel(at, 0, -120, false, ui.Cmd)
+		settle(tt)
+		if got := a.pageZoomFor(a.dbPeek.doc); got <= before {
+			t.Fatalf("db peek editor did not zoom after re-enabling: %v -> %v", before, got)
+		}
+	})
 }
 
 func TestPageZoomWheelSettingInReaders(t *testing.T) {
@@ -224,11 +334,15 @@ func TestPageZoomMoreMenuPaletteFocusWindowAndIsolation(t *testing.T) {
 	tt.Resize(1500, 860)
 	settle(tt)
 
-	// More menu inline zoom stepper keeps the popover open for repeated taps and resets cleanly.
+	// Page display zoom stepper keeps the popover open for repeated taps and resets cleanly.
 	if err := tt.Click("更多"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
+	if err := tt.Click("页面显示"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
 	if err := tt.Click("放大页面"); err != nil {
 		t.Fatal(err)
 	}
@@ -253,6 +367,8 @@ func TestPageZoomMoreMenuPaletteFocusWindowAndIsolation(t *testing.T) {
 	if a.pageZoom() != 1.0 {
 		t.Fatalf("inline zoom reset = %v; want 1.0", a.pageZoom())
 	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 	a.setPageZoom(1.25)
@@ -522,6 +638,107 @@ func TestPageZoomSnapshot(t *testing.T) {
 			if tc.menu {
 				uitest.CloseMenu(tt)
 				tt.Frame()
+			}
+		})
+	}
+}
+
+func TestToolbarOverflowPageZoomFollowsDisplayMenu(t *testing.T) {
+	for _, tc := range []struct {
+		start         float32
+		action, label string
+		resetDisabled bool
+		screenshot    string
+	}{
+		{1.25, "重置为 100%", "100%", true, "toolbar-overflow-zoom-reset.png"},
+		{1, "缩小页面", "90%", false, "toolbar-overflow-zoom-out.png"},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			a, tt := titleBarTestApp(t, "folded-classic", 640, ui.TitleBar{Height: 46, Left: 78})
+			tt.Resize(640, 420)
+			a.setToolbarItems([]string{"page-display", "page-zoom", "format", "comments", "qa"})
+			a.setPageZoom(tc.start)
+			a.toggleQA()
+			settle(tt)
+			for _, name := range []string{"更多快捷工具", "页面显示", tc.action} {
+				clickToolbarPicker(t, tt, name)
+			}
+			tt.Key(0, ui.KeyLeft)
+			settle(tt)
+			if zoom, ok := tt.AccessNamed("页面缩放"); !ok || zoom.Description != tc.label || !tt.HasText(tc.label) {
+				t.Fatalf("wrong zoom status: %v, want %s", zoom.Description, tc.label)
+			}
+			clickToolbarPicker(t, tt, "页面缩放")
+			if reset, ok := tt.AccessNamed("重置为 100%"); !ok || reset.Disabled != tc.resetDisabled {
+				t.Fatalf("want reset disabled=%v at %s: %v", tc.resetDisabled, tc.label, uitest.Menu(tt))
+			}
+			if dir := os.Getenv("ARCMD_SNAPSHOT"); dir != "" {
+				savePNG(t, filepath.Join(dir, tc.screenshot), tt)
+			}
+		})
+	}
+}
+
+func TestToolbarDisplayLiveZoom(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pinned bool
+	}{{"pinned", true}, {"temporary", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, tt := newTestApp(t)
+			items := []string{prefs.ToolbarPageDisplay}
+			if tc.pinned {
+				items = append(items, prefs.ToolbarPageZoom)
+			}
+			a.setToolbarItems(items)
+			a.setPageZoom(1.1)
+			settle(tt)
+			click := func(name string) { t.Helper(); clickToolbarPicker(t, tt, name) }
+			anchor := toolbarToolBox(t, tt, "页面显示")
+			// The open menu has a row with the same label as the button.
+			pill, ok := tt.AccessByRole(ui.RoleMenuButton, "页面缩放")
+			if !ok {
+				t.Fatal("missing toolbar zoom button")
+			}
+			click("页面显示")
+			check := func(want string) {
+				t.Helper()
+				n := 0
+				for _, text := range tt.Texts() {
+					if text == want {
+						n++
+					}
+				}
+				if n != 2 || !tt.HasText("重置为 100%") {
+					t.Fatalf("want %s in both toolbar and open menu, got %d copies", want, n)
+				}
+				current, ok := tt.AccessByRole(ui.RoleMenuButton, "页面缩放")
+				if !ok || current.Bounds != pill.Bounds || toolbarToolBox(t, tt, "页面显示") != anchor {
+					t.Fatalf("toolbar moved while Page Display was open: zoom %v -> %v, anchor %v -> %v", pill.Bounds, current.Bounds, anchor, toolbarToolBox(t, tt, "页面显示"))
+				}
+			}
+			click("放大页面")
+			check("120%")
+			if dir := os.Getenv("ARCMD_SNAPSHOT"); dir != "" {
+				savePNG(t, filepath.Join(dir, "live-zoom-"+tc.name+".png"), tt)
+			}
+			click("重置为 100%")
+			check("100%")
+			uitest.CloseMenu(tt)
+			settle(tt)
+			if _, ok := tt.Find("页面缩放"); ok != tc.pinned || tt.HasText("100%") {
+				t.Fatal("wrong zoom control after closing at 100%")
+			}
+			atDefault := toolbarToolBox(t, tt, "页面显示")
+			click("页面显示")
+			click("放大页面")
+			if toolbarToolBox(t, tt, "页面显示") != atDefault || !tt.HasText("重置为 100%") {
+				t.Fatal("zoom moved or closed Page Display")
+			}
+			uitest.CloseMenu(tt)
+			settle(tt)
+			if !tt.HasText("110%") {
+				t.Fatal("missing percentage after closing")
 			}
 		})
 	}

@@ -26,7 +26,7 @@ func (a *App) button(key, label string, variant int, disabled bool) ui.Element {
 	t := c.Theme()
 	l := a.paperLook // the space's own already while the window pages to it
 	l.Dark = t.Dark
-	return settingsBtn(settingsColors(t, l), key, label, variant, disabled)
+	return settingsBtn(a.settingsColors(t, l), key, label, variant, disabled)
 }
 
 // modelChanged wakes bindings that project the app's document and window state.

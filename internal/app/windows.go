@@ -355,8 +355,14 @@ func (a *App) windowDocument(w *docWindow, d *document, paperTheme *ui.Signal[*u
 					a.watchModel()
 					return winActionsState{c.Size().Get().Width, paperTheme.Get().Dark, a.docCaptionBlocked(d)}
 				}, func(st winActionsState) {
-					a.documentCornerWidth(d, st.winW)
 					winCap := a.docCaptionWindow(w)
+					bar := c.TitleBar().Get()
+					// Leave room for the title, icon, row gaps and return button.
+					room := st.winW - bar.Left - bar.Right - 188
+					if winCap != nil && !winCap.IsFullScreen() {
+						room -= windowButtonsWidth
+					}
+					a.documentCornerWidth(d, max(toolbarButtonWidth, room))
 					t := ui.Current().Theme()
 					ui.Row().Key("window-actions").Style(s.NoShrink(true), s.Align(s.Center)).Children(func() {
 						iconButton("window-main", iconWindowBack, i18n.T("在主窗口中打开"), i18n.T("在主窗口中打开"), false).OnClick(func() {

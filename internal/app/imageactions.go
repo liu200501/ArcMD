@@ -389,21 +389,29 @@ func (a *App) saveImageAs(d *document, src string) {
 		a.notify("另存为失败。%v", err)
 		return
 	}
+	a.saveImageBytes(a.hostWindowFor(d), defaultName, data)
+}
+
+func (a *App) saveImageBytes(win *mygo.Window, defaultName string, data []byte) {
 	writeOut := func(dst string) {
 		if dst == "" {
 			return
 		}
-		if werr := fsutil.WriteFileAtomic(dst, data, 0o644); werr != nil {
-			a.notify("另存为失败。%v", werr)
-			return
-		}
-		a.notify("已保存图片到 %s", filepath.Base(dst))
+		a.inBackground(func() func() {
+			err := fsutil.WriteFileAtomic(dst, data, 0o644)
+			return func() {
+				if err != nil {
+					a.notify("另存为失败。%v", err)
+					return
+				}
+				a.notify("已保存图片到 %s", filepath.Base(dst))
+			}
+		})
 	}
 	if a.saveImageDialog != nil {
 		a.saveImageDialog(defaultName, writeOut)
 		return
 	}
-	win := a.win
 	if win == nil {
 		return
 	}
@@ -558,11 +566,8 @@ func (a *App) trashImageFile(d *document, src string) bool {
 	}
 	relSlash := filepath.ToSlash(relToRoot)
 	kept, ok := a.keepDeletedAsset(d.space.ID, d.space.Name, d.space.Root, relSlash)
-	itemTrashPath, err := a.trashItemResult(resolved)
+	itemTrashPath, err := a.trashItemWithCopy(resolved, kept)
 	if err != nil {
-		if ok {
-			a.bin.Forget(kept)
-		}
 		a.notify("移至废纸篓失败。%v", err)
 		return false
 	}

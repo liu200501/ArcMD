@@ -2,6 +2,7 @@ package editor
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -156,18 +158,22 @@ type annotationReveal struct {
 // (circle, bracket, box) and 3D <kbd> keycaps in a single pass so overlapping
 // marks share max padding and adjacent marks sum cleanly without double-counting.
 func padDecoratedSpans(spans []ui.Span, runs []document.Run, size float32) []ui.Span {
-	return applySpanGaps(spans, runs, decoratedGaps(runs, size))
+	return applySpanGaps(spans, decoratedGaps(runs, size), textlayout.Font{})
 }
 
-func padBlockSpans(spans []ui.Span, b *document.Block, size float32, visualAutoSpace bool) []ui.Span {
+func padBlockSpans(spans []ui.Span, b *document.Block, font textlayout.Font, visualAutoSpace bool) []ui.Span {
 	if b == nil {
 		return spans
 	}
+	return applySpanGaps(spans, blockGaps(b, font.Size, visualAutoSpace), font)
+}
+
+func blockGaps(b *document.Block, size float32, visualAutoSpace bool) []textGap {
 	gaps := decoratedGaps(b.Runs, size)
 	if visualAutoSpace {
 		gaps = mergeTextGaps(gaps, visualAutoSpaceGaps(b, size))
 	}
-	return applySpanGaps(spans, b.Runs, gaps)
+	return gaps
 }
 
 func mergeTextGaps(a, b []textGap) []textGap {
@@ -280,6 +286,14 @@ func decoratedGaps(runs []document.Run, size float32) []textGap {
 	aRuns := annotationRuns(runs)
 	kRuns := kbdRuns(runs)
 	seen := make(map[int]struct{}, len(aRuns)*2+len(kRuns)*2)
+	// A line break takes no gap, so what follows one is left out.
+	at := 0
+	for _, r := range runs {
+		at += document.Len(r.Text)
+		if strings.HasSuffix(r.Text, "\n") || strings.HasSuffix(r.Text, "\u2028") {
+			seen[at] = struct{}{}
+		}
+	}
 	var offsets []int
 	addOff := func(off int) {
 		if off <= 0 || off > total {
@@ -319,88 +333,103 @@ func decoratedGaps(runs []document.Run, size float32) []textGap {
 	return gaps
 }
 
-// trailingPadAt returns the exact letter-spacing gap added to the character
-// ending at end so SelectionRects for annotations and keycaps trim back to the
-// glyph edge even when marks touch or overlap.
-func trailingPadAt(runs []document.Run, end int, size float32) float32 {
-	if end <= 0 || size <= 0 {
-		return 0
-	}
-	var sb strings.Builder
-	for _, r := range runs {
-		sb.WriteString(r.Text)
-	}
-	text := sb.String()
-	total := document.Len(text)
-	if end > total {
-		return 0
-	}
-	byteAt := ui.UTF16ByteOffset(text, end)
-	ch, n := utf8.DecodeLastRuneInString(text[:byteAt])
-	if n == 0 || ch == '\n' || ch == '\u2028' {
-		return 0
-	}
-	return boundaryPadEm(annotationRuns(runs), kbdRuns(runs), total, end) * size
-}
-
-func (e *Editor) trailingPadAtBlock(b *document.Block, end int, size float32) float32 {
-	if b == nil {
-		return 0
-	}
-	pad := trailingPadAt(b.Runs, end, size)
-	if !e.noVisualAutoSpace {
-		pad = max(pad, visualAutoSpacePadAt(b, end, size))
-	}
-	return pad
-}
-
-func spanHasHorizontalPadAt(spans []ui.Span, from, to int) bool {
-	at := 0
-	for _, sp := range spans {
-		n := document.Len(sp.Text)
-		end := at + n
-		if to > at && from < end && sp.Style != (mygostyle.Attr{}) {
-			pad := mygostyle.Resolve(sp.Style).Padding()
-			if pad.IsSet() && (pad.Left > 0 || pad.Right > 0) && to < end {
-				// Splitting strictly inside a padded pill (such as #中文React)
-				// would duplicate its horizontal capsule padding.
-				return true
-			}
+// trailingPad is the gap after the character ending at end, which a keycap or a
+// mark that ends there leaves out. Painting asks for it for every one of them in
+// every frame, so the layout keeps the paragraph's gaps.
+func (e *Editor) trailingPad(r row, end int, size float32) float32 {
+	if r.layout.pads == nil {
+		r.layout.pads = map[int]float32{}
+		for _, g := range blockGaps(r.leaf.Block, 1, !e.noVisualAutoSpace) {
+			r.layout.pads[g.at] = g.pad
 		}
-		at = end
 	}
-	return false
+	return r.layout.pads[end] * size
 }
 
-func applySpanGaps(spans []ui.Span, runs []document.Run, gaps []textGap) []ui.Span {
+// applySpanGaps adds each gap to the letter spacing of the character before it.
+// A long paragraph has thousands of gaps, so this goes through its text once,
+// not once for every gap.
+func applySpanGaps(spans []ui.Span, gaps []textGap, font textlayout.Font) []ui.Span {
 	if len(gaps) == 0 {
 		return spans
 	}
-	var sb strings.Builder
-	for _, r := range runs {
-		sb.WriteString(r.Text)
+	at := 0
+	for _, s := range spans {
+		at += document.Len(s.Text)
 	}
-	text := sb.String()
-	total := document.Len(text)
-	// From the end, so earlier offsets hold.
-	for i := len(gaps) - 1; i >= 0; i-- {
-		g := gaps[i]
-		at := ui.UTF16ByteOffset(text, g.at)
-		r, n := utf8.DecodeLastRuneInString(text[:at])
-		if n == 0 || r == '\n' || r == '\u2028' {
-			continue
+	out := make([]ui.Span, 0, len(spans)+2*len(gaps))
+	// From the end, since a padded pill (such as #中文React) gives up only its
+	// last character: splitting strictly inside it would duplicate its
+	// horizontal capsule padding.
+	for _, s := range slices.Backward(spans) {
+		text := s.Text
+		look := mygostyle.Resolve(s.Style)
+		pad := look.Padding()
+		pill := pad.IsSet() && (pad.Left > 0 || pad.Right > 0)
+		for end := len(text); end > 0; {
+			_, n := utf8.DecodeLastRuneInString(text[:end])
+			from := end - n
+			if k := len(gaps) - 1; k >= 0 && gaps[k].at == at {
+				if !pill || end == len(text) {
+					from = lastCharacter(text[:end], font, s.Style)
+					char, rest := s, s
+					char.Text, rest.Text = text[from:end], s.Text[end:]
+					char.Style = mygostyle.Of(s.Style, mygostyle.LetterSpacing(look.LetterSpacing()+gaps[k].pad))
+					if rest.Text != "" {
+						out = append(out, rest)
+					}
+					out = append(out, char)
+					s.Text = text[:from]
+				}
+				gaps = gaps[:k]
+			}
+			at -= document.Len(text[from:end])
+			end = from
 		}
-		from := g.at - document.Len(string(r))
-		if spanHasHorizontalPadAt(spans, from, g.at) {
-			continue
+		if s.Text != "" {
+			out = append(out, s)
 		}
-		mid := sliceSpans(spans, from, g.at)
-		for k := range mid {
-			mid[k].Style = mygostyle.Of(mid[k].Style, mygostyle.LetterSpacing(mygostyle.Resolve(mid[k].Style).LetterSpacing()+g.pad))
-		}
-		spans = append(append(sliceSpans(spans, 0, from), mid...), sliceSpans(spans, g.at, total)...)
 	}
-	return spans
+	slices.Reverse(out)
+	return out
+}
+
+// lastCharacter is where the last character of text starts. An emoji can take
+// several code points, which only show it while they are in one span. Where no
+// font has the emoji and it is drawn as several, such as the two letters of a
+// flag on Windows, this is where the last of them starts: each gets the gap.
+// That depends on the font of the text: some have a few emoji of their own.
+func lastCharacter(text string, font textlayout.Font, style mygostyle.Attr) int {
+	r, n := utf8.DecodeLastRuneInString(text)
+	last := len(text) - n
+	from := last
+	for from > 0 && !isSimpleGraphemeRune(r) { // A simple one starts a character.
+		r, n = utf8.DecodeLastRuneInString(text[:from])
+		from -= n
+	}
+	if from == last {
+		return last
+	}
+	style = mygostyle.Of(font.Style(), style, mygostyle.FontSize(16), mygostyle.LetterSpacing(0), mygostyle.Padding(0))
+	l := textlayout.ShapeText(text[from:], style, 0)
+	end := document.Len(text[from:])
+	start := l.PreviousBoundary(end)
+	from += document.ByteOffset(text[from:], start)
+	character := text[from:]
+	last = 0
+	for _, g := range l.GlyphRuns(ui.TextInputRange{Start: start, End: end}) {
+		if g.W > 0 {
+			last = max(last, document.ByteOffset(character, g.Start-start))
+		}
+	}
+	if last > 0 {
+		whole, _ := textlayout.ShapeText(character, style, 0).Size()
+		cut, _ := textlayout.ShapeRichText([]ui.Span{{Text: character[:last]}, {Text: character[last:], Style: mygostyle.LetterSpacing(1)}}, style, 0).Size()
+		if cut > whole+2 {
+			return from // The parts are joined, and look different alone.
+		}
+	}
+	return from + last
 }
 
 // annotationRun is a stretch of a row under one mark.
@@ -435,7 +464,7 @@ func (e *Editor) annotationLineRects(r row, run annotationRun, look annotationLo
 	if k := len(rects) - 1; k >= 0 {
 		// The last character's spacing is the gap after the text, not
 		// the text: the box pads both sides itself.
-		rects[k].W -= e.trailingPadAtBlock(r.leaf.Block, run.end, size)
+		rects[k].W -= e.trailingPad(r, run.end, size)
 	}
 	return rects
 }

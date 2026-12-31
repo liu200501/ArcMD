@@ -99,6 +99,12 @@ func comparedLines(c *Comparison) []string {
 				out = append(out, indent+"  "+text)
 			}
 		case len(b.Children) > 0:
+			if b.Kind == "toggle" {
+				line += " " + markedText(b, c.Changes.Spans)
+				if note := c.Changes.Notes[b.ID]; note != "" {
+					line += " (" + note + ")"
+				}
+			}
 			out = append(out, line)
 			for _, child := range b.Children {
 				walk(child, indent+"  ")

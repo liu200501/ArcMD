@@ -353,9 +353,13 @@ func (e *Editor) paintBookRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 	isEPUB := IsEPUBURL(cleanURL)
 	caretSelected := !e.printing && e.focused && len(e.blocks.ids) == 0 && e.Anchor == e.Caret && e.Engine.LeafAt(e.Caret).Block.ID == r.leaf.Block.ID
 
+	cardRad := e.page.CornerRadius(10)
+	sheetRad := e.page.CornerRadius(7)
+	covRad := e.page.CornerRadius(4)
+	tagRad := e.page.CornerRadius(5)
 	if r.bookError != nil {
-		p.Fill(box, t.Background.Mix(t.Text, 0.025), 10)
-		p.StrokeDashed(box, e.page.Caption, 10, 1)
+		p.Fill(box, t.Background.Mix(t.Text, 0.025), cardRad)
+		p.StrokeDashed(box, e.page.Caption, cardRad, 1)
 		ic := iconFileCode
 		if isEPUB {
 			ic = iconBookOpen
@@ -364,7 +368,7 @@ func (e *Editor) paintBookRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 		ew, _ := r.bookError.Size()
 		r.bookError.Draw(p, box.X+(box.W-ew)/2, box.Y+42, t.TextMuted)
 		if caretSelected {
-			p.Border(box, t.Accent, 2, 10)
+			p.Border(box, t.Accent, 2, cardRad)
 		}
 		return true
 	}
@@ -374,7 +378,7 @@ func (e *Editor) paintBookRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 	}
 
 	desk := t.Background.Mix(t.Text, 0.035)
-	p.Fill(box, desk, 10)
+	p.Fill(box, desk, cardRad)
 	border := e.page.CodeBorder
 	strokeW := float32(1)
 	switch {
@@ -384,7 +388,7 @@ func (e *Editor) paintBookRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 	case !e.printing && e.hovered(r.bookRect, 0):
 		border = t.Accent.Alpha(0.45)
 	}
-	p.Border(box, border, strokeW, 10)
+	p.Border(box, border, strokeW, cardRad)
 
 	// Inner reading sheet.
 	pad := float32(12)
@@ -395,13 +399,13 @@ func (e *Editor) paintBookRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 		H: max(40, box.H-2*pad),
 	}
 	p.Shadow(sheet, 7, 0, 3, 12, 0, style.RGBA(0, 0, 0, 0.08))
-	p.Fill(sheet, t.Background, 7)
-	p.Border(sheet, e.page.TableLine, 1, 7)
+	p.Fill(sheet, t.Background, sheetRad)
+	p.Border(sheet, e.page.TableLine, 1, sheetRad)
 
 	v := e.bookViewerForBlock(r.leaf.Block)
 	curCh := e.bookCurrentChapterForBlock(r.leaf.Block, r.bookDoc)
 
-	p.Clip(sheet, 7, func() {
+	p.Clip(sheet, sheetRad, func() {
 		innerX := sheet.X + 16
 		innerY := sheet.Y + 14
 		innerW := max(40, sheet.W-32)
@@ -414,11 +418,11 @@ func (e *Editor) paintBookRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 			const covW, covH = float32(84), float32(118)
 			covRect := ui.Rect{X: innerX, Y: innerY + 2, W: covW, H: covH}
 			p.Shadow(covRect, 4, 0, 2, 8, 0, style.RGBA(0, 0, 0, 0.14))
-			p.Fill(covRect, style.RGB(255, 255, 255), 4)
-			p.Clip(covRect, 4, func() {
+			p.Fill(covRect, style.RGB(255, 255, 255), covRad)
+			p.Clip(covRect, covRad, func() {
 				p.Image(covBmp, covRect, ui.Cover)
 			})
-			p.Border(covRect, style.RGBA(0, 0, 0, 0.10), 1, 4)
+			p.Border(covRect, style.RGBA(0, 0, 0, 0.10), 1, covRad)
 			innerX += covW + 16
 			innerW = max(40, innerW-covW-16)
 		}
@@ -431,7 +435,7 @@ func (e *Editor) paintBookRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 		tagLayout := textlayout.ShapeText(tag, style.Of(style.Font("system-ui"), style.FontSize(10), style.FontWeight(650)), 0)
 		tw, th := tagLayout.Size()
 		tagBox := ui.Rect{X: innerX, Y: innerY + 1, W: tw + 12, H: th + 4}
-		p.Fill(tagBox, t.Accent.Alpha(0.12), 5)
+		p.Fill(tagBox, t.Accent.Alpha(0.12), tagRad)
 		tagLayout.Draw(p, tagBox.X+6, tagBox.Y+2, t.Accent)
 
 		docTitle := strings.TrimSpace(r.bookDoc.Title())
@@ -501,8 +505,8 @@ func (e *Editor) paintBookRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme)
 		badge := textlayout.ShapeText(label, style.Of(style.Font("system-ui"), style.FontSize(11.5), style.FontWeight(500)), max(60, box.W*0.52))
 		bw, bh := badge.Size()
 		pill := ui.Rect{X: box.X + 18, Y: box.Y + box.H - bh - 20, W: min(box.W*0.56, bw+28), H: bh + 8}
-		p.Fill(pill, bg, 7)
-		p.Border(pill, bd, 1, 7)
+		p.Fill(pill, bg, sheetRad)
+		p.Border(pill, bd, 1, sheetRad)
 		ic := iconFileCode
 		if isEPUB {
 			ic = iconBookOpen
@@ -693,7 +697,7 @@ func (e *Editor) bookControls(o Options, r row, bounds func() ui.Rect) {
 	hitHover := hoverSignal(hit)
 	ui.Effect(func() {
 		if hitHover.Get() {
-			e.hoverID = r.leaf.Owner
+			e.hoverID = e.hoverIDForLeaf(r.leaf)
 		}
 	})
 	hit.OnClick(func() {

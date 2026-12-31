@@ -231,7 +231,7 @@ func (p *inlineColorPanel) pickerView(layout *ui.Memo[inlineColorLayout]) {
 	d, pal := p.picker, p.palette
 	// The normal glass popover keeps the document focused. This panel also
 	// needs to give keyboard focus to its five text fields.
-	box := styleGlassSurface(ui.Column().Key(fmt.Sprintf("inline-picker-%t", d.bg)), pal)
+	box := styleGlassSurface(ui.Column().Key(fmt.Sprintf("inline-picker-%t", d.bg)), pal, p.editor.page.CornerRadius(contextMenuRadius))
 	box.Style(s.Dynamic(func() s.Attr {
 		r := layout.Get()
 		return s.Of(s.Width(min(r.width, pickerWidth)), s.Height(min(r.maxH, colorPanelHeight)))

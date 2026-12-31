@@ -30,12 +30,14 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/comments"
 	model "github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/editor"
+	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/history"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/plugin"
 	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/search"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/templates"
 	"github.com/Ciao1019/ArcMD/internal/trashbin"
 	"github.com/Ciao1019/ArcMD/internal/uistate"
@@ -222,7 +224,13 @@ type App struct {
 	// tabPins are documents pinned in the top tab strip only; unlike a Space
 	// pin they keep their row and order in the sidebar, and live for the session.
 	tabPins map[place]bool
-	bounce  bounce
+	// tabOrder keeps the top tab strip's ordinary tabs in the order they were
+	// opened, as an explorer's tabs do; choosing a tab never moves it.
+	tabOrder []place
+	// tabStripRev bumps when the tab strip's entries, order or pin state change
+	// so the toolbar's outer state memo rebuilds it without a per-frame loop.
+	tabStripRev uint64
+	bounce      bounce
 	// overClose is the row whose minus is under the pointer this frame,
 	// overClosed the one the frame before; it shows no preview.
 	overClose, overClosed place
@@ -360,9 +368,10 @@ type App struct {
 	// rests on it (linkpreview.go).
 	linkPreview linkPreview
 	// overview shows every space at once, as Zen's.
-	library        library
-	spaceForm      spaceForm
-	externalFolder *externalFolderView
+	library          library
+	spaceForm        spaceForm
+	folderIconPicker folderIconPickerState
+	externalFolder   *externalFolderView
 	// settingsOpen shows the settings window on settingsTab.
 	settingsOpen         bool
 	settingsTab          string
@@ -476,6 +485,8 @@ type App struct {
 	trashFileResult func(path string) (string, error)
 	// updates are the software updates (update.go).
 	updates updateState
+	// telemetry aggregates anonymous usage, active pings, and crash reports (telemetry.go).
+	telemetry telemetryState
 	// tour introduces the sidebar on the first run (tour.go).
 	tour tour
 
@@ -515,7 +526,8 @@ type App struct {
 	dbPeek             dbPeekState
 	pageDBCache        map[string]*pageDBEntry
 	embedDBs           map[string]*embedDBEntry
-	recordNames        map[place]string          // the titles that files of records get as names, see nameRecords
+	names              map[place]string          // the titles that files get as names once they can, see nameLater
+	namesAgain         time.Time                 // not before this, as a file is in use
 	restored           map[*space.Space][]string // the paths that linkRestored gets at the end of restoreTogether
 	dbViewListCache    map[string]*sidebarDBMeta
 	webClipModal       webClipModalState
@@ -576,6 +588,108 @@ func (a *App) trashItemResult(p string) (string, error) {
 	return trashPath, whyNotTrashed(p, err)
 }
 
+// trashItemWithCopy tries the system first. Forget a redundant backup only
+// after a failed move that left the original intact. Forget also discards
+// its comment archive. A partially removed item needs both for recovery.
+func (a *App) trashItemWithCopy(p string, kept trashbin.Item) (string, error) {
+	return a.trashWithBackup(p, kept, false)
+}
+
+// trashWithBackup checks companion assets independently. An asset failure
+// must never discard the copy of a document that already left the space.
+func (a *App) trashWithBackup(p string, kept trashbin.Item, assets bool) (string, error) {
+	dest, err := a.trashItemResult(p)
+	if err == nil {
+		return dest, nil
+	}
+	unavailable, deleted := systemTrashUnavailable(p, err)
+	if !unavailable {
+		if !assets && kept.ID != "" && a.bin.Matches(kept, p) {
+			_ = a.bin.Forget(kept)
+		}
+		return dest, err
+	}
+	hasCopy := kept.ID != "" && (!assets || kept.Assets)
+	if _, statErr := os.Lstat(p); statErr != nil {
+		if deleted && hasCopy && fsutil.IsMissingFile(p, statErr) && a.bin.HasRecovery(kept, p, assets) {
+			return "", nil
+		}
+		return "", err
+	}
+	if deleted {
+		// Windows reported a completed deletion. The name now belongs to a
+		// different file; leave it alone and retain the original's copy.
+		return "", err
+	}
+	if !hasCopy {
+		return "", errors.New(fmt.Sprintf(i18n.T("「%s」所在的位置没有系统废纸篓，ArcMD 也没有留下副本，文件没有删除。"), filepath.Base(p)))
+	}
+	return "", a.bin.RemoveBackedUp(kept, p, assets)
+}
+
+// systemTrashUnavailable recognizes the exact failures returned by mygo and
+// the headless Windows backend. Never treat a phrase in the filename as an
+// instruction to remove the file. Only one of the errors reports a deletion.
+func systemTrashUnavailable(p string, err error) (unavailable, deleted bool) {
+	if err == nil {
+		return false, false
+	}
+	msg := err.Error()
+	if msg == "recycle bin: refusing to trash network UNC path" {
+		return networkUNC(p), false
+	}
+	reason, ok := strings.CutPrefix(msg, "mygo: cannot move "+p+" to the recycle bin: ")
+	if !ok {
+		return false, false
+	}
+	switch reason {
+	case "it would be deleted permanently":
+		return true, false
+	case "Windows deleted it permanently":
+		return true, true
+	}
+	capacity, prefix := strings.CutPrefix(reason, "it is larger than the recycle bin (")
+	capacity, suffix := strings.CutSuffix(capacity, " MB)")
+	return prefix && suffix && capacity != "" && strings.Trim(capacity, "0123456789") == "", false
+}
+
+// noSystemTrashPath reports whether p is on a volume that Windows has no
+// recycle bin for: a network share such as \\wsl.localhost\Ubuntu.
+func noSystemTrashPath(p string) bool {
+	return runtime.GOOS == "windows" && networkUNC(p)
+}
+
+func networkUNC(p string) bool {
+	// The headless backend rejects all double-backslash paths, including
+	// extended local paths. Only ordinary shares and extended UNC are remote.
+	if strings.HasPrefix(p, `\\?\`) {
+		return len(p) >= 8 && strings.EqualFold(p[:8], `\\?\UNC\`)
+	}
+	return strings.HasPrefix(p, `\\`) && !strings.HasPrefix(p, `\\.\`)
+}
+
+// trashPluginFile backs up a synced file to the recent-deleted bin and moves it
+// out of the space through the system trash.
+func (a *App) trashPluginFile(spaceID, spaceName, root, rel string) error {
+	bin := a.bin
+	kept, addErr := bin.Add(spaceID, spaceName, root, rel, time.Now())
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if a.cfg.Phone {
+		// Android has no desktop system trash for the plugin callback. The copy
+		// in the recent-deleted bin is the trash; remove the original after it.
+		if addErr != nil {
+			return addErr
+		}
+		if err := os.Remove(full); err != nil {
+			_ = bin.Forget(kept)
+			return err
+		}
+		return nil
+	}
+	_, err := a.trashItemWithCopy(full, kept)
+	return err
+}
+
 // whyNotTrashed returns why a file could not go to the trash. Windows does not
 // say that another program has the file open. Renaming a file to its own name
 // changes nothing, and is refused for that reason too.
@@ -609,10 +723,20 @@ func New(cfg Config) (*App, error) {
 		// The spaces fade in on coming back from the library, not at start.
 		library: library{frames: 1},
 	}
-	if p, err := a.prefStore.Load(); err == nil {
+	load := a.prefStore.LoadWithDocumentToolbar
+	if cfg.Phone {
+		load = a.prefStore.Load
+	}
+	if p, err := load(); p != nil {
 		a.prefs = p
+		if err != nil {
+			a.notify("保存偏好设置失败。%v", err)
+		}
 	} else {
 		a.prefs, a.prefsBroken = &prefs.Prefs{Version: prefs.CurrentVersion}, true
+		if !cfg.Phone {
+			a.prefs.SetDocumentToolbar(prefs.DefaultDocumentToolbar())
+		}
 		a.notify("读取偏好设置失败，本次使用默认设置且不会覆盖原文件。%v", err)
 	}
 	a.sidebarHidden = a.prefs.SidebarClosed
@@ -623,6 +747,8 @@ func New(cfg Config) (*App, error) {
 	}
 	a.applyLanguage()
 	a.loadImportedFonts()
+	_, spacesStatErr := os.Stat(filepath.Join(cfg.ConfigDir, "spaces.json"))
+	hadSpacesFile := spacesStatErr == nil
 	st, err := a.store.Load()
 	if err != nil {
 		return nil, err
@@ -657,6 +783,7 @@ func New(cfg Config) (*App, error) {
 	a.initPlugins()
 	a.reloadPlugins()
 	a.syncTree()
+	a.initTelemetry(hadSpacesFile)
 	if !cfg.Phone {
 		a.syncGitSpace()
 	}
@@ -831,6 +958,7 @@ func (a *App) Run() error {
 	}
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		a.quitting = true
+		a.saveTelemetryOnQuit()
 	})
 	mygo.App.OnQuitCanceled(func() {
 		a.quitting = false
@@ -948,6 +1076,12 @@ func (a *App) Run() error {
 		}))
 		a.watchFiles = a.watchFolder
 		a.updates.svc, a.updates.async = mygoUpdates{}, true
+		a.updates.asked = false
+		a.telemetry.async = true
+		a.refreshTelemetrySnapshot()
+		if a.telemetry.rec != nil && a.telemetryEnabled() {
+			_ = a.telemetry.rec.Save()
+		}
 		a.win = newAppWindow(mygo.WindowOptions{
 			Title:                "ArcMD",
 			Width:                1240,
@@ -1008,6 +1142,7 @@ func (a *App) Run() error {
 	err := mygo.App.Run()
 	a.clearStartupGuard()
 	a.stopAgentIPC()
+	a.closeACPSessions()
 	a.destroyTray()
 	return err
 }
@@ -1132,9 +1267,11 @@ func (a *App) closeMain(w mainWindow, goos string) bool {
 	a.cancelDOCX()
 	a.clearDBThumbCache("")
 	a.stopAgentIPC()
+	a.resetACP()
 	a.closePlugins()
 	a.pluginRunState(cloudSyncPluginID).busy = false // that cuts off a sync
 	a.tellSettled()
+	a.saveTelemetryOnQuit()
 	a.destroyTray()
 	return true
 }
@@ -1255,13 +1392,19 @@ func (a *App) notifyDeferred(format string, args ...any) {
 func (a *App) savePrefs() {
 	a.optionsRevision++
 	a.modelChanged()
+	a.writePrefs(a.prefs)
+}
+
+func (a *App) writePrefs(next *prefs.Prefs) bool {
 	if a.prefsBroken {
 		a.notify("偏好设置文件无法读取，修改不会保存。")
-		return
+		return false
 	}
-	if err := a.prefStore.Save(a.prefs); err != nil {
+	if err := a.prefStore.Save(next); err != nil {
 		a.notify("保存偏好设置失败。%v", err)
+		return false
 	}
+	return true
 }
 
 func (a *App) sidebarChanged() { a.sidebarRevision++; a.modelChanged() }
@@ -1316,6 +1459,7 @@ func (a *App) saveCurrent() bool {
 		}
 		return false
 	}
+	a.telemetryInspectSavedDoc(a.doc)
 	if a.doc.isMDZ() {
 		if full, err := resolveFile(a.doc.space, a.doc.rel); err == nil {
 			a.markSelfWrite(full)
@@ -1560,6 +1704,7 @@ func (a *App) open(rel string) { a.openIn(a.state.ActiveSpace(), rel) }
 func (a *App) openFavorite(f space.Favorite) {
 	if sp := a.state.Get(f.Space); sp != nil && a.canEnter(sp) {
 		a.clearPicks("")
+		a.telemetryInc(telemetry.FeatWorkspaceFavoriteOpen)
 		a.openIn(sp, f.Path)
 	}
 }
@@ -1708,7 +1853,7 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 		}
 	}
 	if resident := a.residentDocument(sp.ID, rel); resident != nil {
-		if !resident.hasUnsavedChanges() && resident.diskText != text {
+		if !resident.hasUnsavedChanges() && resident.diskText != text && !a.reread(resident, text) {
 			replacement := a.openDoc(sp, rel, text, resident.source)
 			if resident.isPDF() && replacement.isPDF() {
 				zoom, fit := resident.pdf.ViewState()
@@ -1749,6 +1894,7 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 		a.restoreReadingPosition(a.doc)
 	}
 	a.closeWhatsNew()
+	a.rememberTab(a.doc)
 	if a.doc.isDatabase() {
 		if (prev == nil || prev.space != sp || prev.rel != rel) && !sp.IsExternal() {
 			sp.SetExpanded(rel, true)
@@ -1793,6 +1939,9 @@ func (a *App) showIn(sp *space.Space, rel string, shown ...func(*document)) bool
 	if a.search.async {
 		// The backlinks below the document read the index.
 		a.refreshSearch()
+	}
+	if a.doc != nil && a.doc != prev {
+		a.telemetryRecordDocOpen(a.doc)
 	}
 	if !active {
 		then(a.doc)
@@ -1910,6 +2059,9 @@ func (a *App) reload() {
 		a.useDisk()
 		return
 	}
+	if a.rereadChanged(a.doc) {
+		return
+	}
 	if !a.doc.missing && !a.confirmLeaveDocs([]*document{a.doc}, a.reload) {
 		return
 	}
@@ -1948,6 +2100,21 @@ func (a *App) reload() {
 	a.refreshSearch()
 }
 
+// rereadChanged reads d again when its file has another text by now and nothing in
+// d waits to be saved. The user stays in it, so there is nothing to finish before.
+func (a *App) rereadChanged(d *document) bool {
+	d.waitAsyncSave() // What it writes is no change of another program.
+	if d.hasUnsavedChanges() {
+		return false
+	}
+	text, err := readDocSource(d.space, d.rel)
+	if err != nil || text == d.diskText || !a.reread(d, text) {
+		return false
+	}
+	a.refreshTree()
+	return true
+}
+
 // toggleSource switches the open document between live preview and source.
 func (a *App) toggleSource() {
 	if a.doc == nil {
@@ -1955,6 +2122,10 @@ func (a *App) toggleSource() {
 	}
 	a.leaveCover(a.doc)
 	a.doc.toggleMode()
+	a.recordCrashOp(telemetry.OpToggleSourceMode)
+	if a.doc.source {
+		a.telemetryInc(telemetry.FeatSourceMode)
+	}
 	a.modelChanged()
 }
 
@@ -2020,6 +2191,7 @@ func (a *App) newDocAt(dir string, index int) {
 		a.notify("新建文档失败。%v", err)
 		return
 	}
+	a.telemetryInc(telemetry.FeatMarkdownCreate)
 	if dir != "" {
 		sp.SetExpanded(dir, true)
 	}
@@ -2056,7 +2228,7 @@ func (a *App) followTitle() {
 	if d == nil || d.isWhiteboard() || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() || d.space.IsExternal() || d.loadErr != nil || d.conflict || d.missing || !vault.IsDocument(d.rel) || d.hasUnsavedChanges() {
 		return
 	}
-	if d.sourceModeComposing() || a.gitWrites(d.space) {
+	if d.sourceModeComposing() {
 		return
 	}
 	if _, composing := d.ed.MarkedRange(); composing {
@@ -2080,13 +2252,29 @@ func (a *App) followTitle() {
 	if _, waits := a.conflictOf(d); waits {
 		return // the conflict is about the file with this name
 	}
-	sp := d.space
-	untitled := isUntitled(name)
+	sp, now, untitled := d.space, a.gitClockNow(), isUntitled(name)
+	if a.gitWrites(sp) {
+		if untitled {
+			a.nameLater(place{sp.ID, d.rel}, title) // it may be left before that is over
+		}
+		return
+	}
+	if now.Before(d.nameAgain) {
+		a.nameLater(place{sp.ID, d.rel}, title) // the title may be another by now
+		a.wakeModelAfter(d.nameAgain.Sub(now))  // something else woke the window
+		return
+	}
 	var sources map[string]bool
 	if !untitled {
 		sources = a.renameSources(sp, d.rel)
 	}
 	to, err := a.renameToTitle(sp, d.rel, title)
+	if gitHeldFile(err) != "" { // Windows renames no file that is being read
+		d.nameAgain = now.Add(time.Second)
+		a.nameLater(place{sp.ID, d.rel}, title)
+		a.wakeModelAfter(time.Second)
+		return
+	}
 	if err != nil {
 		// A name the file system refuses: keep the file's, and do not
 		// try this title again.
@@ -2096,6 +2284,7 @@ func (a *App) followTitle() {
 	focus := d.ed.Focused()
 	from := d.rel
 	d.named, d.namedFor = vault.Title(to), title
+	delete(a.names, place{sp.ID, from}) // the next file with that name is another
 	if to != from {
 		a.movedKeepingTree(sp, from, to, !untitled)
 		if !untitled {
@@ -2510,6 +2699,7 @@ func (a *App) switchSpaceOnly(id string) bool {
 	a.pager.swipe = 0
 	a.pagerSettle(a.spaceIndex(id), from)
 	delete(a.pageTrees, id) // the active space reads its own
+	a.recordCrashOp(telemetry.OpSwitchSpace)
 	return true
 }
 
@@ -2656,15 +2846,9 @@ func (a *App) trash(rel string) {
 		return
 	}
 	a.releasePDFHandles(sp, rel)
-	itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, p)
+	itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, p, kept, commentArchID)
 	if err != nil {
 		a.reopenResidentPDFs(sp, rel)
-		if ok {
-			a.bin.Forget(kept)
-		}
-		if !sp.IsExternal() && commentArchID != "" {
-			comments.DiscardTrashBackup(sp.Root, commentArchID)
-		}
 		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
 		return
 	}

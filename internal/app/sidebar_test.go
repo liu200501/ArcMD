@@ -308,7 +308,7 @@ func TestSpaceRestoreUsesChangedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Key(ui.Cmd, ui.Key1)
-	if a.doc == original || a.doc.diskText != changed || a.doc.dirty() {
+	if a.doc != original || a.doc.text() != changed || a.doc.diskText != changed || a.doc.dirty() {
 		t.Fatal("restored a stale editor over an externally changed file")
 	}
 	tt.Key(ui.Cmd, ui.Key2)

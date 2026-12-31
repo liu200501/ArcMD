@@ -229,7 +229,9 @@ func BranchOnlyCommits(root, name string) (int, error) {
 // nothing else leads to them, and returns its name: they could not be found
 // again once HEAD is elsewhere.
 func keepStray(repo *git.Repository, at plumbing.Hash) (string, error) {
-	n, err := strayCommits(repo, at, func(ref plumbing.ReferenceName) bool { return ref != plumbing.HEAD })
+	n, err := strayCommits(repo, at, func(ref plumbing.ReferenceName) bool {
+		return ref != plumbing.HEAD && !strings.HasPrefix(string(ref), workRefs)
+	})
 	if err != nil || n == 0 {
 		return "", err
 	}

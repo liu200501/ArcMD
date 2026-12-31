@@ -202,7 +202,36 @@ func (e *Editor) paintDeepSeekDecoration(p *ui.Painter, bounds ui.Rect, d decora
 				e.paintCodeLineChanges(p, ui.Rect{X: bounds.X + ddx, Y: bounds.Y + ddy, W: d.rect.W, H: d.rect.H}, d, openT)
 			})
 		}
-		if openT > 0.05 && card.H >= headerH-0.5 {
+		// A folded DeepSeek card keeps the first code line under its banner,
+		// matching the native card's one-line preview.
+		if d.codeFolded && card.H > headerH+2 {
+			prevDoc := codeFoldedPreviewRect(d)
+			prevRect := ui.Rect{X: card.X, Y: card.Y + headerH, W: card.W, H: max(0, card.H-headerH)}
+			if prevDoc.W > 0 && e.hovered(prevDoc, 0) {
+				p.Fill(prevRect, ds.Hover, 0)
+			}
+			if b := e.blockByID(d.id); b != nil && prevRect.H >= 10*z {
+				maxRunes := max(16, int((card.W-32*z)/max(1, 7.6*z)))
+				line, empty := codeFirstPreviewLine(b.Text(), maxRunes)
+				var tl *textlayout.TextLayout
+				ink := ds.Muted
+				if empty {
+					tl = e.cachedTextLayout(i18n.T("空代码块"), textlayout.Font{Family: "system-ui", Size: 12.5 * z})
+					ink = ds.Muted.Alpha(0.65)
+				} else {
+					tl = e.cachedTextLayout(line, textlayout.Font{Family: deepSeekCodeFont, Size: 12.5 * z})
+				}
+				_, th := tl.Size()
+				py := card.Y + headerH + (codeFoldedPreviewH(z)-th)/2
+				availW := max(16, card.W-32*z)
+				p.Clip(ui.Rect{X: card.X + 16*z, Y: card.Y + headerH, W: availW, H: prevRect.H}, 0, func() {
+					tl.Draw(p, card.X+16*z, py, ink)
+				})
+			}
+		}
+		// Keep the header banner visible when the card is folded: it stays
+		// the card's top bar (language, name and copy) even at header height.
+		if card.H >= headerH-0.5 {
 			e.paintDeepSeekHeader(p, card, d, z, ds)
 		}
 	})
@@ -358,9 +387,11 @@ func (e *Editor) handleDeepSeekCodePointer(d decoration, x, y float32, clicks in
 	if in(codeHeaderRect(d)) {
 		e.colorOpen = false
 		e.closeLangPicker()
-		if clicks >= 2 {
-			e.ToggleCodeFold(d.id)
-		}
+		e.ToggleCodeFold(d.id)
+		return true
+	}
+	if d.codeFolded && in(codeFoldedPreviewRect(d)) {
+		e.ToggleCodeFold(d.id)
 		return true
 	}
 	return false
@@ -382,8 +413,8 @@ func (e *Editor) deepSeekCodeCursor(d decoration, x, y float32) (s.CursorShape, 
 	if !e.ReadOnly && !d.codeFolded && in(codeResizeEdgeRect(d)) {
 		return s.CursorResizeNS, true
 	}
-	if in(codeHeaderRect(d)) {
-		return s.CursorDefault, true
+	if in(codeHeaderRect(d)) || d.codeFolded && in(codeFoldedPreviewRect(d)) {
+		return s.CursorPointer, true
 	}
 	if !d.codeFolded {
 		if idx, ok := e.rowIDs[d.id]; ok {

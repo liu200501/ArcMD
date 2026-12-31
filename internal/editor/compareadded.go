@@ -51,6 +51,12 @@ func (c *comparer) addedIn(old, new *document.Block) {
 			}
 			c.note(first, strings.Join(notes, i18n.T("、")))
 		}
+	case "toggle":
+		notes := append(blockNotes(old, new), c.addedText(old, new)...)
+		c.note(new.ID, strings.Join(notes, i18n.T("、")))
+		if len(old.Children) > 0 || len(new.Children) > 0 {
+			c.added(old.Children, new.Children)
+		}
 	case "math", "diagram":
 		c.markWhole(new, ChangeAdded)
 	case "database":

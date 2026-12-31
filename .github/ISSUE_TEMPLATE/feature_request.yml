@@ -1,0 +1,55 @@
+name: "功能建议 / Feature Request"
+description: "提出新功能想法或体验改进建议 / Suggest a new feature or improvement"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提出建议！ArcMD 核心保持简洁克制，扩展能力优先通过插件实现。提交前请先查阅 [路线图 / Roadmap](https://github.com/Ciao1019/ArcMD/issues/80)。
+        > **注意**：请写清真实使用场景与理由，缺少背景和理由的一句话需求可能会被直接关闭。
+
+        Thanks for the suggestion! ArcMD keeps its core minimal and prefers plugins for extensions. Please check the [Roadmap](https://github.com/Ciao1019/ArcMD/issues/80) first.
+        > **Note**: Please explain your real use case and rationale. One-line requests without context or reasoning may be closed.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "使用场景与痛点 / Use Case & Problem"
+      description: "你在什么场景下遇到了什么问题？为什么当前功能无法满足？/ What problem are you trying to solve, and why doesn't the current behavior work?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: "期望方案 / Proposed Solution"
+      description: "希望它如何交互、长什么样？欢迎拖拽截图、录屏或草图辅助说明。/ How should it work or look? Feel free to drag in screenshots, recordings, or sketches."
+    validations:
+      required: true
+
+  - type: textarea
+    id: rationale
+    attributes:
+      label: "理由与必要性 / Rationale & Why It Matters"
+      description: "为什么值得做进 ArcMD 核心（而不是做成插件或借助外部工具）？能带来什么长期价值？/ Why does this belong in ArcMD core rather than a plugin or external tool? What long-term value does it bring?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "已尝试的替代方案 / Alternatives Considered"
+      description: "你目前如何绕过这个问题，或者参考过哪些其他产品的做法？/ Any workarounds you currently use, or references from other tools?"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "提交前确认 / Pre-submission Checklist"
+      options:
+        - label: "我已查阅路线图和现有 Issues，确认没有重复需求 / I have checked the roadmap and existing issues for duplicates."
+          required: true
+        - label: "我已写清真实场景、方案与理由，而非只提出一句话想法 / I have clearly explained the use case, proposal, and rationale."
+          required: true

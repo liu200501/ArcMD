@@ -66,6 +66,10 @@ func (e *Editor) numberedMarkerHit(r row, x, y float32) ui.Rect {
 	}
 	dx, dy := e.visualOffset(r)
 	z := e.zoomFactor()
+	if r.leaf.Block.OrderedTask && x >= r.x-24*z+dx {
+		// The checkbox lives between the number and the text; let it win.
+		return ui.Rect{}
+	}
 	if x > r.x-2*z+dx {
 		return ui.Rect{}
 	}

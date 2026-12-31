@@ -263,10 +263,10 @@ func writeControlJSON(w http.ResponseWriter, code int, resp ControlResponse) {
 
 var errIPCUnavailable = errors.New("agent ipc unavailable")
 
-// ExecuteControl runs req against the running ArcMD desktop window over local
-// IPC when available, or transparently falls back to a headless state controller
-// operating directly on disk.
-func ExecuteControl(ctx context.Context, cfg Config, req ControlRequest) (result any, live bool, err error) {
+// TryLiveControl runs req against the running ArcMD desktop window over local
+// IPC when available. When no desktop window is reachable it returns
+// (nil, false, nil) without starting a headless App or mutating workspace files.
+func TryLiveControl(ctx context.Context, cfg Config, req ControlRequest) (result any, live bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -274,8 +274,19 @@ func ExecuteControl(ctx context.Context, cfg Config, req ControlRequest) (result
 	if ipcErr == nil {
 		return res, true, nil
 	}
-	if !errors.Is(ipcErr, errIPCUnavailable) {
-		return nil, true, ipcErr
+	if errors.Is(ipcErr, errIPCUnavailable) {
+		return nil, false, nil
+	}
+	return nil, true, ipcErr
+}
+
+// ExecuteControl runs req against the running ArcMD desktop window over local
+// IPC when available, or transparently falls back to a headless state controller
+// operating directly on disk.
+func ExecuteControl(ctx context.Context, cfg Config, req ControlRequest) (result any, live bool, err error) {
+	res, live, err := TryLiveControl(ctx, cfg, req)
+	if live || err != nil {
+		return res, live, err
 	}
 	h, err := newHeadlessApp(cfg)
 	if err != nil {

@@ -28,6 +28,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/merge"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/spacegit"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/trashbin"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
@@ -159,6 +160,19 @@ func (a *App) gitConflictAt(rel string) (conflict, bool) {
 	return conflict{}, false
 }
 
+// gitWaitsAt reports whether a pull asks about the file at p.
+func (a *App) gitWaitsAt(p place) bool {
+	sp := a.state.Get(p.space)
+	if sp == nil {
+		return false
+	}
+	rel, ok := a.gitRepoRel(sp, p.rel)
+	if ok {
+		_, ok = a.gitConflictAt(rel)
+	}
+	return ok
+}
+
 // takenWhole reports whether the sides of a file cannot be put together: its
 // text would not be the drawing or the picture of either of them.
 func takenWhole(cf spacegit.MergeConflict) bool {
@@ -207,6 +221,7 @@ type docMerge struct {
 	begun   bool // both sides show, and not only the text as it was
 	saving  bool // what was decided is saved, and Git takes it now
 	ended   bool // it is saved, and what tells of the merge goes away
+	another bool // one side is to be taken whole by now, whatever was decided
 
 	*mergeText // nil while one side is taken whole
 	from       [3]string
@@ -288,7 +303,7 @@ func placeOfDoc(d *document) place {
 // known reports whether the app knows what is left to decide about the file.
 // What a pull left is known once the repository was read.
 func (m *docMerge) known() bool {
-	return m.source != mergeGit || m.repo == m.a.gitRoot() && m.a.gitPanel.snap.IsRepo
+	return m.source != mergeGit || m.repo == m.a.gitRoot() && m.a.gitPanel.snap.IsRepo && !m.a.gitPanel.cached
 }
 
 // dropMerges forgets the merges that have nothing left to decide.
@@ -572,6 +587,7 @@ func (a *App) openConflict(c conflict) {
 // settle has the user settle c in the place of the page of d. came tells that
 // another page showed there.
 func (a *App) settle(c conflict, d *document, came bool) {
+	a.telemetryInc(telemetry.FeatHistoryMerge)
 	a.mergeNote = nil
 	a.reviewAsked++ // what is still being read does not come over it
 	if c.source == mergeGit && !a.gitKnowsMerge() {
@@ -596,7 +612,7 @@ func (a *App) settle(c conflict, d *document, came bool) {
 	if c.source == mergeGit {
 		m.repo = a.gitRoot()
 	}
-	m.cloud, m.failed, m.onto, m.came = c.cloud, "", placeOfDoc(d), came
+	m.cloud, m.failed, m.another, m.onto, m.came = c.cloud, "", false, placeOfDoc(d), came
 	m.changed = m.by()
 	if !c.whole && own && d.source {
 		a.withDocument(d, a.toggleSource)
@@ -1204,9 +1220,18 @@ type mergeBy struct {
 	note string
 }
 
-func (b mergeBy) String(now time.Time) string {
-	parts := slices.DeleteFunc([]string{b.who, gitWhen(b.when, now), b.note}, func(s string) bool { return s == "" })
-	return strings.Join(parts, " · ")
+func (b mergeBy) String(now time.Time) string { return strings.Join(b.parts(now), " · ") }
+
+func (b mergeBy) parts(now time.Time) []string {
+	return slices.DeleteFunc([]string{b.who, gitWhen(b.when, now), b.note}, func(s string) bool { return s == "" })
+}
+
+// short is the first of what b tells.
+func (b mergeBy) short(now time.Time) string {
+	if parts := b.parts(now); len(parts) > 0 {
+		return parts[0]
+	}
+	return ""
 }
 
 // by tells of both sides who changed them last.
@@ -1379,6 +1404,10 @@ func (a *App) offerStrip(d *document) docStrip {
 	if c.source == mergeCloud {
 		text = i18n.T("这篇文档在本机和云端都改过")
 	}
+	if a.placesLeft(c, -1, bothChanged).ready { // the user put off only the end
+		settle.label = i18n.T("去完成")
+		return docStrip{tone: stripOK, icon: iconCheck, text: i18n.T(bothChanged[1]), buttons: [3]stripButton{settle}}
+	}
 	return docStrip{tone: stripWarn, icon: iconAlert, text: text, buttons: [3]stripButton{settle}}
 }
 
@@ -1431,6 +1460,7 @@ type mergeNote struct {
 	source mergeSource
 	name   string
 	file   bool     // it is no document
+	own    bool     // it is the document of the page
 	was    docStrip // what the strip said, while the panel tells it first
 	ready  bool
 	keys   bool // the button that goes on is to have the keyboard, as no page to write in shows
@@ -1455,6 +1485,8 @@ func (a *App) nextStrip(onto place) docStrip {
 		return docStrip{}
 	case !n.ready:
 		return n.was
+	case n.source == mergeGit && n.own && a.gitWaitsAt(onto):
+		return docStrip{} // it has a conflict of its own again
 	}
 	st := docStrip{tone: stripOK, icon: iconCheck}
 	next := stripButton{do: stripDoNextFile, primary: true}
@@ -1581,7 +1613,7 @@ func (m *docMerge) outdated() bool {
 		return true // the strip of the document tells what happened
 	}
 	if !m.read() {
-		m.open = false // one side is to be taken whole by now, as the strip offers
+		m.open, m.another = false, true // one side is to be taken whole by now, as the strip offers
 		a.modelChanged()
 		return true
 	}
@@ -1595,6 +1627,13 @@ func (m *docMerge) outdated() bool {
 // save writes text to the file, by way of its document where that is open.
 func (m *docMerge) save(text string) error {
 	a := m.a
+	if m.source == mergeGit {
+		// The editor writes before MarkConflictResolved runs. A branch
+		// switch can leave both the old text and the last commit intact.
+		if err := a.gitPanel.snap.PendingMerge.CheckBranch(m.repo); err != nil {
+			return err
+		}
+	}
 	if d := a.residentDocument(m.space.ID, m.rel); d != nil && d.loadErr == nil && (mergesText(m.rel) || d.isDatabase()) {
 		var err error
 		a.withDocument(d, func() { err = d.saveMerged(text) })
@@ -1639,6 +1678,8 @@ func saveProblem(err error) string {
 	var move *os.LinkError
 	var code syscall.Errno
 	switch {
+	case errors.Is(err, spacegit.ErrBranchMoved):
+		return strings.TrimRight(gitWhy(err), "。.")
 	case errors.Is(err, errNoDatabase):
 		return i18n.T("云端的数据库文件已损坏，或来自更新版本的 ArcMD")
 	case errors.Is(err, syscall.ENOSPC), runtime.GOOS == "windows" && errors.As(err, &code) && (code == 39 || code == 112):
@@ -1669,7 +1710,7 @@ func (m *docMerge) settled(left int) {
 		for i := range was.buttons {
 			was.buttons[i].off = true
 		}
-		n := &mergeNote{onto: m.onto, source: m.source, name: gitFileName(m.rel), file: !vault.IsDocument(m.rel), was: was}
+		n := &mergeNote{onto: m.onto, source: m.source, name: gitFileName(m.rel), file: !vault.IsDocument(m.rel), own: m.own(), was: was}
 		if m.deletes() && m.own() && m.host() == nil {
 			n.onto = placeOfDoc(a.pageInFront())
 		}
@@ -1777,10 +1818,8 @@ func (m *docMerge) tellCloud() (kept bool) {
 			if _, err := os.Stat(full); err == nil {
 				item, err := a.bin.Add(sp.ID, sp.Name, sp.Root, copy, time.Now())
 				kept = err == nil
-				if failed := a.trashItem(full); failed != nil {
-					if kept {
-						_, kept = a.bin.Forget(item), false
-					}
+				if _, failed := a.trashItemWithCopy(full, item); failed != nil {
+					kept = false
 					a.notify("将 %s 移到废纸篓失败。%v", path.Base(copy), saveProblem(failed))
 				} else {
 					_ = os.Remove(cloudBaseTextFile(a.cloudSyncStateDir(), sp.ID, beforeCopy(copy)))
@@ -1859,7 +1898,7 @@ func (a *App) refreshMerges() {
 			}
 		}
 		if !m.read() {
-			m.open = false // one of them has to be taken whole by now
+			m.open, m.another = false, true // one of them has to be taken whole by now
 		}
 	}
 }
@@ -1900,30 +1939,22 @@ func (w *mergeWhole) text(m *docMerge) string {
 }
 
 // readWhole reads both sides: this device's as the file is by now, and the
-// other one's from its commit, or as the sync kept it. done runs unless the
+// other one's as the pull or sync kept it. done runs unless the
 // user has gone elsewhere since.
 func (m *docMerge) readWhole(done func()) {
 	a, cloud, asked := m.a, m.cloud, m.a.reviewAsked
-	root, repo, rel, copy, hash := m.space.Root, m.repo, m.rel, cloud.ConflictCopyPath, ""
+	root, repo, rel, copy := m.space.Root, m.repo, m.rel, cloud.ConflictCopyPath
+	var pm *spacegit.PendingMerge
+	var gitPath string
 	if m.source == mergeGit {
-		pm := a.gitPanel.snap.PendingMerge
+		pm = a.gitPanel.snap.PendingMerge
 		if pm == nil {
 			return
 		}
-		hash = pm.RemoteHash
+		gitPath = m.gitPath()
 	}
 	if !a.flushDocs([]*document{a.residentDocument(m.space.ID, rel), a.residentDocument(m.space.ID, copy)}) {
 		return
-	}
-	theirs := rel
-	if m.source == mergeGit {
-		gitPath := m.gitPath()
-		theirs = gitPath
-		for _, cf := range a.gitPanel.snap.PendingMerge.Conflicts {
-			if cf.Path == gitPath && cf.RemotePath != "" {
-				theirs = cf.RemotePath
-			}
-		}
 	}
 	in := a.state.Active
 	a.inBackground(func() func() {
@@ -1931,11 +1962,8 @@ func (m *docMerge) readWhole(done func()) {
 		err := w.sides[0].read(root, rel)
 		switch {
 		case err != nil:
-		case hash != "":
-			var v *spacegit.Versions
-			if v, err = spacegit.OpenVersions(repo, hash); err == nil {
-				w.sides[1].data, w.sides[1].exists, err = v.New(theirs)
-			}
+		case pm != nil:
+			w.sides[1].data, w.sides[1].exists, err = pm.IncomingFile(repo, gitPath)
 		case copy != "":
 			err = w.sides[1].read(root, copy)
 		default:
@@ -1995,7 +2023,18 @@ func (m *docMerge) take(side int) {
 		}
 		kept, keep := a.gitKeepsGlobal()
 		gitPath := m.gitPath()
+		var keepEdit func(spacegit.Joined) error
+		if side == 0 && whole.sides[1].exists && a.gitPanel.snap.PendingMerge.IncomingEdited(gitPath) {
+			// Choosing the old draft drops the only remaining copy of the
+			// edit made while the commits were being merged.
+			keepEdit = a.gitKeepsText(kept)
+		}
 		m.tellGit(func(root string) ([]spacegit.MergeConflict, error) {
+			if keepEdit != nil {
+				if err := keepEdit(spacegit.Joined{Path: gitPath, Was: whole.sides[1].data}); err != nil {
+					return nil, err
+				}
+			}
 			return spacegit.ResolveBinaryConflict(root, gitPath, side == 1, keep)
 		}, func() {
 			if len(kept) > 0 {

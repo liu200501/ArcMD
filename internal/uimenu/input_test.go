@@ -202,3 +202,19 @@ func TestFinishEdit(t *testing.T) {
 		t.Fatal("a field that is gone is finished")
 	}
 }
+
+func TestBoundTextInputWithMenu(t *testing.T) {
+	draft := ui.NewSignal("hello")
+	opened := 0
+	tt := ui.NewTester(func() {
+		BoundTextInputWithMenu(draft, func() { opened++ }).Label("Source")
+	}, 320, 200)
+	defer tt.Close()
+	tt.Frame()
+	if err := tt.RightClick("Source"); err != nil {
+		t.Fatal(err)
+	}
+	if opened != 1 {
+		t.Fatalf("onMenuOpen called %d times, want 1", opened)
+	}
+}

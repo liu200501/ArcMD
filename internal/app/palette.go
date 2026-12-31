@@ -15,6 +15,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/search"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/uistate"
@@ -79,6 +80,7 @@ func (a *App) openPalette() {
 }
 
 func (a *App) openPaletteWithQuery(query string) {
+	a.recordCrashOp(telemetry.OpOpenPalette)
 	a.clearPendingDocumentFocus()
 	// Direct command access needs neither document names nor full-text hits.
 	a.palette = palette{open: true, query: query, searchDeferred: strings.HasPrefix(query, commandPrefix)}
@@ -656,7 +658,10 @@ func (a *App) appendCommands(out []action) []action {
 			cmd(i18n.T("Git：提交改动…"), "", a.gitWriteMessage)
 			cmd(i18n.T("Git：拉取"), "", func() { a.gitCommand(a.gitPull) })
 			cmd(i18n.T("Git：推送"), "", func() { a.gitCommand(a.gitPush) })
-		} else if a.gitPanel.loadErr == "" {
+			if a.gitPanel.snap.PendingMerge != nil {
+				cmd(i18n.T("Git：放弃合并"), "", func() { a.gitCommand(a.gitAbortMerge) })
+			}
+		} else if a.gitPanel.loadErr == "" && !a.gitLoading() {
 			cmd(i18n.T("Git：开启 Git"), "", func() { a.gitCommand(a.gitInitRepo) })
 		}
 	}
@@ -1181,13 +1186,13 @@ func (a *App) paletteInput(t *ui.Theme, width float32) *ui.TextInputElement {
 			label := i18n.T("所有命令")
 			ui.Row().Key("palette-all-commands").Label(label).Tooltip(a.withKey(i18n.T("显示所有命令"), "all-commands")).Role(ui.RoleButton).KeepFocus().
 				Style(style.Position(style.Absolute), style.Right(8), style.Top(6), style.Bottom(6),
-					style.Align(style.Center), style.Gap(6), style.Padding(0, 6), style.Radius(5),
+					style.Align(style.Center), style.Gap(6), style.Padding(0, 6), style.Radius(a.uiRadius(5)),
 					style.Cursor(style.CursorPointer), style.Hover(style.Background(hoverFill(t)))).
 				OnClick(func() {
 					input.Focus()
 					input.ReplaceText(0, 0, commandPrefix)
 				}).Children(func() {
-				ui.Box().Style(style.Width(18), style.Height(18), style.Radius(5),
+				ui.Box().Style(style.Width(18), style.Height(18), style.Radius(a.uiRadius(5)),
 					style.BorderWidth(1), style.BorderColor(t.Text.Alpha(.24)), style.Background(t.Surface)).
 					Draw(func(pt *ui.Painter, r ui.Rect) {
 						// Center the > on the keycap rather than the font baseline.
@@ -1286,7 +1291,7 @@ func (a *App) paletteView() {
 				})
 				resultsScroll.Children(func() {
 					for i, act := range res {
-						row := ui.Row().Key(fmt.Sprintf("%s:%s:%d", act.kind, act.title, i)).Style(style.Gap(10), style.Padding(7, 12), style.Radius(7), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(act.title)
+						row := ui.Row().Key(fmt.Sprintf("%s:%s:%d", act.kind, act.title, i)).Style(style.Gap(10), style.Padding(7, 12), style.Radius(a.uiRadius(7)), style.Align(style.Center), style.Cursor(style.CursorPointer)).Label(act.title)
 						confirming := act.danger && p.confirm == act.title
 						renamingMark := act.bookmark != nil && p.renameOn && sameBookmark(p.renaming, *act.bookmark)
 						if confirming {
@@ -1307,7 +1312,7 @@ func (a *App) paletteView() {
 						}
 						row.Children(func() {
 							if i == p.index && !confirming {
-								ui.Box().Key("sel").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Radius(7), style.Background(t.Accent.Alpha(0.16)), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 90 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Match: palettePillMatch{}})).PassThrough(true)
+								ui.Box().Key("sel").Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0), style.Radius(a.uiRadius(7)), style.Background(t.Accent.Alpha(0.16)), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 90 * time.Millisecond, Ease: ui.EaseOut}, Position: true, Size: true, Colors: true, Shadow: true, Match: palettePillMatch{}})).PassThrough(true)
 
 							}
 							ui.Text(act.kind).Style(style.FontSize(11), style.TextColor(t.TextMuted), style.Width(64), style.NoWrap(true))
@@ -1337,7 +1342,7 @@ func (a *App) paletteView() {
 								s, m := act.snippet, act.match
 								ui.RichText(func() {
 									ui.Text(s[:m[0]])
-									ui.Text(s[m[0]:m[1]]).Style(style.TextColor(t.Text), style.FontWeight(600), style.Background(searchMark(t)), style.Radius(3))
+									ui.Text(s[m[0]:m[1]]).Style(style.TextColor(t.Text), style.FontWeight(600), style.Background(searchMark(t)), style.Radius(a.uiRadius(3)))
 									ui.Text(s[m[1]:])
 								}).Style(style.FontSize(12), style.TextColor(t.TextMuted), style.SingleLine(true), style.MinWidth(0))
 							})
@@ -1408,6 +1413,15 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	cmd(i18n.T("插入饼图"), "", after(ed.InsertMermaidPie))
 	cmd(i18n.T("插入四象限图"), "", after(ed.InsertMermaidQuadrant))
 	cmd(i18n.T("插入柱状折线图"), "", after(ed.InsertMermaidXYChart))
+	cmd(i18n.T("插入 Git 分支图"), "", after(ed.InsertMermaidGitGraph))
+	cmd(i18n.T("插入思维导图"), "", after(ed.InsertMermaidMindmap))
+	cmd(i18n.T("插入甘特图"), "", after(ed.InsertMermaidGantt))
+	cmd(i18n.T("插入类图"), "", after(ed.InsertMermaidClass))
+	cmd(i18n.T("插入用户旅程图"), "", after(ed.InsertMermaidJourney))
+	cmd(i18n.T("插入 C4 架构图"), "", after(ed.InsertMermaidC4))
+	cmd(i18n.T("插入雷达图"), "", after(ed.InsertMermaidRadar))
+	cmd(i18n.T("插入看板图"), "", after(ed.InsertMermaidKanban))
+	cmd(i18n.T("插入协议报文图"), "", after(ed.InsertMermaidPacket))
 	cmd(i18n.T("插入手绘白板"), "", after(ed.InsertWhiteboard))
 	cmd(i18n.T("插入脚注"), "", after(ed.InsertFootnote))
 	cmd(i18n.T("上标"), "", after(func() { ed.SetScript("sup") }))

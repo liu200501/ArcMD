@@ -223,11 +223,12 @@ func (a *App) pdfOptionsFor(d *document) editor.PDFOptions {
 		revealFn = func() { a.revealIn(sp, rel) }
 	}
 	return editor.PDFOptions{
-		Theme:      c.Theme(),
-		Page:       a.withMenuAccent(pageStyle(a.paperDarkForDoc(d))),
-		Title:      d.title(),
-		Async:      a.win != nil,
-		RevealFile: revealFn,
+		Theme:            c.Theme(),
+		Page:             a.withMenuAccent(pageStyle(a.paperDarkForDoc(d))),
+		Title:            d.title(),
+		Async:            a.win != nil,
+		DisableWheelZoom: func() bool { return a.prefs != nil && a.prefs.DisableWheelZoom },
+		RevealFile:       revealFn,
 		CreateCardFromCrop: func(pngBytes []byte, extractedText string, pageIndex int) {
 			a.openCreateCardFromPDFCrop(d, pngBytes, extractedText, pageIndex)
 		},

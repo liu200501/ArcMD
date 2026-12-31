@@ -361,6 +361,34 @@ func (a *App) resolveDrop(rel string, px, py float32, rows []rowFrame) *listDrop
 		}
 	}
 	if hit == nil {
+		// Bridge the small visual gap between adjacent expanded folder cards
+		// within the same section (never crossing the pinned divider).
+		for i := 0; i+1 < len(rows); i++ {
+			lo, hi := &rows[i], &rows[i+1]
+			if lo.slot || hi.slot || lo.placeholder || hi.placeholder {
+				continue
+			}
+			gapTop := lo.r.Y + lo.r.H
+			gapBot := hi.r.Y
+			if py < gapTop || py >= gapBot || gapBot-gapTop > 24 {
+				continue
+			}
+			loPinned := lo.r.Y+lo.r.H/2 < a.dividerY
+			hiPinned := hi.r.Y+hi.r.H/2 < a.dividerY
+			if loPinned != hiPinned {
+				continue
+			}
+			if py < (gapTop+gapBot)/2 {
+				hit = lo
+				py = lo.r.Y + lo.r.H - 1
+			} else {
+				hit = hi
+				py = hi.r.Y
+			}
+			break
+		}
+	}
+	if hit == nil {
 		for i := range rows {
 			r := &rows[i]
 			if !r.slot {
@@ -1065,7 +1093,11 @@ func (a *App) floatingDragCard(row dragRow, pose *ui.Signal[dragCardPose]) {
 		})
 		card.Children(func() {
 			if row.dir {
-				folderGlyph(func() spaceLook { return a.look }, row.openFolder, row.holdsOpen)
+				if sp := a.state.Get(row.space); sp != nil {
+					a.folderRowIcon(sp, row.rel, row.openFolder, row.holdsOpen)
+				} else {
+					folderGlyph(func() spaceLook { return a.look }, row.openFolder, row.holdsOpen)
+				}
 			} else if icon := fileIcon(row.rel, row.title, a.sidebarRowIconSize()); icon != (ui.Element{}) {
 				icon.Style(ui.LiveOpacity(func() float32 {
 					a.watchModel()

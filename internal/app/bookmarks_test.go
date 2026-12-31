@@ -225,7 +225,7 @@ func TestBookmarksStayWhenTheTextIsReplaced(t *testing.T) {
 		{"removed", strings.NewReplacer("Second\n\n", ""), []string{"", "Quoted two", "Last"}},
 		{"unclear", strings.NewReplacer("Second", "Another\n\nSecond one"), []string{"", "Quoted two", "Last"}},
 	} {
-		for _, way := range []string{"source", "version", "program"} {
+		for _, way := range []string{"source", "version", "program", "file"} {
 			t.Run(change.name+" "+way, func(t *testing.T) {
 				a, tt := newTestApp(t)
 				sp := a.state.ActiveSpace()
@@ -282,6 +282,8 @@ func TestBookmarksStayWhenTheTextIsReplaced(t *testing.T) {
 					if err := a.commitMarkdownForControl(sp, "Page.md", next); err != nil {
 						t.Fatal(err)
 					}
+				case "file":
+					writtenElsewhere(t, a, tt, "Page.md", next)
 				}
 				if got := d.text(); got != next {
 					t.Fatalf("the text is %q, not %q", got, next)
@@ -289,6 +291,9 @@ func TestBookmarksStayWhenTheTextIsReplaced(t *testing.T) {
 				check("replaced", change.want)
 				if err := d.ed.Doc.Validate(); err != nil {
 					t.Error(err)
+				}
+				if way == "file" { // which is not for undo to take back
+					return
 				}
 				d.ed.Engine.Undo()
 				check("undone", marked)

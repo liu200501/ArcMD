@@ -187,3 +187,15 @@ func TestRenameManyAndReferencesAny(t *testing.T) {
 		t.Fatalf("RenameMany chained unexpectedly: %q (ok=%v)", chained, ok)
 	}
 }
+
+func TestRenameResolvedMatchesOnlyTheOriginalSpelling(t *testing.T) {
+	const body = "[[/Trip.md#Top|Moved]] and [[/TRIP.md|Here]] and ![[/TRIP.md#Top]]"
+	const want = "[[//other/Trip.md#Top|Moved]] and [[/TRIP.md|Here]] and ![[/TRIP.md#Top]]"
+	changes := map[string]string{"/Trip.md": "//other/Trip.md"}
+	if got, ok := RenameResolved(body, changes); !ok || got != want {
+		t.Fatalf("renamed %q, want %q", got, want)
+	}
+	if got, ok := RenameResolved(want, changes); ok || got != want {
+		t.Fatalf("repeated move changed %q", got)
+	}
+}

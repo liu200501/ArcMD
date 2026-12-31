@@ -15,6 +15,7 @@ const (
 	qaNarrativeRow
 	qaStepsRow
 	qaApprovalRow
+	qaQuestionPromptRow
 	qaAnswerRow
 	qaActionsRow
 	qaSourcesRow
@@ -42,7 +43,7 @@ func (r qaRow) gap() float32 {
 		return 7
 	case qaNarrativeRow:
 		return 6
-	case qaApprovalRow, qaActionsRow, qaSourcesRow:
+	case qaApprovalRow, qaQuestionPromptRow, qaActionsRow, qaSourcesRow:
 		return 10
 	default:
 		return 10
@@ -120,6 +121,8 @@ type qaRowsState struct {
 	narratives                        int
 	steps, approval, actions          bool
 	approvalResolved, approvalAllowed bool
+	questionPrompt                    bool
+	questionResolved, questionAccept  bool
 	actionCount, undoneCount          int
 	actionVer                         uint64
 	sources, status                   bool
@@ -134,6 +137,12 @@ func (t *qaTurn) rowsState() qaRowsState {
 	if hasApproval {
 		approvalResolved = t.pendingApproval.resolved
 		approvalAllowed = t.pendingApproval.allowed
+	}
+	hasQuestion := t.pendingQuestion != nil
+	var questionResolved, questionAccept bool
+	if hasQuestion {
+		questionResolved = t.pendingQuestion.resolved
+		questionAccept = t.pendingQuestion.accepted
 	}
 	undoneCount := 0
 	for _, card := range t.actions {
@@ -152,11 +161,14 @@ func (t *qaTurn) rowsState() qaRowsState {
 		actions:          len(t.actions) > 0,
 		approvalResolved: approvalResolved,
 		approvalAllowed:  approvalAllowed,
+		questionPrompt:   hasQuestion,
+		questionResolved: questionResolved,
+		questionAccept:   questionAccept,
 		actionCount:      len(t.actions),
 		undoneCount:      undoneCount,
 		actionVer:        t.actionVer,
 		sources:          !active,
-		status:           (waiting && !hasSteps && !hasApproval) || t.stopped || t.err != nil,
+		status:           (waiting && !hasSteps && !hasApproval && !hasQuestion) || t.stopped || t.err != nil,
 	}
 }
 
@@ -214,7 +226,7 @@ func (s *qaSession) visibleRowsWith(fs func() *spacefs.FS) []qaRow {
 		// card. Once tool calls arrive, the exploration card integrates the Ghost
 		// and live step status into a single unified card.
 		waiting := active && turn.displayAnswer() == ""
-		if waiting && len(turn.steps) == 0 && turn.pendingApproval == nil {
+		if waiting && len(turn.steps) == 0 && turn.pendingApproval == nil && turn.pendingQuestion == nil {
 			s.rows = append(s.rows, qaRow{turn: turn, kind: qaStatusRow})
 		}
 		if len(turn.steps) > 0 {
@@ -227,6 +239,9 @@ func (s *qaSession) visibleRowsWith(fs func() *spacefs.FS) []qaRow {
 		}
 		if turn.pendingApproval != nil {
 			s.rows = append(s.rows, qaRow{turn: turn, kind: qaApprovalRow})
+		}
+		if turn.pendingQuestion != nil {
+			s.rows = append(s.rows, qaRow{turn: turn, kind: qaQuestionPromptRow})
 		}
 		for i := range turn.view.blocks {
 			s.rows = append(s.rows, qaRow{turn: turn, kind: qaAnswerRow, index: i})

@@ -1,0 +1,22 @@
+{
+  "day": "2026-12-31",
+  "install_id": "550e8400-e29b-41d4-a716-446655440000",
+  "install_kind": "fresh",
+  "app_version": "1.0.3",
+  "os": "darwin",
+  "arch": "arm64",
+  "locale": "zh-Hans",
+  "update_mode": "self",
+  "launches": { "gui": "2-5", "cli": "1" },
+  "active_time": "30-120m",
+  "spaces": "2-3",
+  "docs": "100-499",
+  "ai_provider": "deepseek",
+  "plugins": ["dev.arcmd.cloud-sync"],
+  "features": {
+    "doc.markdown_open": "6-20",
+    "db.view.kanban": "2-5",
+    "git.commit": "1",
+    "ai.ask": "2-5"
+  }
+}

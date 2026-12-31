@@ -76,8 +76,11 @@ func TestMarkdownLightGrayColorsAcrossBlockKinds(t *testing.T) {
 	for _, b := range doc.Blocks {
 		kinds = append(kinds, b.Kind)
 	}
-	if got, want := strings.Join(kinds, ","), "paragraph,table,toggle,paragraph"; got != want {
+	if got, want := strings.Join(kinds, ","), "paragraph,table,toggle"; got != want {
 		t.Fatalf("block kinds = %q; want %q", got, want)
+	}
+	if len(doc.Blocks[2].Children) != 1 || doc.Blocks[2].Children[0].Kind != "paragraph" {
+		t.Fatalf("toggle children = %+v; want 1 paragraph", doc.Blocks[2].Children)
 	}
 	if got := runColors(doc.Blocks[0].Runs); got != "段落=gray" {
 		t.Fatalf("HTML paragraph runs = %q", got)

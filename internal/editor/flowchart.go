@@ -299,6 +299,35 @@ func paintFlowchartOps(p *ui.Painter, diag *mermaid.Diagram, ox, oy float32, t *
 		}
 		return
 	}
+	if diag.Kind == "gitgraph" {
+		// Keep swimlane guides and branch pills crisp; preserve each branch's
+		// own tone on focused edges while dimming unrelated commits and paths.
+		for i := range diag.Ops {
+			if op := &diag.Ops[i]; op.Shape == 0 && op.Path == 0 && !op.Repeat {
+				paint(op, keep)
+			}
+		}
+		for i := range diag.Ops {
+			if op := &diag.Ops[i]; op.Path > 0 && !op.Repeat && !flowTouches(diag, op.Path, focus.node) {
+				paint(op, faint)
+			}
+		}
+		for i := range diag.Ops {
+			if op := &diag.Ops[i]; op.Path > 0 && flowTouches(diag, op.Path, focus.node) {
+				paint(op, keep)
+			}
+		}
+		for i := range diag.Ops {
+			if op := &diag.Ops[i]; op.Shape > 0 {
+				if near[op.Shape] {
+					paint(op, keep)
+				} else {
+					paint(op, fade)
+				}
+			}
+		}
+		return
+	}
 	for i := range diag.Ops {
 		if op := &diag.Ops[i]; op.Path > 0 && !op.Repeat || op.Shape > 0 && diag.Shapes[op.Shape-1].Role == mermaid.RoleSubgraph {
 			if op.Path > 0 {

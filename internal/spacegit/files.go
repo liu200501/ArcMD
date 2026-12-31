@@ -350,27 +350,36 @@ func behindJunction(root, rel string) bool {
 // at the path of a file that has gone, which may be the same document under a
 // name of another case, or one just saved.
 func stageAll(root string, repo *git.Repository, wt *git.Worktree) error {
-	st, err := workingStatus(root, repo, wt)
+	_, changes, err := notListed(root, repo, wt)
 	if err != nil {
 		return err
+	}
+	return indexChanges(repo, changes)
+}
+
+// notListed returns what the index lists, and the changes that have it list the
+// files as they are now. The repository holds these from then on.
+func notListed(root string, repo *git.Repository, wt *git.Worktree) (listed map[string]object.TreeEntry, changes []fileChange, err error) {
+	st, err := workingStatus(root, repo, wt)
+	if err != nil {
+		return nil, nil, err
 	}
 	idx, err := repo.Storer.Index()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	listed := map[string]object.TreeEntry{}
+	listed = map[string]object.TreeEntry{}
 	for _, e := range idx.Entries {
 		if e.Stage != 0 { // one of the versions of an open conflict
-			return ErrUnfinished
+			return nil, nil, ErrUnfinished
 		}
-		listed[e.Name] = object.TreeEntry{Mode: e.Mode, Hash: e.Hash}
+		listed[e.Name] = object.TreeEntry{Name: path.Base(e.Name), Mode: e.Mode, Hash: e.Hash}
 	}
 	head, err := lastTree(repo)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	modes := tellsModes(repo)
-	var changes []fileChange
 	for rel, s := range st {
 		if s.Worktree == git.Unmodified || isIgnoredPath(rel) {
 			continue
@@ -379,11 +388,11 @@ func stageAll(root string, repo *git.Repository, wt *git.Worktree) error {
 		if s.Worktree != git.Deleted {
 			dst, err := resolveRepoPath(root, rel)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			f, err := readDisk(dst)
 			if err != nil {
-				return fmt.Errorf("%s: %w", rel, err)
+				return nil, nil, fmt.Errorf("%s: %w", rel, err)
 			}
 			if f.info != nil {
 				old, ok := listed[rel]
@@ -391,14 +400,14 @@ func stageAll(root string, repo *git.Repository, wt *git.Worktree) error {
 					old = entryOf(head, rel)
 				}
 				if ch.to, err = f.store(repo, old, modes); err != nil {
-					return err
+					return nil, nil, err
 				}
-				ch.written = f.info
+				ch.to.Name, ch.written = path.Base(rel), f.info
 			}
 		}
 		changes = append(changes, ch)
 	}
-	return indexChanges(repo, changes)
+	return listed, changes, nil
 }
 
 func readBlob(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
@@ -574,13 +583,21 @@ func indexVersion(repo *git.Repository, commit plumbing.Hash) error {
 	if err != nil {
 		return err
 	}
+	return indexFiles(repo, files, nil)
+}
+
+// indexFiles has the index list files and nothing else. changes are what was
+// just written, some of it maybe not as in files.
+func indexFiles(repo *git.Repository, files map[string]object.TreeEntry, changes []fileChange) error {
+	written := slices.DeleteFunc(slices.Clone(changes), func(ch fileChange) bool { return !sameFileAs(ch.to, files[ch.rel]) })
+	files = maps.Clone(files)
 	idx, err := repo.Storer.Index()
 	if err != nil {
 		return err
 	}
 	idx.Entries = slices.DeleteFunc(idx.Entries, func(e *index.Entry) bool {
 		is, ok := files[e.Name]
-		if !ok || e.Stage != index.Merged || e.Hash != is.Hash || e.Mode != is.Mode {
+		if !ok || e.Stage != 0 || e.Hash != is.Hash || e.Mode != is.Mode {
 			return true
 		}
 		delete(files, e.Name)
@@ -589,7 +606,42 @@ func indexVersion(repo *git.Repository, commit plumbing.Hash) error {
 	for rel, e := range files {
 		idx.Entries = append(idx.Entries, &index.Entry{Name: rel, Hash: e.Hash, Mode: e.Mode})
 	}
-	return repo.Storer.SetIndex(idx)
+	if err := repo.Storer.SetIndex(idx); err != nil || len(written) == 0 {
+		return err
+	}
+	return indexChanges(repo, written)
+}
+
+// sameFileAs reports whether two versions of a file are the same, whatever it is
+// called in them.
+func sameFileAs(a, b object.TreeEntry) bool { return a.Hash == b.Hash && a.Mode == b.Mode }
+
+// changesTo takes the files from one version to another.
+func changesTo(from, to map[string]object.TreeEntry) (changes []fileChange, err error) {
+	for _, rel := range allPaths(from, to) {
+		if sameFileAs(from[rel], to[rel]) {
+			continue
+		}
+		ch, err := changeOf(rel, from[rel], to[rel])
+		if err != nil {
+			return nil, err
+		}
+		changes = append(changes, ch)
+	}
+	return changes, nil
+}
+
+// listedFiles are the files that the index lists.
+func listedFiles(repo *git.Repository) (map[string]object.TreeEntry, error) {
+	idx, err := repo.Storer.Index()
+	if err != nil {
+		return nil, err
+	}
+	files := map[string]object.TreeEntry{}
+	for _, e := range idx.Entries {
+		files[e.Name] = object.TreeEntry{Name: path.Base(e.Name), Mode: e.Mode, Hash: e.Hash}
+	}
+	return files, nil
 }
 
 // lastTree is what the last commit holds, nil before the first one.

@@ -283,3 +283,66 @@ func TestLinkProse(t *testing.T) {
 		t.Errorf("undone it is %q", got)
 	}
 }
+
+// Another program wrote the file of a document: the engine that has it goes on
+// with that text, in which there is nothing to undo.
+func TestLoad(t *testing.T) {
+	e := NewEngine(sectionDoc())
+	e.Replace(0, 0, "Old ")
+	e.Replace(0, 0, "Very ")
+	e.Undo() // there is something to redo, too
+	e.ReadOnly = true
+	stale := func() { t.Error("the text before is still watched") }
+	e.OnBeforeChange, e.OnBeforeLeafChange = stale, func(string, []Run) { stale() }
+	var events []TxEvent
+	e.SubscribeTx(func(ev TxEvent) { events = append(events, ev) })
+	before, version, revision := e.Doc, e.Version(), e.Revision()
+
+	next := New()
+	next.Blocks = nil
+	fold := NewBlock("toggle", "Notes")
+	fold.Folded = true
+	next.Blocks = append(next.Blocks, NewBlock("paragraph", "New text"), fold)
+	e.Load(next)
+	if e.Doc != next || e.Anchor != 0 || e.Caret != 0 || e.CanUndo() || e.CanRedo() {
+		t.Fatalf("%q with the caret at %d:%d, undo %v, redo %v", headings(e.Doc), e.Anchor, e.Caret, e.CanUndo(), e.CanRedo())
+	}
+	if e.Version() == version || e.Revision() == revision {
+		t.Error("nothing tells that the text is another one")
+	}
+	if len(events) != 1 {
+		t.Fatalf("%d events", len(events))
+	}
+	ev := events[0]
+	if ev.Kind != TxReplaceDocument || ev.BeforeDoc != before || !SameDocument(ev.AfterDoc, next) || ev.AfterDoc == next ||
+		ev.BeforeVersion != version || ev.AfterVersion != e.Version() || ev.BeforeRevision != revision || ev.AfterRevision != e.Revision() {
+		t.Errorf("the event is %+v", ev)
+	}
+
+	// What is written next is a step of its own, and all there is.
+	e.ReadOnly = false
+	e.ToggleFold(fold.ID)
+	e.Replace(8, 8, "!")
+	if got := headings(e.Doc); !slices.Equal(got, []string{"New text!", "Notes"}) || e.IsFolded(e.Doc.Blocks[1]) {
+		t.Fatalf("after an edit it is %q", got)
+	}
+	e.Undo()
+	if got := headings(e.Doc); !slices.Equal(got, []string{"New text", "Notes"}) || e.CanUndo() {
+		t.Fatalf("after undo it is %q, with more to undo: %v", got, e.CanUndo())
+	}
+	again := next.Clone()
+	e.Load(again)
+	if !e.IsFolded(e.Doc.Blocks[1]) {
+		t.Error("what was unfolded in the other text is unfolded in this one")
+	}
+
+	// There is always a paragraph to write in.
+	e.Load(&Document{})
+	if len(e.Doc.Blocks) != 1 || e.Doc.Blocks[0].Kind != "paragraph" {
+		t.Fatalf("an empty text has %d blocks", len(e.Doc.Blocks))
+	}
+	e.Replace(0, 0, "a")
+	if got := e.Doc.PlainText(); got != "a" {
+		t.Fatalf("typing into an empty text gives %q", got)
+	}
+}

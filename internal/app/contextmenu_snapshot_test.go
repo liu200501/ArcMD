@@ -313,8 +313,8 @@ func TestGlassContextMenuSnapshot(t *testing.T) {
 					}
 				}
 				settle(tt)
-				if err := tt.Click("更多格式"); err != nil {
-					t.Fatalf("click 更多格式: %v", err)
+				if err := tt.Click("格式"); err != nil {
+					t.Fatalf("click 格式: %v", err)
 				}
 				settle(tt)
 				if r, ok := tt.Find("表格"); ok {

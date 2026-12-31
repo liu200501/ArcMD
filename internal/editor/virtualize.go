@@ -536,7 +536,7 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w, maxTableW, bodyW float3
 	}
 	hasHeader := document.TableHasHeader(b)
 	hasHeaderCol := document.TableHasHeaderCol(b)
-	tableStyle := document.NormalizeTableStyle(b.TableStyle)
+	tableStyle := e.effectiveTableStyle(b.TableStyle)
 	start := y
 	y += 22
 	top := y
@@ -883,6 +883,10 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 			extra := max(0, float32(len(number.label(number.ordinal)))*8+6-listStep) * z
 			m.left += min(extra, max(0, w-m.left-listStep*z))
 		}
+		if b.OrderedTask {
+			// The checkbox sits between the number and the text.
+			m.left += 22 * z
+		}
 	case "toggle":
 		m.left = (20 + float32(b.Indent)*20) * z
 	}
@@ -956,7 +960,7 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 		if e.codeLex == nil {
 			e.codeLex = map[string]*codeLexCache{}
 		}
-		spans := codeSpansFor(b.ID, b.Language, b.Text(), pg, e.codeLex)
+		spans := textlayout.KeycapSpans(codeSpansFor(b.ID, b.Language, b.Text(), pg, e.codeLex))
 		if len(spans) == 0 {
 			return []ui.Span{{Text: ""}}
 		}
@@ -964,7 +968,10 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 	}
 	spans := make([]ui.Span, 0, len(b.Runs))
 	var attrBuf [16]mygostyle.Attr
+	runByteOff := 0
 	for _, run := range b.Runs {
+		off := runByteOff
+		runByteOff += len(run.Text)
 		if run.IsImage() {
 			spans = append(spans, ui.Span{Text: run.Text})
 			continue
@@ -1010,7 +1017,7 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 			attrs = append(attrs, mygostyle.FontWeight(mygostyle.Weight(weight)), mygostyle.TextColor(pg.InlineText))
 		}
 		if style.Code {
-			attrs = append(attrs, mygostyle.Font(e.codeFamily()), mygostyle.FontSize(font.Size*e.inlineCodeScale()), mygostyle.Background(pg.InlineFill), mygostyle.Radius(4), mygostyle.TextColor(pg.InlineText))
+			attrs = append(attrs, mygostyle.Font(e.codeFamily()), mygostyle.FontSize(font.Size*e.inlineCodeScale()), mygostyle.Background(pg.InlineFill), mygostyle.Radius(pg.CornerRadius(4)), mygostyle.TextColor(pg.InlineText))
 		}
 		if style.Link != "" {
 			ink := theme.Accent
@@ -1030,9 +1037,9 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 				name = style.Background
 			}
 			if style.Highlight == "light-yellow" && pg.HighlightDefault != (mygostyle.Color{}) {
-				attrs = append(attrs, mygostyle.Background(pg.HighlightDefault), mygostyle.Radius(2))
+				attrs = append(attrs, mygostyle.Background(pg.HighlightDefault), mygostyle.Radius(pg.CornerRadius(2)))
 			} else if c, ok := inlinePaint(name, pg.Highlights); ok {
-				attrs = append(attrs, mygostyle.Background(c), mygostyle.Radius(2))
+				attrs = append(attrs, mygostyle.Background(c), mygostyle.Radius(pg.CornerRadius(2)))
 			}
 		}
 		switch {
@@ -1056,7 +1063,7 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 			span.Style = mygostyle.Of(attrs...)
 		}
 		if style.Link == "" && !style.Code && !style.Kbd && b.Kind != "code" && b.Kind != "raw" && b.Kind != "math" && strings.ContainsAny(run.Text, "[#") {
-			spans = append(spans, e.wikiSpans(span, run, b.Kind, font.Size, theme)...)
+			spans = append(spans, e.wikiSpans(span, run, b, off, font.Size, theme)...)
 			continue
 		}
 		if style.Bold && !style.Kbd && !style.Code && b.Kind != "math" && b.Kind != "raw" {
@@ -1076,7 +1083,7 @@ func (e *Editor) blockSpans(b *document.Block, font textlayout.Font, header bool
 				Weight: pg.LatinWeight,
 			})
 		}
-		spans = padBlockSpans(spans, b, font.Size, !e.noVisualAutoSpace && !e.mapTablePreview)
+		spans = padBlockSpans(textlayout.KeycapSpans(spans), b, font, !e.noVisualAutoSpace && !e.mapTablePreview)
 	}
 	if len(spans) == 0 {
 		spans = []ui.Span{{Text: ""}}
@@ -1113,6 +1120,7 @@ func (e *Editor) shapeBlock(b *document.Block, key shapeStyle, shapeWidth float3
 	return cachedShape{
 		key:      key,
 		runs:     slices.Clone(b.Runs),
+		escapes:  slices.Clone(b.MarkdownEscapes),
 		width:    shapeWidth,
 		layout:   e.shapeInline(b, spans, font, ts),
 		lastUsed: e.nextCacheClock(),
@@ -1604,7 +1612,7 @@ func (e *Editor) materializeTable(rowIndex int, owner string, o Options) bool {
 	}
 	rows, decorations, resizers := e.rows, e.decorations, e.resizers
 	e.rows, e.decorations, e.resizers = nil, nil, nil
-	layout := e.blockLayouter(o, func(id string) document.Leaf { return leaves[id] }, nil, true)
+	layout := e.blockLayouter(o, func(id string) document.Leaf { return leaves[id] }, nil, nil, true)
 	start := oldTable.rect.Y - 22
 	height := layout(table, oldTable.rect.X, start, oldTable.rect.W)
 	updated, decorated, handles := e.rows, e.decorations, e.resizers
@@ -1699,7 +1707,7 @@ func (e *Editor) materializeRows(targets []int, theme *ui.Theme) int {
 		m := e.blockMetrics(b, r.rect.W, r.tableHeader)
 		key := e.blockShapeKey(b, m.font, r.tableHeader)
 		cached, ok := e.cache[b.ID]
-		if !ok || cached.key != key || cached.width != m.shapeWidth || !slices.Equal(cached.runs, b.Runs) {
+		if !ok || cached.key != key || cached.width != m.shapeWidth || !slices.Equal(cached.runs, b.Runs) || !slices.Equal(cached.escapes, b.MarkdownEscapes) {
 			cached = e.shapeBlock(b, key, m.shapeWidth, theme)
 			e.cache[b.ID] = cached
 		} else {

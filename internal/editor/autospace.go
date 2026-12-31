@@ -116,18 +116,3 @@ func visualAutoSpaceGaps(b *document.Block, size float32) []textGap {
 	}
 	return gaps
 }
-
-func visualAutoSpacePadAt(b *document.Block, end int, size float32) float32 {
-	if b == nil || end <= 0 || size <= 0 || literalBlock(b.Kind) {
-		return 0
-	}
-	for _, g := range visualAutoSpaceGaps(b, size) {
-		if g.at == end {
-			return g.pad
-		}
-		if g.at > end {
-			break
-		}
-	}
-	return 0
-}

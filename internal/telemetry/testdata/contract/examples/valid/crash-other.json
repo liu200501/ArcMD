@@ -1,0 +1,13 @@
+{
+  "crash_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "day": "2026-12-30",
+  "app_version": "1.0.3",
+  "os": "darwin",
+  "os_version": "15.2",
+  "arch": "arm64",
+  "kind": "panic",
+  "message": "other",
+  "frames": [
+    { "func": "main.main.func1", "file": "github.com/Ciao1019/ArcMD/cmd/arcmd/main.go", "line": 20 }
+  ]
+}

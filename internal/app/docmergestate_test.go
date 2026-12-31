@@ -222,7 +222,7 @@ func TestMergeOfADocumentWhoseFileWent(t *testing.T) {
 	d.has("文件已被移动或删除，这里还有没保存的修改")
 	d.tap("重新保存到原位置")
 	settleGit(d.tt)
-	d.tap("解决冲突")
+	d.tap("去完成")
 	d.has("2 处都决定好了")
 	d.tap("完成合并")
 	settleGit(d.tt)

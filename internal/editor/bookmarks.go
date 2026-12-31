@@ -211,8 +211,15 @@ func BookmarkBlocks(blocks []*document.Block) iter.Seq[*document.Block] {
 					if !walk(b.Children) {
 						return false
 					}
-				} else if !yield(b) {
-					return false
+				} else {
+					if !yield(b) {
+						return false
+					}
+					if b.Kind == "toggle" && len(b.Children) > 0 {
+						if !walk(b.Children) {
+							return false
+						}
+					}
 				}
 			}
 			return true
@@ -222,7 +229,7 @@ func BookmarkBlocks(blocks []*document.Block) iter.Seq[*document.Block] {
 }
 
 func firstBookmarkLeaf(b *document.Block) *document.Block {
-	for len(b.Children) > 0 {
+	for len(b.Children) > 0 && b.Kind != "toggle" {
 		b = b.Children[0]
 	}
 	return b
@@ -245,12 +252,15 @@ func (e *Editor) BookmarkTarget() *document.Block {
 	}
 	leaf := e.Engine.LeafAt(e.Caret)
 	owner := e.blockByID(leaf.Owner)
-	if owner.IsQuoteContainer() {
+	if owner.IsQuoteContainer() || owner.Kind == "toggle" {
+		if leaf.Block.ID == owner.ID {
+			return owner
+		}
 		if leaf.Parent == &owner.Children {
 			return leaf.Block
 		}
 		for b := range BookmarkBlocks(owner.Children) {
-			if blockContainsID(b, leaf.Block.ID) {
+			if b.ID == leaf.Block.ID || (b.Kind != "toggle" && blockContainsID(b, leaf.Block.ID)) {
 				return b
 			}
 		}
@@ -517,6 +527,7 @@ func (e *Editor) SetScrollYImmediate(y float32) {
 	}
 	e.stopScrollGlide()
 	e.outlineState.jump = outlineJump{}
+	e.keepAt = resizeAnchor{}
 	e.bookmarks.reveal = ""
 	e.bookmarks.locate = false
 	e.bookmarks.locateAnchor = SourceAnchor{}
@@ -604,6 +615,9 @@ func (e *Editor) ResolveClickAnchor(seenSeq *uint64) SourceAnchor {
 			hid := e.indexedHandle(hi).id
 			if ca.BlockID == hid {
 				return ca
+			}
+			if ch := e.childHandleAtY(hid, py); ch != nil {
+				return SourceAnchor{BlockID: hid, LeafID: ch.id, FromCaret: true}
 			}
 			return SourceAnchor{BlockID: hid}
 		}
@@ -709,10 +723,40 @@ func (e *Editor) SourceAnchor() SourceAnchor {
 	return SourceAnchor{BlockID: e.handles[len(e.handles)-1].id}
 }
 
+// SetCaretAtSource puts the caret where the rune at of md is, the Markdown of the
+// document, and returns the top-level block it is in then.
+func (e *Editor) SetCaretAtSource(md string, at int) (blockID string) {
+	m := BuildMarkdownSourceMap(md)
+	anchor, _, _ := m.AnchorAtRuneOffset(e.Doc, at)
+	leaf, ok := e.Engine.LeafByID(anchor.LeafID)
+	if !ok { // at the mark of the block, as the fence of code
+		for i := 0; i < e.Engine.LeafCount() && leaf.Owner != anchor.BlockID; i++ {
+			leaf = e.Engine.LeafAtIndex(i)
+		}
+		e.SetSelection(leaf.Start, leaf.Start)
+		return anchor.BlockID
+	}
+	// The anchor only tells the cell of a table, and the line of code.
+	off := sort.Search(leaf.End-leaf.Start, func(i int) bool {
+		anchor.UTF16Off = i + 1
+		return m.SourceOffset(e.Doc, anchor) > at
+	})
+	e.SetSelection(leaf.Start+off, leaf.Start+off)
+	return anchor.BlockID
+}
+
 // ActiveOrTopBlockID returns the top-level block owning the caret when it is
 // currently in view, or else the topmost block visible in the viewport.
 func (e *Editor) ActiveOrTopBlockID() string {
 	return e.SourceAnchor().BlockID
+}
+
+// KeepBlockAt shows top-level block id where it was before the page took another
+// text: offset of it are above the view. The page is laid out for it first, and the
+// frame that shows the text has it in its place.
+func (e *Editor) KeepBlockAt(id string, offset float32) {
+	e.keepAt = resizeAnchor{id, offset}
+	e.invalidate()
 }
 
 // revealPending scrolls to the block RevealBlock asked for, once the page
@@ -720,6 +764,12 @@ func (e *Editor) ActiveOrTopBlockID() string {
 func (e *Editor) revealPending() {
 	c := ui.Current()
 	b := &e.bookmarks
+	if at := e.keepAt; at.id != "" {
+		e.keepAt = resizeAnchor{}
+		if top, _, ok := e.BlockBand(at.id); ok {
+			e.SetScrollYImmediate(top + at.offset)
+		}
+	}
 	if b.reveal == "" {
 		return
 	}
@@ -797,7 +847,13 @@ func (e *Editor) revealPending() {
 				}
 			}
 			if locateFlash {
-				b.flash, b.flashAt = h.id, c.Now()
+				flashID := h.id
+				if locateAnchor.LeafID != "" {
+					if blk := e.blockByID(h.id); blk != nil && blk.Kind == "toggle" {
+						flashID = e.resolveToggleFlashID(blk, locateAnchor.LeafID)
+					}
+				}
+				b.flash, b.flashAt = flashID, c.Now()
 				e.updateAfter(0)
 			}
 			return
@@ -848,8 +904,84 @@ func (e *Editor) blockSpan(id string) (ui.Rect, bool) {
 				return r.rect, true
 			}
 		}
+		if d, found := e.tableDecoration(id); found {
+			return ui.Rect{X: d.rect.X - 8, Y: d.rect.Y - 4, W: d.rect.W + 16, H: d.rect.H + 8}, true
+		}
+		if b.IsQuoteContainer() {
+			if di, ok := e.decorationIDs[id]; ok {
+				d := e.indexedDecoration(di)
+				return ui.Rect{X: d.rect.X - 8, Y: d.rect.Y - 4, W: d.rect.W + 16, H: d.rect.H + 8}, true
+			}
+		}
+		if ri, ok := e.rowIDs[id]; ok {
+			r := e.indexedRow(ri)
+			return ui.Rect{X: r.rect.X - 8, Y: r.rect.Y - 4, W: r.rect.W + 16, H: r.rect.H}, true
+		}
 	}
 	return ui.Rect{}, false
+}
+
+// flashSpan is the rectangle highlighted by paintFlash. For a toggle it lights
+// only the summary row rather than the entire expanded body, matching flat
+// row-level locate feedback.
+func (e *Editor) flashSpan(id string) (ui.Rect, bool) {
+	if id == frontmatterFlashID {
+		return e.blockSpan(id)
+	}
+	if b := e.blockByID(id); b != nil && b.Kind == "toggle" {
+		if ri, ok := e.rowIDs[id]; ok {
+			r := e.indexedRow(ri)
+			return ui.Rect{X: r.rect.X - 8, Y: r.rect.Y - 4, W: r.rect.W + 16, H: r.rect.H}, true
+		}
+		return ui.Rect{}, false
+	}
+	return e.blockSpan(id)
+}
+
+func (e *Editor) resolveToggleFlashID(root *document.Block, leafID string) string {
+	targetID := leafID
+	if tbl, _, _, ok := e.Doc.CellAt(targetID); ok {
+		targetID = tbl.ID
+	}
+	var chain []string
+	var walk func(*document.Block) bool
+	walk = func(b *document.Block) bool {
+		if b == nil {
+			return false
+		}
+		if b.ID == targetID {
+			chain = append(chain, b.ID)
+			return true
+		}
+		for _, ch := range b.Children {
+			if walk(ch) {
+				chain = append(chain, b.ID)
+				return true
+			}
+		}
+		return false
+	}
+	if walk(root) {
+		for _, id := range chain {
+			if _, ok := e.flashSpan(id); ok {
+				return id
+			}
+		}
+	}
+	return root.ID
+}
+
+func (e *Editor) flashOwnerID(id string) string {
+	if _, ok := e.handleIDs[id]; ok {
+		return id
+	}
+	if ri, ok := e.rowIDs[id]; ok {
+		return e.rows[ri].leaf.Owner
+	}
+	if di, ok := e.decorationIDs[id]; ok {
+		return e.decorations[di].ownerID
+	}
+	return id
 }
 
 func (e *Editor) flashBlock(id string) {
@@ -875,7 +1007,7 @@ func (e *Editor) paintFlash(p *ui.Painter, bounds ui.Rect) {
 		b.flash, b.flashPlace = "", Place{}
 		return
 	}
-	r, ok := e.blockSpan(b.flash)
+	r, ok := e.flashSpan(b.flash)
 	if b.flash == "" {
 		r, ok = e.placeFlashRect(b.flashPlace)
 	}
@@ -888,7 +1020,7 @@ func (e *Editor) paintFlash(p *ui.Painter, bounds ui.Rect) {
 	}
 	color := e.page.FindMatch
 	r.X += bounds.X
-	r.Y += bounds.Y + e.ownerVisualDY(b.flash)
+	r.Y += bounds.Y + e.ownerVisualDY(e.flashOwnerID(b.flash))
 	p.Fill(r, color.Alpha(float32(color.A)/255*k*.7), 6)
 	p.RepaintNext()
 }
@@ -903,11 +1035,29 @@ func (e *Editor) hoveredBookmarkID() string {
 	if e.bookmarks.toggle != nil {
 		if b := e.blockByID(e.hoverID); b.IsQuoteContainer() {
 			if i := e.rowSpace.nearest(e.pointer); i >= 0 {
-				if r := &e.rows[i]; r.leaf.Owner == b.ID && r.quoteItem != nil {
+				if r := &e.rows[i]; (r.leaf.Owner == b.ID || blockContainsID(b, r.leaf.Block.ID)) && r.quoteItem != nil {
 					return r.quoteItem.ID
 				}
 			}
 			return ""
+		} else if b != nil && b.Kind == "toggle" && len(b.Children) > 0 {
+			if i := e.rowSpace.nearest(e.pointer); i >= 0 {
+				if r := &e.rows[i]; r.leaf.Owner == b.ID {
+					if r.quoteItem != nil {
+						return r.quoteItem.ID
+					}
+					if r.leaf.Block != nil {
+						if r.leaf.Block.ID == b.ID {
+							return b.ID
+						}
+						for cb := range BookmarkBlocks(b.Children) {
+							if cb.ID == r.leaf.Block.ID || (cb.Kind != "toggle" && blockContainsID(cb, r.leaf.Block.ID)) {
+								return cb.ID
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	if i := e.handleIndex(e.hoverID); i >= 0 && e.handles[i].pairSide < 0 {
@@ -974,13 +1124,31 @@ func (e *Editor) visibleBookmarkButtons() []bookmarkButton {
 		if block == nil {
 			continue
 		}
-		if !block.IsQuoteContainer() {
+		if !block.IsQuoteContainer() && !(block.Kind == "toggle" && len(block.Children) > 0) {
 			add(block, h.rect.Y, h.top)
 			continue
 		}
 		bottom := scrollY + e.viewport + 600
 		if hi+1 < len(e.handles) {
 			bottom = min(bottom, e.indexedHandle(hi+1).top)
+		}
+		if block.Kind == "toggle" {
+			add(block, h.rect.Y, h.top)
+			leafToBlock := make(map[string]*document.Block)
+			for cb := range BookmarkBlocks(block.Children) {
+				if fl := firstBookmarkLeaf(cb); fl != nil {
+					leafToBlock[fl.ID] = cb
+				}
+			}
+			for i := range e.rowSpace.between(max(h.top, scrollY-600), bottom) {
+				r := e.indexedRow(i)
+				if r.leaf.Owner == block.ID && r.leaf.Block != nil && r.leaf.Block.ID != block.ID {
+					if target, ok := leafToBlock[r.leaf.Block.ID]; ok {
+						add(target, e.blockHandleY(r.rect.Y, *r), r.rect.Y)
+					}
+				}
+			}
+			continue
 		}
 		for i := range e.rowSpace.between(max(h.top, scrollY-600), bottom) {
 			r := e.indexedRow(i)

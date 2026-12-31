@@ -285,7 +285,27 @@ func RenameMany(text string, pairs [][2]string) (string, bool) {
 		}
 		valid = append(valid, p)
 	}
-	if len(valid) == 0 || !strings.Contains(text, "[[") {
+	if len(valid) == 0 {
+		return text, false
+	}
+	return renameTargets(text, func(name string) string {
+		for _, p := range valid {
+			if Same(name, p[0]) {
+				return p[1]
+			}
+		}
+		return ""
+	})
+}
+
+// RenameResolved rewrites the exact targets that were resolved before a move.
+// Names that differ only in case can refer to separate files on the same disk.
+func RenameResolved(text string, targets map[string]string) (string, bool) {
+	return renameTargets(text, func(name string) string { return targets[name] })
+}
+
+func renameTargets(text string, next func(string) string) (string, bool) {
+	if !strings.Contains(text, "[[") {
 		return text, false
 	}
 	links := Links(text)
@@ -296,16 +316,8 @@ func RenameMany(text string, pairs [][2]string) (string, bool) {
 	var b strings.Builder
 	last, changed := 0, false
 	for _, l := range links {
-		replacement := ""
-		matched := false
-		for _, p := range valid {
-			if Same(l.Target, p[0]) {
-				replacement = p[1]
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		replacement := next(l.Target)
+		if replacement == "" || replacement == l.Target {
 			continue
 		}
 		inner := text[l.Start+2 : l.End-2]

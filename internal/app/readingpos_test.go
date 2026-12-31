@@ -117,6 +117,64 @@ func makeLongMarkdown(title string, paragraphs int) string {
 	return b.String()
 }
 
+// A page left at its end is there again from the first frame on: the backlinks
+// below the text are part of its height.
+func TestPageLeftAtItsEndIsThereAgain(t *testing.T) {
+	const rel = "长.md"
+	leaveAtEnd := func(t *testing.T) (a *App, tt *ui.Tester, end float32) {
+		a, tt = newTestApp(t)
+		writePage(t, a, rel, makeLongMarkdown("长文档", 60))
+		writePage(t, a, "短.md", "# 短\n\n一段。\n")
+		a.open(rel)
+		settle(tt)
+		a.doc.ed.SetScrollYImmediate(a.doc.ed.Scroll.MaxY())
+		settle(tt)
+		if end = a.doc.ed.Scroll.Y(); end < 1000 {
+			t.Fatalf("the end of the page is at %v", end)
+		}
+		a.open("短.md")
+		settle(tt)
+		return a, tt, end
+	}
+	t.Run("in the same run", func(t *testing.T) {
+		a, tt, end := leaveAtEnd(t)
+		a.open(rel)
+		tt.Frame()
+		first := a.doc.ed.Scroll.Y()
+		settle(tt)
+		if y := a.doc.ed.Scroll.Y(); first != end || y != end {
+			t.Errorf("left at %v, opened again at %v, then at %v", end, first, y)
+		}
+	})
+	t.Run("by the next start", func(t *testing.T) {
+		a, tt, end := leaveAtEnd(t)
+		a.open(rel)
+		settle(tt)
+		a.rememberReadingPosition(a.doc)
+		next, err := New(a.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(next.closePlugins)
+		tt = ui.NewTester(next.View, 1200, 760)
+		tt.SetTitleBar(ui.TitleBar{Height: 46, Left: 78})
+		settle(tt)
+		if y := next.doc.ed.Scroll.Y(); next.doc.rel != rel || y != end {
+			t.Errorf("left at %v, %s opens at %v", end, next.doc.rel, y)
+		}
+	})
+	t.Run("without backlinks", func(t *testing.T) {
+		a, tt, end := leaveAtEnd(t)
+		a.toggleBacklinks()
+		a.open(rel)
+		settle(tt)
+		scroll := &a.doc.ed.Scroll
+		if y := scroll.Y(); y != scroll.MaxY() || y > end-50 {
+			t.Errorf("at %v of %v: room is left for the backlinks, with which the end was at %v", y, scroll.MaxY(), end)
+		}
+	})
+}
+
 func TestEPUBSwitchRestoresChapterAndScroll(t *testing.T) {
 	a, tt := newTestApp(t)
 	if err := os.WriteFile(filepath.Join(root(a), "长篇测试书.epub"), buildLongSampleEPUB(t), 0o644); err != nil {

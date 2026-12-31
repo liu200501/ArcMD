@@ -14,6 +14,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/history"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
@@ -215,6 +216,7 @@ func (a *App) restoreVersion() {
 	if v.for_ != a.doc || (v.doc == nil && v.boardScene == nil && v.dbText == "") || a.doc.locked() {
 		return
 	}
+	a.telemetryInc(telemetry.FeatHistoryRestore)
 	at := v.versions[v.sel].Time
 	// The strip over the page asks about what another program wrote meanwhile.
 	save := func(done string) {
@@ -257,7 +259,7 @@ func (a *App) restoreVersion() {
 	if !a.doc.isArcmd() {     // whose versions have the IDs
 		keepIDs(v.doc.Blocks, a.doc.ed.Engine.Doc.Blocks)
 	}
-	a.doc.ed.Engine.ReplaceDocument(v.doc)
+	replaceDocument(a.doc.ed, v.doc)
 	if a.doc.source {
 		a.doc.refreshSourceFromModel()
 		a.doc.sourceFocusPending = true

@@ -3,9 +3,9 @@ package document
 import "strings"
 
 // Folding: a folded heading hides what follows it up to the next
-// heading of its level or above; a folded list item or toggle hides the
-// blocks after it indented deeper, which for a toggle are its content; a
-// folded code block collapses its own body without hiding sibling blocks.
+// heading of its level or above; a folded list item hides the blocks after it
+// indented deeper; a folded toggle hides its Children; a folded code block
+// collapses its own body without hiding sibling blocks.
 // A toggle has an authored default and a per-editor disclosure state. Other
 // foldable blocks save their current state. Folding is outside undo history.
 
@@ -50,9 +50,7 @@ func foldReach(blocks []*Block, i int) int {
 				return n
 			}
 		case b.Kind == "toggle":
-			if next.Indent <= b.Indent {
-				return n
-			}
+			return 0
 		default:
 			return 0
 		}
@@ -69,6 +67,10 @@ func siblingLists(d *Document) [][]*Block {
 			switch {
 			case b.IsQuoteContainer():
 				out = append(out, b.Children)
+			case b.Kind == "toggle":
+				if len(b.Children) > 0 {
+					out = append(out, b.Children)
+				}
 			case b.Kind == "columns":
 				for _, column := range b.Children {
 					out = append(out, column.Children)
@@ -131,7 +133,11 @@ func (d *Document) hiddenBlocks(isFolded func(*Block) bool) map[string]string {
 	for _, list := range siblingLists(d) {
 		for i := 0; i < len(list); i++ {
 			b := list[i]
-			if !isFolded(b) {
+			if hidden[b.ID] != "" || !isFolded(b) {
+				continue
+			}
+			if b.Kind == "toggle" {
+				hide(b.Children, b.ID)
 				continue
 			}
 			n := foldReach(list, i)
@@ -140,6 +146,34 @@ func (d *Document) hiddenBlocks(isFolded func(*Block) bool) map[string]string {
 		}
 	}
 	return hidden
+}
+
+// FoldedSnapshot returns doc with the current visible fold state of every
+// toggle written into its blocks, so exporting or saving persists what the
+// reader sees (not just the authored default). It returns doc unchanged when
+// no toggle differs from its source.
+func (e *Engine) FoldedSnapshot(doc *Document) *Document {
+	if doc == nil || len(e.toggleFolds) == 0 {
+		return doc
+	}
+	if e.foldSnapDoc != nil && e.foldSnapSrc == doc && e.foldSnapRev == e.revision {
+		return e.foldSnapDoc
+	}
+	clone := doc.Clone()
+	var walk func([]*Block)
+	walk = func(blocks []*Block) {
+		for _, b := range blocks {
+			if b.Kind == "toggle" {
+				if folded, ok := e.toggleFolds[b.ID]; ok {
+					b.Folded = folded
+				}
+			}
+			walk(b.Children)
+		}
+	}
+	walk(clone.Blocks)
+	e.foldSnapDoc, e.foldSnapSrc, e.foldSnapRev = clone, doc, e.revision
+	return clone
 }
 
 // IsFolded reports what the editor currently shows.
@@ -165,13 +199,15 @@ func (e *Engine) setToggleFolded(b *Block, folded bool) {
 }
 
 func (e *Engine) setFolded(b *Block, folded bool) {
+	e.notifyBeforeChange()
 	if b.Kind == "toggle" {
 		e.setToggleFolded(b, folded)
 	} else {
-		e.notifyBeforeChange()
 		b.Folded = folded
-		e.version++
 	}
+	// A toggle change lives only in toggleFolds until FoldedSnapshot(), but
+	// still counts as an edit so autosave and dirty tracking run.
+	e.version++
 	e.changed()
 }
 

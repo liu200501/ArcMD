@@ -134,6 +134,9 @@ func (a *App) sideAsked() sideKind {
 
 // sideShows is the panel that shows.
 func (a *App) sideShows() sideKind {
+	if a.rightbar.open {
+		return sideNone
+	}
 	if a.state.ActiveSpace() == nil || a.focus || a.library.open || a.spaceForm.open && a.spaceForm.id == "" {
 		return sideNone
 	}
@@ -299,6 +302,7 @@ func (a *App) makeRoomBeside() {
 		return
 	}
 	a.qa.open = false
+	a.rightbar.open = false
 	if a.doc != nil {
 		a.doc.commentsOpen = false
 	}
@@ -340,6 +344,26 @@ func (a *App) fitSide(free float32) {
 	a.modelChanged()
 }
 
+// newEmbeddedSideFrame makes a fixed (already open) side frame for hosting
+// git or cloud cards inside the unified right sidebar.
+func (a *App) newEmbeddedSideFrame(kind sideKind, w, h float32) *sideFrame {
+	c := ui.Current()
+	anim := func() *ui.Animated { return ui.NewAnimated(1, ui.Animation{Duration: time.Millisecond}) }
+	f := &sideFrame{a: a, c: c, embedded: true, hostW: w, hostH: h}
+	f.open, f.fade, f.clock = anim(), anim(), anim()
+	f.rise, f.grow = anim(), anim()
+	f.base = func() float32 { return 0 }
+	f.left = func() float32 { return 0 }
+	f.area = func() float32 { return f.hostW }
+	f.kind = ui.NewSignal(kind)
+	return f
+}
+
+type embeddedSidePlacer struct{ l *sideLayout }
+
+func (p embeddedSidePlacer) ContentSize() (w, h float32) { return 0, 0 }
+func (p embeddedSidePlacer) Place(w, h float32)          { p.l.Place(w, h) }
+
 // sideFrame ties the side panel to the document's area while the window
 // shows: how far it is open, and how far on its way to the other place.
 type sideFrame struct {
@@ -361,6 +385,12 @@ type sideFrame struct {
 	// had, to the ones a key or a double click gave it.
 	grow *ui.Animated
 	old  ui.Size
+
+	// embedded is true when the page is hosted inside the unified right
+	// sidebar instead of sliding as its own dock. hostW and hostH are the
+	// room it was given there.
+	embedded     bool
+	hostW, hostH float32
 }
 
 func (a *App) newSideFrame(base, left, area func() float32) *sideFrame {
@@ -412,20 +442,20 @@ func (a *App) newSideFrame(base, left, area func() float32) *sideFrame {
 	// panel does not show. Those of a document opened now were asked for
 	// before.
 	type asked struct {
-		qa, comments bool
-		doc          *document
+		qa, comments, rightbar bool
+		doc                    *document
 	}
 	made := false
 	ui.Watch(func() asked {
 		a.watchModel()
-		return asked{a.qa.open, a.doc != nil && a.doc.commentsOpen, a.doc}
+		return asked{a.qa.open, a.doc != nil && a.doc.commentsOpen, a.rightbar.open, a.doc}
 	}, func(now, was asked) {
 		if !made {
 			made, was.doc = true, now.doc
 		}
 		switch {
 		case !a.sideBesideDoc():
-		case now.qa && !was.qa, now.comments && !was.comments && now.doc == was.doc:
+		case now.qa && !was.qa, now.comments && !was.comments && now.doc == was.doc, now.rightbar && !was.rightbar:
 			a.closeSidePanel()
 		case now.comments && now.doc != was.doc:
 			a.makeRoomBeside()
@@ -440,15 +470,25 @@ func (a *App) newSideFrame(base, left, area func() float32) *sideFrame {
 		a.leaveSide()
 		a.side.resizing = false
 	})
-	// Toasts show above the panel below the document, not over it. Their place
-	// stays in the focus mode, which has no panel.
+	// Toasts show near the end of the document, and not over the panel. Their
+	// place stays in the focus mode, which has no panel.
 	ui.ToastViewport(func(v ui.Element) {
-		v.Style(s.AlignSelf(s.Center), s.MarginTop(s.AutoMargin), s.MarginBottom(func() float32 {
-			_, bottom := f.margins()
-			if a.focus {
-				bottom = sideMargin
+		room := func() (right, bottom float32) {
+			if right, bottom = f.margins(); a.focus {
+				return sideMargin, sideMargin
 			}
+			return right, bottom
+		}
+		v.Style(s.AlignSelf(s.Center), s.MarginTop(s.AutoMargin), s.MarginBottom(func() float32 {
+			_, bottom := room()
 			return 16 + bottom - sideMargin
+		}), s.MarginRight(func() float32 {
+			right, _ := room()
+			return 16 + right - sideMargin
+		}), s.MarginLeft(func() float32 {
+			right, _ := room() // it glides with the panel
+			beside := (right - f.base()) / max(1, f.size(c.Size().Get()).Width)
+			return 16 + a.sidebarRoom()*min(1, max(0, beside))
 		}))
 	})
 	return f
@@ -474,6 +514,9 @@ func (f *sideFrame) glide(change func()) {
 // travel is how far the cards are on their way to where the panel belongs, 1
 // once they are there.
 func (f *sideFrame) travel() float32 {
+	if f.embedded {
+		return 1
+	}
 	return sideCurve(f.clock.Get()*float32(sideClockTime)/float32(sideMoveTime), 0, 1)
 }
 
@@ -510,6 +553,9 @@ func (f *sideFrame) narrow() bool {
 // titleBelow reports whether the title row is laid out for the place below
 // the document. It changes over halfway, while it does not show.
 func (f *sideFrame) titleBelow() bool {
+	if f.embedded {
+		return false
+	}
 	f.a.watchModel()
 	below := f.a.sideBelow()
 	if f.clock.Get()*float32(sideClockTime) < float32(90*time.Millisecond) {
@@ -549,6 +595,13 @@ type sideGeometry struct {
 }
 
 func (f *sideFrame) geometry() sideGeometry {
+	if f.embedded {
+		return sideGeometry{
+			w: f.hostW, h: f.hostH,
+			bar:    max(f.c.TitleBar().Get().Height, 46),
+			travel: 1,
+		}
+	}
 	a := f.a
 	a.watchModel()
 	size := f.size(f.c.Size().Get())
@@ -610,9 +663,12 @@ type sideSlot struct {
 type sideLayout struct {
 	f     *sideFrame
 	layer ui.Element
-	parts [sideParts]ui.Element
-	lay   func(w, h float32) [sideParts]ui.Rect // where the cards go
-	grip  ui.Element
+	// embedded lays the same cards out filling a host page in the unified
+	// right sidebar instead of the floating side dock.
+	embedded bool
+	parts    [sideParts]ui.Element
+	lay      func(w, h float32) [sideParts]ui.Rect // where the cards go
+	grip     ui.Element
 	// footBtn is the button of the last line.
 	footBtn ui.Element
 	// ask is where a question about a button of the panel points to.
@@ -673,6 +729,10 @@ func (l *sideLayout) moving() bool {
 
 // room is where the cards go: beside the document, or below it.
 func (l *sideLayout) room(w, h float32) ui.Rect {
+	if l.embedded {
+		top := l.g.bar
+		return ui.Rect{X: 4, Y: top, W: max(0, w-8), H: max(0, h-top)}
+	}
 	if l.g.below {
 		y := h - l.g.h + sideMargin + sideTitleLow
 		return ui.Rect{X: l.g.left, Y: y, W: w - l.g.right - l.g.left, H: h - sideMargin - y}
@@ -774,6 +834,26 @@ func (a *App) sideFilesRoom() float32 {
 
 // Place puts every part where it belongs, or on its way there.
 func (l *sideLayout) Place(w, h float32) {
+	if l.embedded {
+		l.f.hostW, l.f.hostH = w, h
+		bar := max(l.f.c.TitleBar().Get().Height, 46)
+		l.g = sideGeometry{w: w, h: h, bar: bar, travel: 1}
+		at := l.lay(w, h)
+		at[sideTitle] = ui.Rect{X: 0, Y: 0, W: w, H: bar}
+		l.at = at
+		for i, r := range at {
+			if l.parts[i].Valid() {
+				l.parts[i].Place(r.X, r.Y, r.W, r.H)
+			}
+		}
+		if l.grip.Valid() {
+			l.grip.Place(0, 0, 0, 0)
+		}
+		if l.ask.Valid() {
+			l.ask.Place(l.askAt.X, l.askAt.Y, l.askAt.W, l.askAt.H)
+		}
+		return
+	}
 	at := l.lay(w, h)
 	for i := range at {
 		if from := l.from[i]; l.g.travel < 1 && from.W > 0 && at[i].W > 0 {

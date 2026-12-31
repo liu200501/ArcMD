@@ -238,13 +238,23 @@ func TestGitGoesOnInAnotherSpace(t *testing.T) {
 	})
 	t.Run("does not overwrite", func(t *testing.T) {
 		d, _, first, end := leave(t, pull)
-		other := d.a.state.ActiveSpace()
 		d.write("Welcome.md", "刚刚写的\n")
 		end()
-		d.has("拉取失败。拉取会更新文件夹里的文档，要先把现在的内容提交下来。")
-		if d.read("Welcome.md") != "刚刚写的\n" {
-			t.Fatal("overwritten")
+		d.visit(first)
+		d.has("需要你决定", "没提交的改动") // the commits of both sides conflict
+		if !d.a.gitAside(d.repoRel("Welcome.md")) {
+			t.Fatalf("not put aside: %+v", d.a.gitWorkChanges())
 		}
+		d.press("放弃合并")
+		if got := d.read("Welcome.md"); got != "刚刚写的\n" {
+			t.Fatalf("overwritten: %q", got)
+		}
+	})
+	t.Run("wants a commit first", func(t *testing.T) {
+		d, _, first, end := leave(t, func(d *gitDemo) { d.unborn(); d.a.gitPull() })
+		other := d.a.state.ActiveSpace()
+		end()
+		d.has("拉取失败。拉取会更新文件夹里的文档，要先把现在的内容提交下来。")
 		d.visit(first)
 		end = d.held()
 		d.a.gitPanel.snap.Changes = nil // it does not know them yet
@@ -674,7 +684,7 @@ func TestGitQuestionOpensThePanel(t *testing.T) {
 			d.show()
 			hide(d)
 			d.settle()
-			d.a.gitPull()
+			d.askToCommit()
 			d.settle()
 			d.has("先提交现在的 3 个改动？")
 			if !d.tt.Focused("提交并拉取") {
@@ -717,14 +727,14 @@ func TestGitDoubleClicks(t *testing.T) {
 			t.Fatal("the second click opened what lay below the button")
 		}
 	})
-	t.Run("question", func(t *testing.T) {
+	t.Run("pull", func(t *testing.T) {
 		d := newGitDemo(t)
 		d.changes(2)
 		d.push()
 		d.theirs()
 		d.show()
 		twice(d, "拉取")
-		d.has("先提交现在的 2 个改动？")
+		d.has("需要你决定", "其他改动")
 	})
 }
 
@@ -927,6 +937,8 @@ func TestGitSaysWhyInPlainWords(t *testing.T) {
 		{&spacegit.BranchOpenError{Name: "草稿", Folder: "D:/笔记"}, "分支「草稿」正在另一个文件夹里使用：D:/笔记"},
 		{&spacegit.NameError{Path: "a:b.md"}, "那个版本里有一个文件叫「a:b.md」"},
 		{&spacegit.BranchTakenError{Name: "草稿"}, "已经有分支「草稿」"},
+		{&spacegit.MergeBranchError{Name: "草稿"}, "拉取开始后切换了分支。请用原来的 Git 程序切回「草稿」"},
+		{&spacegit.StagedFileError{Path: "计划.md"}, "「计划.md」的暂存版本与文件内容不同"},
 		{spacegit.ErrUnfinished, "另一个 Git 程序在这个文件夹里还有没做完的操作"},
 		{spacegit.ErrBranchMoved, "另一个 Git 程序刚刚在这个分支上提交过"},
 		{spacegit.ErrMergeHeadMoved, "合并开始以后，另一个 Git 程序换了版本"},
@@ -2304,7 +2316,7 @@ func TestGitQuestionGoesWithThePanel(t *testing.T) {
 	d.tt.Advance(time.Minute)
 	d.tt.Frame()
 	rest := d.tt.Timers()
-	d.a.gitPull()
+	d.askToCommit()
 	d.tt.Frame()
 	d.tt.Frame()
 	if d.a.gitPanel.question == nil {
@@ -2328,7 +2340,7 @@ func TestGitQuestionMeetsAnotherTheme(t *testing.T) {
 		d.show()
 		d.a.closeGitPanel()
 		d.settle()
-		d.a.gitPull()
+		d.askToCommit()
 		d.tt.Frame()
 		d.tt.Frame()
 		if d.tt.HasText("先提交现在的 3 个改动？") {
@@ -2503,4 +2515,342 @@ func TestGitPanelOfASpaceWithAnotherFolder(t *testing.T) {
 		d.has("检查点", "推送")
 		d.lacks(away[:2]...)
 	}
+}
+
+// Switching to a space whose repository is still being read never flashes the
+// "not enabled" card; returning to a visited repository shows its cached cards
+// right away while blocking mutating actions until verification completes.
+func TestGitSpaceSwitchAsyncReadingAndCache(t *testing.T) {
+	d := newGitDemo(t)
+	d.changes(2)
+	d.show()
+	first := d.a.state.ActiveSpace()
+	work := d.newSpace("工作", filepath.Join(t.TempDir(), "工作"), true)
+	other := d.newSpace("资料", filepath.Join(t.TempDir(), "资料"), true)
+
+	// First visit to an uncached repository stays quiet without flashing
+	// "还没有开启 Git", and only shows the reading indicator after 400ms.
+	release := d.held()
+	d.a.switchSpace(work.ID)
+	d.tt.Frame()
+	if !d.a.gitLoading() {
+		t.Fatal("expected gitLoading during initial read of an uncached repository")
+	}
+	d.lacks("还没有开启 Git", "开启 Git", "正在读取…")
+	d.a.openPalette()
+	d.a.palette.query = "Git："
+	d.tt.Frame()
+	d.lacks("Git：开启 Git")
+	d.a.palette.open = false
+	d.a.modelChanged()
+	d.tt.Frame()
+	d.tt.Advance(450 * time.Millisecond)
+	d.tt.Frame()
+	d.has("正在读取…")
+	d.lacks("还没有开启 Git", "开启 Git")
+	release()
+	if d.a.gitLoading() || d.a.gitPanel.cached {
+		t.Fatalf("expected initial read settled, loading=%v cached=%v", d.a.gitLoading(), d.a.gitPanel.cached)
+	}
+	d.has("工作 的草稿")
+	d.lacks("正在读取…", "还没有开启 Git")
+
+	// Returning to a previously read space renders cached cards immediately,
+	// while blocking operations and queuing gitCommand until verification finishes.
+	release = d.held()
+	d.a.switchSpace(first.ID)
+	d.tt.Frame()
+	if !d.a.gitPanel.cached || d.a.gitReady() {
+		t.Fatalf("expected cached unverified state, cached=%v ready=%v", d.a.gitPanel.cached, d.a.gitReady())
+	}
+	d.has("整理上线安排", "周会纪要")
+	d.lacks("还没有开启 Git", "开启 Git", "正在读取…")
+
+	headBefore := d.a.gitPanel.snap.HeadHash
+	d.a.gitPanel.commitMsg = "未核实时不应提交"
+	d.a.gitSubmitCommit()
+	d.a.gitAskDiscard(gitDemoMinutes, ui.Element{})
+	d.a.gitSwitchBranch("checkpoint-2")
+	d.a.gitPanel.branchName = "should-not-create"
+	d.a.gitCreateBranch()
+	d.a.gitPush()
+	d.a.gitPull()
+	d.tt.Frame()
+	if d.a.gitPanel.busy != gitIdle || d.a.gitPanel.question != nil || d.a.gitPanel.snap.HeadHash != headBefore {
+		t.Fatalf("operations ran before cache verification: busy=%v question=%v", d.a.gitPanel.busy, d.a.gitPanel.question)
+	}
+	ranCommand := false
+	d.a.gitCommand(func() { ranCommand = true })
+	if ranCommand {
+		t.Fatal("gitCommand ran before cached repository was verified")
+	}
+
+	release()
+	if d.a.gitPanel.cached || !d.a.gitReady() {
+		t.Fatalf("expected verified ready state after release, cached=%v ready=%v", d.a.gitPanel.cached, d.a.gitReady())
+	}
+	if !ranCommand {
+		t.Fatal("expected queued gitCommand to run once verification finished")
+	}
+
+	// With the panel closed and sidebar folded into the top bar, the Git button
+	// stays visible across both uncached and cached repository switches.
+	d.a.closeGitPanel()
+	d.a.toggleSidebar()
+	d.settle()
+	if _, ok := d.tt.AccessNamed("版本控制"); !ok {
+		t.Fatal("expected Git button in folded top bar")
+	}
+	release = d.held()
+	d.a.switchSpace(other.ID)
+	d.tt.Frame()
+	if _, ok := d.tt.AccessNamed("版本控制"); !ok {
+		t.Fatal("expected Git button to stay visible while reading uncached repository")
+	}
+	release()
+	if _, ok := d.tt.AccessNamed("版本控制"); !ok {
+		t.Fatal("expected Git button after uncached repository read")
+	}
+	release = d.held()
+	d.a.switchSpace(first.ID)
+	d.tt.Frame()
+	if _, ok := d.tt.AccessNamed("版本控制"); !ok || d.a.gitBadge() != (gitBadge{gitBadgeChanges, 2}) {
+		t.Fatalf("expected cached Git button and badge immediately, badge=%+v", d.a.gitBadge())
+	}
+	release()
+}
+
+// A repository that ArcMD cannot use (LFS or broken config) does not flash into
+// a reading state or reveal the folded top-bar button when files change.
+func TestGitLFSAndCorruptRepoDoNotFlashOnFileChange(t *testing.T) {
+	for name, breakRepo := range map[string]func(d *gitDemo){
+		"lfs": func(d *gitDemo) {
+			d.must(os.WriteFile(filepath.Join(d.root, ".gitattributes"), []byte("*.psd filter=lfs diff=lfs merge=lfs -text\n"), 0o644))
+		},
+		"corrupt": func(d *gitDemo) {
+			d.must(os.WriteFile(filepath.Join(d.root, ".git", "config"), []byte("[core\nnonsense"), 0o644))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newGitDemo(t)
+			breakRepo(d)
+			d.show()
+			d.has("ArcMD 用不了这里的 Git 仓库")
+
+			// With the panel open, a file change triggers a background reread
+			// without switching the error card to the reading view.
+			release := d.held()
+			d.write("touched.md", "# Touched\n")
+			d.a.onGitSpaceChanged(d.a.state.Active)
+			d.tt.Advance(220 * time.Millisecond)
+			d.tt.Frame()
+			if d.a.gitPanel.reading == 0 {
+				t.Fatal("expected background reread queued on file change")
+			}
+			if d.a.gitLoading() {
+				t.Fatal("gitLoading must be false when loadErr is already set")
+			}
+			d.tt.Advance(500 * time.Millisecond)
+			d.tt.Frame()
+			d.has("ArcMD 用不了这里的 Git 仓库")
+			d.lacks("正在读取…", "还没有开启 Git")
+			release()
+
+			// With the panel closed in folded top-bar mode, rereading on file
+			// changes must not blink the Git toolbar button into view.
+			d.a.closeGitPanel()
+			d.a.toggleSidebar()
+			d.settle()
+			if _, ok := d.tt.AccessNamed("版本控制"); ok {
+				t.Fatal("expected no folded top-bar Git button for unusable repository")
+			}
+			release = d.held()
+			d.write("touched-again.md", "# Touched again\n")
+			d.a.onGitSpaceChanged(d.a.state.Active)
+			d.tt.Advance(220 * time.Millisecond)
+			d.tt.Frame()
+			if d.a.gitPanel.reading == 0 {
+				t.Fatal("expected background reread while panel closed")
+			}
+			if _, ok := d.tt.AccessNamed("版本控制"); ok {
+				t.Fatal("folded top-bar Git button flashed during reread of unusable repository")
+			}
+			release()
+			if _, ok := d.tt.AccessNamed("版本控制"); ok {
+				t.Fatal("expected folded top-bar Git button still hidden after reread")
+			}
+		})
+	}
+}
+
+// If a cached repository breaks or disappears while the user is in another
+// space, verification clears the cached cards and shows the error or start page.
+func TestGitCachedRepoBrokenOrRemovedWhileAway(t *testing.T) {
+	t.Run("corrupted", func(t *testing.T) {
+		d := newGitDemo(t)
+		d.show()
+		first := d.a.state.ActiveSpace()
+		work := d.newSpace("工作", filepath.Join(t.TempDir(), "工作"), true)
+		d.visit(work)
+
+		d.must(os.WriteFile(filepath.Join(d.root, ".git", "config"), []byte("[core\nnonsense"), 0o644))
+		release := d.held()
+		d.a.switchSpace(first.ID)
+		d.tt.Frame()
+		d.has("整理上线安排")
+		if !d.a.gitPanel.cached {
+			t.Fatal("expected cached cards before verification")
+		}
+		release()
+		if d.a.gitPanel.snap.IsRepo || d.a.gitPanel.cached {
+			t.Fatalf("expected cached state cleared on verification failure, isRepo=%v cached=%v", d.a.gitPanel.snap.IsRepo, d.a.gitPanel.cached)
+		}
+		d.has("ArcMD 用不了这里的 Git 仓库", "文档不受影响，仍然可以打开和编辑。")
+		d.lacks("整理上线安排", "读取失败", "开启 Git")
+	})
+
+	t.Run("removed before return", func(t *testing.T) {
+		d := newGitDemo(t)
+		d.show()
+		first := d.a.state.ActiveSpace()
+		work := d.newSpace("工作", filepath.Join(t.TempDir(), "工作"), true)
+		d.visit(work)
+
+		d.must(os.RemoveAll(filepath.Join(d.root, ".git")))
+		release := d.held()
+		d.a.switchSpace(first.ID)
+		d.tt.Frame()
+		if d.a.gitPanel.cached || d.a.gitPanel.snap.IsRepo {
+			t.Fatalf("expected removed repository not restored from cache, cached=%v isRepo=%v", d.a.gitPanel.cached, d.a.gitPanel.snap.IsRepo)
+		}
+		d.has("还没有开启 Git", "开启 Git")
+		d.lacks("整理上线安排")
+		release()
+	})
+
+	t.Run("removed during verification", func(t *testing.T) {
+		d := newGitDemo(t)
+		d.show()
+		first := d.a.state.ActiveSpace()
+		work := d.newSpace("工作", filepath.Join(t.TempDir(), "工作"), true)
+		d.visit(work)
+
+		release := d.held()
+		d.a.switchSpace(first.ID)
+		d.tt.Frame()
+		d.has("整理上线安排")
+		d.must(os.RemoveAll(filepath.Join(d.root, ".git")))
+		release()
+		if d.a.gitPanel.snap.IsRepo || d.a.gitPanel.cached {
+			t.Fatalf("expected cleared state when .git removed mid-read, isRepo=%v cached=%v", d.a.gitPanel.snap.IsRepo, d.a.gitPanel.cached)
+		}
+		d.has("还没有开启 Git", "开启 Git")
+		d.lacks("整理上线安排")
+	})
+}
+
+// Leaving a space preserves its loaded history limit and full timeline across
+// closed-panel visits, updates cached state when away operations finish, and
+// keeps open conflict merges guarded until verification completes.
+func TestGitCachePreservesLimitClosedPanelAndAwayOp(t *testing.T) {
+	t.Run("limit", func(t *testing.T) {
+		d := newGitDemo(t)
+		for i := range 65 {
+			d.add(gitDemoIdeas, fmt.Sprintf("记录 %d。\n", i))
+			d.commit(fmt.Sprintf("历史提交 %d", i), "", "林夏", d.now.Add(time.Duration(i)*time.Minute))
+		}
+		d.show()
+		d.a.gitMore()
+		d.settle()
+		if d.a.gitPanel.limit <= gitPage {
+			t.Fatalf("expected expanded limit, got %d", d.a.gitPanel.limit)
+		}
+		wantLimit := d.a.gitPanel.limit
+		first := d.a.state.ActiveSpace()
+		work := d.newSpace("工作", filepath.Join(t.TempDir(), "工作"), true)
+		d.visit(work)
+
+		release := d.held()
+		d.a.switchSpace(first.ID)
+		d.tt.Frame()
+		if d.a.gitPanel.limit != wantLimit {
+			t.Fatalf("expected cached limit %d restored immediately, got %d", wantLimit, d.a.gitPanel.limit)
+		}
+		d.has("历史提交 0")
+		release()
+		if d.a.gitPanel.limit != wantLimit {
+			t.Fatalf("expected limit %d preserved after verification, got %d", wantLimit, d.a.gitPanel.limit)
+		}
+		d.has("历史提交 0")
+	})
+
+	t.Run("closed panel keeps full timeline", func(t *testing.T) {
+		d := newGitDemo(t)
+		d.show()
+		first := d.a.state.ActiveSpace()
+		work := d.newSpace("工作", filepath.Join(t.TempDir(), "工作"), true)
+		d.visit(work)
+		d.a.closeGitPanel()
+		d.settle()
+		d.visit(first) // card-only read while panel closed
+		d.visit(work)
+		d.a.openGitPanel()
+		d.settle()
+
+		release := d.held()
+		d.a.switchSpace(first.ID)
+		d.tt.Frame()
+		d.has("整理上线安排", "检查点")
+		d.lacks("还没有开启 Git", "正在读取…")
+		release()
+	})
+
+	t.Run("away operation updates cache", func(t *testing.T) {
+		d := newGitDemo(t)
+		d.show()
+		first := d.a.state.ActiveSpace()
+		work := d.newSpace("工作", filepath.Join(t.TempDir(), "工作"), true)
+		d.has("2 个提交还没推送")
+
+		var pushWork func() func()
+		d.a.gitPanel.background = func(w func() func()) { pushWork = w }
+		d.a.gitPush()
+		d.a.gitPanel.background = nil
+		d.visit(work)
+		pushWork()()
+		settleGit(d.tt)
+
+		release := d.held()
+		d.a.switchSpace(first.ID)
+		d.tt.Frame()
+		d.has("和远端一致")
+		d.lacks("2 个提交还没推送")
+		release()
+		d.has("和远端一致")
+	})
+
+	t.Run("open merge stays unknown while cached", func(t *testing.T) {
+		d := newGitDemo(t)
+		d.conflict()
+		d.a.gitResolve(gitDemoMinutes)
+		settleMerge(d.tt)
+		first := d.a.state.ActiveSpace()
+		work := d.newSpace("工作", filepath.Join(t.TempDir(), "工作"), true)
+		d.visit(work)
+
+		release := d.held()
+		d.a.switchSpace(first.ID)
+		d.tt.Frame()
+		m := d.a.openMerge(d.a.doc)
+		if m == nil {
+			t.Fatal("expected conflict merge kept open on cached return")
+		}
+		if m.known() || m.ready() {
+			t.Fatalf("expected merge unknown and unready while cached, known=%v ready=%v", m.known(), m.ready())
+		}
+		release()
+		if !m.known() || !m.ready() {
+			t.Fatalf("expected merge known and ready after verification, known=%v ready=%v", m.known(), m.ready())
+		}
+	})
 }

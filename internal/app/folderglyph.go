@@ -27,9 +27,14 @@ const (
 // easing in and out.
 var folderTurn = ui.Animation{Duration: 250 * time.Millisecond, Ease: ui.EaseInOut}
 
-// folderColors are the glyph's outline, front and back for the look.
-func folderColors(l spaceLook) (outline, front, back style.Color) {
-	o, f, b := space.FolderTones(l.Accent, l.Dark)
+// folderColors are the glyph's outline, front and back for the look and
+// optional folder preset color name.
+func folderColors(l spaceLook, colorName ...string) (outline, front, back style.Color) {
+	accent := l.Accent
+	if len(colorName) > 0 && colorName[0] != "" {
+		accent = folderAccentHex(l, colorName[0])
+	}
+	o, f, b := space.FolderTones(accent, l.Dark)
 	return style.Hex(o), style.Hex(f), style.Hex(b)
 }
 
@@ -37,6 +42,12 @@ func folderColors(l spaceLook) (outline, front, back style.Color) {
 // asks for the look as it paints, since a row outlives the look it was
 // made in.
 func folderGlyph(look func() spaceLook, open, peeked bool, current ...func() bool) ui.Element {
+	return folderGlyphColored(look, nil, open, peeked, current...)
+}
+
+// folderGlyphColored draws the 3D folder glyph tinted by colorName (or the
+// space's accent when colorName is nil or returns "").
+func folderGlyphColored(look func() spaceLook, colorName func() string, open, peeked bool, current ...func() bool) ui.Element {
 	box := ui.Box().Style(style.Width(folderSide), style.Height(20)).Style(style.NoShrink(true))
 	target := float32(0)
 	if open {
@@ -50,7 +61,11 @@ func folderGlyph(look func() spaceLook, open, peeked bool, current ...func() boo
 	}, folderTurn)
 	ui.Watch(p.Get, func(_, _ float32) { box.Repaint() })
 	box.Draw(func(pt *ui.Painter, r ui.Rect) {
-		outline, front, back := folderColors(look())
+		cn := ""
+		if colorName != nil {
+			cn = colorName()
+		}
+		outline, front, back := folderColors(look(), cn)
 		ox, oy := r.X, r.Y+(r.H-folderSide)/2
 		paintFolder(pt, ox, oy, float64(p.Peek()), outline, front, back, peeked && !open)
 	})

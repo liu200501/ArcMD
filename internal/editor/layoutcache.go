@@ -56,6 +56,7 @@ type layoutInputs struct {
 	hidden         map[string]string
 	foldable       map[string]bool
 	headingNumbers map[string]string
+	headingCounted map[string]bool
 	listNumbers    map[string]hierarchicalListNumber
 	own            *Numbers
 }
@@ -68,7 +69,7 @@ func (in *layoutInputs) refresh(engine *document.Engine, ready bool, own *Number
 	}
 	in.doc, in.revision, in.own = engine.Doc, engine.Revision(), own
 	in.hidden, in.foldable = engine.HiddenBlocks(), engine.Doc.FoldableBlocks()
-	in.headingNumbers = headingNumbers(engine.Doc)
+	in.headingNumbers, in.headingCounted = headingNumbersAndCounted(engine.Doc)
 	in.listNumbers = hierarchicalListNumbers(engine.Doc)
 	if own != nil {
 		in.headingNumbers = own.headings

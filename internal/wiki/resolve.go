@@ -55,14 +55,20 @@ func Resolve(pages []Page, sourceSpace, sourcePath, target string) (Page, bool) 
 			}
 		case p.Space != scope:
 			continue
+		case qualified && p.Path == local:
+			// A full file path can distinguish case and normalization
+			// variants on volumes that store both. Bare titles cannot.
+			return p, true
 		case Same(p.Path, local):
 			rank = 2
 		case qualified && Same(p.Stem(), local):
 			rank = 3
-		case Same(p.Path, root):
+		case qualified && p.Path == root:
 			rank = 4
-		case qualified && Same(p.Stem(), root):
+		case Same(p.Path, root):
 			rank = 5
+		case qualified && Same(p.Stem(), root):
+			rank = 6
 		default:
 			continue
 		}

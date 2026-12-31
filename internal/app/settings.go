@@ -16,6 +16,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/Ciao1019/ArcMD/internal/uiscroll"
@@ -79,6 +80,7 @@ const (
 // openSettings shows the settings on a tab.
 func (a *App) openSettings(tab string) {
 	defer a.modelChanged()
+	a.recordCrashOp(telemetry.OpOpenSettings)
 	a.settingsOpen = true
 	a.settingsTab = tab
 	a.shortcutQuery = ""
@@ -126,11 +128,9 @@ func (a *App) settingsView() {
 	if narrow {
 		navW = 162
 	}
-	const modalRadius float32 = 16
-
 	// The window stays while its colors change, and with it what is typed in
 	// it; the page in it is made anew, where it was scrolled to.
-	shell := func() settingsLook { a.watchModel(); return settingsColors(a.chromeTheme, a.look) }
+	shell := func() settingsLook { a.watchModel(); return a.settingsColors(a.chromeTheme, a.look) }
 	type page struct {
 		tab   string
 		shade shade
@@ -173,19 +173,20 @@ func (a *App) settingsView() {
 	a.dialog("settings", &a.settingsOpen, func() { a.settingsOpen = false }, func(backdrop, panel ui.Element) {
 		backdrop.Style(style.Background(func() style.Color { a.watchModel(); return modalScrim(a.look.Dark) }))
 
-		panel.Style(style.Width(modalW), style.Height(modalH), style.Radius(modalRadius), style.Overflow(style.Clip)).
+		panel.Style(style.Width(modalW), style.Height(modalH), style.Overflow(style.Clip)).
 			Style(style.Dynamic(func() style.Attr {
 				pal := shell()
-				return style.Of(style.Background(pal.shellBg), style.Shadow(style.BoxShadow{Y: 24, Blur: 64, Spread: -12, Color: pal.shadow}))
+				return style.Of(style.Radius(pal.rad(16)), style.Background(pal.shellBg), style.Shadow(style.BoxShadow{Y: 24, Blur: 64, Spread: -12, Color: pal.shadow}))
 			})).
 			Draw(func(pt *ui.Painter, r ui.Rect) {
 				pal := ui.Untrack(shell)
+				rad := pal.rad(16)
 				if len(a.look.stops) >= 2 {
-					a.look.paint(pt, r, modalRadius, false)
+					a.look.paint(pt, r, rad, false)
 				} else {
-					pt.Fill(r, pal.shellBg, modalRadius)
+					pt.Fill(r, pal.shellBg, rad)
 				}
-				pt.Border(r, pal.shellBorder, 1, modalRadius)
+				pt.Border(r, pal.shellBorder, 1, rad)
 			}).
 			Style(modalTransition)
 
@@ -216,7 +217,7 @@ func (a *App) settingsView() {
 
 								for _, tab := range grp.items {
 									on := a.settingsTab == tab.id
-									row := ui.Row().Key("settings-tab-"+tab.id).Style(style.Height(36), style.Padding(0, 10, 0, 6), style.Gap(9), style.Radius(10), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().
+									row := ui.Row().Key("settings-tab-"+tab.id).Style(style.Height(36), style.Padding(0, 10, 0, 6), style.Gap(9), style.Radius(a.uiRadius(10)), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().
 										Role(ui.RoleTab).Label(tab.label).AccessSelected(on)
 									switch {
 									case on:
@@ -228,7 +229,7 @@ func (a *App) settingsView() {
 										row.Style(style.Hover(style.Background(pal.navHoverBg)))
 									}
 									row.Children(func() {
-										tile := ui.Box().Style(style.Width(26), style.Height(26)).Style(style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true))
+										tile := ui.Box().Style(style.Width(26), style.Height(26)).Style(style.Radius(a.uiRadius(7)), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true))
 										icCol := pal.navIcon
 										if on {
 											tile.Style(style.Background(pal.navIconTileBg)).Style(style.BorderWidth(1), style.BorderColor(pal.navIconTileRim)).
@@ -262,7 +263,7 @@ func (a *App) settingsView() {
 						sheetBg = pal.aboutPaperBg
 					}
 					ui.Box().Key("settings-inset").Style(style.Grow(1), style.MinWidth(0), style.Padding(8, 8, 8, 0)).Children(func() {
-						ui.Themed(func() *ui.Theme { a.watchModel(); return a.withUIFont(contentTheme, "") }).Key("settings-canvas").Style(style.Width(style.Fill), style.Height(style.Fill), style.Radius(12), style.Background(sheetBg), style.BorderWidth(1), style.BorderColor(pal.sheetBorder), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: pal.sheetShadow}), style.Overflow(style.Clip)).Children(func() {
+						ui.Themed(func() *ui.Theme { a.watchModel(); return a.withUIFont(contentTheme, "") }).Key("settings-canvas").Style(style.Width(style.Fill), style.Height(style.Fill), style.Radius(a.uiRadius(12)), style.Background(sheetBg), style.BorderWidth(1), style.BorderColor(pal.sheetBorder), style.Shadow(style.BoxShadow{X: 0, Y: 1, Blur: 3, Spread: 0, Color: pal.sheetShadow}), style.Overflow(style.Clip)).Children(func() {
 							padH := float32(28)
 							if narrow {
 								padH = 18
@@ -334,7 +335,7 @@ func (a *App) settingsView() {
 										})
 									}
 
-									closeBtn := ui.ButtonBase().Key("settings-close").Style(style.Width(28), style.Height(28)).Style(style.Radius(7), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(i18n.T("关闭")).Tooltip(i18n.T("关闭") + " (Esc)")
+									closeBtn := ui.ButtonBase().Key("settings-close").Style(style.Width(28), style.Height(28)).Style(style.Radius(a.uiRadius(7)), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Label(i18n.T("关闭")).Tooltip(i18n.T("关闭") + " (Esc)")
 									closeBtn.Style(style.Hover(style.Background(pal.closeHoverBg)))
 									closeBtn.Children(func() {
 										closeBtn.Style(style.TextColor(pal.muted), style.Hover(style.TextColor(pal.text)))
@@ -435,7 +436,15 @@ func settingsDivider(pal settingsLook) {
 
 // settingsGroup is a rounded group of rows, shared with plugin settings dialogs.
 func settingsGroup(key string, rows func()) {
-	ui.Column().Key(key).Style(style.Radius(10), style.Background(style.Palette.Text.Alpha(0.04)), style.BorderWidth(1), style.BorderColor(style.Palette.Text.Alpha(0.06))).Children(rows)
+	rad := float32(10)
+	if t := ui.Current().Theme(); t != nil {
+		if t.Radius == 0 {
+			rad = 0
+		} else if t.Radius < 8 {
+			rad = min(rad, t.Radius)
+		}
+	}
+	ui.Column().Key(key).Style(style.Radius(rad), style.Background(style.Palette.Text.Alpha(0.04)), style.BorderWidth(1), style.BorderColor(style.Palette.Text.Alpha(0.06))).Children(rows)
 }
 
 // settingsBtn renders a sculpted tactile button (elevated warm-white/satin secondary,
@@ -447,7 +456,7 @@ func settingsBtn(pal settingsLook, key, label string, variant int, disabled bool
 // dressButton gives b, a button without a look, that of variant, with the icon
 // after its label.
 func dressButton(b ui.Element, pal settingsLook, key, label string, variant int, disabled bool, icon *ui.SVG) ui.Element {
-	const r float32 = 8.5
+	r := pal.rad(8.5)
 	padX := float32(12.5)
 	if variant == sbtnPrimary {
 		padX = 14
@@ -513,7 +522,7 @@ func dressButton(b ui.Element, pal settingsLook, key, label string, variant int,
 
 // settingsMenuBtn renders a sculpted tactile dropdown trigger matching sbtnSecondary.
 func (a *App) settingsMenuBtn(pal settingsLook, key, label string, build func(m *editor.PopupMenu)) ui.Element {
-	const r float32 = 8.5
+	r := pal.rad(8.5)
 	b := a.menuButton(build)
 	b.Key(key).Style(style.Height(32), style.Padding(0, 10, 0, 12), style.Radius(r), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(label)
 	b.Style(style.Shadow(style.BoxShadow{Y: 1, Blur: 2.5, Color: pal.btnShadow}), style.Pressed(style.Shadow(style.BoxShadow{})))
@@ -532,7 +541,7 @@ func (a *App) settingsMenuBtn(pal settingsLook, key, label string, build func(m 
 // settingsInputStyle gives Settings text inputs a crisp white/recessed surface
 // and unified 32px height so they separate cleanly from adjacent buttons.
 func settingsInputStyle(input *ui.TextInputElement, pal settingsLook) *ui.TextInputElement {
-	input.Style(style.Height(32), style.Radius(8.5), style.Padding(0, 10), style.FontSize(13), style.Background(pal.inputBg),
+	input.Style(style.Height(32), style.Radius(pal.rad(8.5)), style.Padding(0, 10), style.FontSize(13), style.Background(pal.inputBg),
 		style.Shadow(style.BoxShadow{Y: 1, Blur: 2, Color: pal.inputShadow}), style.Focused(style.Shadow(style.BoxShadow{})))
 	return input
 }
@@ -570,12 +579,12 @@ func settingsSwitch(pal settingsLook, key, label string, on *ui.Signal[bool]) ui
 func settingsSegmented(pal settingsLook, key, label string, selected *int, labels ...string) ui.Element {
 	value := ui.NewSignal(*selected)
 	parts := ui.SegmentedBase(value)
-	track := parts.Group.Key(key).Label(label).Style(style.Height(32), style.Padding(3), style.Gap(2), style.Radius(9.5), style.Background(pal.segTrackBg), style.BorderWidth(1), style.BorderColor(pal.segTrackRim), style.Align(style.Stretch), style.NoShrink(true))
+	track := parts.Group.Key(key).Label(label).Style(style.Height(32), style.Padding(3), style.Gap(2), style.Radius(pal.rad(9.5)), style.Background(pal.segTrackBg), style.BorderWidth(1), style.BorderColor(pal.segTrackRim), style.Align(style.Stretch), style.NoShrink(true))
 	track.OnChange(func() { *selected = value.Peek() })
 	track.Children(func() {
 		for i, label := range labels {
 			seg := parts.Segment()
-			seg.Style(style.Padding(0, 11), style.Radius(6.5), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(pal.segHoverBg)), style.Checked(style.Background(pal.segThumbBg), style.BorderWidth(1), style.BorderColor(pal.segThumbRim), style.Shadow(style.BoxShadow{Y: 1, Blur: 3, Color: pal.segThumbShadow})))
+			seg.Style(style.Padding(0, 11), style.Radius(pal.rad(6.5)), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.Hover(style.Background(pal.segHoverBg)), style.Checked(style.Background(pal.segThumbBg), style.BorderWidth(1), style.BorderColor(pal.segThumbRim), style.Shadow(style.BoxShadow{Y: 1, Blur: 3, Color: pal.segThumbShadow})))
 			hover := ui.NewSignal(false)
 			seg.OnHover(hover.Set).Children(func() {
 				ui.Text(label).Style(style.FontSize(12.5), style.SingleLine(true), style.TextColor(func() style.Color {
@@ -615,7 +624,7 @@ func paintSecondaryButton(b ui.Element, pal settingsLook, r float32, disabled bo
 
 // settingsCallout renders a quiet warm editorial notice strip.
 func settingsCallout(pal settingsLook, key string, icon *ui.SVG, text string) {
-	ui.Row().Key(key).Style(style.Margin(12, 0, 4, 0), style.Padding(10, 12), style.Gap(9), style.Radius(9.5), style.Align(style.Center), style.Background(pal.infoBg), style.BorderWidth(1), style.BorderColor(pal.infoRim)).Children(func() {
+	ui.Row().Key(key).Style(style.Margin(12, 0, 4, 0), style.Padding(10, 12), style.Gap(9), style.Radius(pal.rad(9.5)), style.Align(style.Center), style.Background(pal.infoBg), style.BorderWidth(1), style.BorderColor(pal.infoRim)).Children(func() {
 		ui.Icon(icon).Style(style.FontSize(14), style.TextColor(pal.infoIcon), style.NoShrink(true))
 		ui.Text(text).Style(style.FontSize(12), style.LineHeight(1.45), style.TextColor(pal.infoInk), style.Grow(1), style.MinWidth(0))
 	})
@@ -638,7 +647,7 @@ func settingsStatusPill(pal settingsLook, key string, kind int, text string) {
 
 // settingsKbd renders a compact sculptural keyboard keycap badge.
 func settingsKbd(pal settingsLook, text string) {
-	const r float32 = 7
+	r := pal.rad(7)
 	ui.Box().Style(style.Height(25), style.MinWidth(32), style.Padding(0, 8.5), style.Radius(r), style.Align(style.Center), style.Justify(style.Center), style.Shadow(style.BoxShadow{X: 0, Y: 1.5, Blur: 0, Spread: 0, Color: pal.kbdShadow}), style.NoShrink(true)).
 		Draw(func(pt *ui.Painter, rect ui.Rect) {
 			pt.FillGradient(rect, ui.LinearGradient{
@@ -889,6 +898,7 @@ func (a *App) settingsGeneral(pal settingsLook) {
 
 	a.settingsWindow(pal)
 	a.settingsUpdates(pal)
+	a.settingsTelemetry(pal)
 }
 
 func (a *App) settingsWindow(pal settingsLook) {
@@ -1122,8 +1132,8 @@ func (a *App) settingsSidebar(pal settingsLook) {
 		&a.prefs.TabsPinnable, a.savePrefs)
 	settingsDivider(pal)
 
-	settingsToggleRow(pal, "tabs-truncate", i18n.T("文件名超过 10 个字符时隐藏后面"),
-		i18n.T("标签名超过 10 个字符时，只显示前 10 个字符并以省略号结尾。"),
+	settingsToggleRow(pal, "tabs-truncate", i18n.T("标签栏放不下时隐藏后面"),
+		i18n.T("标签放得下时显示完整文件名，放不下时以省略号结尾。"),
 		&a.prefs.TabsTruncateName, a.savePrefs)
 }
 
@@ -1415,11 +1425,11 @@ func (a *App) settingsAppearance(pal settingsLook) {
 		Weight: samplePage.LatinWeight,
 	}
 
-	ui.Box().Key("appearance-preview-well").Style(style.Margin(12, 0, 8, 0), style.Padding(10), style.Radius(12), style.Background(pal.wellBg), style.BorderWidth(1), style.BorderColor(pal.wellRim)).Children(func() {
-		ui.Column().Key("appearance-sample").Style(style.Padding(14, 16), style.Gap(5), style.Radius(8.5), style.Background(sampleTheme.Background), style.BorderWidth(1), style.BorderColor(sampleTheme.Border), style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: pal.sheetShadow})).Children(func() {
+	ui.Box().Key("appearance-preview-well").Style(style.Margin(12, 0, 8, 0), style.Padding(10), style.Radius(a.uiRadius(12)), style.Background(pal.wellBg), style.BorderWidth(1), style.BorderColor(pal.wellRim)).Children(func() {
+		ui.Column().Key("appearance-sample").Style(style.Padding(14, 16), style.Gap(5), style.Radius(a.uiRadius(8.5)), style.Background(sampleTheme.Background), style.BorderWidth(1), style.BorderColor(sampleTheme.Border), style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 8, Spread: -2, Color: pal.sheetShadow})).Children(func() {
 			ui.Row().Style(style.Align(style.Center)).Children(func() {
 				ui.Text(i18n.T("预览")).Style(style.FontSize(11), style.FontWeight(500), style.TextColor(sampleTheme.TextMuted), style.Grow(1))
-				ui.Box().Style(style.Padding(2, 7), style.Radius(5), style.Background(sampleTheme.Text.Alpha(0.06))).Children(func() {
+				ui.Box().Style(style.Padding(2, 7), style.Radius(a.uiRadius(5)), style.Background(sampleTheme.Text.Alpha(0.06))).Children(func() {
 					ui.Textf("%.2g px · %.2g", size, line).Style(style.FontSize(10.5), style.FontWeight(500), style.TextColor(sampleTheme.TextMuted), style.NoWrap(true))
 				})
 			})
@@ -1428,7 +1438,7 @@ func (a *App) settingsAppearance(pal settingsLook) {
 			ui.Spans(textlayout.SplitLatinTextWith(i18n.T("写作可以很简单。打开一页，记下此刻的想法，让文字慢慢成为自己的形状。Quiet words, written slowly."), size, latinOpt)).
 				Style(style.Font(family), style.FontSize(size), style.FontWeight(style.Weight(samplePage.BodyFontWeight())), style.LineHeight(line), style.TextColor(sampleTheme.Text))
 			ui.Text(`const idea = "写下你的想法";`).Style(style.Font(a.prefs.CodeFamily()), style.FontSize(12.5), style.TextColor(sampleTheme.Text),
-				style.Padding(7, 9), style.Radius(6), style.Background(samplePage.CodeFill), style.SingleLine(true)).Label(i18n.T("代码字体预览"))
+				style.Padding(7, 9), style.Radius(a.uiRadius(6)), style.Background(samplePage.CodeFill), style.SingleLine(true)).Label(i18n.T("代码字体预览"))
 		})
 	})
 
@@ -1442,7 +1452,7 @@ func (a *App) settingsAppearance(pal settingsLook) {
 				label := i18n.T(opt.label)
 				on := curPreset == presetID
 				paperCol, inkCol, borderCol := paperPresetSwatchColors(presetID, a.paperDark)
-				card := ui.Column().Key("paper-swatch:"+presetID).Style(style.Basis(0), style.Grow(1), style.MinWidth(0), style.Padding(5, 5, 7, 5), style.Gap(6), style.Radius(10), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().
+				card := ui.Column().Key("paper-swatch:"+presetID).Style(style.Basis(0), style.Grow(1), style.MinWidth(0), style.Padding(5, 5, 7, 5), style.Gap(6), style.Radius(a.uiRadius(10)), style.Align(style.Center), style.Cursor(style.CursorPointer)).Focusable().
 					Role(ui.RoleRadio).Label(label).Checked(on)
 				if on {
 					card.Style(style.Background(pal.accentSoftBg)).Style(style.BorderWidth(1.5), style.BorderColor(pal.accent)).Style(style.Shadow(style.BoxShadow{X: 0, Y: 2, Blur: 6, Spread: -2, Color: pal.accent.Alpha(0.20)}))
@@ -1452,7 +1462,7 @@ func (a *App) settingsAppearance(pal settingsLook) {
 				}
 				card.Children(func() {
 					// Miniature page card showing paper tone and abstract typographic lines.
-					ui.Column().Key("swatch").Style(style.Width(style.Fill), style.Height(38), style.Padding(8, 9), style.Gap(5), style.Radius(6), style.Background(paperCol), style.BorderWidth(1), style.BorderColor(borderCol)).Children(func() {
+					ui.Column().Key("swatch").Style(style.Width(style.Fill), style.Height(38), style.Padding(8, 9), style.Gap(5), style.Radius(a.uiRadius(6)), style.Background(paperCol), style.BorderWidth(1), style.BorderColor(borderCol)).Children(func() {
 						ui.Box().Style(style.Width(24), style.Height(3.5), style.Radius(2), style.Background(inkCol.Alpha(0.75)))
 						ui.Box().Style(style.Width(style.Fill), style.Height(2.5), style.Radius(1.5), style.Background(inkCol.Alpha(0.30)))
 						ui.Box().Style(style.Width(32), style.Height(2.5), style.Radius(1.5), style.Background(inkCol.Alpha(0.22)))
@@ -1564,9 +1574,9 @@ func (a *App) settingsAppearance(pal settingsLook) {
 		ui.Row().Key(key).Style(style.Padding(13, 0), style.Gap(10), style.Align(style.Center)).Children(func() {
 			ui.Text(label).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(pal.text), style.Grow(1))
 
-			ui.Row().Key("stepper").Style(style.Height(32), style.Padding(3), style.Gap(2), style.Radius(9.5), style.Background(pal.segTrackBg), style.BorderWidth(1), style.BorderColor(pal.segTrackRim), style.Align(style.Center)).Children(func() {
+			ui.Row().Key("stepper").Style(style.Height(32), style.Padding(3), style.Gap(2), style.Radius(a.uiRadius(9.5)), style.Background(pal.segTrackBg), style.BorderWidth(1), style.BorderColor(pal.segTrackRim), style.Align(style.Center)).Children(func() {
 				step := func(k, aria string, icon *ui.SVG, disabled bool, delta float32) {
-					btn := ui.ButtonBase().Key(k).Style(style.Width(28), style.Height(26)).Style(style.Radius(6.5), style.Align(style.Center), style.Justify(style.Center)).
+					btn := ui.ButtonBase().Key(k).Style(style.Width(28), style.Height(26)).Style(style.Radius(a.uiRadius(6.5)), style.Align(style.Center), style.Justify(style.Center)).
 						Focusable().Role(ui.RoleButton).Label(aria).Disabled(disabled)
 					ic := pal.text.Alpha(0.84)
 					if disabled {
@@ -1737,9 +1747,10 @@ func (a *App) settingsSpaces(pal settingsLook) {
 		linked := !isExternal && !a.isManagedSpaceRoot(sp.Root)
 		offline := !isExternal && ((isActive && a.treeErr != nil) || a.settingsSpaceOffline[sp.ID])
 		ui.Row().Key("space-row-"+sp.ID).Style(style.Padding(14, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
-			ui.Box().Style(style.Width(38), style.Height(38)).Style(style.Radius(10), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.BorderWidth(1), style.BorderColor(pal.wellRim)).
+			spRad := a.uiRadius(10)
+			ui.Box().Style(style.Width(38), style.Height(38)).Style(style.Radius(spRad), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true), style.BorderWidth(1), style.BorderColor(pal.wellRim)).
 				Draw(func(pt *ui.Painter, r ui.Rect) {
-					spLook.paint(pt, r, 10, false)
+					spLook.paint(pt, r, spRad, false)
 				}).Children(func() {
 				spaceGlyph(sp.Icon, sp.Symbol, sp.Name, 17, spLook.text)
 			})
@@ -1816,6 +1827,13 @@ func (a *App) settingsSpaces(pal settingsLook) {
 // new versions by itself, and the check of "检查更新…".
 func (a *App) settingsUpdates(pal settingsLook) {
 	settingsSection(pal, i18n.T("更新"), "")
+	modelView(a, func() uint64 { return a.optionsRevision }, func() {
+		autoCheck := a.autoCheckUpdatesEnabled()
+		settingsToggleRow(pal, "auto-check-update", i18n.T("自动检查更新"), i18n.T("在后台检查新版本，并每天发送一次不含设备 ID 的匿名活跃信号（仅含系统、版本与活跃周期）；关闭时若已开启使用统计，将发送一次不含 ID 的关闭计数。"), &autoCheck, func() {
+			a.toggleAutoCheckUpdate()
+		})
+	})
+	settingsDivider(pal)
 	auto := a.prefs.AutoDownloadUpdate
 	settingsToggleRow(pal, "auto-update", i18n.T("自动在后台下载更新"), i18n.T("默认发现新版本时先提示你，点击后再下载；开启后将在后台静默下载，重启生效。"), &auto, func() {
 		a.toggleAutoUpdate()
@@ -1908,7 +1926,7 @@ func (a *App) settingsAbout(pal settingsLook, narrow bool) {
 
 			ui.Text("·").Style(style.FontSize(12), style.TextColor(pal.aboutSign.Alpha(0.45)))
 
-			tourBtn := ui.ButtonBase().Key("replay-tour").Style(style.Padding(2, 4), style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).
+			tourBtn := ui.ButtonBase().Key("replay-tour").Style(style.Padding(2, 4), style.Radius(a.uiRadius(4)), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).
 				Label(i18n.T("重新观看")).Tooltip(i18n.T("重新观看新手教程"))
 			tourBtn.Style(style.TextColor(pal.aboutSign), style.Hover(style.TextColor(pal.aboutHeading), style.Underline(true)))
 			tourBtn.Children(func() {
@@ -1920,7 +1938,7 @@ func (a *App) settingsAbout(pal settingsLook, narrow bool) {
 
 			ui.Text("·").Style(style.FontSize(12), style.TextColor(pal.aboutSign.Alpha(0.45)))
 
-			coffeeBtn := ui.ButtonBase().Key("about-sponsor").Style(style.Padding(2, 4), style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).
+			coffeeBtn := ui.ButtonBase().Key("about-sponsor").Style(style.Padding(2, 4), style.Radius(a.uiRadius(4)), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).
 				Label(i18n.T("请作者喝杯咖啡")).Tooltip(i18n.T("微信扫码赞赏作者"))
 			coffeeBtn.Style(style.TextColor(pal.aboutSign), style.Hover(style.TextColor(pal.aboutHeading), style.Underline(true)))
 			coffeeBtn.Children(func() {

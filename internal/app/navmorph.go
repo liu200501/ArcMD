@@ -205,6 +205,28 @@ func (m *navMorphState) rowOpacity(spaceID, rel string, depth int) float32 {
 	return smooth(seg(float32(m.head.Get())/float32(time.Millisecond), 300, 500))
 }
 
+// cardOpacity matches a colored expanded folder card's fade-in/fade-out with
+// its rows during navMorph without subscribing during Painter callbacks.
+func (m *navMorphState) cardOpacity(spaceID, rel string) float32 {
+	if !m.active() || m.spaceID != spaceID || m.head == nil {
+		return 1
+	}
+	head := m.head.Peek()
+	cur := rel
+	for {
+		if i, ok := m.itemIndex[cur]; ok {
+			elapsed := head - m.items[i].at
+			return smooth(seg(float32(elapsed)/float32(time.Millisecond), 325, 500))
+		}
+		k := strings.LastIndexByte(cur, '/')
+		if k < 0 {
+			break
+		}
+		cur = cur[:k]
+	}
+	return smooth(seg(float32(head)/float32(time.Millisecond), 300, 500))
+}
+
 func (a *App) topTabNodes(sp *space.Space) []*vault.Node {
 	if sp == nil {
 		return nil
@@ -572,7 +594,22 @@ func (a *App) drawNavItem(c *ui.Context, p *ui.Painter, r ui.Rect, item navMorph
 	fill := ui.Rect{X: r.X, Y: r.Y + inset, W: r.W, H: r.H - 2*inset}
 	radius := lerp(topTabRadius, a.sidebarRowRadius(), u)
 	a.navPaperBacking(c, p, fill, pose, radius)
-	if active || holds {
+	var folderColor string
+	if n.Dir {
+		folderColor = sp.FolderStyleOf(n.Path).Color
+	}
+	if folderColor != "" {
+		cardFill, cardBorder, _ := folderCardColors(a.columnLook(sp), folderColor)
+		if !holds {
+			cardFill = cardFill.Alpha(0.75)
+			cardBorder = cardBorder.Alpha(0.85)
+		}
+		fade := 1 - u
+		if fade > 0.001 {
+			p.Fill(fill, cardFill.Alpha(fade), radius)
+			p.Border(fill, cardBorder.Alpha(fade), 1, radius)
+		}
+	} else if active || holds {
 		bg := mixColor(topTabActiveFill(t), glass(t), u)
 		if holds {
 			bg = scaleAlpha(glass(t), 1-u)
@@ -589,9 +626,19 @@ func (a *App) drawNavItem(c *ui.Context, p *ui.Painter, r ui.Rect, item navMorph
 	weight := s.Weight(400)
 	title := docName(n.Title())
 	if n.Dir {
-		outline, front, back := folderColors(a.look)
+		fs := sp.FolderStyleOf(n.Path)
 		open := sp.IsExpanded(n.Path)
-		paintFolder(p, x, mid-folderSide/2, float64(b2f(open)*u), outline, front, back, holds && (!open || u < 0.5))
+		switch {
+		case fs.Symbol != "" && lucideIcons[fs.Symbol] != nil:
+			_, _, iconInk := folderCardColors(a.columnLook(sp), fs.Color)
+			p.Icon(lucideIcons[fs.Symbol], ui.Rect{X: x, Y: mid - 7.5, W: 15, H: 15}, iconInk)
+		case fs.Icon != "":
+			l := c.ShapeText(fs.Icon, s.FontSize(14.5), 0)
+			p.Text(l, x+(folderSide-l.Width)/2, mid-l.Height/2, ink)
+		default:
+			outline, front, back := folderColors(a.columnLook(sp), fs.Color)
+			paintFolder(p, x, mid-folderSide/2, float64(b2f(open)*u), outline, front, back, holds && (!open || u < 0.5))
+		}
 		x += folderSide + lerp(6, 10, u)
 		weight = 500
 		p.Icon(iconChevronRight, ui.Rect{X: right - 11, Y: mid - 5.5, W: 11, H: 11}, scaleAlpha(t.TextMuted, 1-u))

@@ -123,6 +123,7 @@ func (a *App) finishSpaceEdit() {
 	if f.open && f.id != "" && (f.edit == "theme" || f.edit == "name") && !a.tour.themeHeld {
 		a.submitSpace()
 	}
+	a.closeFolderIconPicker()
 	a.cancelSpaceForm()
 }
 
@@ -287,6 +288,7 @@ func (a *App) detachSpace(sp *space.Space) {
 	if a.state.Remove(sp.ID) != nil {
 		return
 	}
+	a.detachQASpace(sp.ID)
 	a.invalidateConflictsCache()
 	a.forgetCopiedSpace(sp.ID)
 	a.forgetSpaceReadingPositions(sp.ID)

@@ -191,3 +191,96 @@ func TestMenuCommandEndsPreedit(t *testing.T) {
 		}
 	}
 }
+
+// Another document takes the place of the one an input method writes in. The word
+// it composes goes on in the place of what is selected there, and is a step of its
+// own to undo.
+func TestSuspendEditing(t *testing.T) {
+	const was, now = "one\n\ntwo three\n\nfour", "new\n\none\n\ntwo three\n\nfour" // with 4 more before "one"
+	for _, tc := range []struct {
+		name          string
+		anchor, caret int
+		want          string
+	}{
+		{"behind a word", 7, 7, "new\none\ntwo拼 three\nfour"},
+		{"in the place of words", 4, 7, "new\none\n拼 three\nfour"},
+		{"in the place of words selected backwards", 7, 4, "new\none\n拼 three\nfour"},
+		{"in the place of paragraphs", 2, 15, "new\non拼our"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, tt := newTester(was)
+			focus(e, tt)
+			e.SetSelection(tc.anchor, tc.caret)
+			tt.Frame()
+			told := 0
+			t.Cleanup(StubIMEDismissal(func() { told++ }))
+			tt.Compose("pin", 2)
+			resume := e.SuspendEditing()
+			if r := e.Selection().Range; e.Composing() || e.Doc.PlainText() != "one\ntwo three\nfour" || r.Start != min(tc.anchor, tc.caret) || r.End != max(tc.anchor, tc.caret) {
+				t.Fatalf("suspended it is %q with %v selected, composing %v", e.Doc.PlainText(), r, e.Composing())
+			}
+			e.Engine.Load(ImportMarkdown(now))
+			e.SetSelection(tc.anchor+4, tc.caret+4)
+			resume()
+			tt.Frame()
+			mark, ok := e.MarkedRange()
+			if text, _ := e.TextForRange(mark); !ok || text != "pin" || e.Caret != mark.Start+2 || told != 0 {
+				t.Fatalf("it goes on with %q and the caret at %d of it, told to stop %d times", text, e.Caret-mark.Start, told)
+			}
+			tt.Compose("pin'yin", 7)
+			tt.Type("拼")
+			if got := e.Doc.PlainText(); got != tc.want {
+				t.Errorf("the text is %q", got)
+			}
+			e.Undo()
+			if got := e.Doc.PlainText(); got != "new\none\ntwo three\nfour" || e.CanUndo() {
+				t.Errorf("undone it is %q, with more to undo: %v", got, e.CanUndo())
+			}
+		})
+	}
+
+	// A word that was there is only marked. It is marked again if it is still
+	// the word, and otherwise there is nothing to go on with.
+	for _, there := range []bool{true, false} {
+		e, tt := newTester(was)
+		focus(e, tt)
+		e.SetSelection(7, 7)
+		two := ui.TextInputRange{Start: 4, End: 7}
+		e.SetMarkedText(&two, "two", ui.TextInputRange{Start: 3, End: 3})
+		resume := e.SuspendEditing()
+		if there {
+			e.Engine.Load(ImportMarkdown(now))
+			e.SetSelection(8, 11)
+		} else {
+			e.Engine.Load(ImportMarkdown("new\n\none"))
+			e.SetSelection(7, 7)
+		}
+		resume()
+		mark, ok := e.MarkedRange()
+		if ok != there || ok && mark != (ui.TextInputRange{Start: 8, End: 11}) || e.Anchor != e.Caret || e.CanUndo() {
+			t.Errorf("there %v: %v is marked, %v, with the caret at %d:%d", there, mark, ok, e.Anchor, e.Caret)
+		}
+	}
+}
+
+// The second row that is selected may not be the second one of another document.
+func TestSuspendEditingLetsGoOfRows(t *testing.T) {
+	const table = "| A | B |\n|---|---|\n| a | b |\n| c | d |\n"
+	e, tt := newTester(table)
+	focus(e, tt)
+	clickInputLine(t, e, tt, e.Doc.Blocks[0].ID, true, 1, 0)
+	if !e.tableSel.ok {
+		t.Fatal("no row is selected")
+	}
+	resume := e.SuspendEditing()
+	next := ImportMarkdown("| A | B |\n|---|---|\n| new | row |\n| a | b |\n| c | d |\n")
+	next.Blocks[0].ID = e.Doc.Blocks[0].ID
+	e.Engine.Load(next)
+	resume()
+	tt.Frame()
+	tt.Key(0, ui.KeyDelete)
+	tt.Frame()
+	if n := len(e.Doc.Blocks[0].Children); n != 4 {
+		t.Errorf("a row went, %d are left", n)
+	}
+}

@@ -193,11 +193,8 @@ func (a *App) runAttachmentCleanup() {
 			continue
 		}
 		kept, ok := a.keepDeletedAsset(sp.ID, sp.Name, sp.Root, it.rel)
-		itemTrashPath, err := a.trashItemResult(it.full)
+		itemTrashPath, err := a.trashItemWithCopy(it.full, kept)
 		if err != nil {
-			if ok {
-				a.bin.Forget(kept)
-			}
 			failed++
 			continue
 		}

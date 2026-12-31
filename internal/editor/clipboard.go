@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"encoding/json"
 	"net/url"
 	"os"
 	"regexp"
@@ -16,10 +17,67 @@ import (
 )
 
 const fragmentFormat transfer.Format = "application/vnd.arcmd.document+json"
+const fragmentEscapesFormat transfer.Format = "application/vnd.arcmd.escapes+json"
+
+func encodeFragmentEscapes(doc *document.Document) []byte {
+	if doc == nil {
+		return nil
+	}
+	var m map[int][]int
+	for i, leaf := range doc.Leaves() {
+		if leaf.Block == nil || len(leaf.Block.MarkdownEscapes) == 0 {
+			continue
+		}
+		if m == nil {
+			m = make(map[int][]int)
+		}
+		m[i] = leaf.Block.MarkdownEscapes
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func applyFragmentEscapes(doc *document.Document, data []byte) {
+	if doc == nil || len(data) == 0 {
+		return
+	}
+	var m map[int][]int
+	if err := json.Unmarshal(data, &m); err != nil || len(m) == 0 {
+		return
+	}
+	leaves := doc.Leaves()
+	for i, esc := range m {
+		if i < 0 || i >= len(leaves) || len(esc) == 0 {
+			continue
+		}
+		b := leaves[i].Block
+		if b == nil || literalBlock(b.Kind) {
+			continue
+		}
+		textLen := len(b.Text())
+		var valid []int
+		for _, pos := range esc {
+			if pos >= 0 && pos < textLen {
+				valid = append(valid, pos)
+			}
+		}
+		if len(valid) > 0 {
+			slices.Sort(valid)
+			b.MarkdownEscapes = slices.Compact(valid)
+		}
+	}
+}
 
 func (e *Editor) copySelection(write func(string)) {
-	// Copying from a read-only page yields plain text so it carries no styling
-	// to other apps; editing keeps the rich fragment, Markdown and HTML.
+	// Read-only pages strip formatting and copy rendered plain text. Editing
+	// copies the Markdown source (code stays verbatim) as plain text so pasting
+	// elsewhere brings the original syntax rather than rendered styling.
 	if e.ReadOnly {
 		e.copyPlainSelection(write)
 		return
@@ -28,16 +86,32 @@ func (e *Editor) copySelection(write func(string)) {
 	if r.Start == r.End {
 		return
 	}
-	text := strings.ReplaceAll(e.slice(r.Start, r.End), "\u2028", "\n")
+	slice := strings.ReplaceAll(e.slice(r.Start, r.End), "\u2028", "\n")
 	fragment := e.Engine.Fragment()
 	fragment.ImportSource = ""
-	data, err := fragment.Encode()
-	if err != nil {
-		write(text)
-		return
+	e.writePlainClipboard(e.copySourceText(r, fragment, slice), write)
+}
+
+func (e *Editor) copySourceText(r ui.TextInputRange, fragment *document.Document, slice string) string {
+	a, z := e.LeafAt(r.Start), e.LeafAt(r.End)
+	if literalBlock(a.Block.Kind) {
+		return slice
 	}
-	text = e.clipboardPlainText(r, fragment, text)
-	e.writeClipboard(fragment, data, text)
+	if a.Block == z.Block && (a.Block.Kind == "cell" || inlineLiteralRuns(a.Block, r.Start-a.Start, r.End-a.Start)) {
+		return e.slicePlainText(r, a)
+	}
+	if tableID, cr, ok := e.cellRange(); ok {
+		if table := e.blockByID(tableID); table != nil {
+			return exportCellRangePlainText(table, cr)
+		}
+	}
+	if !rich(fragment) {
+		if a.Block == z.Block {
+			return e.slicePlainTextWithEscapes(r, a)
+		}
+		return plainFragmentTextWithEscapes(fragment)
+	}
+	return trimNewline(ExportMarkdown(fragment))
 }
 
 func (e *Editor) copyPlainSelection(write func(string)) {
@@ -55,9 +129,54 @@ func runsPlainText(runs []document.Run) string {
 	return strings.ReplaceAll(document.RunsVisibleText(runs), "\u2028", "\n")
 }
 
+func runsPlainTextWithEscapes(runs []document.Run, escapes []int) string {
+	if len(escapes) == 0 {
+		return runsPlainText(runs)
+	}
+	var out strings.Builder
+	byteOff := 0
+	for _, r := range runs {
+		if r.IsImage() {
+			out.WriteString(strings.ReplaceAll(r.Image.Alt, "\u2028", "\n"))
+			byteOff += len(r.Text)
+			continue
+		}
+		s := r.Text
+		sub := document.SliceEscapes(escapes, byteOff, byteOff+len(s))
+		if len(sub) == 0 {
+			out.WriteString(strings.ReplaceAll(s, "\u2028", "\n"))
+		} else {
+			pos := 0
+			for _, at := range sub {
+				if at < pos || at >= len(s) {
+					continue
+				}
+				out.WriteString(strings.ReplaceAll(s[pos:at], "\u2028", "\n"))
+				out.WriteByte('\\')
+				pos = at
+			}
+			out.WriteString(strings.ReplaceAll(s[pos:], "\u2028", "\n"))
+		}
+		byteOff += len(s)
+	}
+	return out.String()
+}
+
 func (e *Editor) slicePlainText(r ui.TextInputRange, a document.Leaf) string {
 	sub := document.SliceRuns(a.Block.Runs, max(0, r.Start-a.Start), max(0, min(a.End, r.End)-a.Start))
 	return runsPlainText(sub)
+}
+
+func (e *Editor) slicePlainTextWithEscapes(r ui.TextInputRange, a document.Leaf) string {
+	if len(a.Block.MarkdownEscapes) == 0 {
+		return e.slicePlainText(r, a)
+	}
+	fromU16 := max(0, r.Start-a.Start)
+	toU16 := max(0, min(a.End, r.End)-a.Start)
+	sub := document.SliceRuns(a.Block.Runs, fromU16, toU16)
+	raw := a.Block.Text()
+	subEsc := document.SliceEscapes(a.Block.MarkdownEscapes, document.ByteOffset(raw, fromU16), document.ByteOffset(raw, toU16))
+	return runsPlainTextWithEscapes(sub, subEsc)
 }
 
 func (e *Editor) clipboardPlainText(r ui.TextInputRange, fragment *document.Document, slice string) string {
@@ -82,9 +201,9 @@ func (e *Editor) clipboardPlainText(r ui.TextInputRange, fragment *document.Docu
 	}
 	if !rich(fragment) {
 		if a.Block == z.Block {
-			return e.slicePlainText(r, a)
+			return e.slicePlainTextWithEscapes(r, a)
 		}
-		return plainFragmentText(fragment)
+		return plainFragmentTextWithEscapes(fragment)
 	}
 	return trimNewline(ExportMarkdown(fragment))
 }
@@ -112,11 +231,19 @@ type plainTextItem struct {
 }
 
 func exportFragmentPlainText(doc *document.Document) string {
+	return formatFragmentPlainText(doc, false)
+}
+
+func plainFragmentTextWithEscapes(doc *document.Document) string {
+	return formatFragmentPlainText(doc, true)
+}
+
+func formatFragmentPlainText(doc *document.Document, keepEscapes bool) string {
 	if doc == nil {
 		return ""
 	}
 	var items []plainTextItem
-	collectPlainTextBlocks(doc.Blocks, &items)
+	collectPlainTextBlocks(doc.Blocks, &items, keepEscapes)
 	var out strings.Builder
 	seenContent := false
 	for i, it := range items {
@@ -149,7 +276,7 @@ func exportFragmentPlainBlocksForPaste(doc *document.Document) string {
 		return ""
 	}
 	var items []plainTextItem
-	collectPlainTextBlocks(doc.Blocks, &items)
+	collectPlainTextBlocks(doc.Blocks, &items, false)
 	var out strings.Builder
 	for i, it := range items {
 		if i > 0 {
@@ -160,13 +287,13 @@ func exportFragmentPlainBlocksForPaste(doc *document.Document) string {
 	return out.String()
 }
 
-func collectPlainTextBlocks(blocks []*document.Block, out *[]plainTextItem) {
+func collectPlainTextBlocks(blocks []*document.Block, out *[]plainTextItem, keepEscapes bool) {
 	for _, b := range blocks {
 		if b == nil || b.Kind == "rule" || isAtomicVisualBlock(b) {
 			continue
 		}
 		if b.IsQuoteContainer() {
-			collectPlainTextBlocks(b.Children, out)
+			collectPlainTextBlocks(b.Children, out, keepEscapes)
 			continue
 		}
 		switch b.Kind {
@@ -192,16 +319,31 @@ func collectPlainTextBlocks(blocks []*document.Block, out *[]plainTextItem) {
 			}
 		case "columns":
 			for _, col := range b.Children {
-				collectPlainTextBlocks(col.Children, out)
+				collectPlainTextBlocks(col.Children, out, keepEscapes)
 			}
 		case "image":
 			if alt := strings.ReplaceAll(b.Text(), "\u2028", "\n"); alt != "" {
 				*out = append(*out, plainTextItem{text: alt})
 			}
+		case "toggle":
+			text := runsPlainText(b.Runs)
+			if keepEscapes {
+				text = runsPlainTextWithEscapes(b.Runs, b.MarkdownEscapes)
+			}
+			*out = append(*out, plainTextItem{
+				text: text,
+			})
+			if len(b.Children) > 0 {
+				collectPlainTextBlocks(b.Children, out, keepEscapes)
+			}
 		default:
 			isList := b.Kind == "bullet" || b.Kind == "numbered" || b.Kind == "task"
+			text := runsPlainText(b.Runs)
+			if keepEscapes && !literalBlock(b.Kind) {
+				text = runsPlainTextWithEscapes(b.Runs, b.MarkdownEscapes)
+			}
 			*out = append(*out, plainTextItem{
-				text:        runsPlainText(b.Runs),
+				text:        text,
 				isList:      isList,
 				isEmptyPara: isPlainEmptyParagraph(b),
 			})
@@ -235,10 +377,6 @@ func inlineLiteralRuns(b *document.Block, from, to int) bool {
 	return true
 }
 
-func plainFragmentText(doc *document.Document) string {
-	return exportFragmentPlainText(doc)
-}
-
 func exportCellRangePlainText(table *document.Block, cr document.CellRange) string {
 	covered := document.CoveredCells(table)
 	var rows []string
@@ -265,19 +403,20 @@ func trimNewline(s string) string { return strings.TrimSuffix(s, "\n") }
 // omitted so external apps (including rich editors) paste plain text while
 // ArcMD itself still restores formatting via fragmentFormat.
 func (e *Editor) writeClipboard(fragment *document.Document, data, text string) {
-	if e.copyPlainText {
-		e.services.Clipboard().SetData(transfer.New(transfer.NewItem(
-			transfer.Bytes(fragmentFormat, []byte(data)),
-			transfer.Bytes(transfer.Text, []byte(text)),
-		)))
-		return
-	}
-	e.services.Clipboard().SetData(transfer.New(transfer.NewItem(
+	reps := []transfer.Representation{
 		transfer.Bytes(fragmentFormat, []byte(data)),
 		transfer.Bytes(transfer.Text, []byte(text)),
-		transfer.Bytes(transfer.Markdown, []byte(ExportMarkdown(fragment))),
-		transfer.Bytes(transfer.HTML, []byte(ExportHTML(fragment))),
-	)))
+	}
+	if escData := encodeFragmentEscapes(fragment); len(escData) > 0 {
+		reps = append(reps, transfer.Bytes(fragmentEscapesFormat, escData))
+	}
+	if !e.copyPlainText {
+		reps = append(reps,
+			transfer.Bytes(transfer.Markdown, []byte(ExportMarkdown(fragment))),
+			transfer.Bytes(transfer.HTML, []byte(ExportHTML(fragment))),
+		)
+	}
+	e.services.Clipboard().SetData(transfer.New(transfer.NewItem(reps...)))
 }
 
 func (e *Editor) pastePlainSelection(read func() string) {
@@ -340,6 +479,9 @@ func (e *Editor) pasteSelection(read func() string) {
 				}
 				e.Buffer.ReplaceText(nil, plain)
 				return
+			}
+			if escData, ok := readFormat(fragmentEscapesFormat); ok && len(escData) < 4<<20 {
+				applyFragmentEscapes(doc, escData)
 			}
 			e.UnmarkText()
 			e.Engine.Paste(doc)
@@ -420,6 +562,18 @@ func (e *Editor) pasteSelection(read func() string) {
 	if hasMD && kind != "code" && kind != "raw" && !literalInline {
 		text = string(mdBytes)
 	}
+	// Handle the callout before the rich-HTML path: a copied Markdown fragment
+	// often also carries HTML, which would otherwise bypass the callout and
+	// spill the blocks beside it.
+	if style.Link == "" && e.Anchor == e.Caret && e.Engine.CaretCallout() != nil {
+		if doc := calloutMarkdownPaste(text); doc != nil {
+			e.UnmarkText()
+			if e.Engine.PasteInCallout(doc) {
+				e.sync()
+				return
+			}
+		}
+	}
 	// A complete display formula copied from a chat or Markdown document
 	// is math even when the clipboard also offers a styled HTML code block.
 	// A formula editor accepts the body alone; other literal contexts keep
@@ -495,18 +649,14 @@ func (e *Editor) pasteSelection(read func() string) {
 			e.pasteWebURL(text, style)
 			return
 		}
-		// Text pasted inside a callout stays in it: multi-line Markdown becomes
-		// structured blocks under the callout instead of spilling out of it.
-		if style.Link == "" && e.Anchor == e.Caret && e.Engine.CaretCallout() != nil {
-			if doc := calloutMarkdownPaste(text); doc != nil {
-				e.UnmarkText()
-				if e.Engine.PasteInCallout(doc) {
-					e.sync()
-					return
-				}
-			}
+		doc := ImportMarkdown(text)
+		if e.pasteEscape(text, doc, style) {
+			return
 		}
-		if doc := ImportMarkdown(text); rich(doc) {
+		if rich(doc) || (hasMD && hasMarkdownEscapes(doc)) {
+			if rich(doc) {
+				e.keepSingleLineNumberedInHeading(text, doc)
+			}
 			e.UnmarkText()
 			e.Engine.Paste(doc)
 			e.sync()
@@ -522,9 +672,62 @@ func (e *Editor) pasteSelection(read func() string) {
 		// A snippet pasted into a code block that still has no language gets
 		// one guessed from what was pasted.
 		if leaf := e.Engine.LeafAt(e.Caret); leaf.Block != nil {
-			e.autoDetectCodeLanguage(leaf.Block.ID)
+			e.autoDetectCodeLanguageForce(leaf.Block.ID)
 		}
 	}
+}
+
+// keepSingleLineNumberedInHeading keeps a single-line plain-text paste such as
+// "11. Title" inside a heading instead of replacing the heading with an
+// ordered list item, while preserving inline formatting parsed after the prefix.
+func (e *Editor) keepSingleLineNumberedInHeading(text string, doc *document.Document) {
+	if doc == nil || len(doc.Blocks) != 1 {
+		return
+	}
+	b := doc.Blocks[0]
+	if b.Kind != "numbered" || len(b.Children) > 0 {
+		return
+	}
+	a, z := min(e.Anchor, e.Caret), max(e.Anchor, e.Caret)
+	startLeaf := e.Engine.LeafAt(a)
+	endLeaf := e.Engine.LeafAt(z)
+	if startLeaf.Block.Kind != "heading" || startLeaf.Block.ID != endLeaf.Block.ID {
+		return
+	}
+	line := strings.TrimRight(text, "\r\n")
+	if strings.ContainsAny(line, "\r\n") {
+		return
+	}
+	prefix, ok := numberedListMarkerPrefix(line)
+	if !ok {
+		return
+	}
+	b.Kind = "paragraph"
+	b.Start = 0
+	b.Indent = 0
+	b.Runs = document.Compact(append([]document.Run{{Text: prefix}}, b.Runs...))
+}
+
+func numberedListMarkerPrefix(line string) (string, bool) {
+	i := 0
+	for i < len(line) && line[i] == ' ' && i < 3 {
+		i++
+	}
+	start := i
+	for i < len(line) && isASCIIDigit(line[i]) && i-start < 9 {
+		i++
+	}
+	if i == start || i >= len(line) || (line[i] != '.' && line[i] != ')') {
+		return "", false
+	}
+	i++
+	if i < len(line) && line[i] != ' ' && line[i] != '\t' {
+		return "", false
+	}
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return line[:i], true
 }
 
 // Match one escaped non-ASCII UTF-8 character at a time. Keep ASCII escapes
@@ -719,6 +922,33 @@ func pastedMath(source string) *document.Document {
 	return ImportMarkdown(source)
 }
 
+func hasMarkdownEscapes(doc *document.Document) bool {
+	if doc == nil {
+		return false
+	}
+	var walk func([]*document.Block) bool
+	walk = func(blocks []*document.Block) bool {
+		for _, b := range blocks {
+			if b == nil {
+				continue
+			}
+			if len(b.MarkdownEscapes) > 0 {
+				return true
+			}
+			for _, r := range b.Runs {
+				if r.Style.NoMath {
+					return true
+				}
+			}
+			if walk(b.Children) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(doc.Blocks)
+}
+
 // rich reports whether a document holds more than plain paragraphs of
 // plain text, worth pasting as structure.
 func rich(doc *document.Document) bool {
@@ -746,23 +976,28 @@ func normalizeLineBreaks(s string) string {
 }
 
 // calloutMarkdownPaste turns text pasted into a callout into the blocks it
-// becomes there. One line, or blocks a callout cannot keep (a table, a code
-// block, an image), returns nil so the paste keeps its ordinary path.
+// becomes there. Plain single-line text returns nil (ordinary typing/paste
+// already stays inside the callout); Markdown blocks such as a heading or a
+// list are returned even when the source is one line.
 func calloutMarkdownPaste(text string) *document.Document {
 	if len(text) >= 8<<20 {
 		return nil
 	}
 	norm := normalizeLineBreaks(text)
-	if !strings.Contains(norm, "\n") {
-		return nil
-	}
+	hasNewline := strings.Contains(norm, "\n")
 	doc := ImportMarkdown(norm)
 	if len(doc.Blocks) == 1 && doc.Blocks[0].Kind == "paragraph" && !doc.Blocks[0].IsQuoteContainer() {
-		// CommonMark reads plain lines as one paragraph with soft breaks; a
-		// callout keeps them as separate paragraphs, as typing lines does.
-		doc = calloutPasteLines(norm)
+		if !hasNewline {
+			if !rich(doc) {
+				return nil
+			}
+		} else {
+			// CommonMark reads plain lines as one paragraph with soft breaks; a
+			// callout keeps them as separate paragraphs, as typing lines does.
+			doc = calloutPasteLines(norm)
+		}
 	}
-	if len(doc.Blocks) < 2 {
+	if len(doc.Blocks) == 0 {
 		return nil
 	}
 	for _, b := range doc.Blocks {

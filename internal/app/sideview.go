@@ -65,7 +65,13 @@ func (v *sideView) readsAgain() {
 }
 
 // below reports whether the panel is below the document.
-func (v *sideView) below() bool { v.a.watchModel(); return v.a.sideBelow() }
+func (v *sideView) below() bool {
+	if v.l.embedded {
+		return false
+	}
+	v.a.watchModel()
+	return v.a.sideBelow()
+}
 
 // slim reports whether the panel below the document is too narrow for the
 // files and the message side by side.
@@ -294,6 +300,9 @@ func (v *sideView) title(key, closeTip string, close func(), parts func(room fun
 	v.l.parts[sideTitle] = box
 	// caption is the room of the window's own buttons, right of the panel.
 	caption := func() float32 {
+		if v.l.embedded {
+			return 0
+		}
 		if v.f.titleBelow() {
 			return 0
 		}
@@ -302,10 +311,23 @@ func (v *sideView) title(key, closeTip string, close func(), parts func(room fun
 	}
 	room := func() float32 {
 		a.watchModel()
+		if v.l.embedded {
+			return v.f.hostW
+		}
 		if v.f.titleBelow() {
 			return 1000
 		}
 		return a.sideWidth(v.c.Size().Get()) - caption()
+	}
+	if v.l.embedded {
+		outerClose := close
+		close = func() {
+			if a.rightbar.open {
+				a.closeRightbar()
+			} else {
+				outerClose()
+			}
+		}
 	}
 	box.Children(func() {
 		row := ui.Row().Key(key).Style(
@@ -320,9 +342,12 @@ func (v *sideView) title(key, closeTip string, close func(), parts func(room fun
 		row.Children(func() {
 			// Beside the document the row is level with the toolbar and
 			// drags the window as it does.
-			ui.Box().Style(s.Position(s.Absolute), s.Insets(0)).Hidden(v.f.titleBelow).DragWindow()
+			ui.Box().Style(s.Position(s.Absolute), s.Insets(0)).Hidden(v.l.embedded || v.f.titleBelow()).DragWindow()
 			parts(room)
 			ui.DynamicOn(v.below, func(below bool) {
+				if v.l.embedded {
+					return
+				}
 				icon, label := iconPanelBottom, i18n.T("移到下边")
 				if below {
 					icon, label = iconPanelRight, i18n.T("移到右边")
@@ -455,6 +480,7 @@ type sideFile struct {
 	key, rel string
 	change   func() sideChange
 	note     func() string // its folder and when it was written
+	mark     func() string // what else there is to know about it, if anything
 	shown    func() bool   // the page shows what changed in it
 	open     func()
 	menu     func(m *editor.PopupMenu, row ui.Element, gone bool) // nil has none
@@ -462,10 +488,28 @@ type sideFile struct {
 	enter    s.Attr
 }
 
+func (f sideFile) marked() string {
+	if f.mark == nil {
+		return ""
+	}
+	return f.mark()
+}
+
 func (v *sideView) fileRow(f sideFile) ui.Element {
 	a, pal := v.a, v.pal
 	gone := func() bool { return f.change().status == merge.StatusDeleted }
-	row := ui.ButtonBase().Key(f.key).Group().FocusRing(false).Label(gitFileName(f.rel)).Tooltip(f.rel).Description(func() string { return f.change().String() })
+	row := ui.ButtonBase().Key(f.key).Group().FocusRing(false).Label(gitFileName(f.rel)).Tooltip(func() string {
+		if mark := f.marked(); mark != "" { // it may have no room in the row
+			return f.rel + " · " + mark
+		}
+		return f.rel
+	}).Description(func() string {
+		says := f.change().String()
+		if mark := f.marked(); mark != "" {
+			says = strings.TrimPrefix(says+i18n.T("，")+mark, i18n.T("，"))
+		}
+		return says
+	})
 	row.Style(
 		s.Height(func() float32 {
 			if f.low != nil && f.low() {
@@ -488,14 +532,13 @@ func (v *sideView) fileRow(f sideFile) ui.Element {
 		v.marked(row, 1, func() bool { return menu.Get() || f.shown() })
 		v.fileIcon(f.rel, 15)
 		ui.Text(gitFileName(f.rel)).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0), s.When(f.shown, s.FontWeight(600)), s.When(gone, s.TextColor(pal.dim), s.Strikethrough(true)))
-		ui.Text(func() string {
+		v.fileNote(func() (mark, note string) {
 			v.minute.Get()
-			if a.side.tight && !a.sideBelow() {
-				return ""
+			if !a.side.tight || a.sideBelow() {
+				note = f.note()
 			}
-			return f.note()
-		}).Style(s.SingleLine(true), s.Shrink(1e5), s.MinWidth(0), s.FontSize(12), s.TextColor(pal.dim))
-		ui.Box().Style(s.Grow(1))
+			return f.marked(), note
+		})
 		ui.DynamicOn(f.change, func(ch sideChange) {
 			ui.Row().Style(s.Gap(7), s.FontSize(12.5), s.NoShrink(true), s.Align(s.Center)).Children(func() {
 				word := ch.word()
@@ -515,6 +558,41 @@ func (v *sideView) fileRow(f sideFile) ui.Element {
 		})
 	})
 	return row
+}
+
+// fileNote takes the room beside the name of a file, which goes first. It tells
+// as much of what says returns as shows whole there, and leaves out the rest:
+// of a time its first letter says nothing. Only a folder is cut, at the start.
+func (v *sideView) fileNote(says func() (mark, note string)) {
+	const h = float32(18)
+	box := ui.Row().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(h), s.Wrap(true), s.Overflow(s.Clip), s.GapX(4), s.FontSize(12), s.FixedLineHeight(h), s.TextColor(v.pal.dim))
+	width := box.Size()
+	box.Children(func() {
+		ui.DynamicOn(func() [2]string { mark, note := says(); return [2]string{mark, note} }, func(t [2]string) {
+			mark, of, when := t[0], "", t[1] // of is a folder, or who changed the file
+			if i := strings.LastIndex(when, " · "); i >= 0 {
+				of, when = when[:i], when[i+len(" · "):]
+			}
+			if of != "" && mark == "" {
+				ui.Text(of).Style(s.SingleLine(true), s.MinWidth(0), s.MaxWidth(s.Percent(100)), s.Opacity(func() float32 { return b2f(width.Get().Width >= 40) }))
+			} else {
+				ui.Box().Style(s.Height(h), s.Width(1), s.MarginEnd(-5)) // what follows can go to the next line, which does not show
+			}
+			first := of == "" || mark != ""
+			for i, part := range []string{mark, of, when} {
+				if part == "" || i == 1 && mark == "" {
+					continue
+				}
+				if !first {
+					part = "· " + part
+				}
+				el := ui.Text(part).Style(s.NoWrap(true), s.NoShrink(true))
+				if first = false; i == 0 {
+					el.Style(s.TextColor(v.pal.link))
+				}
+			}
+		})
+	})
 }
 
 // moreFiles is the row that shows the files a card holds back, and hides them
@@ -559,6 +637,7 @@ func (v *sideView) copyPath(m *editor.PopupMenu, rel string) {
 type sideConflict struct {
 	says  string
 	done  bool
+	ready bool      // all is decided, and only the merge is to be finished
 	merge *docMerge // while its places show on a page
 	reads int
 	left  int
@@ -584,7 +663,7 @@ func bothReplaced(rel string) string {
 func (a *App) placesLeft(of conflict, n int, says conflictSays) sideConflict {
 	c := sideConflict{left: n}
 	begun := false
-	if m := a.mergeAt(of); m != nil && m.mergeText != nil {
+	if m := a.mergeAt(of); m != nil && m.mergeText != nil && !m.another {
 		n, c.left, c.reads = len(m.places), len(m.left()), m.reads
 		begun = c.left < n
 		if m.open && !m.ended {
@@ -598,11 +677,11 @@ func (a *App) placesLeft(of conflict, n int, says conflictSays) sideConflict {
 	case c.merge == nil && !begun && n < 0:
 		c.says = i18n.T(says[3])
 	case n == 0:
-		c.says = i18n.T("改的地方不重叠，已经合到一起")
+		c.says, c.ready = i18n.T("改的地方不重叠，已经合到一起"), c.merge != nil
 	case c.merge == nil && !begun:
 		c.says = gitPlural(says[0], n)
 	case c.left == 0:
-		c.says = i18n.T(says[1])
+		c.says, c.ready = i18n.T(says[1]), true
 	default:
 		c.says = fmt.Sprintf(i18n.T(says[2]), c.left)
 	}
@@ -613,7 +692,7 @@ func (a *App) placesLeft(of conflict, n int, says conflictSays) sideConflict {
 // card shows its places. note is what tells it from others of its name.
 func (v *sideView) conflictCard(key, rel string, note func() string, get func() sideConflict, resolve func()) ui.Element {
 	a, pal := v.a, v.pal
-	settled := func() bool { c := get(); return c.done || c.merge != nil && c.left == 0 }
+	settled := func() bool { c := get(); return c.done || c.ready }
 	open := func() bool { return get().merge != nil }
 	card := ui.Column().Key(key).Style(
 		s.Radius(10), s.BorderWidth(1), s.BorderColor(pal.warnLine), s.When(settled, s.BorderColor(pal.okLine)), s.MinWidth(0),
@@ -629,20 +708,24 @@ func (v *sideView) conflictCard(key, rel string, note func() string, get func() 
 						ui.Text(note).Style(s.FontSize(12), s.FixedLineHeight(18), s.SingleLine(true), s.TextColor(pal.dim), s.MinWidth(0), s.Shrink(1e5))
 					}
 				})
-				v.swaps(func() string { return get().says }, nil, 0, 130, 4, s.FontSize(12), s.FixedLineHeight(17), s.SingleLine(true), s.TextColor(func() s.Color {
+				v.swaps(func() string { return get().says }, nil, 0, 130, 4, s.FontSize(12), s.FixedLineHeight(17), s.MaxLines(2), s.TextColor(func() s.Color {
 					if settled() {
 						return pal.ok
 					}
 					return pal.warn
 				}))
 			})
-			ui.DynamicOn(func() [2]bool { c := get(); return [2]bool{c.done, c.merge != nil} }, func(is [2]bool) {
+			ui.DynamicOn(func() [3]bool { c := get(); return [3]bool{c.done, c.merge != nil, c.ready} }, func(is [3]bool) {
 				switch {
 				case is[0]:
 					gitCheck(16, pal.ok)
 				case !is[1]:
+					label, name := i18n.T("解决"), i18n.T("解决「%s」的冲突")
+					if is[2] {
+						label, name = i18n.T("去完成"), i18n.T("去完成「%s」的合并")
+					}
 					a.inSpaceColor(func() {
-						a.button(key+"-resolve", i18n.T("解决"), sbtnPrimary, false).Label(fmt.Sprintf(i18n.T("解决「%s」的冲突"), gitFileName(rel))).OnClick(resolve)
+						a.button(key+"-resolve", label, sbtnPrimary, false).Label(fmt.Sprintf(name, gitFileName(rel))).OnClick(resolve)
 					})
 				}
 			})
@@ -742,8 +825,8 @@ func (v *sideView) primary(b ui.Element, label string) ui.Element {
 	t := ui.Untrack(v.c.Theme)
 	look := v.a.paperLook // as button's
 	look.Dark = t.Dark
-	pal := settingsColors(t, look)
-	const r = float32(8.5)
+	pal := v.a.settingsColors(t, look)
+	r := pal.rad(8.5)
 	b.Style(s.Height(30), s.Padding(0, 14), s.Radius(r), s.Align(s.Center), s.NoShrink(true), s.Cursor(s.CursorPointer),
 		s.Shadow(s.BoxShadow{Y: 2, Blur: 6, Spread: -1, Color: pal.primaryShadow}))
 	b.Draw(func(p *ui.Painter, rect ui.Rect) {
@@ -774,6 +857,7 @@ type gitFoot struct {
 	icon       *ui.SVG
 	tone       int
 	title, sub string
+	whole      bool // sub says nothing when it is cut
 	button     string
 	do         int
 	off        bool // the button cannot be used now
@@ -814,9 +898,10 @@ func (v *sideView) foot(key string, order int, there func() bool, get func() git
 					icon       *ui.SVG
 					tone       int
 					title, sub string
+					whole      bool
 				}
 				first := true
-				ui.DynamicOn(func() what { f := state.Get(); return what{f.icon, f.tone, f.title, f.sub} }, func(f what) {
+				ui.DynamicOn(func() what { f := state.Get(); return what{f.icon, f.tone, f.title, f.sub, f.whole} }, func(f what) {
 					comes := s.Of()
 					if !first {
 						v.l.ease(sideFoot, 180*time.Millisecond)
@@ -853,9 +938,15 @@ func (v *sideView) foot(key string, order int, there func() bool, get func() git
 						return s.Auto
 					})).Children(func() {
 						ui.Text(f.title).Key("side-foot-title").Style(s.FontSize(12.5), s.FixedLineHeight(18), s.TextColor(ink), s.SingleLine(true), s.NoShrink(below), s.MaxWidth(s.Percent(100))).TooltipTruncated()
-						ui.Text(f.sub).Style(s.FontSize(12), s.FixedLineHeight(v.either(17, 18)), s.TextColor(pal.dim), s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+						lines := func() int {
+							if f.whole && !below() {
+								return 2
+							}
+							return 1
+						}
+						ui.Text(f.sub).Style(s.FontSize(12), s.FixedLineHeight(v.either(17, 18)), s.TextColor(pal.dim), s.MaxLines(lines), s.MinWidth(0), s.Shrink(1),
 							s.Grow(func() float32 { return b2f(below()) }), s.Basis(func() s.Length {
-								if below() {
+								if below() && !f.whole {
 									return s.Px(64)
 								}
 								return s.Auto

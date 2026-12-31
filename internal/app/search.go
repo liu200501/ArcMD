@@ -645,6 +645,7 @@ func (a *App) refreshSearch() {
 	done := func(ix *search.Index) {
 		changed := s.index != ix
 		s.index, s.indexedSeq, s.busy = ix, snapSeq, false
+		a.refreshTelemetrySnapshot()
 		if changed {
 			s.invalidateOverlay()
 			a.modelChanged()

@@ -47,22 +47,31 @@ func (s *Store) Load() (*State, error) {
 }
 
 // Save writes the state atomically. Keep the live state on the current
-// schema, but only require v15 on disk for locks that survive a restart.
+// schema, but only require v15/v16 on disk for features that survive a restart.
 func (s *Store) Save(st *State) error {
 	st.Version = CurrentVersion
 	wire := *st.persistedCopy()
-	if CurrentVersion == 15 && !slices.ContainsFunc(wire.Spaces, func(sp *Space) bool {
+	hasLocks := slices.ContainsFunc(wire.Spaces, func(sp *Space) bool {
 		return sp != nil && len(sp.ReadOnlyDocs) > 0
-	}) {
+	})
+	hasFolderStyles := slices.ContainsFunc(wire.Spaces, func(sp *Space) bool {
+		return sp != nil && len(sp.FolderStyles) > 0
+	})
+	switch {
+	case hasFolderStyles:
+		wire.Version = 16
+	case hasLocks:
+		wire.Version = 15
+	default:
 		wire.Version = 14
 	}
 	b, err := json.MarshalIndent(&wire, "", "  ")
 	if err != nil {
 		return err
 	}
-	if wire.Version == 15 {
+	if wire.Version >= 15 {
 		if err := s.backupBeforeLocks(); err != nil {
-			return fmt.Errorf("space: backing up %s before upgrading to v15: %w", s.path, err)
+			return fmt.Errorf("space: backing up %s before upgrading to v%d: %w", s.path, wire.Version, err)
 		}
 	}
 	return fsutil.WriteFileAtomic(s.path, append(b, '\n'), 0o644)
@@ -186,6 +195,7 @@ func (st *State) persistedCopy() *State {
 func cloneExternalWithoutTemp(sp *Space, temp map[string]bool) *Space {
 	cp := *sp
 	cp.ReadOnlyDocs = maps.Clone(sp.ReadOnlyDocs)
+	cp.FolderStyles = cloneFolderStyles(sp.FolderStyles)
 	for rel := range temp {
 		delete(cp.ReadOnlyDocs, rel)
 	}

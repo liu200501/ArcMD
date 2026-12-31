@@ -1134,27 +1134,22 @@ func TestGitPushWithNothingToPush(t *testing.T) {
 	})
 }
 
-func TestGitPullAsksToCommitAndMerges(t *testing.T) {
+func TestGitPullMergesUnderChanges(t *testing.T) {
 	bothPlaces(t, func(t *testing.T, d *gitDemo) {
 		d.someone("Welcome.md", "灰度期间怎么回退。\n", "写下灰度期间怎么回退")
 		d.write(gitDemoCheck, "# 发布清单\n")
 		d.show()
 		d.a.gitPull()
-		d.settle()
-		d.has("先提交现在的 1 个改动？", "拉取会更新文件夹里的文档，要先把现在的内容提交下来。")
-		if d.remoteHead("main") == d.a.gitPanel.snap.HeadHash || len(d.a.gitPanel.snap.Changes) != 1 {
-			t.Fatal("pulled before the answer")
-		}
-		d.press("提交并拉取")
 		settleGit(d.tt)
+		d.lacks("先提交现在的 1 个改动？")
 		snap := d.a.gitPanel.snap
-		if n := d.a.gitPanel.node(snap.HeadHash); n == nil || !n.IsMerge || len(snap.Changes) != 0 || snap.PendingMerge != nil {
+		if n := d.a.gitPanel.node(snap.HeadHash); n == nil || !n.IsMerge || len(snap.Changes) != 1 || snap.PendingMerge != nil {
 			t.Fatalf("expected a merge, got %+v %+v", n, snap)
 		}
 		if !d.exists(gitDemoCheck) || !strings.Contains(d.read("Welcome.md"), "灰度期间怎么回退") {
 			t.Fatal("expected both sides' files")
 		}
-		d.has("合并完成，已经自动提交", "来自 周远 的 1 个提交")
+		d.has("合并完成，已经自动提交", "没提交的 1 个改动都还在")
 	})
 }
 
@@ -1449,7 +1444,7 @@ func TestGitPanelTakesTheColorOfAnEditedTheme(t *testing.T) {
 	}{
 		{"提交", func(d *gitDemo) {}},
 		{"创建并切换", func(d *gitDemo) { d.a.openBranchCard() }},
-		{"提交并拉取", func(d *gitDemo) { d.a.gitPull() }},
+		{"提交并拉取", func(d *gitDemo) { d.askToCommit() }},
 	} {
 		t.Run(tc.button, func(t *testing.T) {
 			shade := func(before bool) color.RGBA {

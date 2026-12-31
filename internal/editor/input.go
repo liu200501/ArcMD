@@ -30,6 +30,90 @@ func (e *Editor) cancelPreedit() {
 	}
 }
 
+// taskShortcutKey recognizes the physical "-", Space, "[", "]" key sequence
+// regardless of whether an input method commits, auto-completes or preedits
+// the brackets. The final "]" key is consumed so no residual bracket remains.
+func (e *Editor) taskShortcutKey(ev canvasinput.Event) bool {
+	if e.ReadOnly || ev.Mods != 0 || e.Anchor != e.Caret {
+		e.taskKeySeq = 0
+		return false
+	}
+	leaf := e.Engine.LeafAt(e.Caret)
+	if leaf.Block == nil {
+		e.taskKeySeq = 0
+		return false
+	}
+	switch ev.Key {
+	case ui.KeyMinus:
+		e.taskKeySeq, e.taskKeyBlock = 1, leaf.Block.ID
+		return false
+	case ui.KeySpace:
+		if e.taskKeySeq == 1 && leaf.Block.ID == e.taskKeyBlock {
+			e.taskKeySeq = 2
+			return false
+		}
+	case ui.KeyBracketLeft:
+		if e.taskKeySeq == 2 && leaf.Block.ID == e.taskKeyBlock {
+			e.taskKeySeq = 3
+			return false
+		}
+	case ui.KeyBracketRight:
+		if e.taskKeySeq == 3 && leaf.Block.ID == e.taskKeyBlock && e.convertTaskShortcut() {
+			e.taskKeySeq = 0
+			return true
+		}
+	}
+	e.taskKeySeq = 0
+	return false
+}
+
+// convertTaskShortcut turns the current bullet (or a literal "- ..." paragraph)
+// into a task once the bracket key sequence completed. Whatever bracket
+// characters the IME left behind are part of the prefix and removed with it.
+func (e *Editor) convertTaskShortcut() bool {
+	if _, composing := e.MarkedRange(); composing {
+		e.cancelPreedit()
+	}
+	leaf := e.Engine.LeafAt(e.Caret)
+	b := leaf.Block
+	if b == nil || e.Anchor != e.Caret {
+		return false
+	}
+	raw := b.Text()
+	body := strings.TrimLeft(raw, " ")
+	if len(raw)-len(body) > 3 {
+		return false
+	}
+	switch b.Kind {
+	case "bullet":
+	case "paragraph":
+		if !strings.HasPrefix(body, "-") {
+			return false
+		}
+		body = body[1:]
+	default:
+		return false
+	}
+	for _, r := range body {
+		switch r {
+		case ' ', '\t', '[', ']', '【', '】', '　':
+		default:
+			return false
+		}
+	}
+	start := leaf.Start
+	e.pairs = nil
+	e.Engine.Edit(func() {
+		b.Kind, b.Checked, b.OrderedTask, b.Start = "task", false, false, 0
+		b.Runs, b.Comments = nil, nil
+	})
+	e.SetSelection(start, start)
+	e.pairRevision = e.Revision()
+	e.Engine.GuardTaskResidue(b.ID)
+	e.sync()
+	return true
+}
+
 // LeavePreedit keeps what an input method composes as it is, and has the input
 // method end there too, or it puts the text in again at the next caret.
 func (e *Editor) LeavePreedit() {
@@ -39,12 +123,54 @@ func (e *Editor) LeavePreedit() {
 	}
 }
 
+// SuspendEditing readies the page for another document in the place of its own.
+// What an input method composes is taken out, and what it would replace selected,
+// until resume puts it back in the place of what is selected then. The input
+// method does not notice, and goes on with its word. The rows and columns that are
+// selected or dragged are let go: their numbers may be those of others then. The
+// caret is with its words at once, without gliding there from where they were.
+func (e *Editor) SuspendEditing() (resume func()) {
+	e.tableSel, e.tableDrag, e.tableColDrag, e.resizing = tableSelection{}, tableRowDrag{}, tableColDrag{}, nil
+	e.motion.caret = caretGlide{}
+	mark, ok := e.MarkedRange()
+	if !ok {
+		return func() {}
+	}
+	text, _ := e.TextForRange(mark)
+	sel := e.Selection().Range
+	sel.Start, sel.End = sel.Start-mark.Start, sel.End-mark.Start
+	after, marksOnly := e.Len()-mark.End, e.markUntouched
+	e.cancelComposition()
+	if at := (ui.TextInputRange{Start: mark.Start, End: e.Len() - after}); at != e.Selection().Range {
+		e.SetSelection(at.Start, at.End)
+	}
+	return func() {
+		defer e.invalidate()
+		if !marksOnly {
+			e.Buffer.SetMarkedText(nil, text, sel)
+			return
+		}
+		// It only marked a word that was there, and has nothing to go on with
+		// if that is another one now.
+		at := e.Selection().Range
+		if now, _ := e.TextForRange(at); now == text {
+			e.SetSelection(at.Start+sel.Start, at.Start+sel.End)
+			e.Buffer.SetMarkedText(&at, text, sel)
+		} else {
+			e.SetSelection(at.End, at.End)
+		}
+	}
+}
+
 func (e *Editor) handleZoomInput(ev canvasinput.Event) bool {
 	if e.onZoom == nil || e.printing || e.HasZoomModal() {
 		return false
 	}
 
 	if ev.Kind == canvasinput.Zoom {
+		if e.disableWheelZoom && ev.Mods&(ui.Cmd|ui.Ctrl) != 0 {
+			return false
+		}
 		e.touch.resetGesture()
 		if ev.Scale > 0 && !math.IsNaN(float64(ev.Scale)) && !math.IsInf(float64(ev.Scale), 0) {
 			next := clampPageZoom(e.zoomFactor() * ev.Scale)
@@ -723,6 +849,9 @@ func (e *Editor) key(ev canvasinput.Event, read func() string, write func(string
 		}
 	}
 	if e.webLinkKey(ev) {
+		return true
+	}
+	if e.taskShortcutKey(ev) {
 		return true
 	}
 	if e.tableHint.ok && !e.passiveTableHint() && (key != ui.KeyZ || mods&ui.Cmd == 0) {

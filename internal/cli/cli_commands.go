@@ -2758,6 +2758,14 @@ func buildCLIRegistry() []CommandSpec {
 			NoSpaceHint: true,
 		},
 		{
+			Name:        "telemetry",
+			Category:    "ArcMD Exclusives",
+			Summary:     "Inspect or disable anonymous usage statistics and crash reporting",
+			Usage:       "telemetry <status|off> [--all] [--json]",
+			Examples:    []string{"arcmd telemetry status", "arcmd telemetry off", "arcmd telemetry off --all"},
+			NoSpaceHint: true,
+		},
+		{
 			Name:     "format-guide",
 			Aliases:  []string{"formats"},
 			Category: "ArcMD Exclusives",

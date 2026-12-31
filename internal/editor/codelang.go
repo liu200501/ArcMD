@@ -129,6 +129,12 @@ func subseqMatch(text, query string) bool {
 }
 
 func filterCodeLanguages(query string) []codeLanguageEntry {
+	return matchCodeLanguages(query, false)
+}
+
+// Inline suggestions only use exact and prefix matches. The searchable
+// picker also accepts substrings and subsequences.
+func matchCodeLanguages(query string, prefixOnly bool) []codeLanguageEntry {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
 		out := make([]codeLanguageEntry, len(codeLanguages))
@@ -137,7 +143,7 @@ func filterCodeLanguages(query string) []codeLanguageEntry {
 	}
 	var buckets [4][]codeLanguageEntry
 	for _, l := range codeLanguages {
-		if rank := codeLanguageMatchRank(l, q); rank >= 0 && rank < len(buckets) {
+		if rank := codeLanguageMatchRank(l, q); rank >= 0 && (!prefixOnly || rank <= 1) {
 			buckets[rank] = append(buckets[rank], l)
 		}
 	}
@@ -206,6 +212,9 @@ func (e *Editor) applyCodeLanguage(id, lang string) {
 	if id == "" {
 		return
 	}
+	// A hand-picked language is explicit: later automatic detection must leave
+	// it alone until the reader changes it again.
+	delete(e.autoCodeLangs, id)
 	e.Engine.SetLanguage(id, lang)
 	e.closeLangPicker()
 	e.sync()

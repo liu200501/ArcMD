@@ -1,0 +1,42 @@
+{
+  "os": ["darwin", "windows", "linux", "android"],
+  "arch": ["amd64", "arm64"],
+  "locale": ["zh-Hans", "zh-Hant", "en"],
+  "install_kind": ["fresh", "existing"],
+  "update_mode": ["self", "appimage", "package", "other"],
+  "entry": ["gui", "cli", "mcp"],
+  "count_buckets": ["1", "2-5", "6-20", "21+"],
+  "active_time_buckets": ["<5m", "5-30m", "30-120m", "120m+"],
+  "spaces_buckets": ["1", "2-3", "4-10", "11+"],
+  "docs_buckets": ["<20", "20-99", "100-499", "500-1999", "2000+"],
+  "ai_provider": ["none", "openai", "deepseek", "openrouter", "ollama", "anthropic", "local_agent", "custom"],
+  "plugins": ["dev.arcmd.cloud-sync", "dev.arcmd.image-host"],
+  "features": [
+    "doc.markdown_open", "doc.markdown_create", "doc.source_mode", "doc.mindmap", "doc.comment",
+    "reader.pdf", "reader.epub", "reader.html", "archive.mdz",
+    "board.open", "board.create", "cards.open", "cards.create",
+    "db.create", "db.import",
+    "db.view.table", "db.view.kanban", "db.view.calendar", "db.view.gantt", "db.view.list",
+    "db.view.gallery", "db.view.chart", "db.view.feed", "db.view.form",
+    "editor.math", "editor.mermaid", "editor.wikilink", "editor.transclude", "editor.annotation",
+    "history.restore", "history.merge", "template.apply", "template.daily_note",
+    "workspace.split", "workspace.favorite_open", "workspace.palette_exec", "workspace.search_exec",
+    "workspace.open_external", "workspace.focus_mode",
+    "export.pdf", "export.docx", "export.html",
+    "git.commit", "git.sync", "cloud.sync",
+    "ai.ask", "ai.agent", "ai.write", "clipper.save", "mcp.call"
+  ],
+  "optout_toggle": ["usage", "auto_check"],
+  "install_age": ["new", "old", "unknown"],
+  "crash_kind": ["panic", "fatal", "signal"],
+  "crash_message": [
+    "index_out_of_range", "slice_out_of_range", "nil_pointer", "nil_map_write", "divide_by_zero",
+    "interface_conversion", "closed_channel", "concurrent_map", "stack_overflow", "other"
+  ],
+  "crash_display": ["wayland", "x11"],
+  "crash_ops": [
+    "open_doc", "open_database", "open_board", "open_cards", "open_reader", "open_settings", "open_library",
+    "open_palette", "switch_space", "switch_db_view", "toggle_split", "toggle_source_mode", "toggle_mindmap",
+    "start_export", "start_sync", "ask_ai"
+  ]
+}

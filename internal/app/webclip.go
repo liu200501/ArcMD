@@ -13,6 +13,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/clipper"
 	"github.com/Ciao1019/ArcMD/internal/history"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
@@ -496,6 +497,7 @@ func (a *App) finishWebClipImport(runSeq uint64, spID, dir string, page clipper.
 	}
 
 	_ = history.Record(a.historyRoot(sp), finalRel, fullMD, now, false)
+	a.telemetryInc(telemetry.FeatClipperSave)
 	a.noteExternalWrite(sp, finalRel)
 	if dir != "" {
 		sp.SetExpanded(dir, true)

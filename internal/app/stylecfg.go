@@ -245,6 +245,19 @@ func (a *App) documentTheme(dark bool) *ui.Theme {
 	return a.styleCfg.cachedTheme[idx]
 }
 
+func (a *App) uiRadius(def float32) float32 {
+	return resolveStyleRadius(def, a.activeStyleConfig())
+}
+
+// exportPageStyle keeps the default light/dark paper colors for exported HTML
+// and PDF files while applying style.json typography, alignment, table style,
+// and corner radius tokens.
+func (a *App) exportPageStyle(dark bool) editor.Page {
+	p := pageStyle(dark)
+	applyPageLayoutOverrides(&p, a.activeStyleConfig())
+	return p
+}
+
 func (a *App) pageStyle(dark bool) editor.Page {
 	cfg := a.activeStyleConfig()
 	idx := 0

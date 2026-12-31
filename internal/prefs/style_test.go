@@ -85,6 +85,9 @@ func TestParseStyleValidAndWeightClamping(t *testing.T) {
 		"boldWeight": 250,
 		"headingWeight": 950,
 		"tableHeaderWeight": 600,
+		"radius": 0,
+		"textAlign": "justify",
+		"tableStyle": "three-line",
 		"tableAlign": "center",
 		"tableHeaderAlign": "right",
 		"light": {
@@ -117,6 +120,30 @@ func TestParseStyleValidAndWeightClamping(t *testing.T) {
 	}
 	if cfg.TableAlign != "center" || cfg.TableHeaderAlign != "right" {
 		t.Fatalf("alignments = (%q, %q); want (center, right)", cfg.TableAlign, cfg.TableHeaderAlign)
+	}
+	if cfg.Radius == nil || *cfg.Radius != 0 {
+		t.Fatalf("Radius = %v; want pointer to 0", cfg.Radius)
+	}
+	if cfg.TextAlign != "justify" || cfg.TableStyle != "three-line" {
+		t.Fatalf("textAlign/tableStyle = (%q, %q); want (justify, three-line)", cfg.TextAlign, cfg.TableStyle)
+	}
+	for _, tc := range []struct {
+		def  float32
+		over *float32
+		want float32
+	}{
+		{12, nil, 12},
+		{12, float32Ptr(0), 0},
+		{12, float32Ptr(4), 4},
+		{4, float32Ptr(8), 4},
+		{0, float32Ptr(4), 0},
+	} {
+		if got := ResolveRadius(tc.def, tc.over); got != tc.want {
+			t.Fatalf("ResolveRadius(%v, %v) = %v; want %v", tc.def, tc.over, got, tc.want)
+		}
+	}
+	if _, err := ParseStyle([]byte(`{"radius": 2.5, "tableStyle": "grid"}`)); err != nil {
+		t.Fatalf("valid fractional radius and grid tableStyle failed: %v", err)
 	}
 	if cfg.Light.Highlights["yellow"] != "#FFF3A1" || cfg.Light.TextColors["blue"] != "#1D4ED8" || cfg.Light.CellFills["green"] != "#DCFCE7" {
 		t.Fatalf("maps not preserved: %+v", cfg.Light)
@@ -158,6 +185,10 @@ func TestParseStyleValidationErrors(t *testing.T) {
 		{"out of range headingLetterSpacing", `{"headingLetterSpacing": -0.5}`, "headingLetterSpacing"},
 		{"out of range latinScale", `{"latinScale": 2.0}`, "latinScale"},
 		{"out of range inlineCodeScale", `{"inlineCodeScale": 0.2}`, "inlineCodeScale"},
+		{"negative radius", `{"radius": -1}`, "radius"},
+		{"too large radius", `{"radius": 25}`, "radius"},
+		{"invalid textAlign", `{"textAlign": "middle"}`, "textAlign"},
+		{"invalid tableStyle", `{"tableStyle": "neon"}`, "tableStyle"},
 		{"invalid tableAlign", `{"tableAlign": "justify"}`, "tableAlign"},
 		{"invalid tableHeaderAlign", `{"tableHeaderAlign": "middle"}`, "tableHeaderAlign"},
 		{"invalid light.paper", `{"light": {"paper": "not-a-color"}}`, "light.paper"},
@@ -277,6 +308,9 @@ func TestBuiltinPaperStyleAndMerge(t *testing.T) {
 
 	override := &StyleConfig{
 		BoldWeight: 700,
+		Radius:     float32Ptr(0),
+		TextAlign:  "justify",
+		TableStyle: "three-line",
 		TableAlign: "center",
 		Light: StylePalette{
 			Paper:      "#FFFDF8",
@@ -291,6 +325,13 @@ func TestBuiltinPaperStyleAndMerge(t *testing.T) {
 	if merged.BoldWeight != 700 || merged.TableAlign != "center" {
 		t.Fatalf("top-level override not applied: %+v", merged)
 	}
+	if merged.Radius == nil || *merged.Radius != 0 || merged.TextAlign != "justify" || merged.TableStyle != "three-line" {
+		t.Fatalf("radius/textAlign/tableStyle override not applied: %+v", merged)
+	}
+	*override.Radius = 9
+	if *merged.Radius != 0 {
+		t.Fatal("MergeStyleConfig shared Radius pointer with override")
+	}
 	if merged.Light.Paper != "#FFFDF8" || merged.Light.BoldText != "#111111" {
 		t.Fatalf("light override not applied: %+v", merged.Light)
 	}
@@ -304,3 +345,5 @@ func TestBuiltinPaperStyleAndMerge(t *testing.T) {
 		t.Fatalf("map merge mismatch: %+v", merged.Light.Highlights)
 	}
 }
+
+func float32Ptr(v float32) *float32 { return &v }

@@ -198,8 +198,8 @@ func (m *MindMap) nodeTitle(e *Editor, nodeID string) string {
 		return strings.TrimSpace(m.title.Text)
 	}
 	if e != nil && e.Doc != nil {
-		if idx := blockIndexByID(e.Doc.Blocks, nodeID); idx >= 0 {
-			if text := strings.TrimSpace(e.Doc.Blocks[idx].Text()); text != "" {
+		if b := e.blockByID(nodeID); b != nil {
+			if text := strings.TrimSpace(b.Text()); text != "" {
 				return text
 			}
 		}
@@ -402,15 +402,41 @@ func (m *MindMap) canAddChild(e *Editor, nodeID string) bool {
 		return true
 	}
 	b := e.blockByID(nodeID)
-	return b != nil && (b.Kind == "heading" || b.Kind == "paragraph" || ownsIndented(b.Kind))
+	return b != nil && (b.Kind == "heading" || b.Kind == "paragraph" || b.Kind == "toggle" || ownsIndented(b.Kind))
 }
 
 // ownsIndented reports whether a block of kind owns the deeper blocks after it.
-func ownsIndented(kind string) bool { return isList(kind) || kind == "toggle" }
+func ownsIndented(kind string) bool { return isList(kind) }
 
 func (m *MindMap) addChildNode(e *Editor, nodeID, mode string) bool {
 	if e == nil || e.ReadOnly {
 		return false
+	}
+	if nodeID != "__map_root__" {
+		if parent := e.blockByID(nodeID); parent != nil && parent.Kind == "toggle" {
+			var newBlk *document.Block
+			if mode == "todo" {
+				newBlk = &document.Block{ID: document.NewID(), Kind: "task", Runs: []document.Run{{Text: ""}}}
+			} else {
+				newBlk = &document.Block{ID: document.NewID(), Kind: "bullet", Runs: []document.Run{{Text: ""}}}
+			}
+			if m.headingsOnly {
+				m.headingsOnly = false
+			}
+			m.tree.SetFolded(nodeID, false)
+			e.Engine.Edit(func() {
+				if tg := e.blockByID(nodeID); tg != nil && tg.Kind == "toggle" {
+					tg.Children = append(tg.Children, newBlk)
+					e.Engine.FocusBlock(newBlk.ID)
+				}
+			})
+			e.sync()
+			m.selected = newBlk.ID
+			m.newNode = newBlk.ID
+			m.locatePending = true
+			e.RevealBlock(newBlk.ID)
+			return true
+		}
 	}
 	start, end, ok := m.branchSpan(e, nodeID)
 	if !ok {
@@ -558,6 +584,22 @@ func (m *MindMap) deleteOnlyNode(e *Editor, nodeID string) bool {
 	removed := e.Doc.Blocks[start]
 	e.Engine.Edit(func() {
 		blocks := e.Doc.Blocks
+		if removed.Kind == "toggle" && len(removed.Children) > 0 {
+			promoted := make([]*document.Block, 0, len(removed.Children))
+			for _, child := range removed.Children {
+				if removed.Indent > 0 {
+					child.Indent = min(12, child.Indent+removed.Indent)
+				}
+				promoted = append(promoted, child)
+			}
+			next := make([]*document.Block, 0, len(blocks)-1+len(promoted))
+			next = append(next, blocks[:start]...)
+			next = append(next, promoted...)
+			next = append(next, blocks[start+1:]...)
+			e.Doc.Blocks = next
+			e.Engine.FocusBlock(promoted[0].ID)
+			return
+		}
 		for i := start + 1; i < end; i++ {
 			b := blocks[i]
 			switch {

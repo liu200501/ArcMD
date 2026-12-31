@@ -47,3 +47,23 @@ func TestSameWhateverTheEncodingOfAccents(t *testing.T) {
 		t.Errorf("Resolve = %v, %v", p, ok)
 	}
 }
+
+func TestResolveExactQualifiedFilenames(t *testing.T) {
+	// A case-sensitive volume can hold both. An explicit path written after
+	// moving the lower-case name must not open the lexically first one.
+	for _, names := range [][2]string{{"TRIP", "Trip"}, {"Cafe\u0301", "Café"}} {
+		c := Catalog{}
+		for _, name := range names {
+			c.Add(Page{Space: "s", Path: "Notes/" + name + ".md", Title: name})
+		}
+		want := "Notes/" + names[1] + ".md"
+		for _, ref := range []string{"//s/" + want, "/" + want, "../" + want, want} {
+			if p, ok := c.Resolve("s", "Inbox/Host.md", ref); !ok || p.Path != want {
+				t.Errorf("%q resolved to %q, want %q", ref, p.Path, want)
+			}
+		}
+		if p, ok := c.Resolve("s", "", names[1]); !ok || p.Title != names[0] {
+			t.Errorf("bare title %q lost its lexical tie-break: %v", names[1], p)
+		}
+	}
+}

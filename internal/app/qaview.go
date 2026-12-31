@@ -240,65 +240,92 @@ var qaSelectionQuickActions = []qaQuickAction{
 // with the toolbar, a card with the conversation and the composer.
 // It slides open as the sidebar does.
 func (a *App) qaPanel(targetW, shown func() float32) {
-	c := ui.Current()
 	sp := a.state.ActiveSpace()
 	col := ui.Column().Key("qa-dock").Style(style.NoShrink(true), style.Overflow(style.Clip))
 	col.Style(style.Width(shown)).Hidden(func() bool { return shown() < .5 }).Children(func() {
 		if sp == nil {
 			return
 		}
-		bar := c.TitleBar().Get()
-		caption := func() float32 { a.watchModel(); return a.captionWidth() }
+		a.qaPageColumn(sp.ID, sp.Name, targetW, shown, func() {
+			a.qa.open = false
+			a.modelChanged()
+		}, false)
+	})
+}
 
-		ui.Column().Key("qa").Style(style.Width(func() float32 {
+// qaPageColumn is the assistant page shared by the old dock and the unified
+// right sidebar. Embedded removes the dock width and caption reservation while
+// keeping the header controls, conversation card and composer unchanged.
+func (a *App) qaPageColumn(spaceID, name string, targetW, shown func() float32, onClose func(), embedded bool) {
+	c := ui.Current()
+	bar := c.TitleBar().Get()
+	caption := func() float32 { a.watchModel(); return a.captionWidth() }
+	panel := ui.Column().Key("qa").Style(style.Grow(1), style.MinHeight(0), style.Padding(0, 8, 8, 6))
+	if !embedded {
+		panel.Style(style.Width(func() float32 {
 			a.watchModel()
 			if caption() > 0 || a.qa.dragging {
 				return shown()
 			}
 			// Lay out at the current target while the dock slides open or closed.
 			return targetW()
-		}), style.Grow(1), style.MinHeight(0), style.Padding(0, 8, 8, 6)).Children(func() {
-			s := a.qaSession(sp.ID)
-			header := ui.Row().Key("qa-head").Style(style.Height(max(bar.Height, 46)), style.PaddingStart(6), style.PaddingEnd(func() float32 { return c.TitleBar().Get().Right + min(shown(), caption()) }), style.Gap(6), style.Align(style.Center)).DragWindow()
-			header.Style(style.Overflow(style.Clip))
-			header.Children(func() {
-				ui.DynamicOn(func() agent.Mode { a.watchModel(); return a.qaMode() }, func(mode agent.Mode) {
-					headIcon := iconSparkles
-					if mode == agent.ModeAsk {
-						headIcon = iconAsk
-					}
-					ui.Icon(headIcon).Style(style.FontSize(15), style.TextColor(style.Palette.Text.Alpha(0.72))).IgnoreInput(true)
-				})
-				ui.Text(i18n.T("助手")).Style(style.FontWeight(600), style.NoWrap(true)).IgnoreInput(true)
-				ui.Text(sp.Name).Style(style.TextColor(style.Palette.TextMuted), style.SingleLine(true), style.Shrink(1), style.MinWidth(0)).IgnoreInput(true)
-				ui.Spacer()
-				ui.DynamicOn(func() bool { a.watchModel(); return a.qa.historyOpen }, func(histOpen bool) {
-					histBtn := iconButton("qa-history", iconHistory, i18n.T("历史对话"), i18n.T("历史对话"), false)
-					if histOpen {
-						histBtn.Style(style.Background(hoverTone)).AccessSelected(true)
-					}
-					histBtn.OnClick(func() {
-						a.toggleQAHistory(sp.ID)
-					})
-				})
-				ui.DynamicOn(func() bool { a.watchModel(); return len(s.turns) == 0 }, func(empty bool) {
-					iconButton("qa-new", iconNewChat, i18n.T("新对话"), i18n.T("新对话"), empty).OnClick(a.clearQA)
-				})
-				iconButton("qa-close", iconX, i18n.T("关闭助手"), a.withKey(i18n.T("关闭助手"), "ask"), false).OnClick(func() {
-					a.qa.open = false
+		}))
+	}
+	panel.Children(func() {
+		s := a.qaSession(spaceID)
+		padEnd := func() float32 {
+			if embedded {
+				return 0
+			}
+			return c.TitleBar().Get().Right + min(shown(), caption())
+		}
+		header := ui.Row().Key("qa-head").Style(style.Height(max(bar.Height, 46)), style.PaddingStart(6), style.PaddingEnd(padEnd), style.Gap(6), style.Align(style.Center))
+		if !embedded {
+			header = header.DragWindow()
+		}
+		header.Style(style.Overflow(style.Clip))
+		header.Children(func() {
+			ui.DynamicOn(func() agent.Mode { a.watchModel(); return a.qaMode() }, func(mode agent.Mode) {
+				headIcon := iconSparkles
+				if mode == agent.ModeAsk {
+					headIcon = iconAsk
+				}
+				ui.Icon(headIcon).Style(style.FontSize(15), style.TextColor(style.Palette.Text.Alpha(0.72))).IgnoreInput(true)
+			})
+			ui.Text(i18n.T("助手")).Style(style.FontWeight(600), style.NoWrap(true)).IgnoreInput(true)
+			ui.Text(name).Style(style.TextColor(style.Palette.TextMuted), style.SingleLine(true), style.Shrink(1), style.MinWidth(0)).IgnoreInput(true)
+			ui.Spacer()
+			ui.DynamicOn(func() bool { a.watchModel(); return a.qa.historyOpen }, func(histOpen bool) {
+				histBtn := iconButton("qa-history", iconHistory, i18n.T("历史对话"), i18n.T("历史对话"), false)
+				if histOpen {
+					histBtn.Style(style.Background(hoverTone)).AccessSelected(true)
+				}
+				histBtn.OnClick(func() {
+					a.toggleQAHistory(spaceID)
 				})
 			})
-			ui.Column().Key("qa-card").Style(style.Grow(1), style.MinHeight(0), style.Radius(10), style.Background(glassTone), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.35)), style.Overflow(style.Clip)).Children(func() {
-				a.qaBody(sp.ID, sp.Name, s)
-				a.modalView(func() bool { return a.qa.historyOpen }, func() {
-					held := true // when it opens, it takes the keyboard
-					modelView(a, a.currentShade, func() {
-						// With other colors it is made anew, and has the
-						// keyboard then only when it had it before.
-						if drawer := a.qaHistoryDrawer(sp.ID, s, held); drawer.Valid() {
-							ui.Effect(func() { held = drawer.FocusWithin() })
-						}
-					})
+			ui.DynamicOn(func() bool { a.watchModel(); return len(s.turns) == 0 }, func(empty bool) {
+				iconButton("qa-new", iconNewChat, i18n.T("新对话"), i18n.T("新对话"), empty).OnClick(a.clearQA)
+			})
+			iconButton("qa-close", iconX, i18n.T("关闭助手"), a.withKey(i18n.T("关闭助手"), "ask"), false).OnClick(func() {
+				if onClose != nil {
+					onClose()
+					return
+				}
+				a.qa.open = false
+				a.modelChanged()
+			})
+		})
+		ui.Column().Key("qa-card").Style(style.Grow(1), style.MinHeight(0), style.Radius(10), style.Background(glassTone), style.BorderWidth(1), style.BorderColor(style.Palette.Border.Alpha(0.35)), style.Overflow(style.Clip)).Children(func() {
+			a.qaBody(spaceID, name, s)
+			a.modalView(func() bool { return a.qa.historyOpen }, func() {
+				held := true // when it opens, it takes the keyboard
+				modelView(a, a.currentShade, func() {
+					// With other colors it is made anew, and has the
+					// keyboard then only when it had it before.
+					if drawer := a.qaHistoryDrawer(spaceID, s, held); drawer.Valid() {
+						ui.Effect(func() { held = drawer.FocusWithin() })
+					}
 				})
 			})
 		})
@@ -361,6 +388,8 @@ func (a *App) qaBody(spaceID, name string, s *qaSession) {
 					}, func(timeline) { a.qaSteps(spaceID, r.turn) })
 				case qaApprovalRow:
 					ui.DynamicOn(func() uint64 { a.watchModel(); return r.turn.actionVer }, func(uint64) { a.qaApproval(r.turn) })
+				case qaQuestionPromptRow:
+					ui.DynamicOn(func() uint64 { a.watchModel(); return r.turn.actionVer }, func(uint64) { a.qaQuestionPrompt(r.turn) })
 				case qaAnswerRow:
 					type content struct {
 						raw      string
@@ -632,8 +661,6 @@ func (a *App) qaBody(spaceID, name string, s *qaSession) {
 			ui.Box().Key("qa-send-wrap").Style(style.Padding(0, 0, 2, 0), style.NoShrink(true)).Children(func() {
 				ui.DynamicOn(func() sendState {
 					a.watchModel()
-					// Disable before pointer down: taking focus can discard the
-					// marked text before the button's click handler runs.
 					return sendState{s.running(), in.Composing() || strings.TrimSpace(a.qa.input) == "", a.qaSendButtonLabel(a.qa.input)}
 				}, func(state sendState) {
 					if state.busy {
@@ -793,6 +820,9 @@ func (a *App) qaRoundButton(key string, icon *ui.SVG, label string, disabled boo
 	b := ui.Box().Key(key).Style(style.Width(32), style.Height(32)).Style(style.Radius(16), style.Align(style.Center), style.Justify(style.Center)).Focusable().Role(ui.RoleButton).Label(label).Tooltip(label).Disabled(disabled)
 	ink := white
 	if disabled {
+		// A press on a disabled button can still blur the composer,
+		// which would commit the IME's unfinished candidate as plain text.
+		b.KeepFocus()
 		ink = style.Palette.Text.Alpha(0.3)
 		b.Style(style.Background(style.Palette.Text.Alpha(0.08)))
 	} else {

@@ -42,7 +42,10 @@ type Bin struct {
 
 // Item is something deleted.
 type Item struct {
-	ID string `json:"-"`
+	// Only a fresh copy made by add may authorize removing an original.
+	// Never load the source root from an on-disk trash record.
+	sourceRoot string
+	ID         string `json:"-"`
 	// Space is the ID of the space it was in, SpaceName its name then, and
 	// Path where it was in the space's folder.
 	Space             string    `json:"space"`
@@ -144,14 +147,15 @@ func (b Bin) add(space, spaceName, root, rel, assetsRel string, now time.Time, w
 		return Item{}, errTooLarge
 	}
 	it := Item{
-		ID:        document.NewID()[:16],
-		Space:     space,
-		SpaceName: spaceName,
-		Path:      rel,
-		Dir:       info.IsDir(),
-		Assets:    assetsSrc != "",
-		AssetsRel: storedAssetsRel,
-		Deleted:   now,
+		sourceRoot: root,
+		ID:         document.NewID()[:16],
+		Space:      space,
+		SpaceName:  spaceName,
+		Path:       rel,
+		Dir:        info.IsDir(),
+		Assets:     assetsSrc != "",
+		AssetsRel:  storedAssetsRel,
+		Deleted:    now,
 	}
 	err = b.put(it, func(dir string) error {
 		if err := copyAll(src, filepath.Join(dir, "item")); err != nil || assetsSrc == "" {

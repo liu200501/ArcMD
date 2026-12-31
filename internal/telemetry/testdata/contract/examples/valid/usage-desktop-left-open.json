@@ -1,0 +1,14 @@
+{
+  "day": "2026-12-31",
+  "install_id": "3f2b8c1e-6a4d-4e0f-9b7a-1c5d2e8f9a30",
+  "install_kind": "existing",
+  "app_version": "1.0.3",
+  "os": "linux",
+  "arch": "arm64",
+  "locale": "en",
+  "update_mode": "appimage",
+  "active_time": "<5m",
+  "spaces": "1",
+  "docs": "<20",
+  "ai_provider": "none"
+}

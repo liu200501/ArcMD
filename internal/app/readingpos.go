@@ -25,6 +25,7 @@ type readingPosition struct {
 	Kind          string  `json:"kind"`
 	ScrollY       float32 `json:"scrollY,omitempty"`
 	SourceScrollY float32 `json:"sourceScrollY,omitempty"`
+	FooterH       float32 `json:"footerH,omitempty"` // of the part below the text, which ScrollY can reach into
 	Chapter       int     `json:"chapter,omitempty"`
 	Page          int     `json:"page,omitempty"`
 	PageFrac      float32 `json:"pageFrac,omitempty"`
@@ -57,6 +58,7 @@ func sameReadingPosition(a, b readingPosition) bool {
 		a.FitMode == b.FitMode &&
 		math.Abs(float64(a.ScrollY-b.ScrollY)) < 0.5 &&
 		math.Abs(float64(a.SourceScrollY-b.SourceScrollY)) < 0.5 &&
+		math.Abs(float64(a.FooterH-b.FooterH)) < 0.5 &&
 		math.Abs(float64(a.PageFrac-b.PageFrac)) < 0.002 &&
 		math.Abs(float64(a.Zoom-b.Zoom)) < 0.002 &&
 		math.Abs(float64(a.PanX-b.PanX)) < 0.5 &&
@@ -111,6 +113,7 @@ func captureReadingPosition(d *document) (pos readingPosition, isDefault bool, o
 		pos.SourceScrollY = max(0, d.previewScroll.Y())
 	} else if d.ed != nil {
 		pos.ScrollY = max(0, d.ed.Scroll.Y())
+		_, pos.FooterH = d.ed.SlotHeights()
 	}
 	isDefault = pos.ScrollY < 1 && pos.SourceScrollY < 1 && !hasZoom
 	return pos, isDefault, true
@@ -131,7 +134,7 @@ func (a *App) rememberReadingPositionNoSave(d *document) {
 	old, exists := a.readingPos[key]
 	if pos.Kind == "doc" && exists && old.Kind == "doc" {
 		if d.source {
-			pos.ScrollY = old.ScrollY
+			pos.ScrollY, pos.FooterH = old.ScrollY, old.FooterH
 		} else {
 			pos.SourceScrollY = old.SourceScrollY
 		}
@@ -213,6 +216,7 @@ func (a *App) restoreReadingPosition(d *document) {
 				d.previewScroll.SetY(pos.SourceScrollY)
 			}
 		} else if pos.ScrollY > 0 && d.ed != nil {
+			d.ed.KeepSlotHeights(0, pos.FooterH)
 			d.ed.Scroll.SetY(pos.ScrollY)
 		}
 		restoreDocZoomField(d, pos)
@@ -240,7 +244,7 @@ func preserveDocumentViewState(from, to *document) {
 	}
 	followCaret(from, to)
 	if from.ed != nil && to.ed != nil {
-		to.ed.KeepSlotHeights(from.ed)
+		to.ed.KeepSlotHeights(from.ed.SlotHeights())
 	}
 	// A reload must never unlock the editor, including inherently read-only files.
 	if from.ed != nil && from.ed.ReadOnly && to.ed != nil && !to.ed.ReadOnly {

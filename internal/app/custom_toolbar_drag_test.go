@@ -24,6 +24,7 @@ func TestCustomToolbarHoverPreviewsIconAndSlidesNeighbors(t *testing.T) {
 	a.setToolbarItems([]string{"table", "link", "separator", "image"})
 	a.openCustomToolbar()
 	settle(tt)
+	clickToolbarPicker(t, tt, "插入")
 	box := func(name string) ui.Rect { return toolbarToolBox(t, tt, name+"（工具栏预览）") }
 	first, link, picture := box("表格"), box("链接"), box("图片")
 	from := toolbarToolBox(t, tt, "代码块").Center()
@@ -138,6 +139,7 @@ func TestCustomToolbarLiveDragSnapshot(t *testing.T) {
 	a.setToolbarItems([]string{"source", "columns", "separator", "table", "link", "separator", "numbered"})
 	a.openCustomToolbar()
 	settle(tt)
+	clickToolbarPicker(t, tt, "插入")
 	target := toolbarToolBox(t, tt, "表格（工具栏预览）")
 	tt.Press(toolbarToolBox(t, tt, "代码块").Center(), 0)
 	tt.MoveTo(ui.Point{X: target.Center().X - 2, Y: target.Center().Y})

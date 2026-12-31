@@ -60,7 +60,38 @@ var emptyFootnotes = regexp.MustCompile(`(?m)^[ \t]*\[\^[^\]\n]+\]:[ \t]*$`)
 func ImportMarkdown(source string) *document.Document {
 	doc := parseMarkdownSource(source).doc
 	doc.RestoreLegacyChapterHeadings()
+	restoreFoldedMarkers(doc.Blocks)
 	return doc
+}
+
+// foldedBlockInfo marks a folded heading or list item at the end of its line,
+// so its fold state survives a restart as part of the Markdown document.
+// Inline HTML comments are hidden from rendered prose in other editors.
+const foldedBlockInfo = "<!-- arcmd-folded -->"
+
+func restoreFoldedMarkers(blocks []*document.Block) {
+	for _, b := range blocks {
+		if b.Kind == "heading" || isFoldableListItemKind(b.Kind) {
+			kept := b.Comments[:0]
+			for _, c := range b.Comments {
+				if strings.TrimSpace(c.Text) == foldedBlockInfo {
+					b.Folded = true
+					continue
+				}
+				kept = append(kept, c)
+			}
+			if len(kept) == 0 {
+				b.Comments = nil
+			} else {
+				b.Comments = kept
+			}
+		}
+		restoreFoldedMarkers(b.Children)
+	}
+}
+
+func isFoldableListItemKind(kind string) bool {
+	return kind == "bullet" || kind == "numbered" || kind == "task"
 }
 
 // ExtractMarkdownText extracts plain block text and the page icon for search
@@ -233,9 +264,9 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 						continue
 					}
 				}
-				b.Runs, b.Comments = importResolvedInlines(in, raw, inSrc, document.Style{}, "\u2028")
-				if !forSearch && strings.Contains(raw, `\`) {
-					b.MarkdownEscapes = importEscapeOffsets(raw, b.Text())
+				b.Runs, b.Comments, b.MarkdownEscapes = importResolvedInlines(in, raw, inSrc, document.Style{}, "\u2028")
+				if forSearch {
+					b.MarkdownEscapes = nil
 				}
 				// ATX content omits trailing whitespace and optional closing hashes.
 				// Keep the full source span, and restore only editable whitespace.
@@ -355,7 +386,8 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 						}
 					}
 					itemKind := kind
-					if it.Task != parser.NoTask {
+					orderedTask := node.Ordered && it.Task != parser.NoTask
+					if it.Task != parser.NoTask && !node.Ordered {
 						itemKind = "task"
 					}
 					depth := indent
@@ -403,8 +435,12 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 						}
 					}
 					for _, child := range children {
-						if it.Task != parser.NoTask && child.Kind == "task" && child.Indent == d {
+						if it.Task != parser.NoTask && child.Indent == d &&
+							((node.Ordered && child.Kind == "numbered") || (!node.Ordered && child.Kind == "task")) {
 							child.Checked = it.Task == parser.Checked
+							if orderedTask {
+								child.OrderedTask = true
+							}
 							// An empty task is written with a zero-width space so
 							// the marker survives a round trip; drop it here.
 							if child.Text() == "\u200b" {
@@ -439,23 +475,35 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 				continue
 			case parser.FootnoteDefinition:
 				b.Kind, b.NoteLabel = "footnote", node.Label()
-				u16Len := 0
+				u16Len, byteLen := 0, 0
 				for i, child := range blocks(index, "", 0) {
 					if i > 0 {
 						b.Runs = append(b.Runs, document.Run{Text: "\u2028"})
 						u16Len++
+						byteLen += len("\u2028")
 					}
 					if len(child.Comments) > 0 {
 						b.Comments = document.MergeComments(b.Comments, u16Len, child.Comments)
 					}
-					if child.Kind == "table" || child.Kind == "image" {
+					isLiteral := child.Kind == "table" || child.Kind == "image"
+					if isLiteral {
 						// A footnote holds text only. It shows how these are written,
 						// or an edit of the footnote would drop them.
 						child.Runs = []document.Run{{Text: strings.TrimRight(renderMarkdownBlockList([]*document.Block{child}), "\n")}}
+					} else if len(child.MarkdownEscapes) > 0 {
+						childText := child.Text()
+						mapped := make([]int, 0, len(child.MarkdownEscapes))
+						for _, pos := range child.MarkdownEscapes {
+							if pos >= 0 && pos < len(childText) {
+								mapped = append(mapped, pos+2*strings.Count(childText[:pos], "\n"))
+							}
+						}
+						b.MarkdownEscapes = document.MergeEscapes(b.MarkdownEscapes, mapped, byteLen)
 					}
 					for _, run := range child.Runs {
 						run.Text = strings.ReplaceAll(run.Text, "\n", "\u2028") // or an edit puts what follows outside
 						b.Runs = append(b.Runs, run)
+						byteLen += len(run.Text)
 					}
 					u16Len += runsU16Len(child.Runs)
 				}
@@ -496,12 +544,16 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 					}
 					col := 0
 					for cell := range parsed.Children(row) {
-						runs, comments := importBlockInlines(parsed, cell, document.Style{}, "\n")
+						runs, comments, escapes := importBlockInlines(parsed, cell, document.Style{}, "\n")
+						if forSearch {
+							escapes = nil
+						}
 						td := &document.Block{
-							ID:       nextID(),
-							Kind:     "cell",
-							Runs:     runs,
-							Comments: comments,
+							ID:              nextID(),
+							Kind:            "cell",
+							Runs:            runs,
+							Comments:        comments,
+							MarkdownEscapes: escapes,
 						}
 						if col < len(node.Align) {
 							switch node.Align[col] {
@@ -519,7 +571,11 @@ func parseMarkdownSourceMode(source string, forSearch, captureSpans bool) parsed
 						col++
 					}
 					for _, extra := range cellsBeyond(parsed, row, len(node.Align), linkDefinitionLines) {
-						td := &document.Block{ID: nextID(), Kind: "cell", Runs: extra.runs, Comments: extra.comments}
+						escapes := extra.escapes
+						if forSearch {
+							escapes = nil
+						}
+						td := &document.Block{ID: nextID(), Kind: "cell", Runs: extra.runs, Comments: extra.comments, MarkdownEscapes: escapes}
 						recordSpan(td, extra.start, extra.end)
 						tr.Children = append(tr.Children, td)
 					}
@@ -782,14 +838,6 @@ func insertBlankParagraphsBetween(blocks []*document.Block, spanStart, spanEnd m
 			j++
 			e = spanEnd[blocks[j]]
 		}
-		if blocks[i].Kind == "toggle" {
-			for j+1 < len(blocks) && blocks[j+1].Indent > blocks[i].Indent {
-				j++
-				if endJ := spanEnd[blocks[j]]; endJ > e {
-					e = endJ
-				}
-			}
-		}
 		if e >= s && e <= len(text) {
 			raw := strings.TrimRight(text[s:e], "\r\n")
 			if raw != "" {
@@ -840,7 +888,7 @@ func buildStructuredBlocks(blocks []*document.Block, spans []rawSpan, text strin
 
 	blocks = importDatabaseViews(blocks, spanStart, spanEnd, blockSpans)
 	blocks = importColumns(blocks, spanStart, spanEnd, explicitLeft, text, blockSpans)
-	blocks = importDetails(blocks, spanStart, spanEnd, text, blockSpans)
+	blocks = importDetails(blocks, spanStart, spanEnd, explicitLeft, text, blockSpans)
 	wrapped := make(map[*document.Block]bool)
 	blocks = importAlignedWrappers(blocks, spanStart, spanEnd, explicitLeft, wrapped)
 	normalizeWrappedNumberedStarts(blocks, wrapped)
@@ -864,15 +912,6 @@ func buildStructuredBlocks(blocks []*document.Block, spans []rawSpan, text strin
 		for e < 0 && j+1 < len(blocks) {
 			j++
 			e = spanEnd[blocks[j]]
-		}
-		// A toggle's span extends through its indented body blocks.
-		if blocks[i].Kind == "toggle" {
-			for j+1 < len(blocks) && blocks[j+1].Indent > blocks[i].Indent {
-				j++
-				if endJ := spanEnd[blocks[j]]; endJ > e {
-					e = endJ
-				}
-			}
 		}
 		if e >= s && e <= len(text) {
 			raw := strings.TrimRight(text[s:e], "\r\n")
@@ -1186,8 +1225,8 @@ func splitFloatingImageParagraph(in []parser.Inline, inSrc string, indent int, n
 	if nextIdx == 0 || (align != "left" && align != "right") || nextIdx >= len(in) {
 		return nil
 	}
-	runs, comments := importRunsAndCommentsWithBreak(in[nextIdx:], inSrc, document.Style{}, "\u2028")
-	runs, comments = trimLeadingSpaceAndBreaks(runs, comments)
+	runs, comments, escapes := importRunsAndCommentsWithBreak(in[nextIdx:], inSrc, document.Style{}, "\u2028")
+	runs, comments, escapes = trimLeadingSpaceAndBreaks(runs, comments, escapes)
 	if len(runs) == 0 && len(comments) == 0 {
 		return nil
 	}
@@ -1201,24 +1240,38 @@ func splitFloatingImageParagraph(in []parser.Inline, inSrc string, indent int, n
 		runs = []document.Run{{Text: ""}}
 	}
 	para := &document.Block{
-		ID:       nextID(),
-		Kind:     "paragraph",
-		Indent:   indent,
-		Runs:     runs,
-		Comments: comments,
+		ID:              nextID(),
+		Kind:            "paragraph",
+		Indent:          indent,
+		Runs:            runs,
+		Comments:        comments,
+		MarkdownEscapes: escapes,
 	}
 	return []*document.Block{imgBlock, para}
 }
 
-func trimLeadingSpaceAndBreaks(runs []document.Run, comments []document.InlineComment) ([]document.Run, []document.InlineComment) {
+func trimLeadingSpaceAndBreaks(runs []document.Run, comments []document.InlineComment, escapes []int) ([]document.Run, []document.InlineComment, []int) {
 	for len(runs) > 0 {
 		if runs[0].IsImage() {
 			break
 		}
 		trimmed := strings.TrimLeft(runs[0].Text, " \t\r\n\u2028")
 		if diff := document.Len(runs[0].Text) - document.Len(trimmed); diff > 0 {
+			byteDiff := len(runs[0].Text) - len(trimmed)
 			runs[0].Text = trimmed
 			comments = document.ShiftComments(comments, 0, diff, 0, runsU16Len(runs))
+			if len(escapes) > 0 {
+				kept := escapes[:0]
+				for _, pos := range escapes {
+					if pos >= byteDiff {
+						kept = append(kept, pos-byteDiff)
+					}
+				}
+				escapes = kept
+				if len(escapes) == 0 {
+					escapes = nil
+				}
+			}
 		}
 		if runs[0].Text == "" {
 			runs = runs[1:]
@@ -1226,7 +1279,7 @@ func trimLeadingSpaceAndBreaks(runs []document.Run, comments []document.InlineCo
 		}
 		break
 	}
-	return document.Compact(runs), comments
+	return document.Compact(runs), comments, escapes
 }
 
 func inlineImageToBlock(img document.InlineImage, imgAlign, containerAlign string) *document.Block {
@@ -1389,13 +1442,14 @@ func splitObsidianImageParagraph(text string, start, end int, in []parser.Inline
 						continue
 					}
 				}
-				runs, comments := importResolvedInlines(cIn, raw, cSrc, document.Style{}, "\u2028")
+				runs, comments, escapes := importResolvedInlines(cIn, raw, cSrc, document.Style{}, "\u2028")
 				b := &document.Block{
-					ID:       nextID(),
-					Kind:     "paragraph",
-					Indent:   indent,
-					Runs:     runs,
-					Comments: comments,
+					ID:              nextID(),
+					Kind:            "paragraph",
+					Indent:          indent,
+					Runs:            runs,
+					Comments:        comments,
+					MarkdownEscapes: escapes,
 				}
 				if cNode.Kind == parser.Heading {
 					b.Kind, b.Level = "heading", cNode.Level
@@ -1580,7 +1634,7 @@ func tryImportLeadingImgHTMLBlock(trimmed string, baseIndent int, explicitLeft m
 	if count != 1 || paraIdx < 0 {
 		return nil, false
 	}
-	runs, comments := importBlockInlines(sub, paraIdx, document.Style{}, "\u2028")
+	runs, comments, escapes := importBlockInlines(sub, paraIdx, document.Style{}, "\u2028")
 	if len(runs) == 0 {
 		return nil, false
 	}
@@ -1588,6 +1642,7 @@ func tryImportLeadingImgHTMLBlock(trimmed string, baseIndent int, explicitLeft m
 	b.Indent = baseIndent
 	b.Runs = runs
 	b.Comments = comments
+	b.MarkdownEscapes = escapes
 	return []*document.Block{b}, true
 }
 
@@ -1636,7 +1691,7 @@ func tryImportLeadingCommentParagraph(trimmed string, baseIndent int) (*document
 	if count != 1 || paraIdx < 0 {
 		return nil, false
 	}
-	runs, comments := importBlockInlines(sub, paraIdx, document.Style{}, "\u2028")
+	runs, comments, escapes := importBlockInlines(sub, paraIdx, document.Style{}, "\u2028")
 	if len(comments) == 0 {
 		return nil, false
 	}
@@ -1644,6 +1699,7 @@ func tryImportLeadingCommentParagraph(trimmed string, baseIndent int) (*document
 	b.Indent = baseIndent
 	b.Runs = runs
 	b.Comments = comments
+	b.MarkdownEscapes = escapes
 	if len(b.Runs) == 0 {
 		b.Runs = []document.Run{{Text: ""}}
 	}
@@ -2123,12 +2179,14 @@ func parseBlockIndent(el *xhtml.Node) (int, bool) {
 }
 
 type runAccumulator struct {
-	runs   []document.Run
-	has    bool
-	style  document.Style
-	first  string // The run's text while it is a single piece, which needs no copy.
-	buf    strings.Builder
-	u16Len int
+	runs    []document.Run
+	has     bool
+	style   document.Style
+	first   string // The run's text while it is a single piece, which needs no copy.
+	buf     strings.Builder
+	u16Len  int
+	byteLen int
+	escapes []int
 }
 
 func (a *runAccumulator) add(text string, style document.Style) {
@@ -2136,6 +2194,7 @@ func (a *runAccumulator) add(text string, style document.Style) {
 		return
 	}
 	a.u16Len += document.Len(text)
+	a.byteLen += len(text)
 	if a.has && a.style == style {
 		if a.buf.Len() == 0 {
 			a.buf.WriteString(a.first)
@@ -2168,6 +2227,7 @@ func (a *runAccumulator) addImage(img document.InlineImage, style document.Style
 	a.flush()
 	a.runs = append(a.runs, document.InlineImageRun(img, style))
 	a.u16Len += document.Len(document.InlineImagePlaceholder)
+	a.byteLen += len(document.InlineImagePlaceholder)
 }
 
 func (a *runAccumulator) lastIsImage() bool {
@@ -2188,7 +2248,8 @@ func importRuns(in []parser.Inline, base document.Style) []document.Run {
 }
 
 func importRunsAndComments(in []parser.Inline, base document.Style) ([]document.Run, []document.InlineComment) {
-	return importRunsAndCommentsWithBreak(in, "", base, "\u2028")
+	runs, comments, _ := importRunsAndCommentsWithBreak(in, "", base, "\u2028")
+	return runs, comments
 }
 
 func needsDollarMathRescue(in []parser.Inline) bool {
@@ -2546,6 +2607,7 @@ func rewriteImageDestinations(raw string) (string, bool) {
 type extraCell struct {
 	runs       []document.Run
 	comments   []document.InlineComment
+	escapes    []int
 	start, end int
 }
 
@@ -2585,8 +2647,8 @@ func cellsBeyond(parsed *parser.Document, row, columns int, definitions func() s
 					continue
 				}
 				cell := wide.Block(c)
-				runs, comments := importBlockInlines(wide, c, document.Style{}, "\n")
-				cells = append(cells, extraCell{runs, comments, start + cell.Start - len(head), start + cell.End - len(head)})
+				runs, comments, escapes := importBlockInlines(wide, c, document.Style{}, "\n")
+				cells = append(cells, extraCell{runs, comments, escapes, start + cell.Start - len(head), start + cell.End - len(head)})
 				if cell.End > cell.Start {
 					last = len(cells)
 				}
@@ -2598,14 +2660,14 @@ func cellsBeyond(parsed *parser.Document, row, columns int, definitions func() s
 }
 
 // importBlockInlines imports a block's inline AST after local image and math rescue.
-func importBlockInlines(parsed *parser.Document, index int, base document.Style, hardBreak string) ([]document.Run, []document.InlineComment) {
+func importBlockInlines(parsed *parser.Document, index int, base document.Style, hardBreak string) ([]document.Run, []document.InlineComment, []int) {
 	in, raw, inSrc := rescuedBlockInlines(parsed, index)
 	return importResolvedInlines(in, raw, inSrc, base, hardBreak)
 }
 
 // importResolvedInlines reconciles the already rescued AST and source with
 // ArcMD's single-dollar math rules, including digit-starting formulas.
-func importResolvedInlines(in []parser.Inline, raw, inSrc string, base document.Style, hardBreak string) ([]document.Run, []document.InlineComment) {
+func importResolvedInlines(in []parser.Inline, raw, inSrc string, base document.Style, hardBreak string) ([]document.Run, []document.InlineComment, []int) {
 	if !needsDollarMathRescue(in) || !strings.ContainsRune(raw, '$') {
 		return importRunsAndCommentsWithBreak(in, inSrc, base, hardBreak)
 	}
@@ -3048,9 +3110,21 @@ func nextInlineIsImage(in []parser.Inline, start, stop int) bool {
 	return false
 }
 
-func importRunsAndCommentsWithBreak(in []parser.Inline, inSrc string, base document.Style, hardBreak string) ([]document.Run, []document.InlineComment) {
+func addTextWithEscapes(acc *runAccumulator, seg string, nodeEsc []int, segStart int, style document.Style) {
+	if seg == "" {
+		return
+	}
+	if len(nodeEsc) > 0 {
+		if sub := document.SliceEscapes(nodeEsc, segStart, segStart+len(seg)); len(sub) > 0 {
+			acc.escapes = document.MergeEscapes(acc.escapes, sub, acc.byteLen)
+		}
+	}
+	addNoMathText(acc, seg, style)
+}
+
+func importRunsAndCommentsWithBreak(in []parser.Inline, inSrc string, base document.Style, hardBreak string) ([]document.Run, []document.InlineComment, []int) {
 	if len(in) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var acc runAccumulator
 	// Count leaves only. Formatting containers share their children's runs.
@@ -3126,34 +3200,38 @@ func importRunsAndCommentsWithBreak(in []parser.Inline, inSrc string, base docum
 				walk(i+1, end, next)
 			} else if node.Kind == parser.Text && !next.Code && !next.Kbd {
 				s := node.Text
+				baseOff := 0
+				nodeEsc := textNodeEscapes(node, inSrc)
 				esc := textNodeEscapedEquals(node, inSrc)
 				if hlOpen {
 					if len(stack) == hlDepth {
 						if closeIdx := findCrossHighlightCloser(s, esc, i > start); closeIdx >= 0 {
 							if closeIdx > 0 {
-								addNoMathText(&acc, s[:closeIdx], next)
+								addTextWithEscapes(&acc, s[:closeIdx], nodeEsc, baseOff, next)
 							}
 							style.Highlight = hlPrev
 							hlOpen = false
 							next.Highlight = hlPrev
 							s = s[closeIdx+2:]
+							baseOff += closeIdx + 2
 							esc = sliceEscaped(esc, closeIdx+2)
 						} else {
-							addNoMathText(&acc, s, next)
+							addTextWithEscapes(&acc, s, nodeEsc, baseOff, next)
 							i = end
 							continue
 						}
 					} else {
-						addNoMathText(&acc, s, next)
+						addTextWithEscapes(&acc, s, nodeEsc, baseOff, next)
 						i = end
 						continue
 					}
 				}
-				tail, tailEsc := writeHighlightSyntaxTail(&acc, s, esc, next)
+				tail, tailEsc := writeHighlightSyntaxTailEsc(&acc, s, esc, nodeEsc, baseOff, next)
+				tailOff := baseOff + len(s) - len(tail)
 				if tail != "" {
 					if openIdx := findCrossHighlightOpener(tail, tailEsc, end < stop && canStartCrossHighlight(in[end])); openIdx >= 0 && hasCrossHighlightCloser(in, inSrc, end, stop, stack, style) {
 						if openIdx > 0 {
-							addNoMathText(&acc, tail[:openIdx], next)
+							addTextWithEscapes(&acc, tail[:openIdx], nodeEsc, tailOff, next)
 						}
 						hlPrev = style.Highlight
 						hlOpen = true
@@ -3163,10 +3241,10 @@ func importRunsAndCommentsWithBreak(in []parser.Inline, inSrc string, base docum
 						}
 						next.Highlight = style.Highlight
 						if openIdx+2 < len(tail) {
-							addNoMathText(&acc, tail[openIdx+2:], next)
+							addTextWithEscapes(&acc, tail[openIdx+2:], nodeEsc, tailOff+openIdx+2, next)
 						}
 					} else {
-						addNoMathText(&acc, tail, next)
+						addTextWithEscapes(&acc, tail, nodeEsc, tailOff, next)
 					}
 				}
 			} else {
@@ -3203,7 +3281,7 @@ func importRunsAndCommentsWithBreak(in []parser.Inline, inSrc string, base docum
 		}
 	}
 	walk(0, len(in), base)
-	return acc.finish(), comments
+	return acc.finish(), comments, acc.escapes
 }
 
 // splitHighlightSyntax parses Obsidian/Textus ==highlight== spans in plain text
@@ -3291,7 +3369,55 @@ func escapedEqualsMask(nodeSrc, text string) []bool {
 	return mask
 }
 
+func textNodeEscapes(node parser.Inline, inSrc string) []int {
+	if inSrc == "" || node.Start < 0 || node.End > len(inSrc) || node.Start > node.End {
+		return nil
+	}
+	nodeSrc := inSrc[node.Start:node.End]
+	text := node.Text
+	if nodeSrc == "" || nodeSrc == text || !strings.ContainsRune(nodeSrc, '\\') {
+		return nil
+	}
+	var out []int
+	i, k := 0, 0
+	for i < len(nodeSrc) && k < len(text) {
+		switch c := nodeSrc[i]; {
+		case c == '\\' && i+1 < len(nodeSrc) && isMarkdownASCIIPunct(nodeSrc[i+1]) && text[k] == nodeSrc[i+1]:
+			if strings.IndexByte(liveEscapeControls, nodeSrc[i+1]) >= 0 {
+				out = append(out, k)
+			}
+			i += 2
+			k++
+		case c == '&':
+			if n, lit := parser.Entity(nodeSrc[i:]); n > 0 && strings.HasPrefix(text[k:], lit) {
+				i += n
+				k += len(lit)
+				continue
+			}
+			if nodeSrc[i] != text[k] {
+				return nil
+			}
+			i++
+			k++
+		default:
+			if nodeSrc[i] != text[k] {
+				return nil
+			}
+			i++
+			k++
+		}
+	}
+	if k != len(text) {
+		return nil
+	}
+	return out
+}
+
 func writeHighlightSyntaxTail(acc *runAccumulator, s string, escaped []bool, style document.Style) (string, []bool) {
+	return writeHighlightSyntaxTailEsc(acc, s, escaped, nil, 0, style)
+}
+
+func writeHighlightSyntaxTailEsc(acc *runAccumulator, s string, escaped []bool, nodeEsc []int, baseOff int, style document.Style) (string, []bool) {
 	if !strings.Contains(s, "==") {
 		return s, escaped
 	}
@@ -3323,14 +3449,14 @@ func writeHighlightSyntaxTail(acc *runAccumulator, s string, escaped []bool, sty
 			continue
 		}
 		if i > pos {
-			addNoMathText(acc, s[pos:i], style)
+			addTextWithEscapes(acc, s[pos:i], nodeEsc, baseOff+pos, style)
 		}
 		inner := s[i+2 : closeIdx]
 		hl := style
 		if hl.Highlight == "" {
 			hl.Highlight = "light-yellow"
 		}
-		addNoMathText(acc, inner, hl)
+		addTextWithEscapes(acc, inner, nodeEsc, baseOff+i+2, hl)
 		pos = closeIdx + 2
 		i = closeIdx + 1
 	}
@@ -3798,11 +3924,6 @@ func exportWithSourceChunks(doc *document.Document, orig parsedMarkdown, buckets
 					}
 				}
 			}
-			// Do not reuse a toggle chunk if new indented blocks were added right after it.
-			if blocks[i].Kind == "toggle" && i+spanLen < len(blocks) &&
-				blocks[i+spanLen].Indent > blocks[i].Indent {
-				continue
-			}
 			if sameBlockSliceSemantics(blocks[i:i+spanLen], orig.doc.Blocks[ch.from:ch.to]) {
 				// Extending a list changes the source chunk. Its original markers
 				// may use a different delimiter or content column than fresh ones.
@@ -4163,6 +4284,9 @@ func advanceListState(b *document.Block, numberedSeq, listCols map[int]int, numb
 			delim = d
 		}
 		markerW = len(fmt.Sprintf("%d%c ", num, delim))
+		if b.OrderedTask {
+			markerW += 4 // "[ ] "
+		}
 	}
 	listCols[b.Indent] = padCols + markerW
 	return padCols, num, delim
@@ -4182,22 +4306,25 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 	padCols, num, delim := advanceListState(b, numberedSeq, listCols, numberedDelim)
 	pad := strings.Repeat(" ", padCols)
 
-	inline := exportRunsWithComments(b.Runs, b.Comments, b.Kind != "heading")
+	inline := exportRunsWithComments(b.Runs, b.Comments, b.MarkdownEscapes, b.Kind != "heading")
 	switch b.Kind {
 	case "paragraph", "bullet", "numbered", "task", "quote", "footnote":
 		inline = escapeLeadingBlockSyntax(inline, false, leadingLiteralTildes(b.Runs))
 	case "callout":
 		inline = escapeLeadingBlockSyntax(inline, true, leadingLiteralTildes(b.Runs))
 	}
+	if b.Folded && (b.Kind == "heading" || isFoldableListItemKind(b.Kind)) {
+		// Keep the fold in the document itself: a hidden inline comment at the
+		// end of the line (code fences and toggles have their own syntax).
+		if strings.TrimSpace(inline) == "" {
+			inline = foldedBlockInfo
+		} else {
+			inline = strings.TrimRight(inline, " ") + " " + foldedBlockInfo
+		}
+	}
 	switch b.Kind {
 	case "toggle":
-		var body []*document.Block
-		for i+consumed < len(blocks) && blocks[i+consumed].Indent > b.Indent {
-			inner := *blocks[i+consumed]
-			inner.Indent -= b.Indent + 1
-			body = append(body, &inner)
-			consumed++
-		}
+		body := b.Children
 		var openAttrs []string
 		if !b.Folded {
 			openAttrs = append(openAttrs, "open")
@@ -4226,6 +4353,9 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 			}
 		}
 		text += "</details>"
+		if b.Indent > 0 && padCols == 0 {
+			text = formatBlockWrapperOpen("", b.Indent, "") + "\n\n" + text + "\n\n</div>"
+		}
 	case "footnote":
 		text = "[^" + b.NoteLabel + "]: " + strings.ReplaceAll(inline, "\n", "\n    ")
 		if b.Background != "" {
@@ -4261,14 +4391,26 @@ func renderSingleMarkdownItem(blocks []*document.Block, i int, numberedSeq, list
 			isList = true
 		}
 	case "numbered":
+		check := ""
+		if b.OrderedTask {
+			mark := " "
+			if b.Checked {
+				mark = "x"
+			}
+			check = " [" + mark + "]"
+		}
+		marker := fmt.Sprintf("%d%c%s ", num, delim, check)
+		body := inline
+		if b.OrderedTask && strings.TrimSpace(body) == "" {
+			body = "\u200b"
+		}
 		if align != "" || b.Background != "" || (b.Indent > 0 && !hasParentList) {
-			marker := fmt.Sprintf("%d%c ", num, delim)
-			item := marker + strings.ReplaceAll(inline, "\n", "\n"+strings.Repeat(" ", len(marker)))
+			item := marker + strings.ReplaceAll(body, "\n", "\n"+strings.Repeat(" ", len(marker)))
 			text = formatBlockWrapperOpen(align, b.Indent, b.Background) + "\n\n" + item + "\n\n</div>"
 			clear(listCols)
 		} else {
 			cont := strings.Repeat(" ", listCols[b.Indent])
-			text = fmt.Sprintf("%s%d%c %s", pad, num, delim, strings.ReplaceAll(inline, "\n", "\n"+cont))
+			text = pad + marker + strings.ReplaceAll(body, "\n", "\n"+cont)
 			isList = true
 		}
 	case "task":
@@ -4570,7 +4712,7 @@ func exportPipeTable(b *document.Block) string {
 	for i, row := range b.Children {
 		var cells []string
 		for _, cell := range row.Children {
-			cells = append(cells, strings.ReplaceAll(strings.ReplaceAll(exportRunsWithComments(cell.Runs, cell.Comments, false), "|", "\\|"), "\n", "<br>"))
+			cells = append(cells, strings.ReplaceAll(strings.ReplaceAll(exportRunsWithComments(cell.Runs, cell.Comments, cell.MarkdownEscapes, false), "|", "\\|"), "\n", "<br>"))
 		}
 		rows = append(rows, "| "+strings.Join(cells, " | ")+" |")
 		if i == 0 {
@@ -4703,7 +4845,7 @@ func exportRichHTMLTable(b *document.Block) string {
 
 func exportRuns(runs []document.Run) string {
 	runs = document.Compact(runs)
-	return renderMarkdownRunSlice(runs, 0, 0)
+	return renderMarkdownRunSlice(runs, 0, 0, nil)
 }
 
 func sortedInlineComments(comments []document.InlineComment, totalLen int) []document.InlineComment {
@@ -4737,12 +4879,20 @@ func atMarkdownLineStart(s string, guardFirstLine bool) bool {
 	return true
 }
 
-func exportRunsWithComments(runs []document.Run, comments []document.InlineComment, guardFirstLine bool) string {
+func exportRunsWithComments(runs []document.Run, comments []document.InlineComment, escapes []int, guardFirstLine bool) string {
 	runs = document.Compact(runs)
 	if len(comments) == 0 {
-		return renderMarkdownRunSlice(runs, 0, 0)
+		return renderMarkdownRunSlice(runs, 0, 0, escapes)
 	}
 	totalLen := runsU16Len(runs)
+	var fullText string
+	if len(escapes) > 0 {
+		var fb strings.Builder
+		for _, r := range runs {
+			fb.WriteString(r.Text)
+		}
+		fullText = fb.String()
+	}
 	sorted := sortedInlineComments(comments, totalLen)
 	var out strings.Builder
 	prevOff := 0
@@ -4750,7 +4900,11 @@ func exportRunsWithComments(runs []document.Run, comments []document.InlineComme
 	for _, c := range sorted {
 		if c.Offset > prevOff {
 			seg := document.Compact(document.SliceRuns(runs, prevOff, c.Offset))
-			out.WriteString(renderMarkdownRunSlice(seg, prevRune, '<'))
+			var segEsc []int
+			if len(escapes) > 0 {
+				segEsc = document.SliceEscapes(escapes, document.ByteOffset(fullText, prevOff), document.ByteOffset(fullText, c.Offset))
+			}
+			out.WriteString(renderMarkdownRunSlice(seg, prevRune, '<', segEsc))
 			prevOff = c.Offset
 		}
 		if atMarkdownLineStart(out.String(), guardFirstLine) {
@@ -4761,7 +4915,11 @@ func exportRunsWithComments(runs []document.Run, comments []document.InlineComme
 	}
 	if prevOff < totalLen {
 		seg := document.Compact(document.SliceRuns(runs, prevOff, totalLen))
-		out.WriteString(renderMarkdownRunSlice(seg, prevRune, 0))
+		var segEsc []int
+		if len(escapes) > 0 {
+			segEsc = document.SliceEscapes(escapes, document.ByteOffset(fullText, prevOff), len(fullText))
+		}
+		out.WriteString(renderMarkdownRunSlice(seg, prevRune, 0, segEsc))
 	}
 	return out.String()
 }
@@ -4830,33 +4988,45 @@ func chooseOuterMarkdownMark(runs []document.Run, i int) (kind, val string, end 
 	return kind, val, end
 }
 
-func renderMarkdownRunSlice(runs []document.Run, before, after rune) string {
-	return renderMarkdownRuns(runs, before, after, false, false)
+func renderMarkdownRunSlice(runs []document.Run, before, after rune, escapes []int) string {
+	return renderMarkdownRuns(runs, before, after, false, false, escapes)
 }
 
-func renderMarkdownRuns(runs []document.Run, before, after rune, inKbd, inLink bool) string {
+func renderMarkdownRuns(runs []document.Run, before, after rune, inKbd, inLink bool, escapes []int) string {
 	var out strings.Builder
 	prev := before
 	escapeCrossHL := runsHaveCrossHighlightLiteral(runs)
 	escapeStrike := runsHaveLiteralStrike(runs)
+	byteOff := 0
 	for i := 0; i < len(runs); {
 		r := runs[i]
 		kind, val, j := chooseOuterMarkdownMark(runs, i)
 		if kind == "" {
-			leaf := formatMarkdownLeafRun(r, inKbd, inLink, escapeCrossHL, escapeStrike)
+			var runEsc []int
+			if len(escapes) > 0 {
+				runEsc = document.SliceEscapes(escapes, byteOff, byteOff+len(r.Text))
+			}
+			leaf := formatMarkdownLeafRun(r, inKbd, inLink, escapeCrossHL, escapeStrike, runEsc)
 			out.WriteString(leaf)
 			if lr := lastRuneOfString(leaf); lr != 0 {
 				prev = lr
 			}
+			byteOff += len(r.Text)
 			i++
 			continue
 		}
 		sub := make([]document.Run, j-i)
+		subLen := 0
 		for k := i; k < j; k++ {
 			sub[k-i] = clearHTMLMark(runs[k], kind)
 			if kind == "kbd" {
 				sub[k-i].Style.NoMath = true
 			}
+			subLen += len(runs[k].Text)
+		}
+		var subEsc []int
+		if len(escapes) > 0 {
+			subEsc = document.SliceEscapes(escapes, byteOff, byteOff+subLen)
 		}
 		next := after
 		if j < len(runs) {
@@ -4875,7 +5045,7 @@ func renderMarkdownRuns(runs []document.Run, before, after rune, inKbd, inLink b
 		case "strike":
 			innerPrev, innerNext = '~', '~'
 		}
-		inner := renderMarkdownRuns(sub, innerPrev, innerNext, inKbd || kind == "kbd", inLink || kind == "link")
+		inner := renderMarkdownRuns(sub, innerPrev, innerNext, inKbd || kind == "kbd", inLink || kind == "link", subEsc)
 		var chunk string
 		switch kind {
 		case "link":
@@ -4931,6 +5101,7 @@ func renderMarkdownRuns(runs []document.Run, before, after rune, inKbd, inLink b
 		if lr := lastRuneOfString(chunk); lr != 0 {
 			prev = lr
 		}
+		byteOff += subLen
 		i = j
 	}
 	return out.String()
@@ -4998,10 +5169,10 @@ func runsHaveLiteralStrike(runs []document.Run) bool {
 	return false
 }
 
-func formatMarkdownLeafRun(run document.Run, skipWiki, inLink, forceEscapeHL, escapeStrike bool) string {
+func formatMarkdownLeafRun(run document.Run, skipWiki, inLink, forceEscapeHL, escapeStrike bool, escapes []int) string {
 	if run.IsImage() {
 		if !validImportedImageSrc(run.Image.URL) {
-			return escapePlainSegment(run.Image.Alt, skipWiki, inLink, forceEscapeHL)
+			return escapePlainSegment(run.Image.Alt, skipWiki, inLink, forceEscapeHL, nil)
 		}
 		if run.Image.Width > 0 || run.Image.Height > 0 {
 			return formatMarkdownHTMLImgTag(run.Image)
@@ -5024,8 +5195,8 @@ func formatMarkdownLeafRun(run document.Run, skipWiki, inLink, forceEscapeHL, es
 		forceEscapeHL = true
 	}
 	var escaped strings.Builder
-	writePlain := func(s string) {
-		text := escapePlainSegment(s, skipWiki, inLink, forceEscapeHL)
+	writePlain := func(s string, segEsc []int) {
+		text := escapePlainSegment(s, skipWiki, inLink, forceEscapeHL, segEsc)
 		if escapeStrike {
 			// As for underscores, keep ranges such as 20~25 readable.
 			start := 0
@@ -5045,11 +5216,11 @@ func formatMarkdownLeafRun(run document.Run, skipWiki, inLink, forceEscapeHL, es
 		if run.Style.NoMath && token.note == "" {
 			continue
 		}
-		writePlain(source[pos:token.start])
+		writePlain(source[pos:token.start], document.SliceEscapes(escapes, pos, token.start))
 		escaped.WriteString(source[token.start:token.end])
 		pos = token.end
 	}
-	writePlain(source[pos:])
+	writePlain(source[pos:], document.SliceEscapes(escapes, pos, len(source)))
 	text := escaped.String()
 	if run.Style.NoMath {
 		text = strings.ReplaceAll(text, "$", `\$`)
@@ -5057,9 +5228,9 @@ func formatMarkdownLeafRun(run document.Run, skipWiki, inLink, forceEscapeHL, es
 	return text
 }
 
-func escapePlainSegment(s string, skipWiki, inLink, forceEscapeHL bool) string {
-	escape := func(s string) string {
-		s = escapeMarkdownPlainOpt(s, forceEscapeHL)
+func escapePlainSegment(s string, skipWiki, inLink, forceEscapeHL bool, escapes []int) string {
+	escape := func(s string, segEsc []int) string {
+		s = escapeMarkdownPlainOpt(s, forceEscapeHL, segEsc)
 		if inLink {
 			// The text of a link ends with the first ] that has no [, and
 			// those are escaped. After one of them \] would end a formula.
@@ -5068,18 +5239,18 @@ func escapePlainSegment(s string, skipWiki, inLink, forceEscapeHL bool) string {
 		return s
 	}
 	if skipWiki {
-		return escape(s)
+		return escape(s, escapes)
 	}
 	links := wiki.Links(s)
 	if len(links) == 0 {
-		return escape(s)
+		return escape(s, escapes)
 	}
 	var b strings.Builder
 	pos := 0
 	for _, l := range links {
-		b.WriteString(escape(s[pos:l.Start]))
+		b.WriteString(escape(s[pos:l.Start], document.SliceEscapes(escapes, pos, l.Start)))
 		b.WriteString("[[")
-		b.WriteString(escapeWikiInner(s[l.Start+2:l.End-2], forceEscapeHL))
+		b.WriteString(escapeWikiInner(s[l.Start+2:l.End-2], forceEscapeHL, document.SliceEscapes(escapes, l.Start+2, l.End-2)))
 		b.WriteString("]]")
 		pos = l.End
 		// Prevent "[[Target]](note)" from turning "[Target](note)" into an inline link.
@@ -5088,12 +5259,12 @@ func escapePlainSegment(s string, skipWiki, inLink, forceEscapeHL bool) string {
 			pos++
 		}
 	}
-	b.WriteString(escape(s[pos:]))
+	b.WriteString(escape(s[pos:], document.SliceEscapes(escapes, pos, len(s))))
 	return b.String()
 }
 
 func escapeMarkdownPlain(s string) string {
-	return escapeMarkdownPlainOpt(s, false)
+	return escapeMarkdownPlainOpt(s, false, nil)
 }
 
 // i points to an ASCII delimiter.
@@ -5103,21 +5274,33 @@ func betweenAlphanumerics(s string, i int) bool {
 	return (unicode.IsLetter(prev) || unicode.IsDigit(prev)) && (unicode.IsLetter(next) || unicode.IsDigit(next))
 }
 
-func escapeMarkdownPlainOpt(s string, forceEscapeHL bool) string {
+func escapeMarkdownPlainOpt(s string, forceEscapeHL bool, escapes []int) string {
 	var b strings.Builder
 	b.Grow(len(s))
+	ei := 0
 	for i := 0; i < len(s); {
+		for ei < len(escapes) && escapes[ei] < i {
+			ei++
+		}
+		escaped := ei < len(escapes) && escapes[ei] == i
 		r, n := utf8.DecodeRuneInString(s[i:])
 		switch r {
 		case '\\':
 			// A lone backslash before a letter or digit is already literal
-			// in Markdown. Keep escaping runs and segment ends, where the
-			// next byte on disk may be a formatting delimiter or newline.
+			// in Markdown. Keep escaping explicit live escapes, runs, and
+			// segment ends, where the next byte on disk may be a formatting
+			// delimiter or newline.
 			next, _ := utf8.DecodeRuneInString(s[i+n:])
-			if (i == 0 || s[i-1] != '\\') && (unicode.IsLetter(next) || unicode.IsDigit(next)) {
+			if !escaped && (i == 0 || s[i-1] != '\\') && (unicode.IsLetter(next) || unicode.IsDigit(next)) {
 				b.WriteByte('\\')
 			} else {
 				b.WriteString(`\\`)
+			}
+		case '#':
+			if escaped {
+				b.WriteString(`\#`)
+			} else {
+				b.WriteByte('#')
 			}
 		case '*':
 			b.WriteString(`\*`)
@@ -5128,7 +5311,7 @@ func escapeMarkdownPlainOpt(s string, forceEscapeHL bool) string {
 		case '<':
 			b.WriteString("&lt;")
 		case '_':
-			if betweenAlphanumerics(s, i) {
+			if !escaped && betweenAlphanumerics(s, i) {
 				b.WriteByte('_')
 			} else {
 				b.WriteString(`\_`)
@@ -5184,9 +5367,14 @@ func hasHighlightSyntax(s string) bool {
 	return false
 }
 
-func escapeWikiInner(inner string, forceEscapeHL bool) string {
+func escapeWikiInner(inner string, forceEscapeHL bool, escapes []int) string {
 	var b strings.Builder
+	ei := 0
 	for i := 0; i < len(inner); {
+		for ei < len(escapes) && escapes[ei] < i {
+			ei++
+		}
+		escaped := ei < len(escapes) && escapes[ei] == i
 		r, n := utf8.DecodeRuneInString(inner[i:])
 		switch r {
 		case '\\':
@@ -5197,6 +5385,12 @@ func escapeWikiInner(inner string, forceEscapeHL bool) string {
 			b.WriteString("\\`")
 		case '<':
 			b.WriteString("&lt;")
+		case '#':
+			if escaped {
+				b.WriteString("\\#")
+			} else {
+				b.WriteByte('#')
+			}
 		case '_':
 			prevAlnum := false
 			if i > 0 {
@@ -5712,7 +5906,7 @@ func parseColumnsGroup(blocks []*document.Block, start int, firstColOpened bool,
 	nestedDivs := 0
 
 	finishCol := func() {
-		inner := importDetails(cur, spanStart, spanEnd, text, blockSpans)
+		inner := importDetails(cur, spanStart, spanEnd, explicitLeft, text, blockSpans)
 		colWrapped := make(map[*document.Block]bool)
 		inner = importAlignedWrappers(inner, spanStart, spanEnd, explicitLeft, colWrapped)
 		normalizeWrappedNumberedStarts(inner, colWrapped)
@@ -5889,8 +6083,8 @@ func importDatabaseViews(blocks []*document.Block, spanStart, spanEnd map[*docum
 
 // importDetails turns HTML disclosures, kept as raw blocks, into toggles:
 // what is between <details><summary>…</summary> and </details> becomes
-// the toggle's content, indented under it. Unbalanced ones stay raw.
-func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Block]int, text string, blockSpans map[*document.Block][2]int) []*document.Block {
+// the toggle's Children with indentation relative to the toggle.
+func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Block]int, explicitLeft map[*document.Block]bool, text string, blockSpans map[*document.Block][2]int) []*document.Block {
 	type openToggle struct {
 		block        *document.Block
 		openB        *document.Block
@@ -5899,7 +6093,15 @@ func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Bl
 	}
 	var out []*document.Block
 	var open []openToggle
-	maybeInsertToggleBlanks := func(top *openToggle, nextStart int, depth int) {
+	appendTarget := func(b *document.Block) {
+		if len(open) > 0 {
+			top := &open[len(open)-1]
+			top.block.Children = append(top.block.Children, b)
+		} else {
+			out = append(out, b)
+		}
+	}
+	maybeInsertToggleBlanks := func(top *openToggle, nextStart int) {
 		if spanStart == nil || top.inWrapper > 0 || top.lastChildEnd < 0 || nextStart < top.lastChildEnd || nextStart > len(text) {
 			return
 		}
@@ -5912,10 +6114,24 @@ func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Bl
 			}
 			for bi := range count {
 				p := document.NewBlock("paragraph", "")
-				p.Indent = min(12, depth)
-				out = append(out, p)
+				top.block.Children = append(top.block.Children, p)
 				if bi < len(blankOffs) {
 					blockSpans[p] = [2]int{blankOffs[bi], blankOffs[bi]}
+				}
+			}
+		}
+	}
+	finishToggle := func(top openToggle, closeEnd int) {
+		if len(top.block.Children) > 0 {
+			innerWrapped := make(map[*document.Block]bool)
+			top.block.Children = importAlignedWrappers(top.block.Children, spanStart, spanEnd, explicitLeft, innerWrapped)
+			normalizeWrappedNumberedStarts(top.block.Children, innerWrapped)
+		}
+		if spanEnd != nil && closeEnd >= 0 {
+			spanEnd[top.block] = closeEnd
+			if blockSpans != nil && spanStart != nil {
+				if s, ok := spanStart[top.block]; ok && s >= 0 && closeEnd >= s {
+					blockSpans[top.block] = [2]int{s, closeEnd}
 				}
 			}
 		}
@@ -5926,12 +6142,11 @@ func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Bl
 				if node, ok := isHTMLOpenTag(m[1], atom.Details); ok {
 					if len(open) > 0 && spanStart != nil {
 						if s, ok := spanStart[b]; ok && s >= 0 {
-							maybeInsertToggleBlanks(&open[len(open)-1], s, len(open))
+							maybeInsertToggleBlanks(&open[len(open)-1], s)
 						}
 					}
 					t := document.NewBlock("toggle", "")
 					t.Runs, t.Comments = parseInlineHTMLFragment(strings.TrimSpace(m[2]))
-					t.Indent = len(open)
 					isOpen := false
 					for _, a := range node.Attr {
 						if strings.EqualFold(a.Key, "open") {
@@ -5952,7 +6167,7 @@ func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Bl
 							blockSpans[t] = sp
 						}
 					}
-					out = append(out, t)
+					appendTarget(t)
 					open = append(open, openToggle{block: t, openB: b, lastChildEnd: openEnd})
 					continue
 				}
@@ -5960,16 +6175,18 @@ func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Bl
 			if detailsClose.MatchString(b.Text()) && len(open) > 0 {
 				if spanStart != nil {
 					if s, ok := spanStart[b]; ok && s >= 0 {
-						maybeInsertToggleBlanks(&open[len(open)-1], s, len(open))
+						maybeInsertToggleBlanks(&open[len(open)-1], s)
 					}
 				}
 				top := open[len(open)-1]
 				open = open[:len(open)-1]
+				closeEnd := -1
 				if spanEnd != nil {
-					spanEnd[top.block] = spanEnd[b]
-					if len(open) > 0 {
-						open[len(open)-1].lastChildEnd = trimmedSpanEnd(text, spanStart[b], spanEnd[b])
-					}
+					closeEnd = spanEnd[b]
+				}
+				finishToggle(top, closeEnd)
+				if spanEnd != nil && len(open) > 0 {
+					open[len(open)-1].lastChildEnd = trimmedSpanEnd(text, spanStart[b], spanEnd[b])
 				}
 				continue
 			}
@@ -5979,7 +6196,7 @@ func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Bl
 			if spanStart != nil {
 				s, hasStart := spanStart[b]
 				if hasStart && s >= 0 {
-					maybeInsertToggleBlanks(top, s, len(open))
+					maybeInsertToggleBlanks(top, s)
 				}
 				if b.Kind == "raw" {
 					txt := b.Text()
@@ -5995,9 +6212,21 @@ func importDetails(blocks []*document.Block, spanStart, spanEnd map[*document.Bl
 					top.lastChildEnd = -1
 				}
 			}
-			b.Indent = min(12, b.Indent+len(open))
+			top.block.Children = append(top.block.Children, b)
+			continue
 		}
 		out = append(out, b)
+	}
+	for len(open) > 0 {
+		top := open[len(open)-1]
+		open = open[:len(open)-1]
+		closeEnd := top.lastChildEnd
+		if closeEnd < 0 && spanEnd != nil && len(top.block.Children) > 0 {
+			if e, ok := spanEnd[top.block.Children[len(top.block.Children)-1]]; ok && e >= 0 {
+				closeEnd = e
+			}
+		}
+		finishToggle(top, closeEnd)
 	}
 	return out
 }
@@ -6043,7 +6272,7 @@ func normBlockAlignForCompare(kind, align string) string {
 
 func sameBlockSemantics(a, b *document.Block) bool {
 	if a.Kind != b.Kind || a.Level != b.Level || a.Indent != b.Indent || a.Start != b.Start ||
-		a.Checked != b.Checked || a.Language != b.Language || a.URL != b.URL ||
+		a.Checked != b.Checked || a.OrderedTask != b.OrderedTask || a.Language != b.Language || a.URL != b.URL ||
 		normBlockAlignForCompare(a.Kind, a.Align) != normBlockAlignForCompare(b.Kind, b.Align) ||
 		normCellVAlign(a.VAlign) != normCellVAlign(b.VAlign) ||
 		a.Color != b.Color || a.Emoji != b.Emoji ||
@@ -6052,10 +6281,10 @@ func sameBlockSemantics(a, b *document.Block) bool {
 		a.TableWidth != b.TableWidth || a.NoHeader != b.NoHeader || a.HeaderCol != b.HeaderCol || a.TableStyle != b.TableStyle || a.RowHeight != b.RowHeight {
 		return false
 	}
-	if a.Kind == "toggle" && a.Folded != b.Folded {
+	if (a.Kind == "toggle" || a.Kind == "heading" || isFoldableListItemKind(a.Kind) || isNormalCodeBlock(a)) && a.Folded != b.Folded {
 		return false
 	}
-	if isNormalCodeBlock(a) && (a.Folded != b.Folded || a.CodeName != b.CodeName || a.CodeHeight != b.CodeHeight) {
+	if isNormalCodeBlock(a) && (a.CodeName != b.CodeName || a.CodeHeight != b.CodeHeight) {
 		return false
 	}
 	if isNormalCodeBlock(a) && a.DeepSeek != b.DeepSeek {
@@ -6156,6 +6385,11 @@ func blockSemanticHash(b *document.Block) uint64 {
 	} else {
 		h = fnvMixByte(h, 0)
 	}
+	if b.OrderedTask {
+		h = fnvMixByte(h, 1)
+	} else {
+		h = fnvMixByte(h, 0)
+	}
 	h = fnvMixString(h, b.Language)
 	h = fnvMixString(h, b.URL)
 	h = fnvMixString(h, normBlockAlignForCompare(b.Kind, b.Align))
@@ -6176,7 +6410,7 @@ func blockSemanticHash(b *document.Block) uint64 {
 	}
 	h = fnvMixUint32(h, math.Float32bits(imgH))
 	h = fnvMixString(h, b.NoteLabel)
-	if b.Kind == "toggle" && b.Folded {
+	if b.Folded && (b.Kind == "toggle" || b.Kind == "heading" || isFoldableListItemKind(b.Kind) || isNormalCodeBlock(b)) {
 		h = fnvMixByte(h, 1)
 	} else {
 		h = fnvMixByte(h, 0)

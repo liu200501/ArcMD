@@ -26,7 +26,7 @@ func TestUnifiedPopupSnapshot(t *testing.T) {
 		open func(t *testing.T, a *App, tt *ui.Tester)
 	}{
 		{"format-menu", false, func(t *testing.T, a *App, tt *ui.Tester) {
-			if err := tt.Click("更多格式"); err != nil {
+			if err := tt.Click("格式"); err != nil {
 				t.Fatal(err)
 			}
 			settle(tt)
@@ -34,7 +34,7 @@ func TestUnifiedPopupSnapshot(t *testing.T) {
 			hover(tt, "荧光笔")
 		}},
 		{"format-menu-dark", true, func(t *testing.T, a *App, tt *ui.Tester) {
-			if err := tt.Click("更多格式"); err != nil {
+			if err := tt.Click("格式"); err != nil {
 				t.Fatal(err)
 			}
 			settle(tt)

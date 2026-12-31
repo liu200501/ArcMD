@@ -113,6 +113,7 @@ var SemanticColors = []string{"ink", "gray", "red", "orange", "green", "blue", "
 
 // Element is one whiteboard object in scene coordinates (DIPs).
 type Element struct {
+	imported       *importedElement
 	ID             string            `json:"id"`
 	Kind           ElementKind       `json:"type"`
 	X              float32           `json:"x"`
@@ -164,6 +165,7 @@ func (s AppState) GridVisible() bool { return s.GridModeEnabled == nil || *s.Gri
 
 // Scene is the complete persisted whiteboard document.
 type Scene struct {
+	files    *sceneFiles
 	Type     string     `json:"type"`
 	Version  int        `json:"version"`
 	Source   string     `json:"source,omitempty"`
@@ -321,6 +323,7 @@ func (s *Scene) Clone() *Scene {
 		return NewScene()
 	}
 	out := &Scene{
+		files:    s.files,
 		Type:     s.Type,
 		Version:  s.Version,
 		Source:   s.Source,
@@ -371,21 +374,35 @@ func (s *Scene) ElementByID(id string) *Element {
 
 // Digest returns a deterministic SHA-256 digest of the scene state.
 func (s *Scene) Digest() [32]byte {
-	enc, _ := s.Encode()
-	return sha256.Sum256([]byte(enc))
+	data, _ := s.encode(false)
+	if s != nil && s.files != nil {
+		data = append(data, s.files.digest[:]...)
+	}
+	return sha256.Sum256(data)
 }
 
 // Encode serializes the scene into Excalidraw v2 compatible JSON.
 func (s *Scene) Encode() (string, error) {
+	data, err := s.encode(true)
+	if err != nil {
+		return "", err
+	}
+	return string(append(data, '\n')), nil
+}
+
+func (s *Scene) encode(forFile bool) ([]byte, error) {
 	if s == nil {
 		s = NewScene()
 	}
-	out := rawScene{
+	out := rawScene[any]{
 		Type:     "excalidraw",
 		Version:  CurrentFormatVersion,
 		Source:   "arcmd",
-		Elements: make([]rawElement, 0, len(s.Elements)),
+		Elements: make([]any, 0, len(s.Elements)),
 		AppState: s.AppState,
+	}
+	if forFile && s.files != nil {
+		out.Files = s.files.data
 	}
 	if s.Source != "" {
 		out.Source = s.Source
@@ -397,13 +414,24 @@ func (s *Scene) Encode() (string, error) {
 		if el == nil {
 			continue
 		}
-		out.Elements = append(out.Elements, toRawElement(el))
+		if el.imported != nil && el.imported.label != nil {
+			host, label, err := el.imported.label.encode(s, el)
+			if err != nil {
+				return nil, err
+			}
+			out.Elements = append(out.Elements, host, label)
+			continue
+		}
+		saved, err := el.sceneElement()
+		if err != nil {
+			return nil, err
+		}
+		out.Elements = append(out.Elements, saved)
 	}
-	data, err := json.MarshalIndent(out, "", "  ")
-	if err != nil {
-		return "", err
+	if forFile {
+		return json.MarshalIndent(out, "", "  ")
 	}
-	return string(append(data, '\n')), nil
+	return json.Marshal(out)
 }
 
 // Decode parses Excalidraw v2 JSON or amphibious *.excalidraw.svg documents.
@@ -421,7 +449,7 @@ func Decode(src string) (*Scene, error) {
 		}
 		trimmed = payload
 	}
-	var raw rawScene
+	var raw rawScene[json.RawMessage]
 	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
 		return nil, fmt.Errorf("whiteboard: invalid JSON: %w", err)
 	}
@@ -437,6 +465,14 @@ func Decode(src string) (*Scene, error) {
 		Source:   raw.Source,
 		AppState: raw.AppState,
 	}
+	if len(raw.Files) > 0 {
+		// Compact the JSON once so saving with indentation keeps the digest stable.
+		packed, err := json.Marshal(raw.Files)
+		if err != nil {
+			return nil, err
+		}
+		scene.files = &sceneFiles{data: packed, digest: sha256.Sum256(packed)}
+	}
 	if scene.Source == "" {
 		scene.Source = "arcmd"
 	}
@@ -447,38 +483,60 @@ func Decode(src string) (*Scene, error) {
 	// External Excalidraw files store shape labels as separate text elements
 	// with containerId. Keep a first pass so we can fold them into their host.
 	byID := map[string]*Element{}
-	var boundTexts []rawElement
+	type boundText struct {
+		rawElement
+		data json.RawMessage
+	}
+	var boundTexts []boundText
 
-	for _, re := range raw.Elements {
+	for _, data := range raw.Elements {
+		re, err := readSceneElement(data)
+		if err != nil {
+			return nil, fmt.Errorf("whiteboard: invalid element: %w", err)
+		}
 		if re.IsDeleted {
 			continue
 		}
 		if re.Type == "text" && re.ContainerID != "" {
-			boundTexts = append(boundTexts, re)
+			boundTexts = append(boundTexts, boundText{re, data})
 			continue
 		}
 		el := fromRawElement(re)
+		if re.Type != "" && !isValidKind(ElementKind(re.Type)) {
+			if err := el.preserveImported(data); err != nil {
+				return nil, err
+			}
+		}
 		scene.Elements = append(scene.Elements, el)
 		byID[el.ID] = el
 	}
 	for _, bt := range boundTexts {
 		if host, ok := byID[bt.ContainerID]; ok && host.Text == "" {
-			host.Text = bt.Text
-			if bt.FontSize > 0 {
-				host.FontSize = bt.FontSize
+			if host.imported != nil {
+				captured := host.Clone()
+				captured.imported = nil
+				host.imported.label = &importedLabel{before: *captured, text: bt.rawElement, data: bt.data}
 			}
-			if ff := decodeFontFamily(bt.FontFamily); ff != "" {
-				host.FontFamily = ff
-			}
-			if bt.TextAlign != "" {
-				host.TextAlign = bt.TextAlign
-			}
+			host.foldText(bt.rawElement)
 		} else {
-			el := fromRawElement(bt)
+			el := fromRawElement(bt.rawElement)
 			scene.Elements = append(scene.Elements, el)
 		}
 	}
 	return scene, nil
+}
+
+func (host *Element) foldText(bt rawElement) {
+	host.Text = bt.Text
+	if bt.FontSize > 0 {
+		host.FontSize = bt.FontSize
+	}
+	if ff := decodeFontFamily(bt.FontFamily); ff != "" {
+		host.FontFamily = ff
+	}
+	if bt.TextAlign != "" {
+		host.TextAlign = bt.TextAlign
+	}
 }
 
 func extractSVGPayload(svg string) (string, error) {
@@ -497,12 +555,13 @@ func extractSVGPayload(svg string) (string, error) {
 	return string(raw), nil
 }
 
-type rawScene struct {
-	Type     string       `json:"type"`
-	Version  int          `json:"version"`
-	Source   string       `json:"source,omitempty"`
-	Elements []rawElement `json:"elements"`
-	AppState AppState     `json:"appState,omitempty"`
+type rawScene[T any] struct {
+	Type     string          `json:"type"`
+	Version  int             `json:"version"`
+	Source   string          `json:"source,omitempty"`
+	Elements []T             `json:"elements"`
+	Files    json.RawMessage `json:"files,omitempty"`
+	AppState AppState        `json:"appState,omitempty"`
 }
 
 type rawElement struct {

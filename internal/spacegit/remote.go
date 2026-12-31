@@ -230,13 +230,25 @@ type PullResult struct {
 	AutoMerged      bool
 	CommitHash      string
 	Conflicts       []MergeConflict
+	// Uncommitted says that Conflicts are about changes that are not committed.
+	Uncommitted bool
 	// Renumbered are records that got another number, as the other side gave
 	// theirs to one that was made earlier.
 	Renumbered []database.Renumbered
+	// Joined are the documents with uncommitted changes that Pull put together
+	// with those of the remote by itself.
+	Joined []Joined
 	// NoBranch says that the remote has no branch to go with the current one.
 	// Others are those it has.
 	NoBranch bool
 	Others   []string
+}
+
+// Joined is a document that was put together, and what it held before that. No
+// commit has it.
+type Joined struct {
+	Path string
+	Was  []byte
 }
 
 // ErrDetached is returned by Push and Pull when a version is open that no
@@ -574,13 +586,18 @@ func Push(ctx context.Context, root string, cfg RemoteConfig) (PushResult, error
 // it computes the MergeBase and runs internal/merge 3-way merging per file.
 // Clean merges create a two-parent commit automatically; conflicting files are
 // persisted in .git/arcmd-merge.json and returned for interactive resolution.
-// Records that are locked keep their numbers.
+// Changes that are not committed stay so, and are merged with what comes in (see
+// pullUnder). Records that are locked keep their numbers.
 func Pull(ctx context.Context, root string, cfg RemoteConfig, locked ...string) (PullResult, error) {
+	var branch string
 	if err := func() error {
 		defer lockRepo(root)()
-		repo, _, err := openClean(root)
+		repo, wt, err := openToPull(root)
 		if err == nil {
-			_, err = currentBranch(repo)
+			branch, err = currentBranch(repo)
+		}
+		if err == nil {
+			_, err = workingStatus(root, repo, wt) // also finds filters that openToPull does not
 		}
 		return err
 	}(); err != nil {
@@ -594,15 +611,39 @@ func Pull(ctx context.Context, root string, cfg RemoteConfig, locked ...string) 
 		return PullResult{AlreadyUpToDate: true, NoBranch: true}, nil
 	}
 	defer lockRepo(root)()
-	// The fetch may have taken a while, and documents can be edited meanwhile.
-	repo, wt, err := openClean(root)
+	for tries := 1; ; tries++ {
+		repo, wt, err := openToPull(root)
+		if err != nil {
+			return PullResult{}, err
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return PullResult{}, ctx.Err()
+		}
+		if err := onBranch(repo, branch); err != nil {
+			return PullResult{}, err
+		}
+		res, err := takeIn(root, repo, wt, cfg, locked...)
+		// A document may be saved at any time, and then counts as it is now.
+		if tries == 5 || !errors.Is(err, ErrDirtyWorktree) {
+			return res, err
+		}
+	}
+}
+
+// openToPull opens a repository that can take something in, whether or not all
+// is committed. A merge that waits comes first, and is ErrDirtyWorktree.
+func openToPull(root string) (*git.Repository, *git.Worktree, error) {
+	if err := unfinished(root); err != nil {
+		return nil, nil, err
+	}
+	repo, wt, err := openTree(root)
 	if err != nil {
-		return PullResult{}, err
+		return nil, nil, err
 	}
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return PullResult{}, ctx.Err()
+	if pm, err := loadPendingMergeUnlocked(root); pm != nil || err != nil {
+		return nil, nil, cmp.Or(err, ErrDirtyWorktree)
 	}
-	return takeIn(root, repo, wt, cfg, locked...)
+	return repo, wt, filtersHere(root, repo)
 }
 
 // takeIn merges what was fetched from the remote into HEAD.
@@ -613,11 +654,15 @@ func takeIn(root string, repo *git.Repository, wt *git.Worktree, cfg RemoteConfi
 		return PullResult{}, err
 	}
 	head, err := repo.Head()
-	if errors.Is(err, plumbing.ErrReferenceNotFound) {
-		return takeOver(root, repo, wt, cfg, branch)
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
 		return PullResult{}, err
+	}
+	if head == nil {
+		// Without a commit there is nothing that documents could differ from.
+		if _, _, err := openClean(root); err != nil {
+			return PullResult{}, err
+		}
+		return takeOver(root, repo, wt, cfg, branch)
 	}
 	from, ref := upstream(repo, remote, branch)
 	if ref == nil {
@@ -626,13 +671,13 @@ func takeIn(root string, repo *git.Repository, wt *git.Worktree, cfg RemoteConfi
 	if reachable(repo, root+"\x00head", []plumbing.Hash{head.Hash()})[ref.Hash()] {
 		return PullResult{AlreadyUpToDate: true}, nil
 	}
-	history := reachable(repo, root+"\x00upstream", []plumbing.Hash{ref.Hash()})
-	if history[head.Hash()] {
-		if _, err := moveTo(root, repo, wt, head.Name(), head.Hash(), ref.Hash()); err != nil {
-			return PullResult{}, err
-		}
-		return PullResult{FastForwarded: true, CommitHash: ref.Hash().String()}, nil
+	dirty, listed, err := isWorktreeDirty(root, repo, wt)
+	if err != nil {
+		return PullResult{}, err
 	}
+	// A staged version can differ even if the working file matches HEAD.
+	// Let pullUnder keep that version separate from the incoming files.
+	dirty = dirty || len(listed) > 0
 	local, err := repo.CommitObject(head.Hash())
 	if err != nil {
 		return PullResult{}, err
@@ -640,6 +685,16 @@ func takeIn(root string, repo *git.Repository, wt *git.Worktree, cfg RemoteConfi
 	theirs, err := repo.CommitObject(ref.Hash())
 	if err != nil {
 		return PullResult{}, err
+	}
+	history := reachable(repo, root+"\x00upstream", []plumbing.Hash{ref.Hash()})
+	if history[head.Hash()] {
+		if dirty {
+			return pullUnder(root, repo, wt, nil, local, theirs, branch, remote+"/"+from, "", locked)
+		}
+		if _, err := moveTo(root, repo, wt, head.Name(), head.Hash(), ref.Hash()); err != nil {
+			return PullResult{}, err
+		}
+		return PullResult{FastForwarded: true, CommitHash: ref.Hash().String()}, nil
 	}
 	bases := mergeBases(repo, head.Hash(), history)
 	if len(bases) == 0 {
@@ -658,6 +713,9 @@ func takeIn(root string, repo *git.Repository, wt *git.Worktree, cfg RemoteConfi
 	title := fmt.Sprintf("Merge %s into %s", from, branch)
 	if cfg.MergeTitle != "" {
 		title = fmt.Sprintf(cfg.MergeTitle, from)
+	}
+	if dirty {
+		return pullUnder(root, repo, wt, base, local, theirs, branch, from, title, locked)
 	}
 	return mergeCommits(root, repo, wt, base, local, theirs, from, title, locked...)
 }
@@ -719,6 +777,10 @@ func remoteBranches(repo *git.Repository, remote string) []string {
 // since base into the space, where local is the current version. Unless
 // something has to be decided it commits the result.
 func mergeCommits(root string, repo *git.Repository, wt *git.Worktree, base map[string]object.TreeEntry, local, theirs *object.Commit, from, title string, locked ...string) (PullResult, error) {
+	branch, err := currentBranch(repo)
+	if err != nil {
+		return PullResult{}, err
+	}
 	mine, err := commitFiles(repo, local.Hash)
 	if err != nil {
 		return PullResult{}, err
@@ -730,45 +792,16 @@ func mergeCommits(root string, repo *git.Repository, wt *git.Worktree, base map[
 	if err := filtersIn(root, repo, their); err != nil {
 		return PullResult{}, err
 	}
-	here, there := sameNames(base, mine, their)
-	m := merged{repo: repo, base: base, mine: mine, their: their, files: map[string]object.TreeEntry{}, conflicts: map[string]*MergeConflict{}, locked: locked}
-	paths := allPaths(base, mine, their)
-	for _, rel := range paths {
-		to, cf, err := mergeFile(repo, rel, base[rel], mine[rel], their[rel])
-		if err != nil {
-			return PullResult{}, err
-		}
-		if !to.Hash.IsZero() {
-			m.files[rel] = to
-		}
-		if cf != nil {
-			cf.RemotePath = there[rel]
-			m.conflicts[rel] = cf
-		}
-	}
-	made := func(rels []string) map[string]time.Time {
-		when := firstWith(repo, theirs.Hash, reachable(repo, root+"\x00head", []plumbing.Hash{local.Hash}), rels, there)
-		maps.Copy(when, firstWith(repo, local.Hash, reachable(repo, root+"\x00upstream", []plumbing.Hash{theirs.Hash}), rels, here))
-		return when
-	}
-	renumbered, renewed, err := m.numberApart(made)
+	j, err := joinVersions(root, repo, base, mine, their, local.Hash, theirs.Hash, locked)
 	if err != nil {
 		return PullResult{}, err
 	}
+	conflicts, tables, renumbered := j.toDecide, j.tables, j.renumbered
 
 	var changes, runs []fileChange
-	var conflicts []MergeConflict
-	var tables []string
-	for _, rel := range paths {
-		b, l, r, to, cf := base[rel], mine[rel], their[rel], m.files[rel], m.conflicts[rel]
-		if cf != nil {
-			conflicts = append(conflicts, *cf)
-		}
-		table := vault.IsDatabase(rel) && !l.Hash.IsZero() && !r.Hash.IsZero() && (l.Hash != b.Hash && r.Hash != b.Hash && l.Hash != r.Hash || renewed[rel])
-		if table {
-			tables = append(tables, rel)
-		}
-		old, renamed := here[rel]
+	for _, rel := range allPaths(base, mine, their) {
+		l, to, cf, table := mine[rel], j.files[rel], j.conflicts[rel], slices.Contains(tables, rel)
+		old, renamed := j.here[rel]
 		switch {
 		case renamed:
 			changes = append(changes, fileChange{rel: old, from: l})
@@ -788,12 +821,16 @@ func mergeCommits(root string, repo *git.Repository, wt *git.Worktree, base map[
 		return PullResult{}, err
 	}
 	all := append(changes, runs...)
+	if err := onBranch(repo, branch); err != nil {
+		return PullResult{}, err
+	}
 	undo, err := applyChanges(root, repo, wt, all)
 	if err != nil {
 		return PullResult{}, err
 	}
 	if len(conflicts) > 0 {
 		pm := &PendingMerge{
+			LocalBranch:  branch,
 			LocalHash:    local.Hash.String(),
 			RemoteHash:   theirs.Hash.String(),
 			RemoteBranch: from,
@@ -832,6 +869,61 @@ func mergeCommits(root string, repo *git.Repository, wt *git.Worktree, base map[
 		return PullResult{}, err
 	}
 	return PullResult{AutoMerged: true, CommitHash: done.String(), Renumbered: renumbered}, nil
+}
+
+// joined is what comes of two versions that were put together.
+type joined struct {
+	merged
+	here       map[string]string // see sameNames
+	toDecide   []MergeConflict   // by their paths
+	tables     []string          // of databases that are not those of one side
+	renumbered []database.Renumbered
+}
+
+// joinVersions merges the files mine and their, which began with those in base.
+// local and theirs are commits that tell when records in them were made.
+func joinVersions(root string, repo *git.Repository, base, mine, their map[string]object.TreeEntry, local, theirs plumbing.Hash, locked []string) (*joined, error) {
+	here, there := sameNames(base, mine, their)
+	j := &joined{here: here, merged: merged{repo: repo, base: base, mine: mine, their: their, files: map[string]object.TreeEntry{}, conflicts: map[string]*MergeConflict{}, locked: locked}}
+	paths := allPaths(base, mine, their)
+	for _, rel := range paths {
+		to, cf, err := mergeFile(repo, rel, base[rel], mine[rel], their[rel])
+		if err != nil {
+			return nil, err
+		}
+		if !to.Hash.IsZero() {
+			j.files[rel] = to
+		}
+		if cf != nil {
+			cf.RemotePath = there[rel]
+			j.conflicts[rel] = cf
+		}
+	}
+	made := func(rels []string) map[string]time.Time {
+		when := firstWith(repo, theirs, reachable(repo, root+"\x00head", []plumbing.Hash{local}), rels, there)
+		maps.Copy(when, firstWith(repo, local, reachable(repo, root+"\x00upstream", []plumbing.Hash{theirs}), rels, here))
+		for _, rel := range rels {
+			if _, ok := when[rel]; !ok {
+				when[rel] = time.Now() // no commit has it yet
+			}
+		}
+		return when
+	}
+	renumbered, renewed, err := j.numberApart(made)
+	if err != nil {
+		return nil, err
+	}
+	j.renumbered = renumbered
+	for _, rel := range paths {
+		b, l, r := base[rel], mine[rel], their[rel]
+		if cf := j.conflicts[rel]; cf != nil {
+			j.toDecide = append(j.toDecide, *cf)
+		}
+		if vault.IsDatabase(rel) && !l.Hash.IsZero() && !r.Hash.IsZero() && (l.Hash != b.Hash && r.Hash != b.Hash && l.Hash != r.Hash || renewed[rel]) {
+			j.tables = append(j.tables, rel)
+		}
+	}
+	return j, nil
 }
 
 // mergeFile merges the versions b, l and r of a file, that of the common commit

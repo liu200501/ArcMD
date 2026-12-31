@@ -70,7 +70,7 @@ func (e *Editor) layoutFrontmatter(o Options, y float32) float32 {
 		totalH = barH
 	default:
 		src := strings.ReplaceAll(strings.TrimRight(e.Doc.Frontmatter, "\r\n"), "\t", "    ")
-		spans := codeSpansFor("", "yaml", src, e.page, nil)
+		spans := CodeSpansFor("yaml", src, e.page)
 		tl := textlayout.ShapeRichText(spans, font.Style(), wrapW)
 		_, th := tl.Size()
 		h.fmLayout = tl

@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,13 +16,114 @@ import (
 // A draft belongs to one occurrence, even if other blocks use the same URL.
 // Only layout sees the preview. Autosave, clipboard and undo see the document.
 type imageSourceDraft struct {
-	id       string
-	revision uint64
-	initial  string
-	source   string
-	from, to int
-	preview  *document.Block
-	invalid  bool
+	id         string
+	revision   uint64
+	initial    string
+	source     string
+	from, to   int
+	indent     int
+	lineIndent int
+	inImageRow bool
+	preview    *document.Block
+	invalid    bool
+}
+
+func blockInImageRow(doc *document.Document, id string) bool {
+	if doc == nil {
+		return false
+	}
+	var walk func([]*document.Block) bool
+	walk = func(blocks []*document.Block) bool {
+		for _, top := range blocks {
+			if top == nil {
+				continue
+			}
+			if top.Kind == "toggle" && walk(top.Children) {
+				return true
+			}
+			if !document.IsImageRow(top) {
+				continue
+			}
+			for _, col := range top.Children {
+				for _, child := range col.Children {
+					if child != nil && child.ID == id {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return walk(doc.Blocks)
+}
+
+func findImageInChildren(docChildren, srcChildren []*document.Block, id string) ([]*document.Block, int) {
+	for i, child := range docChildren {
+		if child == nil || i >= len(srcChildren) || srcChildren[i] == nil {
+			continue
+		}
+		if child.ID == id {
+			return srcChildren, i
+		}
+		if child.Kind == "toggle" {
+			if sibs, idx := findImageInChildren(child.Children, srcChildren[i].Children, id); idx >= 0 {
+				return sibs, idx
+			}
+		} else if child.Kind == "columns" {
+			if colIdx, childIdx, ok := findColumnChildPath(child, id); ok {
+				if colIdx < len(srcChildren[i].Children) && childIdx < len(srcChildren[i].Children[colIdx].Children) {
+					return srcChildren[i].Children[colIdx].Children, childIdx
+				}
+			}
+		}
+	}
+	return nil, -1
+}
+
+func findImageInSourceMap(doc *document.Document, m *MarkdownSourceMap, id string) ([]*document.Block, int) {
+	aligned := m.alignBlocks(doc)
+	for i, block := range doc.Blocks {
+		if block == nil {
+			continue
+		}
+		if block.ID == id {
+			if idx := aligned[i]; idx >= 0 {
+				return m.doc.Blocks, idx
+			}
+			return nil, -1
+		}
+		if block.Kind == "toggle" {
+			if idx := aligned[i]; idx >= 0 {
+				if sibs, ci := findImageInChildren(block.Children, m.doc.Blocks[idx].Children, id); ci >= 0 {
+					return sibs, ci
+				}
+			}
+		}
+		if block.Kind == "columns" {
+			if colIdx, childIdx, ok := findColumnChildPath(block, id); ok {
+				if idx := aligned[i]; idx >= 0 {
+					srcCols := m.doc.Blocks[idx]
+					if colIdx < len(srcCols.Children) && childIdx < len(srcCols.Children[colIdx].Children) {
+						return srcCols.Children[colIdx].Children, childIdx
+					}
+				}
+				return nil, -1
+			}
+		}
+	}
+	return nil, -1
+}
+
+// A standalone source line inside a toggle or indented wrapper parses without
+// the enclosing indentation; allow that enclosing indent while matching every
+// other semantic attribute of the picture block.
+func sameImageSourceSemantics(b, got *document.Block) bool {
+	if got.Indent > b.Indent {
+		return false
+	}
+	want := *b
+	want.Indent = got.Indent
+	return sameBlockSemantics(&want, got)
 }
 
 func parseImageSource(raw string) *document.Block {
@@ -40,43 +142,38 @@ func parseImageSource(raw string) *document.Block {
 // Several consecutive embeds can share a paragraph span. Count their lines
 // within that span instead of finding/replacing a URL across the document.
 func (d *imageSourceDraft) locate(doc *document.Document, b *document.Block) {
-	for i, block := range doc.Blocks {
-		if block.ID != b.ID {
-			continue
-		}
-		md := ExportMarkdown(doc)
-		m := BuildMarkdownSourceMap(md)
-		idx := m.alignBlocks(doc)[i]
-		if idx < 0 {
-			return
-		}
-		sp, ok := m.spanOf(m.doc.Blocks[idx])
-		if !ok {
-			return
-		}
-		skip := 0
-		for j := idx - 1; j >= 0 && m.blockSpans[m.doc.Blocks[j]] == sp; j-- {
-			if isPictureBlock(m.doc.Blocks[j]) {
-				skip++
-			}
-		}
-		at := sp[0]
-		for line := range strings.SplitAfterSeq(md[sp[0]:sp[1]], "\n") {
-			raw := strings.TrimSpace(line)
-			if got := parseImageSource(raw); got != nil {
-				if skip == 0 {
-					if sameBlockSemantics(b, got) {
-						d.initial, d.source = raw, md
-						d.from = at + strings.Index(line, raw)
-						d.to = d.from + len(raw)
-					}
-					return
-				}
-				skip--
-			}
-			at += len(line)
-		}
+	md := ExportMarkdown(doc)
+	m := BuildMarkdownSourceMap(md)
+	siblings, idx := findImageInSourceMap(doc, m, b.ID)
+	if idx < 0 {
 		return
+	}
+	sp, ok := m.spanOf(siblings[idx])
+	if !ok {
+		return
+	}
+	skip := 0
+	for j := idx - 1; j >= 0 && m.blockSpans[siblings[j]] == sp; j-- {
+		if isPictureBlock(siblings[j]) {
+			skip++
+		}
+	}
+	at := sp[0]
+	for line := range strings.SplitAfterSeq(md[sp[0]:sp[1]], "\n") {
+		raw := strings.TrimSpace(line)
+		if got := parseImageSource(raw); got != nil {
+			if skip == 0 {
+				if sameImageSourceSemantics(b, got) {
+					d.initial, d.source = raw, md
+					d.from = at + strings.Index(line, raw)
+					d.to = d.from + len(raw)
+					d.lineIndent = got.Indent
+				}
+				return
+			}
+			skip--
+		}
+		at += len(line)
 	}
 }
 
@@ -107,7 +204,14 @@ func (e *Editor) editImageSource(id string) {
 		return
 	}
 	b := leaf.Block
-	d := &imageSourceDraft{id: id, revision: e.Revision(), initial: exportImageMarkdown(b, b.Align), preview: b}
+	d := &imageSourceDraft{
+		id:         id,
+		revision:   e.Revision(),
+		initial:    exportImageMarkdown(b, b.Align),
+		indent:     b.Indent,
+		inImageRow: blockInImageRow(e.Doc, id),
+		preview:    b,
+	}
 	d.locate(e.Doc, b)
 	e.clearBlocks()
 	e.imageCaptionID = ""
@@ -125,6 +229,43 @@ func (e *Editor) closeImageSource(d *imageSourceDraft, focus bool) {
 		e.Focus()
 	}
 	e.relayoutImageSource()
+}
+
+// patchSource replaces only this occurrence inside the captured document
+// Markdown so sibling embeds (e.g. untouched columns or surrounding blocks)
+// keep their original syntax even when the edited image's placement was
+// normalized (such as stripping width/align in an image row or preserving
+// standalone indentation).
+func (d *imageSourceDraft) patchSource(doc *document.Document, b *document.Block, raw string) string {
+	if d.source == "" {
+		return ""
+	}
+	var candidates []string
+	if strings.HasPrefix(raw, "![") {
+		candidates = append(candidates, raw)
+	}
+	norm := *b
+	norm.Indent = d.lineIndent
+	if strings.HasPrefix(raw, "![[") && norm.ImageWidth == 0 && norm.ImageHeight == 0 && norm.Align == "" && norm.Indent == 0 &&
+		!strings.ContainsAny(norm.URL, "|[]\r\n") && !strings.ContainsAny(norm.Text(), "|[]\r\n") {
+		obs := "![[" + norm.URL + "]]"
+		if alt := norm.Text(); alt != "" {
+			obs = "![[" + norm.URL + "|" + alt + "]]"
+		}
+		if !slices.Contains(candidates, obs) {
+			candidates = append(candidates, obs)
+		}
+	}
+	if canon := exportImageMarkdown(&norm, norm.Align); canon != "" && !slices.Contains(candidates, canon) {
+		candidates = append(candidates, canon)
+	}
+	for _, rep := range candidates {
+		md := d.source[:d.from] + rep + d.source[d.to:]
+		if sameDocumentSemantics(doc, ImportMarkdown(md)) {
+			return md
+		}
+	}
+	return ""
 }
 
 func (e *Editor) applyImageSource(d *imageSourceDraft, raw string) {
@@ -148,21 +289,20 @@ func (e *Editor) applyImageSource(d *imageSourceDraft, raw string) {
 	b := l.Block
 	e.closeImageSource(d, true)
 	e.Engine.Edit(func() {
-		b.URL, b.ImageWidth, b.ImageHeight = next.URL, next.ImageWidth, next.ImageHeight
+		b.URL = next.URL
+		if d.inImageRow {
+			b.ImageWidth, b.ImageHeight, b.Align = 0, 0, ""
+		} else {
+			b.ImageWidth, b.ImageHeight, b.Align = next.ImageWidth, next.ImageHeight, next.Align
+		}
 		if b.Text() != next.Text() {
 			n := document.Len(next.Text())
 			b.Comments = document.ShiftComments(b.Comments, 0, document.Len(b.Text()), n, n)
 			b.MarkdownEscapes = next.MarkdownEscapes
 			b.Runs = next.Runs
 		}
-		b.Align = next.Align
-		if d.source != "" && strings.HasPrefix(raw, "![") {
-			// Do not carry arbitrary HTML or a change that swallows adjacent prose
-			// into ImportSource. Fall back to the regular serializer in that case.
-			md := d.source[:d.from] + raw + d.source[d.to:]
-			if sameDocumentSemantics(e.Doc, ImportMarkdown(md)) {
-				e.Doc.ImportSource = md
-			}
+		if md := d.patchSource(e.Doc, b, raw); md != "" {
+			e.Doc.ImportSource = md
 		}
 		e.Anchor, e.Caret = l.Start, l.Start
 	})
@@ -220,9 +360,25 @@ func (e *Editor) imageSourceControls() {
 			style.Left(func() float32 { return bounds().X }), style.Top(func() float32 { return bounds().Y }),
 			style.Width(func() float32 { return bounds().W }), style.Height(36), style.Align(style.Center), style.Gap(3), style.Padding(3),
 			style.Radius(10), style.Background(style.Palette.Background), style.BorderWidth(1), style.BorderColor(style.Palette.Border))
-		bar.OnPressOutside(func() { e.closeImageSource(d, false) })
+		editMenuOpen := false
+		ui.Effect(func() {
+			if !c.PopoverMenuOpen() {
+				editMenuOpen = false
+			}
+		})
+		bar.OnPressOutside(func() {
+			if editMenuOpen && c.PopoverMenuOpen() {
+				return
+			}
+			e.closeImageSource(d, false)
+		})
 		bar.Children(func() {
-			in := uimenu.BoundTextInput(value)
+			in := uimenu.BoundTextInputWithMenu(value, func() { editMenuOpen = true })
+			in.OnFocus(func(focused bool) {
+				if focused {
+					editMenuOpen = false
+				}
+			})
 			in.Label(i18n.T("图片源码")).Style(style.Width(0), style.Grow(1), style.MinWidth(0), style.Shrink(1), style.Height(28), style.FontSize(13))
 			in.OnSubmit(apply)
 			in.OnTextKey(func(k ui.TextKey) bool {
@@ -244,6 +400,13 @@ func (e *Editor) imageSourceControls() {
 				}
 				raw := value.Peek()
 				next := parseImageSource(raw)
+				if next != nil {
+					next.ID = d.id
+					next.Indent = d.indent
+					if d.inImageRow {
+						next.ImageWidth, next.ImageHeight, next.Align = 0, 0, ""
+					}
+				}
 				current.Set(next)
 				if invalid := next == nil; invalid != d.invalid {
 					d.invalid = invalid
@@ -252,7 +415,6 @@ func (e *Editor) imageSourceControls() {
 				if next == nil {
 					return
 				}
-				next.ID = d.id
 				// Coalesce partial paths before asking the host to fetch a new image.
 				stop = c.After(180*time.Millisecond, func() {
 					if e.imageSource != d || e.Revision() != d.revision || value.Peek() != raw {
@@ -274,7 +436,16 @@ func (e *Editor) imageSourceControls() {
 			}).Disabled(invalidSource).Hidden(func() bool { return bounds().W < 200 })
 			button("cancel", iconClose, i18n.T("取消"), cancel).Hidden(func() bool { return bounds().W < 138 })
 			button("apply", iconCheck, i18n.T("确定"), apply).Disabled(invalidSource)
-			ui.Text(i18n.T("请输入有效的图片引用")).Style(style.Position(style.Absolute), style.Top(38), style.Left(0), style.MaxLines(1), style.FontSize(12), style.TextColor(style.Palette.Danger), style.Background(style.Palette.Background)).Hidden(func() bool { return !invalidSource() })
+			ui.Text(i18n.T("请输入有效的图片引用")).Style(
+				style.Position(style.Absolute),
+				style.Top(38),
+				style.Left(0),
+				style.MaxWidth(func() float32 { return max(0, bounds().W-2) }),
+				style.MaxLines(1),
+				style.FontSize(12),
+				style.TextColor(style.Palette.Danger),
+				style.Background(style.Palette.Background),
+			).Hidden(func() bool { return !invalidSource() })
 		})
 	})
 }

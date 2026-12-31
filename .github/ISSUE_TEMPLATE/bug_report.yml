@@ -1,0 +1,95 @@
+name: "Bug 反馈 / Bug Report"
+description: "报告程序错误、渲染异常或崩溃问题 / Report a bug, rendering issue, or crash"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽可能清晰地描述异常现象与复现步骤。
+        > **注意**：复现录屏、截图或示例文件不是强制必填项，但**如果因为缺少必要信息导致维护者无法复现，此 Issue 可能会被直接关闭**。
+
+        Thanks for reporting an issue! Please describe the problem and reproduction steps clearly.
+        > **Note**: Screen recordings, screenshots, or sample files are optional, but **if the issue cannot be reproduced due to missing steps or media, it may be closed**.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "问题描述与期望行为 / Problem Description & Expected Behavior"
+      description: "请说明实际发生了什么异常，以及你原本期望的正常表现。/ Describe what actually happened and what you expected instead."
+      placeholder: |
+        实际表现 / Actual:
+        ...
+
+        期望表现 / Expected:
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "复现步骤 / Steps to Reproduce"
+      description: "请按顺序写出触发该问题的最小步骤。/ List the minimal steps to reproduce the issue."
+      placeholder: |
+        1. 打开 ... / Open ...
+        2. 点击或输入 ... / Click or type ...
+        3. 观察到 ... / Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: media
+    attributes:
+      label: "复现录屏、截图或示例文件 / Screen Recording, Screenshots, or Sample Files"
+      description: |
+        强烈建议直接拖拽上传录屏视频（MP4 / MOV / WebM）、GIF 或截图。
+        如需提供 `.md`、`.excalidraw.svg`、`.db.md` 或 `.svg` 文件用于复现（GitHub 不支持直接拖拽 `.svg` 文件），请压缩为 `.zip` 上传，或在下方用代码块粘贴关键内容。
+        **此项非必填，但若仅凭文字无法复现该问题，Issue 可能会被直接关闭。**
+
+        Dragging and dropping a screen recording (MP4 / MOV / WebM), GIF, or screenshot is strongly recommended.
+        To share `.md`, `.excalidraw.svg`, `.db.md`, or `.svg` files (GitHub blocks direct `.svg` uploads), zip them as `.zip` or paste the relevant snippet in a code block below.
+        **Optional, but issues that cannot be reproduced without media or sample files may be closed.**
+      placeholder: "拖拽录屏/截图到此处，或粘贴最小复现内容 / Drag media here or paste minimal reproduction snippet"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: "操作系统 / Operating System"
+      options:
+        - "macOS"
+        - "Windows"
+        - "Linux"
+        - "Android"
+        - "Other / 其他"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "ArcMD 与系统版本 / ArcMD & OS Version"
+      description: "请填写 ArcMD 版本、系统版本与芯片架构（如适用）。/ Include ArcMD version, OS version, and architecture if applicable."
+      placeholder: "ArcMD 1.0.3 / macOS 15.3 (Apple Silicon)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: "补充信息与日志 / Additional Context & Logs"
+      description: "如终端报错、崩溃日志、已启用插件或其他有助于排查的信息。/ Terminal errors, crash logs, enabled plugins, or anything else helpful."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "提交前确认 / Pre-submission Checklist"
+      options:
+        - label: "我已搜索现有 Issues，确认这不是重复问题 / I have searched existing issues to make sure this is not a duplicate."
+          required: true
+        - label: "我已知晓：若缺少必要信息导致维护者无法复现，此 Issue 可能会被关闭 / I understand this issue may be closed if it cannot be reproduced."
+          required: true

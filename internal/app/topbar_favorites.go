@@ -30,6 +30,8 @@ func (a *App) topFavoriteWidth(bar ui.TitleBar) float32 {
 		right = max(right, a.qaTargetWidth(a.windowWidth, 0))
 	case rightPanelComments:
 		right = max(right, a.commentsPanelTargetWidth(a.windowWidth, 0))
+	case rightPanelRightbar:
+		right = max(right, a.rightbarTargetWidth(a.windowWidth, 0, 0))
 	}
 	if a.sideBesideDoc() {
 		right = max(right, a.savedSideWidth()+sideMargin+sideDocGap)

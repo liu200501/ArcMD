@@ -17,6 +17,8 @@ type Palette struct {
 	// Paper is the picture's background, behind pills and inside hollow
 	// markers.
 	Paper string
+	// Transparent omits only the canvas, preserving label and marker backplates.
+	Transparent bool
 	// Node colors a regular node; Container a subgraph or fragment box;
 	// Keyword the fragment's alt/loop tab.
 	NodeFill, NodeBorder           string
@@ -76,7 +78,9 @@ func ExportSVGWith(d Diagram, pal Palette, alt string, renderLabel func(l LabelO
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" width="%.0f" height="%.0f" viewBox="0 0 %.2f %.2f" role="img"%s font-family="%s">`,
 		math.Ceil(float64(w)), math.Ceil(float64(h)), w, h, aria, svgFontStack)
-	fmt.Fprintf(&b, `<rect x="0" y="0" width="%.2f" height="%.2f" fill="%s"/>`, w, h, pal.Paper)
+	if !pal.Transparent {
+		fmt.Fprintf(&b, `<rect x="0" y="0" width="%.2f" height="%.2f" fill="%s"/>`, w, h, pal.Paper)
+	}
 	fmt.Fprintf(&b, `<g transform="translate(%.1f,%.1f)">`, float32(svgPadding), float32(svgPadding))
 	if len(d.Ops) > 0 {
 		writeFlowchart(&b, d.Ops, pal)

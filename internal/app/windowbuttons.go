@@ -84,7 +84,7 @@ func (a *App) mainDocHasFullscreenModal() bool {
 // the main window's caption controls, so Windows 11 Snap Layouts are not
 // surfaced over occluded UI.
 func (a *App) captionBlocked() bool {
-	return a.palette.open || a.newModal.open || a.settingsOpen || a.toolbarModal.open ||
+	return a.palette.open || a.newModal.open || a.settingsOpen || a.telemetry.previewOpen || a.toolbarModal.open ||
 		a.replace.open || a.tagRename.open || a.versions.open || a.cleanupModal.open ||
 		a.updates.window || a.updates.communityOpen || a.updates.sponsorOpen ||
 		a.pdfExport != nil || a.imgExport != nil || a.docxExport != nil ||

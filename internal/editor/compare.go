@@ -291,6 +291,12 @@ func stamp(b *document.Block, id string) *document.Block {
 func (c *comparer) markWhole(b *document.Block, kind ChangeKind) {
 	if b.Kind != "columns" && b.Kind != "column" {
 		c.out.Changes.Blocks = append(c.out.Changes.Blocks, ChangeBlock{BlockID: b.ID, Kind: kind})
+		if b.Kind == "toggle" {
+			for _, child := range b.Children {
+				c.markWhole(child, kind)
+			}
+			return
+		}
 		c.markInside(b, kind)
 		return
 	}
@@ -392,6 +398,16 @@ func (c *comparer) nestedChanged(old, new *document.Block, id string) (b *docume
 		b.ID, b.Folded, b.Comments = id, false, nil
 		b.Children, notes = c.children(old.Children, new.Children, id)
 		return b, mergeNotes(blockNotes(old, new), notes)
+	case "toggle":
+		b, notes = c.text(old, new, id)
+		if len(old.Children) > 0 || len(new.Children) > 0 {
+			var childNotes []string
+			b.Children, childNotes = c.children(old.Children, new.Children, id)
+			notes = mergeNotes(notes, childNotes)
+		} else {
+			b.Children = nil
+		}
+		return b, notes
 	case "database":
 		b, notes = stamp(new.Clone(), id), databaseNotes(old, new)
 	case "text", "raw", "image":
@@ -842,7 +858,7 @@ func comparedFamily(b *document.Block) string {
 		return "diagram"
 	}
 	switch b.Kind {
-	case "code", "image", "table", "math", "columns", "rule", "raw":
+	case "code", "image", "table", "math", "columns", "rule", "raw", "toggle":
 		return b.Kind
 	}
 	return "text"
@@ -1068,11 +1084,11 @@ func (a *pairedBlock) likeness(b *pairedBlock) float32 {
 		return .35
 	case "math", "diagram", "columns":
 		return .35 + .65*a.words.likeness(b.words)
-	case "table", "blockquote", "code":
+	case "table", "blockquote", "code", "toggle":
 		if l := a.words.likeness(b.words); l >= .2 {
 			return l
 		}
-		if family == "code" && (a.Text() == "" || b.Text() == "") {
+		if (family == "code" || family == "toggle") && (a.Text() == "" || b.Text() == "") {
 			return .2 // its first lines, or none any more
 		}
 		return 0

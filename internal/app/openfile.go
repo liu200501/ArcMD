@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 )
 
@@ -96,6 +97,9 @@ func (a *App) openFileFromFolder(file string, folder *externalFolderView, shown 
 	}
 	if !a.showSystemDocument(target, rel, shown...) {
 		return false
+	}
+	if target.IsExternal() {
+		a.telemetryInc(telemetry.FeatWorkspaceOpenExternal)
 	}
 	if a.prefs != nil && a.prefs.ExternalSiblingFolder && target.IsExternal() {
 		if folder == nil || a.externalFolder != folder {

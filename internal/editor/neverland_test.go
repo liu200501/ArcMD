@@ -1722,8 +1722,8 @@ func TestPostMergePR28Remediation(t *testing.T) {
 			t.Fatalf("truncateMapRuns truncated at <kbd>$</kbd>: %+v", kept)
 		}
 		both := []document.Run{{Text: "Ctrl", Style: document.Style{Kbd: true, Annotation: "box"}}}
-		if pad := trailingPadAt(both, 4, 16); pad != 0.4*16 {
-			t.Fatalf("overlapping box+kbd trailingPadAt got %v, want %v", pad, 0.4*16)
+		if gaps := decoratedGaps(both, 16); len(gaps) != 1 || gaps[0] != (textGap{at: 4, pad: 0.4 * 16}) {
+			t.Fatalf("overlapping box+kbd gaps got %v, want one of %v", gaps, 0.4*16)
 		}
 	}
 }

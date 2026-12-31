@@ -385,11 +385,49 @@ func (l *TextLayout) SelectionRects(ranges ...ui.TextInputRange) []ui.Rect {
 	var out []ui.Rect
 	for _, r := range ranges {
 		start, end := min(r.Start, r.End), max(r.Start, r.End)
-		for _, box := range native(l).SelectionVisual(l.runeIndex(start, false), l.runeIndex(end, true), false) {
-			out = append(out, ui.Rect{X: box.X, Y: box.Y, W: box.W, H: box.H})
-		}
+		out = append(out, l.selection(l.runeIndex(start, false), l.runeIndex(end, true))...)
 	}
 	return out
+}
+
+// selection returns the boxes of the runes from start to end, one for every
+// piece of a line.
+func (l *TextLayout) selection(start, end int) []ui.Rect {
+	var out []ui.Rect
+	for _, box := range native(l).SelectionVisual(start, end, false) {
+		if k := len(out) - 1; k >= 0 && out[k].Y == box.Y && l.glyphsMoved(out[k].X+out[k].W, box.X, box.Y) {
+			out[k].W = box.X + box.W - out[k].X
+			continue
+		}
+		out = append(out, ui.Rect{X: box.X, Y: box.Y, W: box.W, H: box.H})
+	}
+	return out
+}
+
+// glyphsMoved reports whether the gap between left and right, on the line at
+// y, only comes from how the character behind it is drawn. Segoe UI Emoji makes
+// a family of several glyphs and moves them to the right, which leaves such a
+// gap in the middle of the text.
+func (l *TextLayout) glyphsMoved(left, right, y float32) bool {
+	nat := native(l)
+	line := nat.Lines[sort.Search(len(nat.Lines)-1, func(i int) bool { return nat.Lines[i].Y >= y })]
+	start, end := -1, -1
+	for _, g := range line.Glyphs {
+		if g.X == right {
+			start = nat.PreviousBoundary(g.Cluster + 1)
+			end = nat.NextBoundary(start)
+			break
+		}
+	}
+	glyphs := 0
+	for _, g := range line.Glyphs {
+		if g.Cluster >= start && g.Cluster < end {
+			glyphs++
+		} else if g.X+g.Advance > left+0.01 && g.X < right-0.01 {
+			return false // Other text stands there.
+		}
+	}
+	return glyphs > 1
 }
 
 // HighlightRects returns selection highlight rectangles for ranges, expanding
@@ -419,10 +457,7 @@ func (l *TextLayout) HighlightRects(ranges ...ui.TextInputRange) []ui.Rect {
 		if rStart >= rEnd {
 			continue
 		}
-		var pieces []ui.Rect
-		for _, box := range nat.SelectionVisual(rStart, rEnd, false) {
-			pieces = append(pieces, ui.Rect{X: box.X, Y: box.Y, W: box.W, H: box.H})
-		}
+		pieces := l.selection(rStart, rEnd)
 		for li := range nat.Lines {
 			line := &nat.Lines[li]
 			if line.End < rStart || line.Start >= rEnd {

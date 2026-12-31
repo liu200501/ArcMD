@@ -183,3 +183,165 @@ func TestSlashMenuInEnglish(t *testing.T) {
 		t.Fatal("English names are searched")
 	}
 }
+
+func TestCodeFenceCompletion(t *testing.T) {
+	e, tt := newTester("")
+	focus(e, tt)
+	for range 3 {
+		tt.Type("`")
+	}
+	if e.complete.open {
+		t.Fatal("bare fence opened a menu")
+	}
+	tt.Type("j")
+	if !tt.HasText("JSON") {
+		t.Fatal("no suggestions for first letter")
+	}
+	tt.Type("a")
+	if !tt.HasText("JavaScript") || !tt.HasText("Java") || tt.HasText("JSON") || e.Text() != "```ja" {
+		t.Fatal("expected just Java and JavaScript", tt.Texts())
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyEnter)
+	b := e.Doc.Blocks[0]
+	if b.Kind != "code" || b.Language != "java" || e.Text() != "" || e.Caret != 0 || e.complete.open {
+		t.Fatalf("after confirmation: %+v, caret=%d", b, e.Caret)
+	}
+	tt.Key(ui.Cmd, ui.KeyZ)
+	if e.Doc.Blocks[0].Kind != "paragraph" || e.Text() != "```ja" || e.Caret != 5 {
+		t.Fatal("one undo should restore the typed prefix", e.Text())
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyZ)
+	tt.Type("class Main {}")
+	if b := e.Doc.Blocks[0]; b.Kind != "code" || b.Language != "java" || b.Text() != "class Main {}" {
+		t.Fatalf("typing after redo: %+v", b)
+	}
+}
+
+func TestCodeFenceTabClickAndCancel(t *testing.T) {
+	t.Run("Tab completes only the name", func(t *testing.T) {
+		e, tt := newTester("中文😀")
+		focus(e, tt)
+		e.SetSelection(e.Len(), e.Len())
+		tt.Key(0, ui.KeyEnter)
+		tt.Type("```py")
+		tt.Key(0, ui.KeyTab)
+		if e.complete.open || e.Text() != "中文😀\n```python" || e.Doc.Blocks[1].Kind != "paragraph" {
+			t.Fatal("Tab", e.Text())
+		}
+		tt.Key(0, ui.KeyEnter)
+		if b := e.Doc.Blocks[1]; b.Kind != "code" || b.Language != "python" {
+			t.Fatal("Enter after Tab", b)
+		}
+	})
+	t.Run("click keeps focus", func(t *testing.T) {
+		e, tt := newTester("")
+		focus(e, tt)
+		tt.Type("```ma")
+		if err := tt.Click("Markdown"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Type("# Hello")
+		if b := e.Doc.Blocks[0]; b.Kind != "code" || b.Language != "markdown" || b.Text() != "# Hello" {
+			t.Fatal("click", b)
+		}
+	})
+	t.Run("Escape preserves custom name", func(t *testing.T) {
+		e, tt := newTester("")
+		focus(e, tt)
+		tt.Type("```ja")
+		rev := e.Revision()
+		tt.Key(0, ui.KeyEscape)
+		if e.complete.open || e.Revision() != rev || e.Text() != "```ja" {
+			t.Fatal("Escape changed the document or left the menu open")
+		}
+		tt.Key(0, ui.KeyEnter)
+		if b := e.Doc.Blocks[0]; b.Kind != "code" || b.Language != "ja" {
+			t.Fatal("custom language", b)
+		}
+	})
+}
+
+func TestCodeFenceLanguageNames(t *testing.T) {
+	for _, tc := range []struct{ query, lang string }{
+		{"JS", "javascript"}, {"c#", "csharp"}, {"mer", "mermaid"}, {"plain", ""}, {"go", "go"},
+	} {
+		e, tt := newTester("")
+		focus(e, tt)
+		typeKeys(tt, "```"+tc.query)
+		if !e.complete.open {
+			t.Errorf("no suggestions for %q", tc.query)
+		}
+		tt.Key(0, ui.KeyEnter)
+		if b := e.Doc.Blocks[0]; b.Kind != "code" || b.Language != tc.lang {
+			t.Errorf("%q produced %s %q", tc.query, b.Kind, b.Language)
+		}
+	}
+}
+
+func TestCodeFenceCompletionBoundaries(t *testing.T) {
+	for _, s := range []string{"例子 ```ja", "    ```ja", "\\`\\`\\`ja", "````ja", "```script"} {
+		e, tt := newTester("")
+		focus(e, tt)
+		typeKeys(tt, s)
+		if e.complete.open {
+			t.Errorf("unexpected menu for %q", s)
+		}
+	}
+	e, tt := newTester("")
+	focus(e, tt)
+	tt.Type("```")
+	tt.Compose("ja", 2)
+	if e.complete.open {
+		t.Fatal("interfered with composition")
+	}
+	tt.Type("ja")
+	if !e.complete.open {
+		t.Fatal("missing suggestions after composition")
+	}
+	tt.Key(0, ui.KeyLeft)
+	if e.complete.open {
+		t.Fatal("menu still open inside the name")
+	}
+	tt.Key(0, ui.KeyRight)
+	tt.Type("de")
+	if e.complete.open {
+		t.Fatal("unknown language should not offer a replacement")
+	}
+	tt.Key(0, ui.KeyEnter)
+	if b := e.Doc.Blocks[0]; b.Kind != "code" || b.Language != "jade" {
+		t.Fatal("lost custom language", b)
+	}
+	tt.Type("```go")
+	if e.complete.open {
+		t.Fatal("menu opened inside a code block")
+	}
+}
+
+func TestCodeFenceCompletionShortWindow(t *testing.T) {
+	e, tt := newTester("")
+	tt.Resize(320, 200)
+	focus(e, tt)
+	tt.Type("```s")
+	tt.Frame()
+	if len(e.complete.items) < 6 {
+		t.Fatal("expected several names and aliases", e.complete.items)
+	}
+	caret, _, _ := e.BoundsForRange(e.Selection().Range)
+	surface, _ := tt.Find("文档")
+	if r, ok := tt.Find(e.complete.items[0].label); !ok || r.Y < surface.Y+caret.Y+caret.H {
+		t.Fatalf("first suggestion overlaps the prefix: %+v, caret %+v", r, caret)
+	}
+	for range len(e.complete.items) - 1 {
+		tt.Key(0, ui.KeyDown)
+	}
+	tt.Frame()
+	last := e.complete.items[len(e.complete.items)-1]
+	if r, ok := tt.Find(last.label); !ok || r.Y < 0 || r.Y+r.H > 200 || r.X+r.W > 320 {
+		t.Fatalf("last language %q is out of view: %+v", last.label, r)
+	}
+	tt.Key(0, ui.KeyEnter)
+	if b := e.Doc.Blocks[0]; b.Language != last.insert || b.Kind != "code" {
+		t.Fatal("selected the wrong language", b)
+	}
+}

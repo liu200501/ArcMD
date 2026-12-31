@@ -442,7 +442,7 @@ func (d *document) saveMerged(text string) error {
 	if view != nil {
 		d.dbView, d.dbDirtySnapshot = view, true
 	} else {
-		d.ed.Engine.ReplaceDocument(doc)
+		replaceDocument(d.ed, doc)
 		d.refreshSourceFromModel()
 	}
 	_ = d.write(false)
@@ -591,10 +591,10 @@ func (a *App) spaceModalWithDismiss(key string, open *bool, dismiss func(), fn f
 	look := a.look
 	base := c.Theme()
 	mt := spaceModalTheme(base, look)
-	shadow := settingsColors(base, look).shadow
+	shadow := a.settingsColors(base, look).shadow
 
 	size := c.Size()
-	const radius float32 = 16
+	radius := a.uiRadius(16)
 	a.dialog(key, open, dismiss, func(backdrop, panel ui.Element) {
 		styleModalBackdrop(backdrop, base, look)
 		panel.Style(s.Padding(20)).Style(s.Gap(12)).Style(s.Radius(radius)).

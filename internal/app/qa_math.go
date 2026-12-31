@@ -317,7 +317,7 @@ func qaMathFallbackCard(src string, pg editor.Page, scale float32) {
 		style.BorderColor(pg.CodeBorder),
 		style.Padding(10, 12),
 	).Children(func() {
-		ui.Text(src).Style(style.Font("monospace"), style.FontSize(12.5*scale), style.LineHeight(1.55), style.TextColor(style.Palette.TextMuted)).Selectable()
+		qaPlainText(src).Style(style.Font("monospace"), style.FontSize(12.5*scale), style.LineHeight(1.55), style.TextColor(style.Palette.TextMuted)).Selectable()
 	})
 }
 
@@ -432,7 +432,7 @@ func (a *App) qaDetailsBlockView(spaceID string, s *qaSession, turn *qaTurn, b *
 					chev = iconChevronDown
 				}
 				ui.Icon(chev).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
-				ui.Text(summaryText).Style(style.FontSize(13.5*a.qaReadingStyle().scale), style.FontWeight(500), style.TextColor(style.Palette.Text), style.Shrink(1), style.MinWidth(0))
+				qaPlainText(summaryText).Style(style.FontSize(13.5*a.qaReadingStyle().scale), style.FontWeight(500), style.TextColor(style.Palette.Text), style.Shrink(1), style.MinWidth(0))
 			})
 			head.OnClick(func() {
 				state.userSet = true
@@ -463,7 +463,7 @@ func (a *App) qaFootnoteDefView(spaceID string, s *qaSession, turn *qaTurn, b *q
 			style.Background(style.Palette.Text.Alpha(0.06)),
 			style.NoShrink(true),
 		).Children(func() {
-			ui.Text(b.label).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
+			qaPlainText(b.label).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
 		})
 		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 			for i := range b.children {

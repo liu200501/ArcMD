@@ -180,6 +180,9 @@ func (e *Editor) compactRect(id string) (ui.Rect, bool) {
 }
 
 func (e *Editor) dragSlotRect(bounds ui.Rect, plan dragPlan) (ui.Rect, float32) {
+	if plan.isTree {
+		return ui.Rect{X: bounds.X + plan.slotX, Y: bounds.Y + plan.slotY, W: max(48, plan.slotW), H: max(24, plan.slotH-8)}, 8
+	}
 	slot := ui.Rect{X: bounds.X + e.padding, Y: bounds.Y + plan.slotY, W: max(48, e.bodyWidth()), H: max(24, plan.slotH-8)}
 	if plan.first == plan.last && plan.first >= 0 && plan.first < len(e.handles) {
 		h := e.handles[plan.first]
@@ -227,6 +230,14 @@ func (c *noteSectionCache) mediumDragHeight(width float32) float32 {
 }
 
 func (e *Editor) dragFloatRect(bounds ui.Rect, plan dragPlan) ui.Rect {
+	if plan.isTree {
+		return ui.Rect{
+			X: bounds.X + plan.dragX - 8,
+			Y: bounds.Y + plan.dragTop - 4 + plan.floatDY,
+			W: max(64, plan.dragW+16),
+			H: max(28, plan.slotH-4),
+		}
+	}
 	h := e.indexedHandle(plan.first)
 	if plan.first == plan.last {
 		if r, ok := e.compactRect(h.id); ok {

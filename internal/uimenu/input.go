@@ -36,8 +36,14 @@ func TextInput(value *string) *ui.TextInputElement {
 }
 
 func BoundTextInput(draft *ui.Signal[string]) *ui.TextInputElement {
+	return BoundTextInputWithMenu(draft, nil)
+}
+
+// BoundTextInputWithMenu attaches the standard editing menu to a text input
+// and runs onMenuOpen whenever that menu opens.
+func BoundTextInputWithMenu(draft *ui.Signal[string], onMenuOpen func()) *ui.TextInputElement {
 	in := ui.TextInput(draft)
-	editMenu(in.Element, nil)
+	editMenu(in.Element, onMenuOpen)
 	return in
 }
 

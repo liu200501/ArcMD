@@ -17,6 +17,8 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/clipper"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/prefs"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
+	"time"
 )
 
 // ResolveConfig resolves ArcMD's ConfigDir and DocumentsDir, honoring the
@@ -156,7 +158,11 @@ func dispatchCLI(args []string, cfg app.Config, stdin io.Reader, stdout, stderr 
 	cmdName, subArgs := restArgs[0], restArgs[1:]
 
 	switch cmdName {
+	case "telemetry":
+		return runTelemetryCLI(subArgs, cfg, stdout, stderr), true
 	case "ask":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		if leadSpace != "" && !hasFlagArg(subArgs, "space") {
 			subArgs = append([]string{"-space", leadSpace}, subArgs...)
 		}
@@ -164,8 +170,12 @@ func dispatchCLI(args []string, cfg app.Config, stdin io.Reader, stdout, stderr 
 	case "mcp":
 		return runMCP(cfg, stdin, stdout, stderr), true
 	case "clipper":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		return runClipperCLI(subArgs, cfg, stdout, stderr), true
 	case "format-guide", "formats":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		if len(subArgs) > 0 && (subArgs[0] == "-h" || subArgs[0] == "--help") {
 			if spec, ok := findCommand("format-guide"); ok {
 				formatCommandHelp(stdout, spec)
@@ -183,10 +193,16 @@ func dispatchCLI(args []string, cfg app.Config, stdin io.Reader, stdout, stderr 
 		fmt.Fprintln(stdout, agentmcp.FormatGuide(topic))
 		return 0, true
 	case "skill":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		return runSkill(subArgs, cfg, stdout, stderr), true
 	case "space":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		return runSpace(subArgs, cfg, stdout, stderr), true
 	case "spaces":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		if len(subArgs) > 0 && isLegacySpaceSubcommand(subArgs[0]) {
 			return runSpace(subArgs, cfg, stdout, stderr), true
 		}
@@ -195,12 +211,20 @@ func dispatchCLI(args []string, cfg app.Config, stdin io.Reader, stdout, stderr 
 		}
 		return runSpace(subArgs, cfg, stdout, stderr), true
 	case "doc", "docs":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		return runDoc(injectLeadingSpaceAfterSub(subArgs, leadSpace), cfg, stdin, stdout, stderr), true
 	case "board", "whiteboard":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		return runBoard(injectLeadingSpaceAfterSub(subArgs, leadSpace), cfg, stdin, stdout, stderr), true
 	case "db", "database":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		return runDB(injectLeadingSpaceAfterSub(subArgs, leadSpace), cfg, stdin, stdout, stderr), true
 	case "shell", "tui", "repl", "-i", "--interactive":
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		for _, a := range subArgs {
 			if a == "-h" || a == "--help" {
 				if spec, ok := findCommand("shell"); ok {
@@ -217,6 +241,8 @@ func dispatchCLI(args []string, cfg app.Config, stdin io.Reader, stdout, stderr 
 	}
 
 	if spec, ok := findCommand(cmdName); ok && spec.Handler != nil {
+		done := startCLITelemetry(cfg, cmdName, subArgs, stderr)
+		defer done()
 		return runRegisteredCommand(spec, subArgs, leadSpace, cfg, stdin, stdout, stderr), true
 	}
 	return 0, false
@@ -256,11 +282,44 @@ func injectLeadingSpaceAfterSub(subArgs []string, leadSpace string) []string {
 func runMCP(cfg app.Config, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	rec, recOK := openCLITelemetry(cfg)
+	if recOK && rec != nil {
+		rec.RecordLaunch("mcp")
+		_ = rec.Save()
+		defer func() {
+			_ = rec.Save()
+			flushCtx, cancel := context.WithTimeout(context.Background(), telemetry.CLIFlushTimeout)
+			defer cancel()
+			_ = rec.FlushUsage(flushCtx, false)
+		}()
+	}
+	if addr := strings.TrimSpace(os.Getenv(agentmcp.EnvLoopbackAddr)); addr != "" {
+		err := agentmcp.ServeLoopbackProxy(ctx, stdin, stdout, addr, os.Getenv(agentmcp.EnvLoopbackToken))
+		if err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintln(stderr, "arcmd mcp:", err)
+			return 1
+		}
+		return 0
+	}
+	var lastFlush time.Time
 	err := agentmcp.Serve(ctx, stdin, stdout, app.Version, func(callCtx context.Context, action string, params json.RawMessage) (any, bool, error) {
-		return app.ExecuteControl(callCtx, cfg, app.ControlRequest{
+		res, live, err := app.ExecuteControl(callCtx, cfg, app.ControlRequest{
 			Action: action,
 			Params: params,
 		})
+		if err == nil && recOK && rec != nil {
+			rec.Inc(telemetry.FeatMCPCall)
+			_ = rec.Save()
+			if lastFlush.IsZero() || time.Since(lastFlush) >= telemetry.MinUploadGap {
+				lastFlush = time.Now()
+				go func() {
+					fCtx, cancel := context.WithTimeout(context.Background(), telemetry.CLIFlushTimeout)
+					defer cancel()
+					_ = rec.FlushUsage(fCtx, false)
+				}()
+			}
+		}
+		return res, live, err
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(stderr, "arcmd mcp:", err)
@@ -273,10 +332,14 @@ func runNativeHost(cfg app.Config, stdin io.Reader, stdout, stderr io.Writer) in
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	err := clipper.Serve(ctx, stdin, stdout, func(callCtx context.Context, action string, params json.RawMessage) (any, bool, error) {
-		return app.ExecuteControl(callCtx, cfg, app.ControlRequest{
+		res, live, err := app.ExecuteControl(callCtx, cfg, app.ControlRequest{
 			Action: action,
 			Params: params,
 		})
+		if err == nil && !live && action == "clip.save" {
+			recordOfflineClipperTelemetry(cfg)
+		}
+		return res, live, err
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(stderr, "arcmd native-host:", err)

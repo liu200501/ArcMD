@@ -25,6 +25,34 @@ const codeCardShowcaseSample = `# Ray.so 代码卡片与折叠交互
 折叠代码块仅收起自身内容，下方的正文段落始终清晰可见。
 `
 
+func openCodeFenceCompletion(t *testing.T, a *App, tt *ui.Tester) {
+	t.Helper()
+	writeElsewhere(t, a, "示例.md", "# 代码示例\n\n示例代码如下。\n")
+	a.open("示例.md")
+	settle(tt)
+	ed := a.doc.ed
+	ed.Focus()
+	ed.SetSelection(ed.Len(), ed.Len())
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Type("```ja")
+	settle(tt)
+	if !tt.HasText("Java") || !tt.HasText("JavaScript") {
+		t.Fatal("missing code fence suggestions")
+	}
+}
+
+func TestCodeFenceCompletionSnapshot(t *testing.T) {
+	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render code fence completion")
+	for _, name := range []string{"light", "dark"} {
+		a, tt := newTestApp(t)
+		tt.Resize(920, 540)
+		tt.SetDark(name == "dark")
+		openCodeFenceCompletion(t, a, tt)
+		savePNG(t, filepath.Join(dir, "code-fence-"+name+".png"), tt)
+	}
+}
+
 func TestCodeCardSnapshot(t *testing.T) {
 	dir := snapshotDir(t, "set ARCMD_SNAPSHOT to render Ray.so code card snapshots")
 

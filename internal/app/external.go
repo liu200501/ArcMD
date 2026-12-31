@@ -246,13 +246,7 @@ func (a *App) cleanupHiddenExternalSpace(sp *space.Space, restorePrevious bool) 
 			_ = a.state.SetActive(prevID)
 		}
 	}
-	if s := a.qa.sessions[sp.ID]; s != nil {
-		if s.cancel != nil {
-			s.cancel()
-		}
-		delete(a.qa.sessions, sp.ID)
-	}
-	delete(a.qa.spaces, sp.ID)
+	a.detachQASpace(sp.ID)
 	delete(a.library.trees, sp.ID)
 	delete(a.library.errs, sp.ID)
 	a.forgetHistorySpace(sp.ID)

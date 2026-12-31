@@ -261,15 +261,7 @@ func (e *Editor) EvictBitmaps() {
 	if e == nil {
 		return
 	}
-	if len(e.images) > 0 {
-		clear(e.images)
-	}
-	for id, cached := range e.cache {
-		if runsReferenceImage(cached.runs, "") {
-			delete(e.cache, id)
-		}
-	}
-	e.deferRowImages(nil)
+	e.RefreshImages()
 	for _, v := range e.pdfs {
 		if v != nil {
 			v.ClearBitmaps()
@@ -283,6 +275,23 @@ func (e *Editor) EvictBitmaps() {
 	for _, section := range e.noteSections {
 		if section.editor != nil {
 			section.editor.EvictBitmaps()
+		}
+	}
+}
+
+// RefreshImages has the page ask for its pictures again: their files may have
+// changed. It need not for embedded PDFs and books, whose files it checks itself.
+func (e *Editor) RefreshImages() {
+	clear(e.images)
+	for id, cached := range e.cache {
+		if runsReferenceImage(cached.runs, "") {
+			delete(e.cache, id)
+		}
+	}
+	e.deferRowImages(nil)
+	for _, section := range e.noteSections {
+		if section.editor != nil {
+			section.editor.RefreshImages()
 		}
 	}
 	e.ready = false
@@ -1010,9 +1019,10 @@ func (e *Editor) paintImage(p *ui.Painter, bounds ui.Rect, row row, t *ui.Theme)
 				src = svg
 				isSVG = true
 			}
-			p.Shadow(r, 8, 0, 2, 10, 0, e.page.ImageShadow)
+			imgRad := e.page.CornerRadius(8)
+			p.Shadow(r, imgRad, 0, 2, 10, 0, e.page.ImageShadow)
 			barBox, viewH, contentH, scrollY, compact := e.imageVScrollFor(row)
-			p.Clip(r, 8, func() {
+			p.Clip(r, imgRad, func() {
 				imgRect := r
 				if compact {
 					imgRect = ui.Rect{X: r.X, Y: r.Y - scrollY, W: r.W, H: contentH}
@@ -1054,14 +1064,15 @@ func (e *Editor) paintImage(p *ui.Painter, bounds ui.Rect, row row, t *ui.Theme)
 				txt.Draw(p, pill.X+10, pill.Y+(pill.H-th)/2, e.page.OnScrim)
 			}
 		} else if f.resource.Loading || f.resource.Deferred {
-			p.Fill(r, e.page.CodeFill, 8)
-			p.Border(r, e.page.CodeBorder, 1, 8)
+			imgRad := e.page.CornerRadius(8)
+			p.Fill(r, e.page.CodeFill, imgRad)
+			p.Border(r, e.page.CodeBorder, 1, imgRad)
 			ic := min(float32(20), min(r.W, r.H)/2)
 			if ic >= 12 {
 				p.Icon(iconImage, ui.Rect{X: r.X + (r.W-ic)/2, Y: r.Y + (r.H-ic)/2, W: ic, H: ic}, e.page.Placeholder)
 			}
 		} else {
-			p.StrokeDashed(r, e.page.Caption, 8, 1)
+			p.StrokeDashed(r, e.page.Caption, e.page.CornerRadius(8), 1)
 			p.Icon(iconImage, ui.Rect{X: r.X + 14, Y: r.Y + 12, W: 16, H: 16}, e.page.Caption)
 			f.title.Draw(p, r.X+36, r.Y+10, t.Text)
 			if f.alt != nil {
@@ -1071,7 +1082,7 @@ func (e *Editor) paintImage(p *ui.Painter, bounds ui.Rect, row row, t *ui.Theme)
 		}
 		selection := e.Selection().Range
 		if !e.printing && e.focused && (selection.Start == selection.End && e.Engine.LeafAt(e.Caret).Block.ID == row.leaf.Block.ID || selection.End > row.leaf.Start && selection.Start <= row.leaf.End) {
-			p.Border(ui.Rect{X: r.X - 3, Y: r.Y - 3, W: r.W + 6, H: r.H + 6}, t.Accent, 2, 10)
+			p.Border(ui.Rect{X: r.X - 3, Y: r.Y - 3, W: r.W + 6, H: r.H + 6}, t.Accent, 2, e.page.CornerRadius(10))
 		}
 	}
 
@@ -1155,7 +1166,7 @@ func (e *Editor) paintFileDropPreview(p *ui.Painter, bounds ui.Rect, t *ui.Theme
 	p.Transform(ui.Rotation(deg).Around(cx, cy), func() {
 		p.Shadow(card, 8, 0, 6, 18, 0, e.page.MathShadow)
 		p.Fill(card, e.page.Popover, 8)
-		p.Border(card, e.page.MathBorder, 1, 8)
+		p.Border(card, e.page.MathBorder, 1, e.page.CornerRadius(8))
 		photo := ui.Rect{X: card.X + 7, Y: card.Y + 7, W: card.W - 14, H: card.H - 24}
 		p.Fill(photo, t.Accent.Alpha(0.11), 4)
 		p.Icon(iconImage, ui.Rect{X: photo.X + (photo.W-20)/2, Y: photo.Y + (photo.H-20)/2, W: 20, H: 20}, t.Accent)
@@ -1166,27 +1177,25 @@ func (e *Editor) paintFileDropPreview(p *ui.Painter, bounds ui.Rect, t *ui.Theme
 
 func (e *Editor) imageControls(surface ui.Element, options *Options) {
 	pictureHoverID := ui.NewSignal("")
-	type pictureRow struct {
-		id                string
-		index, start, end int
-		figure            *imageFigure
-		bounds            ui.Rect
-		readonly          bool
+	type pictureItem struct {
+		id        string
+		hasVisual bool
+		readonly  bool
 	}
 	scrollBucket := ui.NewMemo(func() int {
 		step := max(float32(250), e.viewport*0.5)
 		return int(e.Scroll.Y() / step)
 	})
-	lastRows := make(map[string]pictureRow)
-	rows := func() []pictureRow {
+	lastItems := make(map[string]pictureItem)
+	rows := func() []pictureItem {
 		e.mount.revision.Get()
 		if e.printing || e.staticPreview || (e.dragActive && !e.imgDrag.holding) || !e.hasLayoutImages {
-			clear(lastRows)
+			clear(lastItems)
 			return nil
 		}
 		_ = scrollBucket.Get()
-		return ui.Untrack(func() []pictureRow {
-			var visible []pictureRow
+		return ui.Untrack(func() []pictureItem {
+			var visible []pictureItem
 			overscan := max(float32(250), e.viewport*0.5)
 			scrollY := e.Scroll.Y()
 			draggingID := ""
@@ -1209,47 +1218,81 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 					continue
 				}
 				if keepForDrag {
-					if frozen, ok := lastRows[id]; ok {
+					if frozen, ok := lastItems[id]; ok {
 						visible = append(visible, frozen)
 						addedDrag = true
 						continue
 					}
 					addedDrag = true
 				}
-				visible = append(visible, pictureRow{id, i, row.leaf.Start, row.leaf.End, f, f.bounds, e.ReadOnly})
+				visible = append(visible, pictureItem{id: id, hasVisual: f.resource.HasVisual(), readonly: e.ReadOnly})
 			}
 			if draggingID != "" && !addedDrag {
-				if frozen, ok := lastRows[draggingID]; ok {
+				if frozen, ok := lastItems[draggingID]; ok {
 					visible = append(visible, frozen)
 				} else if idx, ok := e.rowIDs[draggingID]; ok {
 					row := e.indexedRow(idx)
 					if f := row.picture; f != nil && !f.resource.Loading && !f.resource.Deferred {
-						visible = append(visible, pictureRow{draggingID, idx, row.leaf.Start, row.leaf.End, f, f.bounds, e.ReadOnly})
+						visible = append(visible, pictureItem{id: draggingID, hasVisual: f.resource.HasVisual(), readonly: e.ReadOnly})
 					}
 				}
 			}
-			clear(lastRows)
+			clear(lastItems)
 			for _, pr := range visible {
-				lastRows[pr.id] = pr
+				lastItems[pr.id] = pr
 			}
 			return visible
 		})
 	}
-	ui.For(rows, func(r pictureRow) string { return r.id }, func(item pictureRow) {
+	ui.For(rows, func(r pictureItem) string { return r.id }, func(item pictureItem) {
 		c := ui.Current()
-		o := *options
-		row := *e.indexedRow(item.index)
-		f := row.picture
-		id, src := row.leaf.Block.ID, row.leaf.Block.URL
+		id := item.id
 		key := "image:" + id
+		current := func() (*row, *imageFigure) {
+			if idx, ok := e.rowIDs[id]; ok {
+				row := e.indexedRow(idx)
+				if row != nil && row.picture != nil {
+					return row, row.picture
+				}
+			}
+			return nil, nil
+		}
+		bounds := func() ui.Rect {
+			e.mount.revision.Get()
+			if _, f := current(); f != nil {
+				return f.bounds
+			}
+			return ui.Rect{}
+		}
 
-		if !f.resource.HasVisual() {
-			r := f.bounds
-			status := ui.Box().Key(key+":status").Style(style.Position(style.Absolute), style.Left(r.X), style.Top(r.Y)).Style(style.Width(r.W), style.Height(r.H)).
-				Role(ui.RoleImage).Label(i18n.T("无法显示图片：") + f.name + "。" + row.leaf.Block.Text() + "。" + f.resource.Problem.text()).Tooltip(src)
+		if !item.hasVisual {
+			status := ui.Box().Key(key+":status").Style(
+				style.Position(style.Absolute),
+				style.Left(func() float32 { return bounds().X }),
+				style.Top(func() float32 { return bounds().Y }),
+				style.Width(func() float32 { return bounds().W }),
+				style.Height(func() float32 { return bounds().H }),
+			).Role(ui.RoleImage).
+				Label(func() string {
+					e.mount.revision.Get()
+					row, f := current()
+					if row == nil || f == nil {
+						return ""
+					}
+					return i18n.T("无法显示图片：") + f.name + "。" + row.leaf.Block.Text() + "。" + f.resource.Problem.text()
+				}).
+				Tooltip(func() string {
+					e.mount.revision.Get()
+					if row, _ := current(); row != nil {
+						return row.leaf.Block.URL
+					}
+					return ""
+				})
 			status.OnHover(func(in bool) {
 				if in {
-					e.hoverID = row.leaf.Owner
+					if row, _ := current(); row != nil {
+						e.hoverID = e.hoverIDForLeaf(row.leaf)
+					}
 				}
 			})
 			status.OnPointer(func(ev ui.PointerEvent) {
@@ -1277,7 +1320,13 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 					e.Focus()
 				}
 			})
-			glassContextMenu(status, c.Theme(), e.page, func(m *PopupMenu) {
+			GlassContextMenuPage(status, style.Attr{}, func() Page { return e.page }, func() style.Color { return glassMenuColors(ui.Current().Theme(), e.page).accent }, nil, func(m *PopupMenu) {
+				row, f := current()
+				if row == nil || f == nil {
+					return
+				}
+				o := *options
+				src := row.leaf.Block.URL
 				isRemote := !f.resource.Local && isRemoteHTTPImageURL(src)
 				hasTop := false
 				if isRemote && o.ReloadImage != nil {
@@ -1290,6 +1339,12 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 					hasTop = true
 					GlassMenuItem(m, iconImage, i18n.T("重新选择图片…")).OnClick(func() {
 						o.ReplaceImage(id, src)
+					})
+				}
+				if !e.ReadOnly {
+					hasTop = true
+					GlassMenuItem(m, iconCodeXML, i18n.T("编辑图片源码")).OnClick(func() {
+						e.editImageSource(id)
 					})
 				}
 				if src != "" {
@@ -1320,37 +1375,93 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 					})
 				}
 			})
-		}
-		for _, action := range f.actions {
-			b := e.imageButton(key+":"+action.key, action.label, action.bounds)
-			b.OnClick(func() {
-				if action.key == "choose" {
-					o.ReplaceImage(id, src)
-				} else {
-					o.RevealImage(src)
+			type statusChromeKey struct {
+				bounds       ui.Rect
+				src          string
+				problem      ImageProblem
+				local        bool
+				actions      int
+				dark         bool
+				menu, accent style.Color
+				tableLine    style.Color
+				hover        style.Color
+			}
+			ui.DynamicOn(func() statusChromeKey {
+				e.mount.revision.Get()
+				row, f := current()
+				if row == nil || f == nil {
+					return statusChromeKey{dark: e.cacheTheme.Dark, menu: e.page.MenuAccent, accent: e.cacheTheme.Accent, tableLine: e.page.TableLine, hover: e.page.Hover}
+				}
+				return statusChromeKey{
+					bounds:    f.bounds,
+					src:       row.leaf.Block.URL,
+					problem:   f.resource.Problem,
+					local:     f.resource.Local,
+					actions:   len(f.actions),
+					dark:      e.cacheTheme.Dark,
+					menu:      e.page.MenuAccent,
+					accent:    e.cacheTheme.Accent,
+					tableLine: e.page.TableLine,
+					hover:     e.page.Hover,
+				}
+			}, func(statusChromeKey) {
+				row, f := current()
+				if row == nil || f == nil {
+					return
+				}
+				o := *options
+				src := row.leaf.Block.URL
+				for _, action := range f.actions {
+					actKey := action.key
+					b := e.imageButton(key+":"+actKey, action.label, action.bounds)
+					b.OnClick(func() {
+						if actKey == "choose" {
+							o.ReplaceImage(id, src)
+						} else {
+							o.RevealImage(src)
+						}
+					})
+				}
+				look := ImageHUDLookOf(&e.cacheTheme, e.page)
+				y := f.bounds.Y + f.bounds.H - 34
+				if len(f.actions) > 0 {
+					y = f.actions[0].bounds.Y - 32
+				}
+				w := f.bounds.W - 28
+				if !e.ReadOnly {
+					w -= 30
+					btn := ImageHUDButton(key+":source", iconCodeXML, "", look, ImageHUDButtonOpts{Compact: true, Label: i18n.T("编辑图片源码"), Tooltip: i18n.T("编辑图片源码"), KeepFocus: true})
+					btn.Style(style.Position(style.Absolute), style.Width(24), style.Left(f.bounds.X+f.bounds.W-38), style.Top(y))
+					btn.OnClick(func() { e.editImageSource(id) })
+				}
+				if src != "" {
+					imagePathButton(key, src, f.bounds.X+14, y, w, look)
 				}
 			})
-		}
-
-		if !f.resource.HasVisual() {
-			look := ImageHUDLookOf(&e.cacheTheme, e.page)
-			y := f.bounds.Y + f.bounds.H - 38
-			if len(f.actions) > 0 {
-				y = f.actions[0].bounds.Y - 36
-			}
-			w := f.bounds.W - 28
-			if !e.ReadOnly {
-				w -= 34
-				btn := ImageHUDButton(key+":source", iconCodeXML, "", look, ImageHUDButtonOpts{Label: i18n.T("编辑图片源码"), Tooltip: i18n.T("编辑图片源码"), KeepFocus: true})
-				btn.Style(style.Position(style.Absolute), style.Left(f.bounds.X+f.bounds.W-42), style.Top(y))
-				btn.OnClick(func() { e.editImageSource(id) })
-			}
-			imagePathButton(key, src, f.bounds.X+14, y, w, look)
 			return
 		}
-		r := f.bounds
-		picture := ui.Box().Key(key).Style(style.Position(style.Absolute), style.Left(r.X), style.Top(r.Y), style.Cursor(style.CursorPointer)).Style(style.Width(r.W), style.Height(r.H)).
-			Focusable().Role(ui.RoleButton).Label(i18n.T("查看图片：") + f.name).Tooltip(row.leaf.Block.Text())
+		picture := ui.Box().Key(key).Style(
+			style.Position(style.Absolute),
+			style.Left(func() float32 { return bounds().X }),
+			style.Top(func() float32 { return bounds().Y }),
+			style.Width(func() float32 { return bounds().W }),
+			style.Height(func() float32 { return bounds().H }),
+			style.Cursor(style.CursorPointer),
+		).Focusable().Role(ui.RoleButton).
+			Label(func() string {
+				e.mount.revision.Get()
+				if _, f := current(); f != nil {
+					return i18n.T("查看图片：") + f.name
+				}
+				return ""
+			}).
+			Tooltip(func() string {
+				e.mount.revision.Get()
+				if row, _ := current(); row != nil {
+					return row.leaf.Block.Text()
+				}
+				return ""
+			})
 		ui.OnCleanup(func() {
 			if (e.imgDrag.holding || e.imgDrag.active) && e.imgDrag.id == id {
 				e.cancelImageDrag()
@@ -1360,7 +1471,9 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 		ui.Effect(func() {
 			if pictureHover.Get() {
 				pictureHoverID.Set(id)
-				e.hoverID = row.leaf.Owner
+				if row, _ := current(); row != nil {
+					e.hoverID = e.hoverIDForLeaf(row.leaf)
+				}
 			} else if pictureHoverID.Peek() == id {
 				pictureHoverID.Set("")
 			}
@@ -1381,8 +1494,12 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 		})
 
 		open := func() {
+			row, f := current()
+			if row == nil || f == nil {
+				return
+			}
 			e.touch.suppressImageClick = false
-			e.openImageLightbox(id, f.name, f.resource, picture.Bounds(), src, o)
+			e.openImageLightbox(id, f.name, f.resource, picture.Bounds(), row.leaf.Block.URL, *options)
 			e.invalidate()
 		}
 		picture.OnShortcut(0, ui.KeyEnter, open).OnShortcut(0, ui.KeySpace, open)
@@ -1397,7 +1514,7 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 				open()
 				return true
 			}
-			if e.handleImageBoxInput(id, r, ev) {
+			if _, f := current(); f != nil && e.handleImageBoxInput(id, f.bounds, ev) {
 				e.invalidate()
 				return true
 			}
@@ -1433,9 +1550,13 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 				}
 				e.deleteAtomicBlock(id, ev.Key == ui.KeyBackspace)
 			case ui.KeyLeft, ui.KeyUp:
-				e.SetSelection(max(0, row.leaf.Start-1), max(0, row.leaf.Start-1))
+				if row, _ := current(); row != nil {
+					e.SetSelection(max(0, row.leaf.Start-1), max(0, row.leaf.Start-1))
+				}
 			case ui.KeyRight, ui.KeyDown:
-				e.SetSelection(min(e.Len(), row.leaf.End+1), min(e.Len(), row.leaf.End+1))
+				if row, _ := current(); row != nil {
+					e.SetSelection(min(e.Len(), row.leaf.End+1), min(e.Len(), row.leaf.End+1))
+				}
 			default:
 				return false
 			}
@@ -1467,14 +1588,11 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 					return
 				}
 				e.imgDrag.wasActive = false
-				curRow, curFig := row, f
-				if idx, ok := e.rowIDs[id]; ok {
-					curRow = *e.indexedRow(idx)
-					if curRow.picture != nil {
-						curFig = curRow.picture
-					}
+				curRow, curFig := current()
+				if curRow == nil || curFig == nil {
+					return
 				}
-				barBox, _, _, _, compact := e.imageVScrollFor(curRow)
+				barBox, _, _, _, compact := e.imageVScrollFor(*curRow)
 				if compact && pt.X >= barBox.X && pt.X <= barBox.X+barBox.W && pt.Y >= barBox.Y && pt.Y <= barBox.Y+barBox.H {
 					return
 				}
@@ -1513,8 +1631,14 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 				picture.Style(style.Focused(style.BorderWidth(2), style.BorderColor(style.Palette.Accent), style.Radius(8)))
 			}
 		})
-		glassContextMenu(picture, c.Theme(), e.page, func(m *PopupMenu) {
+		GlassContextMenuPage(picture, style.Attr{}, func() Page { return e.page }, func() style.Color { return glassMenuColors(ui.Current().Theme(), e.page).accent }, nil, func(m *PopupMenu) {
+			row, f := current()
+			if row == nil || f == nil {
+				return
+			}
+			o := *options
 			blk := row.leaf.Block
+			src := blk.URL
 			isRemote := !f.resource.Local && isRemoteHTTPImageURL(src)
 			// 1. View & layout.
 			GlassMenuItem(m, iconMaximize, i18n.T("放大查看")).OnClick(func() {
@@ -1801,18 +1925,44 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 		type imageHUDKey struct {
 			dark         bool
 			menu, accent style.Color
+			inImageRow   bool
+			isPic        bool
+			align        string
+			showAlign    bool
+			showZoom     bool
+			expandable   bool
+			compact      bool
+			showExpand   bool
 		}
 		ui.DynamicOn(func() imageHUDKey {
 			e.mount.revision.Get()
-			return imageHUDKey{dark: e.cacheTheme.Dark, menu: e.page.MenuAccent, accent: e.cacheTheme.Accent}
-		}, func(imageHUDKey) {
+			row, f := current()
+			if row == nil || f == nil {
+				return imageHUDKey{dark: e.cacheTheme.Dark, menu: e.page.MenuAccent, accent: e.cacheTheme.Accent}
+			}
+			r := f.bounds
+			blk := row.leaf.Block
+			return imageHUDKey{
+				dark:       e.cacheTheme.Dark,
+				menu:       e.page.MenuAccent,
+				accent:     e.cacheTheme.Accent,
+				inImageRow: f.inImageRow,
+				isPic:      isPictureBlock(blk),
+				align:      blk.Align,
+				showAlign:  !e.ReadOnly && !f.inImageRow && isPictureBlock(blk) && r.W >= 180 && r.H >= 72,
+				showZoom:   r.W >= 72 && r.H >= 52,
+				expandable: f.expandable,
+				compact:    f.compact,
+				showExpand: f.expandable && r.W >= 100 && r.H >= 72,
+			}
+		}, func(hk imageHUDKey) {
 			hudLook := ImageHUDLookOf(&e.cacheTheme, e.page)
 			var hovering []func() bool
 			showOnHover := func(control ui.Element) {
 				over := hoverSignal(control)
 				hovering = append(hovering, func() bool { return over.Get() || control.FocusWithin() })
 				control.Hidden(func() bool {
-					e.mount.revision.Get()
+					r := bounds()
 					if e.imgDrag.active || e.imageResize.id == id {
 						return true
 					}
@@ -1827,11 +1977,15 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 					return true
 				})
 			}
-			if !e.ReadOnly && !f.inImageRow && isPictureBlock(row.leaf.Block) && r.W >= 180 && r.H >= 72 {
+			if hk.showAlign {
 				pill := ImageHUDGroup(key+":align-pill", hudLook).
-					Style(style.Position(style.Absolute), style.Left(r.X+8), style.Top(r.Y+8))
+					Style(
+						style.Position(style.Absolute),
+						style.Left(func() float32 { return bounds().X + 8 }),
+						style.Top(func() float32 { return bounds().Y + 8 }),
+					)
 				showOnHover(pill)
-				curAlign := row.leaf.Block.Align
+				curAlign := hk.align
 				pill.Children(func() {
 					for _, opt := range []struct {
 						key, val, tip string
@@ -1853,13 +2007,20 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 					}
 				})
 			}
-			if r.W >= 72 && r.H >= 52 {
-				right := r.X + r.W - 38
-				if !e.ReadOnly {
-					right -= 26
-				}
+			if hk.showZoom {
 				zoomPill := ImageHUDGroup(key+":zoom-pill", hudLook).
-					Style(style.Position(style.Absolute), style.Left(right), style.Top(r.Y+8))
+					Style(
+						style.Position(style.Absolute),
+						style.Left(func() float32 {
+							r := bounds()
+							right := r.X + r.W - 38
+							if !e.ReadOnly {
+								right -= 26
+							}
+							return right
+						}),
+						style.Top(func() float32 { return bounds().Y + 8 }),
+					)
 				showOnHover(zoomPill)
 				zoomPill.Children(func() {
 					if !e.ReadOnly {
@@ -1871,15 +2032,22 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 					})
 				})
 			}
-			if f.expandable && r.W >= 100 && r.H >= 72 {
+			if hk.showExpand {
 				toggleLabel := i18n.T("展开完整图片")
-				if !f.compact {
+				if !hk.compact {
 					toggleLabel = i18n.T("收起图片")
 				}
 				tw, _ := textlayout.ShapeText(toggleLabel, style.Of(style.Font("system-ui"), style.FontSize(12.5), style.FontWeight(500)), 0).Size()
-				bw := min(r.W-16, max(float32(96), tw+28))
+				expandW := func(r ui.Rect) float32 {
+					return min(r.W-16, max(float32(96), tw+28))
+				}
 				btn := ImageHUDButton(key+":"+"expand", nil, toggleLabel, hudLook, ImageHUDButtonOpts{KeepFocus: true})
-				btn.Style(style.Position(style.Absolute), style.Left(r.X+(r.W-bw)/2), style.Top(r.Y+r.H-36), style.Width(bw)).Hidden(func() bool {
+				btn.Style(
+					style.Position(style.Absolute),
+					style.Left(func() float32 { r := bounds(); return r.X + (r.W-expandW(r))/2 }),
+					style.Top(func() float32 { r := bounds(); return r.Y + r.H - 36 }),
+					style.Width(func() float32 { return expandW(bounds()) }),
+				).Hidden(func() bool {
 					e.mount.revision.Get()
 					return e.imgDrag.active
 				})
@@ -1894,7 +2062,7 @@ func (e *Editor) imageControls(surface ui.Element, options *Options) {
 	ui.For(func() []string {
 		var ids []string
 		for _, row := range rows() {
-			if !row.readonly && row.figure.resource.HasVisual() {
+			if !row.readonly && row.hasVisual {
 				ids = append(ids, row.id)
 			}
 		}

@@ -22,7 +22,8 @@ type Versions struct {
 }
 
 // OpenVersions opens the versions around the commit hash, or without one the
-// last commit and the folder.
+// last commit and the folder. While the changes in the folder are merged with a
+// newer version, that one takes the place of the last commit.
 func OpenVersions(root, hash string) (*Versions, error) {
 	if root == "" {
 		return nil, os.ErrInvalid
@@ -37,7 +38,11 @@ func OpenVersions(root, hash string) (*Versions, error) {
 		if err != nil { // nothing is committed yet
 			return v, nil
 		}
-		c, err := repo.CommitObject(head.Hash())
+		last := head.Hash()
+		if pm, err := LoadPendingMerge(root); err == nil && pm != nil && pm.Uncommitted {
+			last = plumbing.NewHash(pm.RemoteHash)
+		}
+		c, err := repo.CommitObject(last)
 		if err != nil {
 			return nil, err
 		}

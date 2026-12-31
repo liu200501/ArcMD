@@ -255,9 +255,9 @@ func (a *App) trashCardFile(sp *space.Space, rel string) (trashbin.Item, error) 
 	if err != nil {
 		return trashbin.Item{}, err
 	}
-	dest, err := a.trashItemResult(full)
+	// item is the copy in Recently Deleted, so it can be the trash too.
+	dest, err := a.trashItemWithCopy(full, item)
 	if err != nil {
-		_ = a.bin.Forget(item)
 		return trashbin.Item{}, err
 	}
 	a.recordOSTrashPaths(&item, true, dest, "")

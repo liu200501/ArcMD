@@ -138,4 +138,37 @@ func TestTableHeaderColAndStylesDOCXExport(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("default tableStyle and textAlign with explicit overrides", func(t *testing.T) {
+		paraDefault := document.NewBlock("paragraph", "默认两端对齐段落")
+		paraLeft := document.NewBlock("paragraph", "显式左对齐段落")
+		paraLeft.Align = "left"
+		heading := document.NewBlock("heading", "标题")
+		heading.Level = 2
+		tblDefault := makeSampleDocxTable(document.TableStyleDefault, true, false)
+		tblGrid := makeSampleDocxTable(document.TableStyleGrid, true, false)
+		doc := &document.Document{
+			Format:  "arcmd",
+			Version: document.CurrentVersion,
+			Blocks:  []*document.Block{heading, paraDefault, paraLeft, tblDefault, tblGrid},
+		}
+		raw, err := Export(doc, Options{
+			Title:             "Defaults",
+			DefaultTextAlign:  "justify",
+			DefaultTableStyle: document.TableStyleThreeLine,
+		})
+		if err != nil {
+			t.Fatalf("docx.Export: %v", err)
+		}
+		xmlStr := readDocxDocumentXML(t, raw)
+		if got := strings.Count(xmlStr, `<w:jc w:val="both"/>`); got != 1 {
+			t.Fatalf("expected exactly 1 justified paragraph, got %d", got)
+		}
+		if got := strings.Count(xmlStr, `<w:jc w:val="left"/>`); got < 1 {
+			t.Fatalf("expected explicit left paragraph to keep left alignment")
+		}
+		if got := strings.Count(xmlStr, `<w:top w:val="single" w:sz="12"`); got != 1 {
+			t.Fatalf("expected only default table to render as three-line (got %d)", got)
+		}
+	})
 }

@@ -96,7 +96,7 @@ func TestUndoReplaceAfterSavingSource(t *testing.T) {
 
 // Where the source has another text all at once, the caret stays with what is
 // around it.
-func TestFollowRune(t *testing.T) {
+func TestFollowRunes(t *testing.T) {
 	for _, c := range []struct{ was, now string }{
 		{"a|b\nc", "a|b\nxyz"},
 		{"ab\nc|", "ab ab ab\nc|"},
@@ -110,7 +110,7 @@ func TestFollowRune(t *testing.T) {
 	} {
 		off := utf8.RuneCountInString(c.was[:strings.Index(c.was, "|")])
 		text, next := strings.Replace(c.was, "|", "", 1), strings.Replace(c.now, "|", "", 1)
-		got := followRune(text, next, off)
+		got := followRunes(text, next, off)[0]
 		if marked := string([]rune(next)[:got]) + "|" + string([]rune(next)[got:]); marked != c.now {
 			t.Errorf("%q: %q, want %q", c.was, marked, c.now)
 		}

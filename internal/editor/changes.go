@@ -785,7 +785,7 @@ func (e *Editor) paintWholeBlockChangeFills(p *ui.Painter, bounds ui.Rect, rowSl
 		if r.leaf.Block == nil || r.rect.Y+r.rect.H < top || r.rect.Y > bottom {
 			continue
 		}
-		if plan.active && e.isDraggedOwner(r.leaf.Owner, plan) != draggedOnly {
+		if plan.active && e.isDraggedRow(r, plan) != draggedOnly {
 			continue
 		}
 		b := r.leaf.Block
@@ -882,7 +882,7 @@ func (e *Editor) paintChangeLeftBars(p *ui.Painter, bounds ui.Rect, rowSlack flo
 		if d.id == "" || d.rect.Y+d.rect.H < top || d.rect.Y > bottom {
 			continue
 		}
-		if plan.active && e.isDraggedOwner(d.ownerID, plan) != draggedOnly {
+		if plan.active && e.isDraggedDecoration(d, plan) != draggedOnly {
 			continue
 		}
 		ddx, ddy := e.decorationOffset(d)
@@ -944,7 +944,7 @@ func (e *Editor) paintChangeLeftBars(p *ui.Painter, bounds ui.Rect, rowSlack flo
 		if r.leaf.Block == nil || r.rect.Y+r.rect.H < top || r.rect.Y > bottom {
 			continue
 		}
-		if plan.active && e.isDraggedOwner(r.leaf.Owner, plan) != draggedOnly {
+		if plan.active && e.isDraggedRow(r, plan) != draggedOnly {
 			continue
 		}
 		b := r.leaf.Block
@@ -1207,19 +1207,20 @@ type slotSpec struct {
 }
 
 type laidSlot struct {
-	key          string
-	before       string
-	baseH        float32
-	y            float32
-	h            float32
-	beforeHandle int
-	afterHandle  int
-	rowStart     int
-	decStart     int
-	resStart     int
-	foldStart    int
-	outStart     int
-	yApplied     float64
+	key              string
+	before           string
+	baseH            float32
+	y                float32
+	h                float32
+	beforeHandle     int
+	afterHandle      int
+	rowStart         int
+	decStart         int
+	resStart         int
+	foldStart        int
+	outStart         int
+	childHandleStart int
+	yApplied         float64
 }
 
 func sanitizeSlotHeight(h float32) float32 {
@@ -1329,18 +1330,19 @@ func (e *Editor) emitSlotsBefore(groups map[string][]Slot, before string, y *flo
 	for _, sl := range list {
 		h := sl.Height * z
 		e.laidSlots = append(e.laidSlots, laidSlot{
-			key:          sl.Key,
-			before:       before,
-			baseH:        sl.Height,
-			y:            *y,
-			h:            h,
-			beforeHandle: len(e.handles),
-			afterHandle:  len(e.handles) - 1,
-			rowStart:     len(e.rows),
-			decStart:     len(e.decorations),
-			resStart:     len(e.resizers),
-			foldStart:    len(e.foldButtons),
-			outStart:     len(e.outline),
+			key:              sl.Key,
+			before:           before,
+			baseH:            sl.Height,
+			y:                *y,
+			h:                h,
+			beforeHandle:     len(e.handles),
+			afterHandle:      len(e.handles) - 1,
+			rowStart:         len(e.rows),
+			decStart:         len(e.decorations),
+			resStart:         len(e.resizers),
+			foldStart:        len(e.foldButtons),
+			outStart:         len(e.outline),
+			childHandleStart: len(e.childHandles),
 		})
 		*y += h
 	}
@@ -1462,6 +1464,7 @@ func (e *Editor) relayoutSlots(o Options) bool {
 			e.decYOff.addRange(s.decStart, dy)
 			e.decorationSpace.shiftSuffix(s.decStart, dy)
 			e.handleYOff.addRange(s.beforeHandle, dy)
+			e.childHandleYOff.addRange(s.childHandleStart, dy)
 			e.foldYOff.addRange(s.foldStart, dy)
 			e.resizerYOff.addRange(s.resStart, dy)
 			e.outlineYOff.addRange(s.outStart, dy)
@@ -1486,6 +1489,12 @@ func (e *Editor) relayoutSlots(o Options) bool {
 				h := e.indexedHandle(j)
 				h.top += dy
 				h.rect.Y += dy
+			}
+			for j := s.childHandleStart; j < len(e.childHandles); j++ {
+				ch := e.indexedChildHandle(j)
+				ch.top += dy
+				ch.bottom += dy
+				ch.rect.Y += dy
 			}
 			for j := s.resStart; j < len(e.resizers); j++ {
 				rs := e.indexedResizer(j)

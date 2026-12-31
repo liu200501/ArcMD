@@ -293,6 +293,12 @@ func TestWindowCommandsFollowExternalReload(t *testing.T) {
 	a.withDocument(old, a.checkDisk)
 	a.modelChanged()
 	settle(tt)
+	if w.doc != old || w.doc.ed.Text() != "After" {
+		t.Fatal("window does not show the changed file")
+	}
+	a.withDocument(old, a.reload)
+	a.modelChanged()
+	settle(tt)
 	if w.doc == old || w.doc.ed.Text() != "After" {
 		t.Fatal("window did not reload the changed file")
 	}

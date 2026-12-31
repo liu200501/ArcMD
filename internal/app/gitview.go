@@ -10,7 +10,6 @@ import (
 
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
-	"github.com/Ciao1019/ArcMD/internal/merge"
 	"github.com/Ciao1019/ArcMD/internal/spacegit"
 	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	s "github.com/egoist/mygo/style"
@@ -46,6 +45,7 @@ func (a *App) gitView(l *sideLayout, pal gitPalette) {
 	p.events.settle()
 	v.free = ui.NewMemo(func() bool { a.watchModel(); return p.busy == gitIdle && p.pending == nil })
 	v.expanded = ui.NewMemo(func() string { a.watchModel(); return p.expanded })
+	v.fits = ui.NewMemo(func() gitTitleFits { return gitTitleFits{} })
 	ui.OnCleanup(func() {
 		if p.fx == v.fx {
 			p.fx = nil
@@ -877,7 +877,7 @@ func (v *gitView) meta(r func() *gitRow, hides *ui.Memo[bool], dimmed func() flo
 		// does beside the name of a branch in a narrow panel.
 		starts := func() bool {
 			x := r()
-			return x.kind == gitStartRow || x.kind == gitMergeRow && v.below() && v.sideView.slim() || x.tag != "" && v.rowWidth() < 400
+			return x.kind == gitStartRow || x.kind == gitMergeRow && v.rowWidth() < 440 || x.tag != "" && v.rowWidth() < 400
 		}
 		ui.Show(starts, func() {}, func() {
 			ui.Row().Style(s.MinWidth(34), s.PaddingEnd(8), s.Gap(5), s.Align(s.Center)).Children(func() {
@@ -890,7 +890,10 @@ func (v *gitView) meta(r func() *gitRow, hides *ui.Memo[bool], dimmed func() flo
 		ui.Text(func() string {
 			v.minute.Get()
 			x := r()
-			if x.tag != "" && v.rowWidth() < 360 {
+			switch narrow := v.rowWidth() < 360; {
+			case narrow && x.kind == gitMergeRow: // that it is not finished says more
+				return ""
+			case narrow && x.tag != "":
 				return gitDay(x.when, v.a.gitNow())
 			}
 			return gitWhen(x.when, v.a.gitNow())
@@ -1296,17 +1299,7 @@ func (v *gitView) gitFile(rel string, merged, later bool) {
 	}
 	f := sideFile{
 		key: "git-file-" + rel, rel: rel,
-		change: func() sideChange {
-			ch := change()
-			out := sideChange{known: ch.Path != "", added: ch.Added, removed: ch.Removed}
-			switch ch.Status {
-			case spacegit.StatusAdded, spacegit.StatusUntracked:
-				out.status = merge.StatusAdded
-			case spacegit.StatusDeleted:
-				out.status = merge.StatusDeleted
-			}
-			return out
-		},
+		change: func() sideChange { return gitSideChange(change()) },
 		note: func() string {
 			if merged {
 				a.watchModel()
@@ -1314,6 +1307,12 @@ func (v *gitView) gitFile(rel string, merged, later bool) {
 			}
 			change()
 			return a.gitFileFolder(rel, gitEdited(edited, a.gitNow()))
+		},
+		mark: func() string {
+			if merged {
+				return ""
+			}
+			return gitJoinedMark(change())
 		},
 		shown: func() bool { a.watchModel(); return a.reviewing(rel, "") },
 		open:  func() { a.gitReview(rel, "") },
@@ -1489,8 +1488,8 @@ func (v *gitView) commitButton() {
 	t := ui.Untrack(v.c.Theme)
 	look := a.paperLook // as button's
 	look.Dark = t.Dark
-	pal := settingsColors(t, look)
-	const r = float32(8.5)
+	pal := a.settingsColors(t, look)
+	r := pal.rad(8.5)
 	row := ui.Row().Key("git-commit-split").Style(s.Height(30), s.Radius(r), s.NoShrink(true), s.Shadow(s.BoxShadow{Y: 2, Blur: 5, Color: pal.primaryShadow}))
 	row.Draw(func(p *ui.Painter, b ui.Rect) {
 		p.FillGradient(b, ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{{Color: pal.primaryTop}, {Color: pal.primaryBot, At: 1}}}, r)
@@ -1588,7 +1587,13 @@ func (a *App) gitConflictCards() map[string]sideConflict {
 
 func (v *gitView) conflicts(comes func(int) s.Attr) {
 	a, p := v.a, v.p
-	list := ui.ScrollView().Key("git-conflicts").Label(i18n.T("需要你决定")).Style(s.MinHeight(0), s.Grow(1), v.f.settles())
+	list := ui.ScrollView().Key("git-conflicts").Label(func() string {
+		a.watchModel()
+		if len(a.gitConflicts()) == 0 {
+			return i18n.T("没提交的改动")
+		}
+		return i18n.T("需要你决定")
+	}).Style(s.MinHeight(0), s.Grow(1), v.f.settles())
 	at := a.keepsPlace("git-conflicts", list)
 	fadesEdge(list, 0, func() float32 { return at.MaxY() - at.Y() })
 	list.Children(func() {
@@ -1624,17 +1629,9 @@ func (v *gitView) conflicts(comes func(int) s.Attr) {
 					}, func() { a.gitResolve(rel) })
 				})
 			})
-			merged := func() []string {
-				a.watchModel()
-				pm := p.snap.PendingMerge
-				if pm == nil {
-					return nil
-				}
-				return slices.DeleteFunc(slices.Clone(pm.WrittenPaths), func(rel string) bool {
-					return slices.ContainsFunc(pm.Conflicts, func(c spacegit.MergeConflict) bool { return c.Path == rel }) || slices.Contains(pm.Resolved, rel)
-				})
-			}
 			const few = 12
+			v.workFiles(few, comes(2))
+			merged := func() []string { a.watchModel(); return a.gitMergedFiles() }
 			all := func() bool { a.watchModel(); return p.allMerged }
 			ui.Show(func() bool { return len(merged()) > 0 }, func() {
 				v.subhead(i18n.T("已自动合并"), func() string { return fmt.Sprint(len(merged())) }, nil, comes(2))
@@ -1670,12 +1667,22 @@ func (a *App) gitChangedBy(rel string, remote bool) mergeBy {
 	if pm == nil {
 		return mergeBy{}
 	}
+	if remote && pm.IncomingEdited(rel) {
+		return mergeBy{note: i18n.T("合并时在本机改过")}
+	}
 	if i, ok := p.brought[rel]; remote && ok && i < len(p.timeline.Nodes) {
 		n := &p.timeline.Nodes[i]
 		return mergeBy{who: n.Author, when: n.When}
 	}
 	if remote {
 		return mergeBy{who: pm.RemoteAuthor}
+	}
+	if pm.Uncommitted {
+		by := mergeBy{who: i18n.T("没有提交")}
+		if !slices.Contains(pm.WrittenPaths, rel) { // else the time is that of the merge
+			by.when = p.edited[rel]
+		}
+		return by
 	}
 	for _, n := range slices.Backward(p.timeline.Nodes) {
 		if n.Reachable && slices.ContainsFunc(n.Files, func(ch spacegit.FileChange) bool { return ch.Path == rel }) {
@@ -1721,19 +1728,8 @@ func (a *App) gitFootState() gitFoot {
 		return f
 	}
 	switch {
-	case p.snap.PendingMerge != nil && len(p.snap.PendingMerge.Conflicts) > 0:
-		return gitFoot{icon: iconGitMerge, title: i18n.T("正在合并远端的提交"), sub: i18n.T("都决定好以后自动提交"), button: i18n.T("放弃合并"), do: gitDoAbort}
-	case p.snap.PendingMerge != nil && p.failed != nil && p.failed.kind == gitCommitting:
-		f := gitFoot{icon: iconAlert, tone: gitFootFailed, title: i18n.T("合并还没有提交"), sub: i18n.T("决定都还在，没有丢"),
-			button: i18n.T("重试"), do: gitDoFinish, reason: p.failed.why}
-		if p.failed.final {
-			f.sub, f.button, f.do = i18n.T("现在的内容会先存进「最近删除」"), i18n.T("放弃合并"), gitDoAbort
-		}
-		return f
-	case p.snap.PendingMerge != nil && p.busy == gitCommitting:
-		return gitFoot{icon: iconLoader, tone: gitFootBusy, title: i18n.T("正在提交合并…"), sub: i18n.T("都决定好了")}
 	case p.snap.PendingMerge != nil:
-		return gitFoot{icon: iconGitMerge, title: i18n.T("冲突都解决了"), sub: i18n.T("提交以后合并就完成了"), button: gitCommitWord(), do: gitDoFinish}
+		return a.gitMergeFoot()
 	case p.busy == gitPushing || p.busy == gitPulling:
 		f := gitFoot{icon: iconLoader, tone: gitFootBusy, title: i18n.T("正在拉取远端的提交…"), sub: origin}
 		switch {
@@ -1830,6 +1826,7 @@ func (v *gitView) footDo(do int) {
 const (
 	gitBlankNot     = iota // there is one
 	gitBlankStart          // it can have one
+	gitBlankReading        // it has one that is being read
 	gitBlankUnread         // it has one that cannot be read
 	gitBlankOutside        // its files are in several folders
 )
@@ -1845,6 +1842,8 @@ func (v *gitView) blankCard() {
 				return gitBlankOutside
 			case p.loadErr != "":
 				return gitBlankUnread
+			case a.gitLoading():
+				return gitBlankReading
 			}
 			return gitBlankStart
 		}, func(kind int) {
@@ -1858,6 +1857,17 @@ func (v *gitView) blankCard() {
 			ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), v.f.settles(),
 				s.PaddingTop(v.either(64, 0)), s.PaddingRight(v.either(40, 20)), s.PaddingBottom(v.either(26, 0)), s.PaddingLeft(v.either(40, 20)),
 				s.Gap(v.either(6, 4)), s.FontSize(12.5), s.FixedLineHeight(19), s.TextColor(pal.dim)).Children(func() {
+				if kind == gitBlankReading {
+					// It mostly takes no longer than a blink.
+					late := ui.NewSignal(false)
+					stop := v.c.After(400*time.Millisecond, func() { late.Set(true) })
+					ui.OnCleanup(func() { stop() })
+					ui.Show(late.Get, func() {
+						gitSpinner(18, pal.dim).Style(v.fx.comes(0, 140, 0, 0))
+						ui.Text(i18n.T("正在读取…")).Style(v.fx.comes(0, 140, 4, 4))
+					})
+					return
+				}
 				says := func(icon *ui.SVG, title, text string) {
 					ui.Icon(icon).Style(s.FontSize(26))
 					ui.Text(title).Style(s.FontSize(13.5), s.FontWeight(600), s.TextColor(pal.ink), s.MarginTop(8), s.TextAlign(s.Center))
@@ -2001,7 +2011,7 @@ func (a *App) gitBadge() gitBadge {
 		return gitBadge{gitBadgeConflicts, a.gitPanelConflictCount()}
 	case p.busy == gitPushing || p.busy == gitPulling:
 		return gitBadge{kind: gitBadgeBusy}
-	case p.failed != nil:
+	case p.failed != nil, p.snap.PendingMerge != nil:
 		return gitBadge{kind: gitBadgeFailed}
 	case p.snap.IsRepo && len(p.snap.Changes) > 0:
 		return gitBadge{gitBadgeChanges, len(p.snap.Changes)}
@@ -2017,16 +2027,21 @@ func (a *App) gitToolbarTooltip() string {
 	case gitBadgeBusy:
 		tip += " · " + i18n.T("正在推送或拉取")
 	case gitBadgeFailed:
-		switch a.gitPanel.failed.kind {
-		case gitPulling:
+		switch f := a.gitPanel.failed; {
+		case f != nil && f.kind == gitPulling:
 			tip += " · " + i18n.T("拉取失败")
-		case gitPushing:
+		case f != nil && f.kind == gitPushing:
 			tip += " · " + i18n.T("推送失败")
+		case f == nil:
+			tip += " · " + i18n.T("合并还没有完成")
 		default:
 			tip += " · " + i18n.T("合并还没有提交")
 		}
 	case gitBadgeChanges:
 		tip += " · " + gitPlural("%d 个文件有改动", b.count)
+	}
+	if a.gitPanel.snap.PendingMerge != nil && a.gitPanelConflictCount() == 0 && (a.gitPanel.failed != nil || a.gitBadge().kind == gitBadgeBusy) {
+		tip += " · " + i18n.T("合并还没有完成")
 	}
 	return a.withKey(tip, "git")
 }

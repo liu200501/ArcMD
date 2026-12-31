@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -193,6 +195,33 @@ func TestUnusableTypographicStyleFallsBackToSubfamily(t *testing.T) {
 		asset, err := Inspect(withTypographicStyle(t, style))
 		if err != nil || asset.Faces[0].Style != "Regular" {
 			t.Errorf("typographic style %q: faces=%+v err=%v", style, asset.Faces, err)
+		}
+	}
+}
+
+func TestSystemDirsReadsFontconfigAndXDG(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fontconfig folders are only read on Linux")
+	}
+	root := t.TempDir()
+	listed := filepath.Join(root, "listed")
+	shared := filepath.Join(root, "share", "fonts")
+	for _, dir := range []string{listed, shared} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conf := filepath.Join(root, "fonts.conf")
+	xml := "<?xml version=\"1.0\"?><fontconfig><dir>" + listed + "</dir></fontconfig>"
+	if err := os.WriteFile(conf, []byte(xml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FONTCONFIG_FILE", conf)
+	t.Setenv("XDG_DATA_DIRS", filepath.Join(root, "share"))
+	dirs := SystemDirs()
+	for _, want := range []string{listed, shared} {
+		if !slices.Contains(dirs, want) {
+			t.Errorf("%s is missing from %v", want, dirs)
 		}
 	}
 }

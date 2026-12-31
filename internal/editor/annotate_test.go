@@ -1,11 +1,14 @@
 package editor
 
 import (
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/egoist/mygo/style"
 	mystyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -213,6 +216,126 @@ func TestPaddedMarksOpenSpaceAroundText(t *testing.T) {
 	runs[1].Style.Annotation = "wavy"
 	if spans := padAnnotations([]ui.Span{{Text: "abcde"}}, runs, 10); len(spans) != 1 {
 		t.Fatalf("wavy spans = %+v", spans)
+	}
+}
+
+// Several gaps can fall in one span. Each goes to the character before it, which
+// keeps its own style, but never to a line break or inside a tag's pill.
+func TestGapsSpaceTheCharacterBeforeThem(t *testing.T) {
+	b := document.NewBlock("paragraph", "")
+	b.Runs = []document.Run{{Text: "用Go写\n"}, {Text: "框😀", Style: document.Style{Annotation: "box"}}, {Text: "a中 #中文React"}, {Text: "版本"}}
+	tight := mystyle.LetterSpacing(1)
+	pill := mystyle.Of(mystyle.PaddingLeft(4), mystyle.PaddingRight(4))
+	spans := []ui.Span{{Text: "用Go写\n"}, {Text: "框😀a", Style: tight}, {Text: "中 "}, {Text: "#中文React", Style: pill}, {Text: "版本"}}
+	var got []string
+	for _, s := range padBlockSpans(spans, b, textlayout.Font{Size: 16}, true) {
+		got = append(got, fmt.Sprintf("%s %v", s.Text, mystyle.Resolve(s.Style).LetterSpacing()))
+	}
+	// Chinese next to Latin takes 0.125em, and the box 0.4em.
+	want := []string{"用 2", "G 0", "o 2", "写\n 0", "框 1", "😀 7.4", "a 3", "中  0", "#中文Reac 0", "t 2", "版本 0"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+}
+
+// Lines without a blank line between them are one paragraph, however many there
+// are. Laying out a thousand of them once took seconds.
+func TestGapsOfALongParagraphAreQuick(t *testing.T) {
+	b := document.NewBlock("paragraph", strings.Repeat("第3步：已修改module3.go，测试通过3项\n", 2000))
+	start := time.Now()
+	spans := padBlockSpans([]ui.Span{{Text: b.Text()}}, b, textlayout.Font{Size: 16}, true)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("it took %v", took)
+	}
+	spaced := 0
+	for _, s := range spans {
+		if mystyle.Resolve(s.Style).LetterSpacing() == 2 {
+			spaced++
+		}
+	}
+	if spaced != 5*2000 {
+		t.Errorf("%d characters have a gap", spaced)
+	}
+}
+
+// markWidth is how wide a mark on one line is. With Pango, a character that has
+// a gap is a piece of its own.
+func markWidth(e *Editor, r row, run annotationRun) (w float32) {
+	for _, rect := range e.annotationLineRects(r, run, annotationLook{}, r.size) {
+		w += rect.W
+	}
+	return w
+}
+
+// The gap after a mark is not part of it: the mark is as wide as its text,
+// whatever follows.
+func TestMarksEndAtTheirText(t *testing.T) {
+	width := func(mark, text, next string) float32 {
+		doc := New("").Doc
+		doc.Blocks[0].Runs = []document.Run{{Text: "甲"}, {Text: text, Style: document.Style{Annotation: mark}}, {Text: next}}
+		e := FromDocument(doc)
+		e.layout(Options{Width: 800, Theme: ui.LightTheme(), NoVisualAutoSpace: mark == ""})
+		return markWidth(e, e.rows[0], annotationRun{start: 1, end: 1 + document.Len(text)})
+	}
+	pads := map[string]float32{"circle": 4, "box": 6.4}
+	for _, mark := range []string{"wavy", "highlight", "circle", "box"} {
+		for _, text := range [][2]string{{"中文", "乙"}, {"中文", "React"}, {"中文", "\nReact"}, {"中文", ""}, {"中文\n", "React"}} {
+			got, want := width(mark, text[0], text[1]), width("", text[0], text[1])
+			if runtime.GOOS == "linux" && (text[1] == "" || text[1] == "\nReact") {
+				// Pango leaves out half of the gap at the end of a line.
+				want -= pads[mark] / 2
+			}
+			if diff := got - want; diff < -.1 || diff > .1 {
+				t.Errorf("%s on %q is %v wide, want %v", mark, text, got, want)
+			}
+		}
+	}
+}
+
+// Painting keeps the gaps with the paragraph's layout. An edit after a mark
+// opens or closes one, and the mark still ends at its text.
+func TestMarksEndAtTheirTextAfterAnEdit(t *testing.T) {
+	doc := New("").Doc
+	doc.Blocks[0].Runs = []document.Run{{Text: "甲"}, {Text: "中文", Style: document.Style{Annotation: "wavy"}}, {Text: " React"}}
+	e := FromDocument(doc)
+	tt := ui.NewTester(func() { c := ui.Current(); View(e, Options{Width: 800, Theme: c.Theme()}) }, 800, 600)
+	focus(e, tt)
+	width := func() float32 {
+		tt.Frame()
+		r := e.rows[0]
+		return markWidth(e, r, annotationRuns(r.leaf.Block.Runs)[0])
+	}
+	apart := width()
+	e.SetSelection(3, 4)
+	tt.Key(0, ui.KeyBackspace)
+	touching := width()
+	e.Undo()
+	again := width()
+	if text := e.Text(); text != "甲中文 React" || touching < apart-.1 || touching > apart+.1 || again != apart {
+		t.Fatalf("%q: the mark is %v wide, then %v, then %v", text, apart, touching, again)
+	}
+}
+
+// Every keycap and mark needs the gap after it each time it is painted. That
+// once went through the whole paragraph for each of them, in every frame.
+func TestManyMarksInAParagraphPaintQuickly(t *testing.T) {
+	for _, mark := range []document.Style{{Kbd: true}, {Annotation: "line"}} {
+		doc := New("").Doc
+		doc.Blocks[0].Runs = nil
+		for range 1000 {
+			doc.Blocks[0].Runs = append(doc.Blocks[0].Runs, document.Run{Text: "第3步：按"}, document.Run{Text: "F3", Style: mark}, document.Run{Text: "键，已修改module3.go\n"})
+		}
+		e := FromDocument(doc)
+		tt := ui.NewTester(func() { c := ui.Current(); View(e, Options{Width: 800, Theme: c.Theme()}) }, 800, 600)
+		tt.Frame()
+		start := time.Now()
+		for range 10 {
+			e.Scroll.SetY(e.Scroll.Y() + 10)
+			tt.Frame()
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("%+v: ten frames took %v", mark, took)
+		}
 	}
 }
 

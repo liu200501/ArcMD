@@ -3,6 +3,7 @@ package editor
 import (
 	"strings"
 
+	"github.com/Ciao1019/ArcMD/internal/textlayout"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -74,7 +75,7 @@ func tokOr(c, fallback style.Color) style.Color {
 // CodeSpansFor returns syntax-highlighted spans for text in language using pg's
 // CodeTokens palette. Concatenated span text always equals text byte-for-byte.
 func CodeSpansFor(language, text string, pg Page) []ui.Span {
-	return codeSpansFor("", language, text, pg, nil)
+	return textlayout.KeycapSpans(codeSpansFor("", language, text, pg, nil))
 }
 
 // CodeLanguageLabel returns the canonical display label for a fence language
@@ -1604,7 +1605,20 @@ func lexMarkdownLine(line string, pg Page) []ui.Span {
 	return spans
 }
 
-var mermaidKeywords = wordSet("flowchart graph sequenceDiagram stateDiagram timeline erDiagram title section accTitle accDescr state subgraph end direction participant actor autonumber activate deactivate loop alt else opt par and rect Note note left right of over as choice fork join hide empty description PK FK UK TD TB LR RL BT")
+var mermaidKeywords = wordSet("flowchart graph sequenceDiagram stateDiagram timeline erDiagram classDiagram journey C4Context C4Container C4Component C4Dynamic C4Deployment title section accTitle accDescr state subgraph end direction participant actor autonumber activate deactivate loop alt else opt par and rect Note note left right of over as choice fork join hide empty description PK FK UK TD TB LR RL BT class namespace for Person Person_Ext System System_Ext SystemDb SystemDb_Ext SystemQueue SystemQueue_Ext Container Container_Ext ContainerDb ContainerDb_Ext ContainerQueue ContainerQueue_Ext Component Component_Ext ComponentDb ComponentDb_Ext ComponentQueue ComponentQueue_Ext Enterprise_Boundary System_Boundary Container_Boundary Boundary Deployment_Node Node Rel BiRel RelIndex Rel_U Rel_Up Rel_D Rel_Down Rel_L Rel_Left Rel_R Rel_Right Rel_Back UpdateLayoutConfig UpdateElementStyle UpdateRelStyle")
+
+var mermaidLineKeywords = wordSet("radar kanban packet gitGraph mindmap gantt sankey pie quadrantChart xychart axis curve graticule showLegend ticks max min")
+
+var mermaidHyphenKeywords = []string{
+	"stateDiagram-v2",
+	"classDiagram-v2",
+	"xychart-beta",
+	"sankey-beta",
+	"packet-beta",
+	"radar-beta",
+	"x-axis",
+	"y-axis",
+}
 
 func lexMermaidLine(line string, pg Page) []ui.Span {
 	var spans []ui.Span
@@ -1619,7 +1633,14 @@ func lexMermaidLine(line string, pg Page) []ui.Span {
 		}
 	}
 	n := len(line)
+	atLineStart := true
+	lineHead := ""
 	for i := 0; i < n; {
+		if line[i] == ' ' || line[i] == '\t' {
+			emit(line[i:i+1], pg.CodeText)
+			i++
+			continue
+		}
 		if i+1 < n && line[i] == '%' && line[i+1] == '%' {
 			emit(line[i:], pg.Tokens.Comment)
 			break
@@ -1638,16 +1659,37 @@ func lexMermaidLine(line string, pg Page) []ui.Span {
 				j++
 			}
 			emit(line[i:j], pg.Tokens.String)
+			atLineStart = false
 			i = j
 			continue
 		}
-		if strings.HasPrefix(line[i:], "stateDiagram-v2") && (i+15 == n || !isIdentCont(line[i+15])) {
-			emit("stateDiagram-v2", pg.Tokens.Keyword)
-			i += 15
+		// After a line-leading `title`, keep unquoted title words as plain text so
+		// words like "max", "min", "end", or "for" inside titles don't highlight as keywords.
+		if lineHead == "title" {
+			emit(line[i:i+1], pg.CodeText)
+			i++
+			continue
+		}
+		matchedHyphen := false
+		if atLineStart && (i == 0 || (!isIdentCont(line[i-1]) && line[i-1] != '-')) {
+			for _, kw := range mermaidHyphenKeywords {
+				k := len(kw)
+				if strings.HasPrefix(line[i:], kw) && (i+k == n || (!isIdentCont(line[i+k]) && line[i+k] != '-')) {
+					emit(kw, pg.Tokens.Keyword)
+					lineHead = strings.ToLower(kw)
+					atLineStart = false
+					i += k
+					matchedHyphen = true
+					break
+				}
+			}
+		}
+		if matchedHyphen {
 			continue
 		}
 		if strings.HasPrefix(line[i:], "[*]") {
 			emit("[*]", pg.Tokens.Keyword)
+			atLineStart = false
 			i += 3
 			continue
 		}
@@ -1657,7 +1699,25 @@ func lexMermaidLine(line string, pg Page) []ui.Span {
 				j++
 			}
 			tok := line[i:j]
-			if mermaidKeywords[tok] {
+			hyphenLeft := i > 0 && line[i-1] == '-'
+			hyphenRight := j < n && line[j] == '-' && (j+1 == n || (line[j+1] != '-' && line[j+1] != '>'))
+			isKW := false
+			if !hyphenLeft && !hyphenRight {
+				if mermaidKeywords[tok] {
+					isKW = true
+				} else if atLineStart && mermaidLineKeywords[tok] {
+					isKW = true
+				} else if lineHead == "graticule" && (tok == "circle" || tok == "polygon") {
+					isKW = true
+				} else if lineHead == "showlegend" && (tok == "true" || tok == "false") {
+					isKW = true
+				}
+			}
+			if atLineStart {
+				lineHead = strings.ToLower(tok)
+				atLineStart = false
+			}
+			if isKW {
 				emit(tok, pg.Tokens.Keyword)
 			} else {
 				emit(tok, pg.CodeText)
@@ -1673,10 +1733,12 @@ func lexMermaidLine(line string, pg Page) []ui.Span {
 				j++
 			}
 			emit(line[i:j], pg.Tokens.Function)
+			atLineStart = false
 			i = j
 			continue
 		}
 		emit(line[i:i+1], pg.CodeText)
+		atLineStart = false
 		i++
 	}
 	return spans

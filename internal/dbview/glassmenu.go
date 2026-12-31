@@ -193,8 +193,9 @@ func styleDBGlassSurface(panel ui.Element, t *ui.Theme, drawExtra func(*ui.Paint
 		}
 		shadow = t.Text.Alpha(0.16)
 	}
+	panelRad := dbCornerRadius(t, 14)
 	// There may not be room for all the rows.
-	panel.Style(s.Overflow(s.Scroll), s.MinWidth(188), s.Radius(14), s.Padding(6), s.Gap(2), s.Background(s.Transparent),
+	panel.Style(s.Overflow(s.Scroll), s.MinWidth(188), s.Radius(panelRad), s.Padding(6), s.Gap(2), s.Background(s.Transparent),
 		s.BorderWidth(1), ui.BorderGradient(rimGrad),
 		s.Shadow(s.BoxShadow{Y: 14, Blur: 34, Spread: -6, Color: shadow}),
 		ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut}, Colors: true, Opacity: true, Pose: true}),
@@ -208,11 +209,24 @@ func styleDBGlassSurface(panel ui.Element, t *ui.Theme, drawExtra func(*ui.Paint
 					{Color: s.Transparent, At: 0.50},
 					{Color: sheenBot, At: 1},
 				},
-			}, 14)
+			}, panelRad)
 			if drawExtra != nil {
 				drawExtra(p, r)
 			}
 		})
+}
+
+func dbCornerRadius(t *ui.Theme, def float32) float32 {
+	if t == nil || def <= 0 {
+		return def
+	}
+	if t.Radius == 0 {
+		return 0
+	}
+	if t.Radius < 6 {
+		return min(def, t.Radius)
+	}
+	return def
 }
 
 func columnMenuPopup(parts *ui.MenuParts, build func(*columnMenu), place ...ui.Placement) {
@@ -262,6 +276,8 @@ func openColumnMenuPopup(parts *ui.MenuParts, parent *columnMenu, trigger ui.Ele
 			}
 		})
 		pill := new(dbMenuPillState)
+		panelRad := dbCornerRadius(t, 14)
+		rowRad := dbCornerRadius(t, 8)
 		styleDBGlassSurface(panel, t, func(p *ui.Painter, r ui.Rect) {
 			target := dbMenuPillTarget{}
 			panelBox := panel.LayoutBounds()
@@ -270,7 +286,7 @@ func openColumnMenuPopup(parts *ui.MenuParts, parent *columnMenu, trigger ui.Ele
 					rb := row.LayoutBounds()
 					rb.X -= panelBox.X
 					rb.Y -= panelBox.Y
-					target = dbMenuPillTarget{active: true, rowID: i, rect: rb, color: m.colors[i], radius: 8}
+					target = dbMenuPillTarget{active: true, rowID: i, rect: rb, color: m.colors[i], radius: rowRad}
 					break
 				}
 			}
@@ -281,13 +297,13 @@ func openColumnMenuPopup(parts *ui.MenuParts, parent *columnMenu, trigger ui.Ele
 							rb := row.LayoutBounds()
 							rb.X -= panelBox.X
 							rb.Y -= panelBox.Y
-							target = dbMenuPillTarget{active: true, rowID: i, rect: rb, color: uimenu.Highlight(t.Dark).ParentFill, radius: 8}
+							target = dbMenuPillTarget{active: true, rowID: i, rect: rb, color: uimenu.Highlight(t.Dark).ParentFill, radius: rowRad}
 							break
 						}
 					}
 				}
 			}
-			paintDBMenuPill(p, r, 14, pill, target)
+			paintDBMenuPill(p, r, panelRad, pill, target)
 		})
 		build(m)
 	}, place...)
@@ -307,7 +323,8 @@ func (m *columnMenu) row(el ui.Element, it dbMenuItemSpec) ui.Element {
 		hiMuted = hiInk.Alpha(.84)
 		ink = m.pal.Danger
 	}
-	el.Label(it.label).FocusRing(false).Style(s.Height(30), s.NoShrink(true), s.Padding(0, 10), s.Radius(8), s.Align(s.Center), s.Gap(9))
+	rowRad := dbCornerRadius(ui.Current().Theme(), 8)
+	el.Label(it.label).FocusRing(false).Style(s.Height(30), s.NoShrink(true), s.Padding(0, 10), s.Radius(rowRad), s.Align(s.Center), s.Gap(9))
 	active := func() bool { return m.rowActive(el) }
 	if it.disabled {
 		el.Disabled(true).Style(s.TextColor(muted))

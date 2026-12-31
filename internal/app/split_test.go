@@ -205,7 +205,12 @@ func TestSplitSessionAndConflict(t *testing.T) {
 	}
 	a.useDisk()
 	tt.Frame()
-	if s.panes[0].doc == left || !strings.Contains(s.panes[0].doc.ed.Text(), "disk version") {
+	if s.panes[0].doc != left || left.conflict || !strings.Contains(left.ed.Text(), "disk version") {
+		t.Fatal("the pane does not show the file")
+	}
+	a.reload()
+	tt.Frame()
+	if s.panes[0].doc == left || s.panes[0].doc != a.doc || !strings.Contains(a.doc.ed.Text(), "disk version") {
 		t.Fatal("replacement did not reach pane")
 	}
 }
@@ -464,7 +469,8 @@ func TestSplitClosePinnedAndBackgroundReload(t *testing.T) {
 	if a.split != nil || a.isOpen(sp, "Left.arcmd") {
 		t.Fatal("close pinned left cached editor open")
 	}
-	// Reopening a file held by another space's group shares its reloaded editor.
+	// Reopening a file held by another space's group shares its editor, which
+	// shows what the file says by then.
 	a.openSplit(sp, "Left.arcmd", false, false)
 	original := a.doc
 	other := a.state.Add("Other", t.TempDir())
@@ -476,8 +482,11 @@ func TestSplitClosePinnedAndBackgroundReload(t *testing.T) {
 		t.Fatal("open")
 	}
 	group := a.session(sp.ID).split
-	if a.doc == original || group.panes[1].doc != a.doc {
+	if a.doc != original || group.panes[1].doc != a.doc {
 		t.Fatal("reload created two document instances")
+	}
+	if got := a.doc.text(); !strings.Contains(got, "Changed externally") {
+		t.Fatalf("it still shows %q", got)
 	}
 }
 

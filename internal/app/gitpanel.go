@@ -17,11 +17,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Ciao1019/ArcMD/internal/comments"
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/spacegit"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/trashbin"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
@@ -77,6 +77,7 @@ type gitPending struct {
 	*spacegit.PendingMerge
 	Since time.Time
 	Count int // the commits it brings
+	Files int // the files with changes that are not committed
 	// Places counts where the user has to decide in each file.
 	Places map[string]int
 	Gone   map[string]bool // the files to decide about that the folder no longer has
@@ -118,6 +119,21 @@ type gitDraft struct {
 	note      bool
 }
 
+// gitCached holds the last verified state of a repository so switching back to
+// its space renders without flashing while a fresh read checks the disk.
+type gitCached struct {
+	snap     spacegit.RepoSnapshot
+	edited   map[string]time.Time
+	timeline spacegit.Timeline
+	branch   string
+	origin   string
+	author   string
+	pending  *gitPending
+	log      []spacegit.Activity
+	limit    int
+	whole    bool
+}
+
 type gitPanelState struct {
 	open     bool
 	activity bool // shows what happened instead of the versions
@@ -132,12 +148,15 @@ type gitPanelState struct {
 	moving  string // the space whose folder is copied into the main one
 
 	// The cards tell about snap; edited is when its files were written, and
-	// changeAt where each is among its changes.
+	// changeAt where each is among its changes. cached says that the shown
+	// state came from cache and has not been verified against disk yet.
 	snap     spacegit.RepoSnapshot
 	edited   map[string]time.Time
 	changeAt map[string]int
 	loadErr  string
 	planned  string // the address of the remote that is set before Git is on
+	cache    map[string]gitCached
+	cached   bool
 
 	// The timelines tell about these. They run ahead of the cards while a
 	// pull brings its commits in one after another.
@@ -175,6 +194,8 @@ type gitPanelState struct {
 	// awayPins are the pins of each space that are known to be in another
 	// version of it only.
 	awayPins map[string]string
+	// follows is the repository whose documents follow what just changed it.
+	follows string
 
 	// reads numbers what is read from the repository. reading is the one on
 	// its way, 0 without one, and again says to read once more after it, whole
@@ -279,6 +300,9 @@ type gitData struct {
 func readGit(root string, limit int) gitData {
 	var d gitData
 	d.snap, d.err = spacegit.Status(root)
+	if pm := d.snap.PendingMerge; pm != nil && pm.Undone {
+		pm.Conflicts, pm.Resolved = nil, nil // the files are not what they were about any more
+	}
 	if d.err != nil || !d.snap.IsRepo || limit == 0 {
 		return d
 	}
@@ -293,6 +317,15 @@ func readGit(root string, limit int) gitData {
 	if pm := d.snap.PendingMerge; pm != nil {
 		d.pending = &gitPending{PendingMerge: pm, Since: spacegit.MergeSince(root)}
 		d.pending.Count, _ = spacegit.CommitsAfter(root, pm.LocalHash, pm.RemoteHash)
+		if pm.Merged {
+			d.pending.Count-- // the merge itself
+		}
+		d.pending.Files = len(d.snap.Changes)
+		for _, cf := range pm.Conflicts {
+			if !slices.ContainsFunc(d.snap.Changes, func(ch spacegit.FileChange) bool { return ch.Path == cf.Path }) {
+				d.pending.Files++
+			}
+		}
 		d.pending.Places, d.pending.Gone = countPlaces(pm.Conflicts), map[string]bool{}
 		for _, cf := range pm.Conflicts {
 			if full, err := vault.Resolve(root, cf.Path); err == nil {
@@ -319,6 +352,7 @@ func (p *gitPanelState) ensure() {
 	}
 	if p.drafts == nil {
 		p.drafts, p.checked = map[string]gitDraft{}, map[string]time.Time{}
+		p.cache = map[string]gitCached{}
 		p.running, p.missed, p.awayPins = map[string]int{}, map[string][]string{}, map[string]string{}
 		p.away = map[string]gitAway{}
 	}
@@ -337,12 +371,18 @@ func (a *App) gitShowCards(d gitData) {
 	p.loadErr = ""
 	if d.err != nil {
 		p.loadErr = gitWhy(d.err)
-		if !d.whole && (p.snap.IsRepo || !d.snap.IsRepo) && !errors.Is(d.err, spacegit.ErrFilters) {
+		var switched *spacegit.MergeBranchError
+		if errors.As(d.err, &switched) {
+			p.pending = nil // stale controls would act on the wrong branch
+		} else if !d.whole && (p.snap.IsRepo || !d.snap.IsRepo) && !errors.Is(d.err, spacegit.ErrFilters) {
 			a.modelChanged()
 			return
 		}
 	}
 	p.snap, p.edited = d.snap, d.edited
+	if n := a.mergeNote; n != nil && n.source == mergeGit && p.snap.PendingMerge == nil {
+		a.mergeNote = nil // the next pull has nothing to do with it
+	}
 	if p.snap.PendingMerge == nil && p.failed != nil && p.failed.kind == gitCommitting {
 		p.failed = nil // another program has ended the merge
 	}
@@ -368,8 +408,10 @@ func (a *App) gitShowRows(d gitData, cue gitCue) {
 	p.brought = nil
 	if p.pending != nil {
 		p.brought = map[string]int{}
+		pm := d.snap.PendingMerge
 		for i, n := range p.timeline.Nodes {
-			if n.Incoming {
+			// A commit that merges both sides was made here.
+			if n.Incoming && !(pm != nil && pm.Merged && n.Hash == pm.RemoteHash) {
 				for _, ch := range n.Files {
 					p.brought[ch.Path] = i
 				}
@@ -397,26 +439,161 @@ func (a *App) gitRows(cue gitCue) {
 	a.modelChanged()
 }
 
+// gitLoading reports whether the current repository exists on disk and is
+// still being read for the first time without cached data or an error yet.
+func (a *App) gitLoading() bool {
+	p := &a.gitPanel
+	return p.reading != 0 && !p.snap.IsRepo && p.loadErr == ""
+}
+
+func gitSamePending(a, b *spacegit.PendingMerge) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.LocalHash == b.LocalHash && a.RemoteHash == b.RemoteHash && len(a.Conflicts) == len(b.Conflicts)
+}
+
+func gitSameHead(a, b spacegit.RepoSnapshot) bool {
+	return a.HasHead == b.HasHead && a.HeadHash == b.HeadHash && a.Branch == b.Branch &&
+		a.Detached == b.Detached && a.RemoteName == b.RemoteName && gitSamePending(a.PendingMerge, b.PendingMerge)
+}
+
+func (a *App) gitSaveCache(root string) {
+	p := &a.gitPanel
+	if root == "" {
+		return
+	}
+	if !p.snap.IsRepo || p.loadErr != "" {
+		delete(p.cache, root)
+		return
+	}
+	if p.cached {
+		return
+	}
+	if p.cache == nil {
+		p.cache = map[string]gitCached{}
+	}
+	entry := gitCached{
+		snap:   p.snap,
+		edited: p.edited,
+		limit:  max(gitPage, p.limit),
+	}
+	if p.commits != nil && p.commits.filled {
+		entry.timeline = p.timeline
+		entry.branch = p.branch
+		entry.origin = p.origin
+		entry.author = p.author
+		entry.pending = p.pending
+		entry.log = p.log
+		entry.whole = true
+	} else if prev, ok := p.cache[root]; ok && prev.whole && gitSameHead(prev.snap, p.snap) {
+		entry.timeline = prev.timeline
+		entry.branch = prev.branch
+		entry.origin = prev.origin
+		entry.author = prev.author
+		entry.pending = prev.pending
+		entry.log = prev.log
+		entry.limit = prev.limit
+		entry.whole = true
+	}
+	p.cache[root] = entry
+}
+
+func (a *App) gitCacheData(root string, d gitData, limit int) {
+	p := &a.gitPanel
+	if root == "" {
+		return
+	}
+	if d.err != nil || !d.snap.IsRepo {
+		delete(p.cache, root)
+		return
+	}
+	if p.cache == nil {
+		p.cache = map[string]gitCached{}
+	}
+	entry := gitCached{
+		snap:   d.snap,
+		edited: d.edited,
+		limit:  max(gitPage, limit),
+	}
+	if d.whole {
+		entry.timeline = d.timeline
+		entry.branch = d.snap.Branch
+		entry.origin = d.snap.RemoteName
+		entry.author = d.author
+		entry.pending = d.pending
+		entry.log = d.log
+		entry.whole = true
+	}
+	p.cache[root] = entry
+}
+
+func (a *App) gitRestoreCache(c gitCached) {
+	p := &a.gitPanel
+	p.snap, p.edited = c.snap, c.edited
+	p.changeAt = make(map[string]int, len(p.snap.Changes))
+	for i, ch := range p.snap.Changes {
+		p.changeAt[ch.Path] = i
+	}
+	if c.limit > gitPage {
+		p.limit = c.limit
+	}
+	p.cached = true
+	if !p.open || !c.whole {
+		return
+	}
+	p.timeline, p.branch, p.origin, p.log, p.author, p.pending = c.timeline, c.branch, c.origin, c.log, c.author, c.pending
+	p.brought = nil
+	if p.pending != nil {
+		p.brought = map[string]int{}
+		for i, n := range p.timeline.Nodes {
+			if n.Incoming {
+				for _, ch := range n.Files {
+					p.brought[ch.Path] = i
+				}
+			}
+		}
+	}
+	p.commits.update(nil, a.gitCommitRows(), gitCue{quiet: true})
+	p.events.update(nil, a.gitEventRows(), gitCue{quiet: true})
+}
+
+func (a *App) gitClearShown() {
+	p := &a.gitPanel
+	p.cached = false
+	p.snap, p.edited, p.changeAt, p.loadErr = spacegit.RepoSnapshot{}, nil, nil, ""
+	p.timeline, p.branch, p.origin, p.author, p.pending, p.brought, p.log = spacegit.Timeline{}, "", "", "", nil, nil, nil
+	p.commits, p.events = newGitList(false), newGitList(true)
+	p.sides, p.expanded, p.allFiles, p.allMerged = map[string]gitSide{}, "", false, false
+	p.branchOpen, p.branchName, p.question = false, "", nil
+}
+
 // leaveGitRoot forgets the repository that the panel has shown. A push or a pull
 // goes on, and shows again when the user comes back.
 func (a *App) leaveGitRoot(next string) {
 	p := &a.gitPanel
 	p.ensure()
+	prevRoot := p.repoRoot
 	switch {
 	case p.cancelOp == nil:
-	case p.repoRoot != next:
-		p.away[p.repoRoot] = gitAway{p.busy, p.op, p.cancelOp}
+	case prevRoot != next:
+		p.away[prevRoot] = gitAway{p.busy, p.op, p.cancelOp}
 	default:
 		p.cancelOp()
 	}
 	if p.stopCheck != nil {
 		p.stopCheck()
 	}
-	if p.repoRoot != "" {
-		p.drafts[p.repoRoot] = gitDraft{p.commitMsg, p.commitBody, p.noteOpen}
+	if prevRoot != "" {
+		p.drafts[prevRoot] = gitDraft{p.commitMsg, p.commitBody, p.noteOpen}
+	}
+	if prevRoot != "" && prevRoot != next {
+		a.gitSaveCache(prevRoot)
+	} else if prevRoot == next && next != "" {
+		delete(p.cache, next)
 	}
 	var leaving []func()
-	if p.repoRoot != next {
+	if prevRoot != next {
 		a.closeGitToast() // its button is about what was left
 		leaving = p.leaving
 	}
@@ -424,10 +601,8 @@ func (a *App) leaveGitRoot(next string) {
 	draft := p.drafts[next]
 	p.repoRoot = next
 	p.commitMsg, p.commitBody, p.noteOpen = draft.msg, draft.body, draft.note
-	p.snap, p.edited, p.changeAt, p.loadErr = spacegit.RepoSnapshot{}, nil, nil, ""
-	p.timeline, p.branch, p.pending, p.brought, p.log = spacegit.Timeline{}, "", nil, nil, nil
-	p.commits, p.events = newGitList(false), newGitList(true)
-	p.sides, p.limit, p.expanded, p.allFiles, p.allMerged = map[string]gitSide{}, gitPage, "", false, false
+	a.gitClearShown()
+	p.limit = gitPage
 	p.busy, p.op, p.failed, p.cancelOp, p.canceled, p.stopCheck = gitIdle, nil, nil, nil, false, nil
 	if p.left = p.running[next] > 0; p.left {
 		p.busy = gitWorking
@@ -439,7 +614,15 @@ func (a *App) leaveGitRoot(next string) {
 	p.opID++
 	p.reading, p.again, p.whole = 0, false, false
 	p.stale, p.look, p.after = time.Time{}, p.open, nil
-	p.branchOpen, p.branchName, p.question = false, "", nil
+	if prevRoot != next && next != "" {
+		if c, ok := p.cache[next]; ok {
+			if !spacegit.IsRepo(next) {
+				delete(p.cache, next)
+			} else if !p.open || c.whole {
+				a.gitRestoreCache(c)
+			}
+		}
+	}
 	for _, fn := range leaving {
 		fn()
 	}
@@ -465,13 +648,10 @@ func (a *App) gitPanelConflictCount() int {
 }
 
 func (a *App) toggleGitPanel() {
-	switch {
-	case a.gitRoot() == "" && a.state.ActiveSpace() == nil:
-	case a.gitPanel.open && !a.focus && !a.library.open:
-		a.closeGitPanel()
-	default:
-		a.openGitPanel()
+	if a.gitRoot() == "" && a.state.ActiveSpace() == nil {
+		return
 	}
+	a.toggleRightbarTab("git")
 }
 
 func (a *App) openGitPanel() {
@@ -513,14 +693,14 @@ func (a *App) gitCommand(do func()) {
 	if a.focus || a.library.open {
 		a.openGitPanel()
 	}
-	if p.open && p.commits != nil && p.commits.filled {
+	if p.open && p.commits != nil && p.commits.filled && !p.cached {
 		do()
 		return
 	}
 	p.after = do
 	a.openGitPanel()
 	// Right after another space came, its repository is still being read.
-	if p.after != nil && (p.commits.filled || !p.snap.IsRepo && p.reading == 0) {
+	if p.after != nil && (p.commits.filled && !p.cached || !p.snap.IsRepo && p.reading == 0) {
 		p.after = nil
 		do()
 	}
@@ -578,6 +758,7 @@ func (a *App) refreshGitState(whole bool) {
 		a.leaveGitRoot(root)
 	}
 	if root == "" || !spacegit.IsRepo(root) {
+		delete(p.cache, root)
 		if p.snap.IsRepo {
 			a.leaveGitRoot(root)
 		}
@@ -601,6 +782,9 @@ func (a *App) refreshGitState(whole bool) {
 	p.reads++
 	n := p.reads
 	p.reading = n
+	if a.gitLoading() {
+		a.modelChanged()
+	}
 	gitDo(a, func() gitData { return readGit(root, limit) }, func(d gitData) {
 		if p.reading != n {
 			return // an operation changed the repository since
@@ -611,7 +795,23 @@ func (a *App) refreshGitState(whole bool) {
 			p.again, p.whole = false, false
 			defer a.refreshGitState(whole)
 		}
-		if d.err == nil {
+		switch {
+		case d.err != nil:
+			delete(p.cache, root)
+			if p.cached {
+				a.gitClearShown()
+			}
+		case !d.snap.IsRepo:
+			delete(p.cache, root)
+			a.gitClearShown()
+			p.after = nil
+			p.planned = a.gitPlannedRemote(root)
+			a.modelChanged()
+			return
+		default:
+			if d.whole || !p.commits.filled {
+				p.cached = false
+			}
 			a.applyGitSpacesManifest(root)
 		}
 		if d.whole && !p.commits.filled {
@@ -687,7 +887,7 @@ func (a *App) gitCheckRemote() {
 func (a *App) gitReady() bool {
 	p := &a.gitPanel
 	root := a.gitRoot()
-	return root != "" && root == p.repoRoot && p.snap.IsRepo && (p.busy == gitIdle || p.busy == gitReading) && p.rested == nil
+	return root != "" && root == p.repoRoot && p.snap.IsRepo && !p.cached && (p.busy == gitIdle || p.busy == gitReading) && p.rested == nil
 }
 
 // gitRun changes the repository in the background. The panel is busy with
@@ -735,6 +935,7 @@ func gitRun[T any](a *App, kind gitBusy, work func(ctx context.Context, root str
 					a.sideRefocus(kind)
 				}
 			} else {
+				a.gitCacheData(root, data, limit)
 				a.gitBack(root)
 				for _, tell := range away {
 					tell(res)
@@ -1027,6 +1228,7 @@ func gitWhy(err error) string {
 func gitKnown(err error) string {
 	way, name := new(spacegit.InTheWayError), new(spacegit.NameError)
 	taken, open := new(spacegit.BranchTakenError), new(spacegit.BranchOpenError)
+	branch, staged := new(spacegit.MergeBranchError), new(spacegit.StagedFileError)
 	keep := new(gitKeepError)
 	switch {
 	case errors.As(err, &keep) && trashbin.TooLarge(err):
@@ -1046,6 +1248,10 @@ func gitKnown(err error) string {
 		return fmt.Sprintf(i18n.T("那个版本里有一个文件叫「%s」，这台电脑不能用这样的名字。请先在别的电脑上给它改名。"), name.Path)
 	case errors.As(err, &taken):
 		return fmt.Sprintf(i18n.T("已经有分支「%s」，不能再用这个名字。"), taken.Name)
+	case errors.As(err, &branch):
+		return fmt.Sprintf(i18n.T("拉取开始后切换了分支。请用原来的 Git 程序切回「%s」，再继续。"), branch.Name)
+	case errors.As(err, &staged):
+		return fmt.Sprintf(i18n.T("「%s」的暂存版本与文件内容不同。请先用其他 Git 程序处理暂存的改动，再拉取。"), staged.Path)
 	case errors.Is(err, spacegit.ErrUnfinished):
 		return i18n.T("另一个 Git 程序在这个文件夹里还有没做完的操作，例如合并。请先在那个程序里完成或取消。")
 	case errors.Is(err, spacegit.ErrBranchMoved):
@@ -1317,6 +1523,7 @@ func (a *App) gitCommit(title, body string, done, left func(node spacegit.Commit
 		a.gitEnd(d, gitCue{})
 		switch {
 		case r.err == nil:
+			a.telemetryInc(telemetry.FeatGitCommit)
 			done(r.node)
 		case errors.Is(r.err, spacegit.ErrNothingToCommit):
 			a.gitToast(i18n.T("没有要提交的改动"), "", "", nil)
@@ -1328,6 +1535,7 @@ func (a *App) gitCommit(title, body string, done, left func(node spacegit.Commit
 	}, func(r result) {
 		switch {
 		case r.err == nil:
+			a.telemetryInc(telemetry.FeatGitCommit)
 			left(r.node)
 		case !errors.Is(r.err, spacegit.ErrNothingToCommit):
 			a.notify("「%s」提交失败。%v", a.gitNameOf(root), why(r.err))
@@ -1371,6 +1579,10 @@ func (a *App) gitSubmitCommit() {
 func (a *App) gitFinishMerge() {
 	p := &a.gitPanel
 	if !a.gitReady() || a.gitPanelConflictCount() > 0 || p.snap.PendingMerge == nil {
+		return
+	}
+	if a.gitWorkMerge() != nil {
+		a.gitFinishPull()
 		return
 	}
 	n, by := 0, ""
@@ -1468,6 +1680,8 @@ func (a *App) gitStartPush(committed bool) {
 		a.openGitRemoteModal()
 		return
 	}
+	a.recordCrashOp(telemetry.OpStartSync)
+	a.telemetryInc(telemetry.FeatGitSync)
 	cfg, start, act := a.loadGitRemoteConfig(), a.gitClockNow(), a.gitPushAct()
 	p.op = &gitOp{act}
 	a.gitRows(gitCue{})
@@ -1504,7 +1718,8 @@ func (a *App) gitStartPush(committed bool) {
 }
 
 // gitPull brings in what the remote has: its commits come in one after
-// another, then the merge when this machine has commits of its own.
+// another, then the merge when this machine has commits of its own. Changes
+// that are not committed stay that way (see gitpull.go).
 func (a *App) gitPull() {
 	p := &a.gitPanel
 	root := a.gitRoot()
@@ -1518,14 +1733,9 @@ func (a *App) gitPull() {
 	if !a.flushGitSpaces() {
 		return
 	}
-	ask := func(n int) {
-		a.gitAskCommit(n, i18n.T("拉取会更新文件夹里的文档，要先把现在的内容提交下来。"), i18n.T("提交并拉取"), ui.Element{}, a.gitPull)
-	}
-	if n := len(p.snap.Changes); n > 0 {
-		ask(n)
-		return
-	}
-	cfg, start := a.loadGitRemoteConfig(), a.gitClockNow()
+	a.recordCrashOp(telemetry.OpStartSync)
+	a.telemetryInc(telemetry.FeatGitSync)
+	cfg, start, retain := a.loadGitRemoteConfig(), a.gitClockNow(), a.gitRetains()
 	head, locked := p.snap.HeadHash, slices.Collect(maps.Keys(a.gitLockedRepoPaths()))
 	type result struct {
 		spacegit.PullResult
@@ -1537,6 +1747,7 @@ func (a *App) gitPull() {
 	away := func(r result) { a.gitFailedAway(root, gitPulling, r.err, cfg) }
 	gitRun(a, gitPulling, func(ctx context.Context, root string) result {
 		res, err := spacegit.Pull(ctx, root, cfg, locked...)
+		retain(res)
 		r := result{PullResult: res, err: err}
 		if err == nil && res.CommitHash != "" {
 			r.count, _ = spacegit.CommitsAfter(root, head, res.CommitHash)
@@ -1552,9 +1763,9 @@ func (a *App) gitPull() {
 		}
 		a.gitLater(a.gitShownFor(start), func() {
 			switch {
-			case errors.Is(r.err, spacegit.ErrDirtyWorktree):
+			case errors.Is(r.err, spacegit.ErrDirtyWorktree) && len(d.snap.Changes) > 0: // Git cannot merge these
 				a.gitEnd(d, gitCue{})
-				ask(len(d.snap.Changes))
+				a.gitAskCommit(len(d.snap.Changes), i18n.T("拉取会更新文件夹里的文档，要先把现在的内容提交下来。"), i18n.T("提交并拉取"), ui.Element{}, a.gitPull)
 				return
 			case r.err != nil:
 				p.failed = gitFailureOf(gitPulling, r.err, cfg)
@@ -1593,14 +1804,8 @@ func (a *App) gitPull() {
 				a.gitEnd(d, gitCue{})
 				by := gitPeople(people)
 				switch {
-				case r.AutoMerged:
-					a.gitMergedToast(r.count, by, len(r.Renumbered))
-				case r.FastForwarded:
-					sub := ""
-					if by != "" {
-						sub = fmt.Sprintf(i18n.T("来自 %s"), by)
-					}
-					a.gitToast(gitPlural("已拉取 %d 个新提交", r.count), sub, "", nil)
+				case r.AutoMerged, r.FastForwarded:
+					a.gitPulledToast(r.PullResult, r.count, by, len(d.snap.Changes), false)
 				case len(r.Renumbered) > 0:
 					a.gitToast(renumberedNotice(len(r.Renumbered)), "", "", nil)
 				}
@@ -1649,13 +1854,27 @@ func (a *App) gitAbortMerge() {
 		return
 	}
 	kept, keep := a.gitKeepsGlobal()
+	keepText := a.gitKeepsText(kept)
+	work, dropSpaces := a.gitWorkMerge() != nil, a.gitDropsSpaces()
 	gone := func() string {
-		if len(kept) == 0 {
+		switch {
+		case len(kept) == 0 && work:
+			return i18n.T("文档回到了拉取之前的样子，没提交的改动也在")
+		case len(kept) == 0:
 			return i18n.T("文档回到了拉取之前的样子")
 		}
 		return gitPlural("文档回到了拉取之前的样子，合并时改过的 %d 篇在「最近删除」里", len(kept))
 	}
 	gitRun(a, gitWorking, func(_ context.Context, root string) error {
+		since, err := spacegit.WrittenSince(root)
+		for _, j := range since {
+			if err == nil {
+				err = keepText(j)
+			}
+		}
+		if err != nil {
+			return err
+		}
 		return spacegit.AbortMerge(root, keep)
 	}, func(err error, d gitData) {
 		a.refreshTree()
@@ -1664,12 +1883,19 @@ func (a *App) gitAbortMerge() {
 			a.notify("放弃合并失败。%v", gitWhy(err))
 			return
 		}
-		a.gitToast(i18n.T("已放弃合并"), gone(), "", nil)
+		dropSpaces(kept)
+		sub := gone()
+		if len(kept) > 0 { // the whole of it would reach over the panel
+			sub = gitPlural("合并时改过的 %d 篇在「最近删除」里", len(kept))
+		}
+		a.gitToast(i18n.T("已放弃合并"), sub, "", nil)
 	}, func(err error) {
-		switch {
-		case err != nil:
+		if err != nil {
 			a.notify("放弃合并失败。%v", gitWhy(err))
-		case len(kept) > 0:
+			return
+		}
+		dropSpaces(kept)
+		if len(kept) > 0 {
 			a.notify("%s", gone())
 		}
 	})
@@ -2029,15 +2255,9 @@ func (a *App) gitTrashFile(sp *space.Space, rel, full string) (trashbin.Item, bo
 		return kept, false
 	}
 	a.releasePDFHandles(sp, rel)
-	item, assets, err := a.trashDocOrItemResult(sp, rel, full)
+	item, assets, err := a.trashDocOrItemResult(sp, rel, full, kept, comment)
 	if err != nil {
 		a.reopenResidentPDFs(sp, rel)
-		if ok {
-			_ = a.bin.Forget(kept)
-		}
-		if comment != "" {
-			comments.DiscardTrashBackup(sp.Root, comment)
-		}
 		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
 		return kept, false
 	}

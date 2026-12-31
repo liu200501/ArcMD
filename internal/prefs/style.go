@@ -30,8 +30,9 @@ type RGBA8 struct {
 	R, G, B, A uint8
 }
 
-// StyleConfig configures custom document typography, table alignment, and
-// light/dark paper color overrides loaded from style.json.
+// StyleConfig configures custom document typography, table alignment, corner
+// radius, default prose alignment, default table style, and light/dark paper
+// color overrides loaded from style.json.
 type StyleConfig struct {
 	BodyWeight           int          `json:"bodyWeight,omitempty"`
 	BoldWeight           int          `json:"boldWeight,omitempty"`
@@ -42,11 +43,27 @@ type StyleConfig struct {
 	LatinScale           float32      `json:"latinScale,omitempty"`
 	InlineCodeScale      float32      `json:"inlineCodeScale,omitempty"`
 	ParagraphIndent      *bool        `json:"paragraphIndent,omitempty"`
+	Radius               *float32     `json:"radius,omitempty"`
+	TextAlign            string       `json:"textAlign,omitempty"`
+	TableStyle           string       `json:"tableStyle,omitempty"`
 	TableAlign           string       `json:"tableAlign,omitempty"`
 	TableHeaderAlign     string       `json:"tableHeaderAlign,omitempty"`
 	TableHeaderWeight    int          `json:"tableHeaderWeight,omitempty"`
 	Light                StylePalette `json:"light,omitzero"`
 	Dark                 StylePalette `json:"dark,omitzero"`
+}
+
+// ResolveRadius caps a built-in corner radius def by an optional style.json
+// override. A nil override leaves def unchanged, 0 returns square corners, and
+// a positive value returns min(def, *override).
+func ResolveRadius(def float32, override *float32) float32 {
+	if override == nil || def <= 0 {
+		return def
+	}
+	if *override <= 0 {
+		return 0
+	}
+	return min(def, *override)
 }
 
 // StylePalette holds optional color overrides for either light or dark paper.
@@ -295,6 +312,15 @@ func ParseStyle(data []byte) (*StyleConfig, error) {
 	if err := validateScale("inlineCodeScale", cfg.InlineCodeScale, 0.65, 1.15); err != nil {
 		return nil, err
 	}
+	if err := validateRadius(cfg.Radius); err != nil {
+		return nil, err
+	}
+	if err := validateTextAlign(cfg.TextAlign); err != nil {
+		return nil, err
+	}
+	if err := validateTableStyle(cfg.TableStyle); err != nil {
+		return nil, err
+	}
 	if err := validateAlign("tableAlign", cfg.TableAlign); err != nil {
 		return nil, err
 	}
@@ -345,6 +371,35 @@ func validateScale(field string, scale, lo, hi float32) error {
 		return fmt.Errorf("style: invalid %s %v: must be between %.2f and %.2f", field, scale, lo, hi)
 	}
 	return nil
+}
+
+func validateRadius(radius *float32) error {
+	if radius == nil {
+		return nil
+	}
+	r := float64(*radius)
+	if math.IsNaN(r) || math.IsInf(r, 0) || r < 0 || r > 24 {
+		return fmt.Errorf("style: invalid radius %v: must be between 0 and 24", *radius)
+	}
+	return nil
+}
+
+func validateTextAlign(align string) error {
+	switch align {
+	case "", "left", "center", "right", "justify":
+		return nil
+	default:
+		return fmt.Errorf("style: invalid textAlign %q: must be left, center, right, or justify", align)
+	}
+}
+
+func validateTableStyle(style string) error {
+	switch style {
+	case "", "grid", "horizontal", "three-line", "striped":
+		return nil
+	default:
+		return fmt.Errorf("style: invalid tableStyle %q: must be grid, horizontal, three-line, or striped", style)
+	}
 }
 
 func validateAlign(field, align string) error {
@@ -462,6 +517,8 @@ func DefaultStyleTemplateJSON() []byte {
   "boldWeight": 600,
   "headingWeight": 400,
   "inlineCodeScale": 0.875,
+  "textAlign": "left",
+  "tableStyle": "grid",
   "tableAlign": "left",
   "tableHeaderAlign": "left",
   "light": ` + palette + `,
@@ -671,6 +728,16 @@ func applyStyleConfig(dst, src *StyleConfig) {
 	if src.ParagraphIndent != nil {
 		v := *src.ParagraphIndent
 		dst.ParagraphIndent = &v
+	}
+	if src.Radius != nil {
+		v := *src.Radius
+		dst.Radius = &v
+	}
+	if src.TextAlign != "" {
+		dst.TextAlign = src.TextAlign
+	}
+	if src.TableStyle != "" {
+		dst.TableStyle = src.TableStyle
 	}
 	if src.TableAlign != "" {
 		dst.TableAlign = src.TableAlign

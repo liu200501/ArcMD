@@ -640,6 +640,17 @@ func cleanInlineMarkdown(b *strings.Builder, s string, lineSpans *[][2]int, link
 		ch := s[i]
 		// Backslash escape of ASCII punctuation.
 		if ch == '\\' && i+1 < n && isASCIIPunct(s[i+1]) {
+			if s[i+1] == '#' && codeTagDepth == 0 {
+				escStart := b.Len()
+				b.WriteByte('#')
+				i += 2
+				for i < n && s[i] == '#' {
+					b.WriteByte('#')
+					i++
+				}
+				*lineSpans = appendCodeSpan(*lineSpans, escStart, b.Len())
+				continue
+			}
 			b.WriteByte(s[i+1])
 			i += 2
 			continue

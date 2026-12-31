@@ -15,6 +15,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/update"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -209,11 +210,17 @@ func (a *App) updatesEnabled() bool {
 	return a.updateDisableReason() == update.DisableNone
 }
 
+// autoCheckUpdatesEnabled reports whether automatic background update checks
+// (and their associated ID-less active ping) are enabled.
+func (a *App) autoCheckUpdatesEnabled() bool {
+	return a != nil && (a.prefs == nil || !a.prefs.NoAutoCheckUpdate)
+}
+
 // updateTick runs the background checks.
 func (a *App) updateTick() {
 	c := ui.Current()
 	u := &a.updates
-	if !a.updatesEnabled() {
+	if !a.updatesEnabled() || !a.autoCheckUpdatesEnabled() {
 		return
 	}
 	now := c.Now()
@@ -269,6 +276,9 @@ func (a *App) checkForUpdates() {
 func (a *App) checkUpdates(manual bool) {
 	u := &a.updates
 	u.checking = true
+	if !manual && a.updatesEnabled() && a.autoCheckUpdatesEnabled() {
+		a.sendTelemetryPing()
+	}
 	svc := u.svc
 	a.runUpdate(func() func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -595,6 +605,27 @@ func (a *App) updateToastTick() {
 	}
 	if u.toast != nil && *u.toast != *n {
 		u.toast = nil
+	}
+}
+
+// toggleAutoCheckUpdate turns automatic background update checks (and ping) on or off.
+func (a *App) toggleAutoCheckUpdate() {
+	if a.prefs == nil {
+		return
+	}
+	defer a.modelChanged()
+	turningOff := !a.prefs.NoAutoCheckUpdate
+	usageWasOn := a.telemetryEnabled()
+	var age string
+	if turningOff && usageWasOn && a.telemetry.rec != nil {
+		age = a.telemetry.rec.InstallAgeBucket()
+	}
+	a.prefs.NoAutoCheckUpdate = turningOff
+	if !a.prefsBroken {
+		a.savePrefs()
+	}
+	if turningOff {
+		a.sendTelemetryOptout(telemetry.OptoutToggleAutoCheck, age, usageWasOn)
 	}
 }
 

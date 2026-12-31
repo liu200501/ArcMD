@@ -3,6 +3,7 @@ package prefs
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -950,5 +951,124 @@ func TestHeadingSizesDefaultRoundTripAndBounds(t *testing.T) {
 	}
 	if strings.Contains(string(data), "headingSizes") {
 		t.Fatalf("default heading sizes are written: %s", data)
+	}
+}
+
+func TestAIACPPrefsRoundTripAndBackwardCompat(t *testing.T) {
+	store := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+
+	// 1. Default zero AI omits "ai" completely from JSON.
+	if err := store.Save(&Prefs{}); err != nil {
+		t.Fatal(err)
+	}
+	rawEmpty, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawEmpty), `"ai"`) {
+		t.Fatalf("expected zero AI omitted from prefs.json, got:\n%s", rawEmpty)
+	}
+
+	// 2. Saving ACP settings persists normalized fields and restores EffectiveBackend() == "acp".
+	p := &Prefs{
+		AI: AI{
+			Backend:       AIBackendACP,
+			ACPPreset:     "  codex-acp  ",
+			ACPCommand:    "  codex-acp ",
+			ACPArgs:       []string{"--fast"},
+			ACPEnv:        map[string]string{" FOO ": "bar", "   ": "ignored"},
+			ACPAuthMethod: " chatgpt ",
+			ACPModel:      " gpt-5-codex ",
+			ACPEffort:     " XHIGH ",
+		},
+	}
+	if err := store.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AI.EffectiveBackend() != AIBackendACP ||
+		got.AI.ACPPreset != "codex-acp" ||
+		got.AI.ACPCommand != "codex-acp" ||
+		len(got.AI.ACPArgs) != 1 || got.AI.ACPArgs[0] != "--fast" ||
+		len(got.AI.ACPEnv) != 1 || got.AI.ACPEnv["FOO"] != "bar" ||
+		got.AI.ACPAuthMethod != "chatgpt" ||
+		got.AI.ACPModel != "gpt-5-codex" ||
+		got.AI.ACPEffort != "xhigh" {
+		t.Fatalf("unexpected ACP roundtrip: %+v", got.AI)
+	}
+
+	// 3. Unknown backend or effort normalizes back to safe defaults without touching API fields.
+	const legacy = `{"version":1,"ai":{"backend":"unknown","provider":"deepseek","model":"deepseek-v4-pro","acpEffort":"bogus"}}`
+	if err := os.WriteFile(store.Path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.AI.Backend != "" || loaded.AI.EffectiveBackend() != AIBackendAPI ||
+		loaded.AI.ACPEffort != "" || loaded.AI.Provider != "deepseek" {
+		t.Fatalf("unexpected legacy normalization: %+v", loaded.AI)
+	}
+}
+
+func TestACPEnvironmentMigrationAndRemoval(t *testing.T) {
+	store := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	const legacy = `{"version":1,"ai":{"backend":"acp","acpPreset":"codex-acp","acpEnv":{"TOKEN":"example-secret"}}}`
+	if err := os.WriteFile(store.Path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.Load()
+	if err != nil || p.AI.ACPEnv["TOKEN"] != "example-secret" {
+		t.Fatalf("legacy environment not loaded: %v", err)
+	}
+	if err := store.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(store.Path)
+	if err != nil || strings.Contains(string(raw), "example-secret") || strings.Contains(string(raw), "TOKEN") {
+		t.Fatalf("environment leaked or prefs unreadable: %v", err)
+	}
+	file := filepath.Join(store.secrets().Dir, "acp-env-"+p.AI.ACPEnvRef)
+	if st, err := os.Stat(file); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
+		t.Fatalf("expected owner-only credential file: %v", err)
+	}
+	p, err = store.Load()
+	if err != nil || p.AI.ACPEnv["TOKEN"] != "example-secret" {
+		t.Fatalf("migrated environment not restored: %v", err)
+	}
+	p.AI.ACPEnv = nil
+	if err := store.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("stale credential retained: %v", err)
+	}
+	p, err = store.Load()
+	if err != nil || p.AI.ACPEnv != nil || p.AI.ACPEnvRef != "" {
+		t.Fatalf("cleared environment came back: %v", err)
+	}
+}
+
+func TestACPEnvironmentWriteFailureKeepsPreferences(t *testing.T) {
+	store := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p := &Prefs{AI: AI{ACPPreset: "saved"}}
+	if err := store.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.secrets().Dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.AI.ACPPreset = "changed"
+	p.AI.ACPEnv = map[string]string{"TOKEN": "example-secret"}
+	if err := store.Save(p); err == nil {
+		t.Fatal("expected a credential write error")
+	}
+	prev, err := store.Load()
+	if err != nil || prev.AI.ACPPreset != "saved" || prev.AI.ACPEnv != nil {
+		t.Fatalf("prefs changed after failed save: %v", err)
 	}
 }

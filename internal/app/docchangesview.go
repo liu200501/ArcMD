@@ -42,7 +42,7 @@ func (r *docReview) view(width float32) {
 
 // coveredCorner keeps the controls of the page of d in their places while
 // something else shows there. Those that edit rest.
-func (a *App) coveredCorner(d *document, cardWidth float32) {
+func (a *App) coveredCorner(d *document, cardWidth func() float32) {
 	ui.Row().Key("doc-corner").Style(s.Gap(2), s.Align(s.Center)).Children(func() {
 		if a.showPageZoomButton(d) {
 			a.pageZoomButton(d)
@@ -53,7 +53,7 @@ func (a *App) coveredCorner(d *document, cardWidth float32) {
 		if d.ed == nil || d.loadErr != nil || d.isWhiteboard() || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() {
 			return
 		}
-		a.customToolbarCorner(d, cardWidth)
+		a.documentToolbar(d, func() float32 { return max(toolbarButtonWidth, cardWidth()-310) }, true)
 		d.ed.CornerAtRest()
 	})
 }
@@ -424,7 +424,10 @@ const pairGap = float32(14)
 // sideBySide has the old one at the left, named, and the new one at the right.
 func (r *docReview) sideBySide(before, after func()) {
 	was, now := i18n.T([...]string{sinceCommit: "上次提交时", sinceSync: "上次同步时", sinceVersion: "旧版本"}[r.base]), i18n.T("现在")
-	if r.hash != "" {
+	switch {
+	case r.aside:
+		now = i18n.T("没提交的改动")
+	case r.hash != "":
 		was, now = i18n.T("提交之前"), i18n.T("提交之后")
 	}
 	cell := func(label string, ink s.Color, show func()) {

@@ -1,0 +1,10 @@
+{
+  "day": "2026-12-31",
+  "install_id": "550e8400-e29b-41d4-a716-446655440000",
+  "install_kind": "fresh",
+  "app_version": "1.0.3",
+  "os": "darwin",
+  "arch": "arm64",
+  "locale": "zh-Hans",
+  "update_mode": "self"
+}

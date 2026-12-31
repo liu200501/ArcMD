@@ -81,11 +81,22 @@ func gitBrought(nodes []spacegit.CommitNode) (by []int, more map[int]bool) {
 		})
 	}
 	for i, n := range nodes {
-		if n.Incoming {
+		if n.Incoming && !n.Reachable {
 			by[i] = len(nodes)
 		}
 	}
 	return by, more
+}
+
+// gitIncoming counts the nodes that no local branch has yet.
+func gitIncoming(nodes []spacegit.CommitNode) int {
+	n := 0
+	for i := range nodes {
+		if nodes[i].Incoming {
+			n++
+		}
+	}
+	return n
 }
 
 func gitCount(by []int, merge int) int {
@@ -153,7 +164,7 @@ func (a *App) gitCommitRows() []gitRow {
 	begun := a.gitBegun()
 
 	rows := make([]gitRow, 0, len(tl.Nodes)+4)
-	if older := tl.Total + gitCount(by, len(tl.Nodes)) - len(tl.Nodes); older > 0 {
+	if older := tl.Total + gitIncoming(tl.Nodes) - len(tl.Nodes); older > 0 {
 		rows = append(rows, gitRow{key: gitOlderKey, kind: gitOlderRow, title: gitPlural("更早的 %d 个版本", older)})
 	}
 	ends := 0
@@ -217,12 +228,16 @@ func (a *App) gitCommitRows() []gitRow {
 		for _, cf := range pm.Conflicts {
 			files[cf.Path] = true
 		}
-		rows = append(rows, gitRow{
+		r := gitRow{
 			key: gitMergeKey(pm), kind: gitMergeRow, icon: iconGitMerge, dot: gitDotWarn, when: pm.Since,
 			title:   gitPlural("合并远端的 %d 个提交", pm.Count),
 			count:   len(files),
 			parents: []string{key(pm.LocalHash), key(pm.RemoteHash)},
-		})
+		}
+		if pm.Uncommitted {
+			r.title, r.count, r.parents = i18n.T("合进本机的改动"), pm.Files, r.parents[1:]
+		}
+		rows = append(rows, r)
 	}
 	// One branch needs no name: the title row tells it.
 	if ends < 2 {
@@ -450,7 +465,7 @@ func (a *App) gitEventRows() []gitRow {
 	}
 
 	log := p.log
-	whole := len(nodes)-gitCount(by, len(nodes)) >= p.timeline.Total
+	whole := len(nodes)-gitIncoming(nodes) >= p.timeline.Total
 	if !whole {
 		rows = append(rows, gitRow{key: gitOlderKey, kind: gitOlderRow, title: i18n.T("更早的动态")})
 		log = slices.DeleteFunc(slices.Clone(log), func(act spacegit.Activity) bool { return act.When.Before(nodes[0].When) })
@@ -533,6 +548,9 @@ func (a *App) gitEventRows() []gitRow {
 			key: gitMergeKey(pm), kind: gitEventRow, author: p.author, when: pm.Since, dot: gitDotWarn,
 			says:    gitSay(gitPlural("合并远端的 %d 个提交{}", pm.Count)),
 			parents: []string{key(pm.RemoteHash)},
+		}
+		if pm.Uncommitted {
+			r.says, r.parents = gitSay(i18n.T("合进本机的改动{}")), nil
 		}
 		if n := len(pm.Conflicts); n > 0 {
 			r.badge, r.tone = gitPlural("%d 个文件有冲突", n), gitToneWarn

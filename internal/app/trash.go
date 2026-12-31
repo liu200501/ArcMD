@@ -161,7 +161,7 @@ func (a *App) keepDeletedChecked(spaceID, spaceName, root, rel string) (trashbin
 	if binOK {
 		commentArchiveID = it.ID
 	} else {
-		if trashbin.TooLarge(err) {
+		if trashbin.TooLarge(err) && !noSystemTrashPath(root) {
 			a.notify("「%s」太大，ArcMD 不保留副本，可在系统废纸篓中找回。", path.Base(rel))
 		}
 		commentArchiveID = comments.NewID()
@@ -179,17 +179,16 @@ func (a *App) keepDeletedChecked(spaceID, spaceName, root, rel string) (trashbin
 	return it, binOK, commentArchiveID, nil
 }
 
-// trashDocOrItem moves full to the system trash and, when rel exclusively owns
-// a sibling "<stem>.assets" or "<assets>/<stem>" directory on disk, moves that
-// directory to the trash alongside it.
+// trashDocOrItem is used after copying to another volume. The destination
+// may have rewritten links and is not a verified backup of the source.
 func (a *App) trashDocOrItem(sp *space.Space, rel, full string) error {
-	_, _, err := a.trashDocOrItemResult(sp, rel, full)
+	_, _, err := a.trashDocOrItemResult(sp, rel, full, trashbin.Item{}, "")
 	return err
 }
 
-// trashDocOrItemResult behaves like trashDocOrItem and also returns the paths
-// where the item and its exclusive assets directory landed in the system trash.
-func (a *App) trashDocOrItemResult(sp *space.Space, rel, full string) (itemTrashPath, assetsTrashPath string, err error) {
+// trashDocOrItemResult moves the document and its exclusive assets to the
+// trash. The comment archive can exist even when the body was too large.
+func (a *App) trashDocOrItemResult(sp *space.Space, rel, full string, kept trashbin.Item, commentID string) (itemTrashPath, assetsTrashPath string, err error) {
 	var assetsFull, assetsParent string
 	if sp != nil && !sp.IsExternal() {
 		if _, af, ok := a.exclusiveDocAssetsForTrash(sp, rel); ok {
@@ -201,8 +200,16 @@ func (a *App) trashDocOrItemResult(sp *space.Space, rel, full string) (itemTrash
 			}
 		}
 	}
-	itemTrashPath, err = a.trashItemResult(full)
+	itemTrashPath, err = a.trashItemWithCopy(full, kept)
 	if err != nil {
+		if kept.ID == "" && commentID != "" && sp != nil && !sp.IsExternal() {
+			// Only an unpaired comment archive needs separate cleanup.
+			// A failed folder removal can still have moved some children.
+			_, deleted := systemTrashUnavailable(full, err)
+			if info, statErr := os.Lstat(full); !deleted && statErr == nil && info.Mode().IsRegular() {
+				_ = comments.DiscardTrashBackup(sp.Root, commentID)
+			}
+		}
 		return "", "", err
 	}
 	if sp != nil && !sp.IsExternal() {
@@ -211,7 +218,7 @@ func (a *App) trashDocOrItemResult(sp *space.Space, rel, full string) (itemTrash
 		}
 	}
 	if assetsFull != "" {
-		assetsTrashPath, _ = a.trashItemResult(assetsFull)
+		assetsTrashPath, _ = a.trashWithBackup(assetsFull, kept, true)
 		if assetsParent != "" {
 			if entries, rErr := os.ReadDir(assetsParent); rErr == nil && len(entries) == 0 {
 				_ = os.Remove(assetsParent)

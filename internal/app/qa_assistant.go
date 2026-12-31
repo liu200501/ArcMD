@@ -21,6 +21,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/spacefs"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
 )
@@ -631,8 +632,10 @@ func (b *qaActionBridge) approve(ctx context.Context, req agent.ApprovalRequest)
 		ch:          make(chan bool, 1),
 	}
 	b.deliver(func() {
-		b.turn.pendingApproval = pa
-		b.turn.actionVer++
+		if ctx.Err() == nil {
+			b.turn.pendingApproval = pa
+			b.turn.actionVer++
+		}
 	})
 	if !b.async {
 		select {
@@ -712,6 +715,7 @@ func (b *qaActionBridge) observe(notice agent.ActionNotice, rawResult any) {
 		HasEmbedBefore:     snap.hasEmbedBefore,
 	}
 	b.deliver(func() {
+		b.app.telemetryInc(telemetry.FeatAIWrite)
 		b.turn.actions = append(b.turn.actions, card)
 		b.turn.actionVer++
 	})
@@ -1550,8 +1554,10 @@ func (a *App) detachQASession(s *qaSession) {
 		if t.pendingApproval != nil && !t.pendingApproval.resolved {
 			a.resolveQAApproval(t, false)
 		}
+		a.cancelQAQuestion(t)
 		t.stream.sync(t.answer, a.now)
 	}
+	a.closeACPConversation(s.spaceID, s.id)
 	a.setQASessionAllowsWrites(s, false)
 	s.cancelWheel()
 	clearQATOCState(s)
@@ -1673,6 +1679,7 @@ func (a *App) deleteQASession(spaceID, sessionID string) {
 		a.qa.deletedSessions = map[string]bool{}
 	}
 	a.qa.deletedSessions[sessionID] = true
+	a.closeACPConversation(spaceID, sessionID)
 
 	if a.qa.historyDeleteSpace == spaceID && a.qa.historyDeleteID == sessionID {
 		a.qa.historyDeleteSpace = ""

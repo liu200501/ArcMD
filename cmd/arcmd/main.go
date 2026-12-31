@@ -7,12 +7,16 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/Ciao1019/ArcMD/internal/agent"
 	"github.com/Ciao1019/ArcMD/internal/app"
 	"github.com/Ciao1019/ArcMD/internal/cli"
+	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/sysproxy"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 )
 
 func main() {
@@ -46,6 +50,13 @@ func main() {
 	if !app.AcquireSingleInstance(cfg) {
 		return
 	}
+	// Harvest any previous crash from crash.log + crash-session.jsonl BEFORE
+	// installCrashLog reopens/truncates crash.log.
+	crashEnabled := true
+	if p, perr := (prefs.Store{Path: filepath.Join(cfg.ConfigDir, "prefs.json")}).Load(); perr == nil && p != nil {
+		crashEnabled = !p.CrashReportDisabled
+	}
+	_ = telemetry.HarvestPreviousCrash(cfg.ConfigDir, app.Version, crashEnabled, time.Now())
 	_ = installCrashLog(cfg.ConfigDir)
 	cfg.StartupGuard = true
 	a, err := app.New(cfg)

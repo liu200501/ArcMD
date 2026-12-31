@@ -109,6 +109,15 @@ func (a *App) ctlWhiteboardWrite(raw []byte) (any, error) {
 	if _, err := vault.Resolve(sp.Root, boardRel); err != nil {
 		return nil, err
 	}
+	if err := a.lockedForControl(sp, boardRel); err != nil {
+		return nil, err
+	}
+	if embedDocRel != "" {
+		// Asked before the board is written, which would stay behind.
+		if err := a.lockedForControl(sp, embedDocRel); err != nil {
+			return nil, err
+		}
+	}
 
 	var scene *whiteboard.Scene
 	if p.Append {
@@ -738,6 +747,9 @@ func (a *App) ctlDatabaseSchema(raw []byte) (any, error) {
 
 		st := database.NewStore(sp.Root, dbRel, db)
 		a.attachRelationHost(sp, st)
+		if err := a.lockedForControl(sp, dbRel); err != nil {
+			return nil, err
+		}
 		liveDoc := a.documentForControl(sp, dbRel)
 		if err := liveDoc.refusesControl(); err != nil {
 			return nil, err
@@ -816,6 +828,9 @@ func (a *App) ctlDatabaseSchema(raw []byte) (any, error) {
 		return nil, err
 	}
 	if op != "inspect" && op != "embed_view" {
+		if err := a.lockedForControl(sp, dbRel); err != nil {
+			return nil, err
+		}
 		if err := liveDoc.refusesControl(); err != nil {
 			return nil, err
 		}
@@ -1034,6 +1049,9 @@ func (a *App) ctlDatabaseRecords(raw []byte) (any, error) {
 		op = "query"
 	}
 	if op != "query" {
+		if err := a.lockedForControl(sp, dbRel); err != nil {
+			return nil, err
+		}
 		if err := liveDoc.refusesControl(); err != nil {
 			return nil, err
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pdf"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	"github.com/egoist/mygo"
@@ -53,6 +54,10 @@ func (a *App) startPDF(printing bool) {
 	d := a.doc
 	if d == nil || d.loadErr != nil || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() || a.pdfExport != nil {
 		return
+	}
+	if !printing {
+		a.recordCrashOp(telemetry.OpStartExport)
+		a.telemetryInc(telemetry.FeatExportPDF)
 	}
 	if d.isWhiteboard() {
 		a.exportWhiteboardPDF(d, printing)
@@ -192,7 +197,7 @@ func (a *App) advancePDF(c *ui.Context, job *pdfExport) {
 		job.opts = editor.Options{
 			Width:             paperWidth,
 			Theme:             documentTheme(false),
-			Page:              pageStyle(false),
+			Page:              a.exportPageStyle(false),
 			FontSize:          job.fontSize,
 			LineHeight:        job.lineHeight,
 			FontFamily:        job.bodyFamily,

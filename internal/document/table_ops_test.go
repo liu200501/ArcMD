@@ -539,7 +539,28 @@ func TestTableV18HeaderColAndStyle(t *testing.T) {
 		t.Fatal("unknown TableStyle must fail Validate")
 	}
 
-	// 6. Clearing HeaderCol and TableStyle drops EncodeFile back to v15.
+	// 6. Explicit "grid" style overrides a global default, and Validate accepts it.
+	e.SetTableStyle(tbl.ID, "grid")
+	if tbl.TableStyle != TableStyleGrid || !ValidTableStyle(TableStyleGrid) {
+		t.Fatalf("explicit grid style failed: got %q", tbl.TableStyle)
+	}
+	if err := e.Doc.Validate(); err != nil {
+		t.Fatalf("Validate rejected explicit grid TableStyle: %v", err)
+	}
+	if got := ResolveTableStyle("", TableStyleThreeLine); got != TableStyleThreeLine {
+		t.Fatalf("ResolveTableStyle(\"\", three-line) = %q, want three-line", got)
+	}
+	if got := ResolveTableStyle(TableStyleGrid, TableStyleThreeLine); got != TableStyleDefault {
+		t.Fatalf("ResolveTableStyle(grid, three-line) = %q, want default", got)
+	}
+	if got := ResolveTableStyle(TableStyleHorizontal, TableStyleThreeLine); got != TableStyleHorizontal {
+		t.Fatalf("ResolveTableStyle(horizontal, three-line) = %q, want horizontal", got)
+	}
+	if got := ResolveTableStyle("", TableStyleGrid); got != TableStyleDefault {
+		t.Fatalf("ResolveTableStyle(\"\", grid) = %q, want default", got)
+	}
+
+	// 7. Clearing HeaderCol and TableStyle drops EncodeFile back to v15.
 	e.SetTableHeaderCol(tbl.ID, false)
 	e.SetTableStyle(tbl.ID, "default")
 	if tbl.HeaderCol || tbl.TableStyle != "" {

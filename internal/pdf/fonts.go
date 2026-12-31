@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"unicode"
 
+	"github.com/Ciao1019/ArcMD/internal/fontlib"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
@@ -109,72 +111,118 @@ var (
 
 func discoverSystemFonts() []fontCandidate {
 	sysFontOnce.Do(func() {
-		var dirs []string
-		home, _ := os.UserHomeDir()
-		switch runtime.GOOS {
-		case "darwin":
-			dirs = []string{
-				"/System/Library/Fonts",
-				"/System/Library/Fonts/Supplemental",
-				"/Library/Fonts",
-			}
-			if home != "" {
-				dirs = append(dirs, filepath.Join(home, "Library", "Fonts"))
-			}
-		case "windows":
-			windir := os.Getenv("WINDIR")
-			if windir == "" {
-				windir = `C:\Windows`
-			}
-			dirs = []string{filepath.Join(windir, "Fonts")}
-		default:
-			dirs = []string{
-				"/usr/share/fonts",
-				"/usr/local/share/fonts",
-			}
-			if home != "" {
-				dirs = append(dirs, filepath.Join(home, ".local", "share", "fonts"))
-			}
-		}
-
-		seen := make(map[string]bool)
-		var out []fontCandidate
-		for _, dir := range dirs {
-			_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
-					return nil
-				}
-				ext := strings.ToLower(filepath.Ext(d.Name()))
-				if ext != ".ttf" && ext != ".otf" && ext != ".ttc" {
-					return nil
-				}
-				if seen[p] {
-					return nil
-				}
-				seen[p] = true
-				cand, penalized, ok := classifyFontFileInfo(p)
-				if ok {
-					if ext == ".ttc" || ext == ".otc" {
-						out = append(out, expandCollectionCandidates(cand)...)
-					} else if refined, keep := refineSingleFontCandidate(cand, penalized); keep {
-						out = append(out, refined)
-					}
-				}
-				return nil
-			})
-		}
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].score != out[j].score {
-				return out[i].score > out[j].score
-			}
-			if out[i].path != out[j].path {
-				return out[i].path < out[j].path
-			}
-			return out[i].index < out[j].index
-		})
-		sysFonts = out
+		sysFonts = scanFontDirs(systemFontDirs())
 	})
 	return sysFonts
+}
+
+func systemFontDirs() []string {
+	var dirs []string
+	home, _ := os.UserHomeDir()
+	switch runtime.GOOS {
+	case "darwin":
+		dirs = []string{
+			"/System/Library/Fonts",
+			"/System/Library/Fonts/Supplemental",
+			"/Library/Fonts",
+		}
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, "Library", "Fonts"))
+		}
+	case "windows":
+		windir := os.Getenv("WINDIR")
+		if windir == "" {
+			windir = `C:\Windows`
+		}
+		dirs = []string{filepath.Join(windir, "Fonts")}
+	default:
+		dirs = []string{
+			"/usr/share/fonts",
+			"/usr/local/share/fonts",
+		}
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, ".local", "share", "fonts"))
+		}
+		dirs = append(dirs, fontlib.SystemDirs()...)
+	}
+	return dirs
+}
+
+// scanFontDirs returns the known fonts in dirs and below, the best first. Like
+// fontconfig it follows linked folders, which is how NixOS and Guix put the
+// fonts of several packages in one place.
+func scanFontDirs(dirs []string) []fontCandidate {
+	var out []fontCandidate
+	visitedDirs := make(map[string]bool)
+	acceptedFiles := make(map[string]bool)
+	for queue := slices.Clone(dirs); len(queue) > 0; {
+		dir, err := filepath.EvalSymlinks(queue[0])
+		queue = queue[1:]
+		if err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if visitedDirs[p] {
+					return filepath.SkipDir
+				}
+				visitedDirs[p] = true
+				return nil
+			}
+			real := p
+			if d.Type()&os.ModeSymlink != 0 {
+				info, err := os.Stat(p)
+				if err != nil {
+					return nil
+				}
+				if info.IsDir() {
+					queue = append(queue, p)
+					return nil
+				}
+				if !info.Mode().IsRegular() {
+					return nil
+				}
+				real, err = filepath.EvalSymlinks(p)
+				if err != nil {
+					return nil
+				}
+			} else if !d.Type().IsRegular() {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if acceptedFiles[real] || (ext != ".ttf" && ext != ".otf" && ext != ".ttc" && ext != ".otc") {
+				return nil
+			}
+			// A store filename can be opaque while a profile symlink names the
+			// font. Deduplicate by target only after a name yields a candidate.
+			cand, penalized, ok := classifyFontFileInfo(p)
+			if !ok {
+				return nil
+			}
+			if ext == ".ttc" || ext == ".otc" {
+				out = append(out, expandCollectionCandidates(cand)...)
+			} else if refined, keep := refineSingleFontCandidate(cand, penalized); keep {
+				out = append(out, refined)
+			} else {
+				return nil
+			}
+			acceptedFiles[real] = true
+			return nil
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].score != out[j].score {
+			return out[i].score > out[j].score
+		}
+		if out[i].path != out[j].path {
+			return out[i].path < out[j].path
+		}
+		return out[i].index < out[j].index
+	})
+	return out
 }
 
 // expandCollectionCandidates inspects a TrueType/OpenType font collection and

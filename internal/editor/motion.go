@@ -103,6 +103,21 @@ func (e *Editor) visibleHandleRange(top, bottom float32) (int, int) {
 	return start, end
 }
 
+func (e *Editor) visibleChildHandleRange(top, bottom float32) (int, int) {
+	if len(e.childHandles) == 0 {
+		return 0, 0
+	}
+	if !e.shouldVirtualize() {
+		return 0, len(e.childHandles)
+	}
+	start := sort.Search(len(e.childHandles), func(i int) bool { return e.indexedChildHandle(i).top >= top })
+	if start > 0 {
+		start--
+	}
+	end := sort.Search(len(e.childHandles), func(i int) bool { return e.indexedChildHandle(i).top > bottom })
+	return start, end
+}
+
 func (e *Editor) visibleFoldRange(top, bottom float32) (int, int) {
 	if len(e.foldButtons) == 0 {
 		return 0, 0
@@ -191,6 +206,7 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 	}
 	winTop, winBottom := e.motionWindow()
 	hs, he := e.visibleHandleRange(winTop, winBottom)
+	chs, che := e.visibleChildHandleRange(winTop, winBottom)
 	fs, fe := e.visibleFoldRange(winTop, winBottom)
 	resizing := o.Resizing || e.resizePending || (e.resizing != nil && e.resizing.isImageRow)
 	bodyW := e.bodyWidth()
@@ -203,6 +219,10 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 		for hi := hs; hi < he; hi++ {
 			h := *e.indexedHandle(hi)
 			m.blocks[h.id] = blockSlide{laidY: h.top}
+		}
+		for ci := chs; ci < che; ci++ {
+			ch := *e.indexedChildHandle(ci)
+			m.blocks[ch.id] = blockSlide{laidY: ch.top}
 		}
 		e.visibleRowRange(func(i int) {
 			r := e.indexedRow(i)
@@ -277,11 +297,35 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 		}
 		m.blocks[h.id] = blockSlide{laidY: h.top, dy: dy}
 	}
+	for ci := chs; ci < che; ci++ {
+		ch := *e.indexedChildHandle(ci)
+		m.seen[ch.id] = true
+		prev, ok := m.blocks[ch.id]
+		var dy float32
+		if ok {
+			dy = prev.dy*decay + (prev.laidY - ch.top)
+			if math.Abs(float64(dy)) > 900 || math.Abs(float64(dy)) < motionEpsilon {
+				dy = 0
+			}
+		} else if unfold && len(m.blocks) > 0 {
+			dy = -10
+			m.foldFade[ch.id] = 0.25
+			m.moving = true
+		}
+		if dy != 0 {
+			m.moving = true
+		}
+		m.blocks[ch.id] = blockSlide{laidY: ch.top, dy: dy}
+	}
 	if e.dragID != "" && !m.seen[e.dragID] {
 		if hi := e.handleIndex(e.dragID); hi >= 0 {
 			h := *e.indexedHandle(hi)
 			m.seen[h.id] = true
 			m.blocks[h.id] = blockSlide{laidY: h.top}
+		} else if ci, ok := e.childHandleIDs[e.dragID]; ok {
+			ch := *e.indexedChildHandle(ci)
+			m.seen[ch.id] = true
+			m.blocks[ch.id] = blockSlide{laidY: ch.top}
 		}
 	}
 	for id, prev := range m.blocks {
@@ -816,7 +860,7 @@ func (e *Editor) clearBlockDrag() {
 		e.ready = false
 		e.invalidate()
 	}
-	e.dragID, e.dropID, e.dragActive = "", "", false
+	e.dragID, e.dropID, e.dragActive, e.dragDropEnd = "", "", false, false
 	e.dragCard = nil
 	e.handleCardDrop = cardDropTarget{}
 	e.handleImageDrop = imageDropTarget{}
@@ -865,7 +909,8 @@ func (e *Editor) updateBlockDrag(x, y float32) {
 	}
 	e.handleImageDrop = imageDropTarget{}
 	var pair cardDropTarget
-	if e.dragActive && !e.dragScrolling && !(len(e.blocks.ids) > 1 && e.blockSelected(e.dragID)) {
+	_, isChildDrag := e.childHandleIDs[e.dragID]
+	if !isChildDrag && e.dragActive && !e.dragScrolling && !(len(e.blocks.ids) > 1 && e.blockSelected(e.dragID)) {
 		if blk := e.blockByID(e.dragID); e.compactCardEmbedAt(blk) {
 			pair = e.resolveCardDropTarget(e.dragID, x, y)
 		} else if isPictureBlock(blk) {
@@ -876,6 +921,22 @@ func (e *Editor) updateBlockDrag(x, y float32) {
 		}
 	}
 	e.handleCardDrop = pair
+	if e.useTreeDrag(e.dragID) {
+		items := e.buildDragItems(e.dragID)
+		if len(items) == 0 {
+			return
+		}
+		idx := max(0, sort.Search(len(items), func(i int) bool { return items[i].top-6 > y })-1)
+		e.dragDropEnd = idx == len(items)-1 && items[idx].parentID != "" && y > items[idx].bottom+8
+		if !e.dragDropEnd {
+			if prev := indexOfDragItem(items, e.dropID); prev >= 0 && idx < prev && y >= items[prev].top-10 {
+				return
+			}
+		}
+		e.dropID = items[idx].id
+		return
+	}
+	e.dragDropEnd = false
 	if len(e.handles) == 0 {
 		return
 	}
@@ -887,15 +948,175 @@ func (e *Editor) updateBlockDrag(x, y float32) {
 	e.dropID = e.handles[idx].id
 }
 
-// dragPlan describes the active top-level block drag displacement and slot.
+// dragItem is one visible drop/displacement band in tree-aware block drag
+// (covering both top-level blocks and children inside expanded toggles).
+type dragItem struct {
+	id         string
+	ownerID    string
+	parentID   string
+	index      int
+	pairSide   int
+	top        float32
+	bottom     float32
+	rect       ui.Rect
+	x, w       float32
+	isExpanded bool
+}
+
+func indexOfDragItem(items []dragItem, id string) int {
+	for i := range items {
+		if items[i].id == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (e *Editor) useTreeDrag(dragID string) bool {
+	if dragID == "" {
+		return false
+	}
+	if _, isChild := e.childHandleIDs[dragID]; isChild {
+		return true
+	}
+	// A top-level list item drags together with its indented child rows, which
+	// are siblings in the model; the flat handle path carries that band.
+	if hi := e.handleIndex(dragID); hi >= 0 {
+		if b := e.blockByID(dragID); b != nil && isList(b.Kind) {
+			return false
+		}
+	}
+	if len(e.childHandles) == 0 {
+		return false
+	}
+	if len(e.blocks.ids) > 1 && e.blockSelected(dragID) {
+		return false
+	}
+	if hi := e.handleIndex(dragID); hi >= 0 && e.handles[hi].pairSide != 0 {
+		return false
+	}
+	return true
+}
+
+func (e *Editor) dragItemX(id string, fallbackX, fallbackW float32) (float32, float32) {
+	if d, ok := e.tableDecoration(id); ok && d.rect.W > 0 {
+		return d.rect.X, d.rect.W
+	}
+	if di, ok := e.decorationIDs[id]; ok {
+		d := e.indexedDecoration(di)
+		if d.rect.W > 0 {
+			return d.rect.X, d.rect.W
+		}
+	}
+	if ri, ok := e.rowIDs[id]; ok {
+		r := e.indexedRow(ri)
+		if r.rect.W > 0 {
+			return r.rect.X, r.rect.W
+		}
+	}
+	return fallbackX, fallbackW
+}
+
+func (e *Editor) buildDragItems(dragID string) []dragItem {
+	dragBlock := e.blockByID(dragID)
+	items := make([]dragItem, 0, len(e.handles)+len(e.childHandles))
+	ci := 0
+	for hi := range e.handles {
+		h := *e.indexedHandle(hi)
+		for ci < len(e.childHandles) && e.childHandles[ci].ownerID != h.id {
+			if ohi, ok := e.handleIDs[e.childHandles[ci].ownerID]; !ok || ohi < hi {
+				ci++
+			} else {
+				break
+			}
+		}
+		childStart := ci
+		for ci < len(e.childHandles) && e.childHandles[ci].ownerID == h.id {
+			ci++
+		}
+		childEnd := ci
+		hBottom := e.handleBottom(hi)
+		if childStart == childEnd || h.id == dragID {
+			items = append(items, dragItem{
+				id:       h.id,
+				ownerID:  h.id,
+				parentID: "",
+				index:    h.index,
+				pairSide: h.pairSide,
+				top:      h.top,
+				bottom:   hBottom,
+				rect:     h.rect,
+				x:        e.padding,
+				w:        e.bodyWidth(),
+			})
+			continue
+		}
+		firstChild := *e.indexedChildHandle(childStart)
+		items = append(items, dragItem{
+			id:         h.id,
+			ownerID:    h.id,
+			parentID:   "",
+			index:      h.index,
+			top:        h.top,
+			bottom:     firstChild.top,
+			rect:       h.rect,
+			x:          e.padding,
+			w:          e.bodyWidth(),
+			isExpanded: true,
+		})
+		for k := childStart; k < childEnd; k++ {
+			ch := *e.indexedChildHandle(k)
+			if dragBlock != nil && ch.id != dragID && blockContainsID(dragBlock, ch.id) {
+				continue
+			}
+			chBottom := ch.bottom
+			expanded := false
+			if ch.id != dragID && k+1 < childEnd {
+				next := *e.indexedChildHandle(k + 1)
+				if next.parentID == ch.id {
+					chBottom = next.top
+					expanded = true
+				}
+			}
+			cx, cw := e.dragItemX(ch.id, e.padding, e.bodyWidth())
+			items = append(items, dragItem{
+				id:         ch.id,
+				ownerID:    ch.ownerID,
+				parentID:   ch.parentID,
+				index:      ch.index,
+				top:        ch.top,
+				bottom:     chBottom,
+				rect:       ch.rect,
+				x:          cx,
+				w:          cw,
+				isExpanded: expanded,
+			})
+		}
+	}
+	return items
+}
+
+// dragPlan describes the active block drag displacement and drop slot.
 type dragPlan struct {
 	active       bool
+	isTree       bool
 	first, last  int
-	target       int // Visible handle under the pointer.
-	insertAt     int // Original document index before which to insert, or -1 to stay put.
+	target       int // Visible handle (or tree dragItem) under the pointer.
+	insertAt     int // Original slice index before which to insert, or -1 to stay put.
 	slotY, slotH float32
+	slotX, slotW float32
+	dragTop      float32
+	dragX, dragW float32
+	dragID       string
+	dragOwnerID  string
+	dragBlock    *document.Block
+	dragHandle   blockHandle
+	destParentID string
+	dropEnd      bool
 	floatDY      float32
 	leavesPair   bool
+	autoList     bool
+	items        []dragItem
 }
 
 // The spatial index holds the original geometry. Invert the floating
@@ -908,19 +1129,116 @@ func (e *Editor) dragPaintWindow(plan dragPlan, lifted bool, margin float32) (fl
 	return top - margin, top + e.viewport + margin
 }
 
+func (e *Editor) treeDragPlan() dragPlan {
+	items := e.buildDragItems(e.dragID)
+	old := indexOfDragItem(items, e.dragID)
+	if old < 0 {
+		return dragPlan{}
+	}
+	dragged := items[old]
+	slotH := max(26, dragged.bottom-dragged.top)
+	slotY, slotX, slotW := dragged.top, dragged.x, dragged.w
+	target := indexOfDragItem(items, e.dropID)
+	if target < 0 {
+		target = old
+	}
+	if target < old && items[target].pairSide > 0 && target > 0 {
+		target--
+	} else if target > old && items[target].pairSide < 0 && target+1 < len(items) {
+		target++
+	}
+	destParentID := ""
+	insertAt := -1
+	dropEnd := e.dragDropEnd && dragged.parentID != ""
+	switch {
+	case dropEnd:
+		target = len(items) - 1
+		slotY = items[target].bottom - slotH
+		slotX, slotW = e.padding, e.bodyWidth()
+		destParentID = ""
+		insertAt = len(e.Doc.Blocks)
+	case target < old:
+		t := items[target]
+		slotY, slotX, slotW = t.top, t.x, t.w
+		destParentID = t.parentID
+		insertAt = t.index
+	case target > old:
+		t := items[target]
+		slotY = t.bottom - slotH
+		if t.isExpanded {
+			destParentID = t.id
+			insertAt = 0
+			if target+1 < len(items) {
+				slotX, slotW = items[target+1].x, items[target+1].w
+			} else {
+				indent := 20 * e.zoomFactor()
+				slotX, slotW = t.x+indent, max(48, t.w-indent)
+			}
+		} else {
+			destParentID = t.parentID
+			insertAt = e.Engine.SiblingBandEnd(t.parentID, t.index) + 1
+			slotX, slotW = t.x, t.w
+		}
+	}
+	dy := e.Scroll.Y() + e.dragViewportY - e.dragGrabY - dragged.top
+	if insertAt >= 0 && !e.reduceMotion && !e.dragScrolling && !e.Scroll.Scrolling() {
+		dist := slotY - (dragged.top + dy)
+		radius := min(float32(28), slotH/2)
+		pull := min(1, max(0, (radius-abs32(dist))/(radius-5)))
+		dy += dist * pull * pull
+	}
+	return dragPlan{
+		active:       true,
+		isTree:       true,
+		first:        old,
+		last:         old,
+		target:       target,
+		insertAt:     insertAt,
+		slotY:        slotY,
+		slotH:        slotH,
+		slotX:        slotX,
+		slotW:        slotW,
+		dragTop:      dragged.top,
+		dragX:        dragged.x,
+		dragW:        dragged.w,
+		dragID:       dragged.id,
+		dragOwnerID:  dragged.ownerID,
+		dragBlock:    e.blockByID(dragged.id),
+		dragHandle:   blockHandle{id: dragged.id, ownerID: dragged.ownerID, parentID: dragged.parentID, index: dragged.index, rect: dragged.rect, top: dragged.top, bottom: dragged.bottom},
+		destParentID: destParentID,
+		dropEnd:      dropEnd,
+		floatDY:      dy,
+		items:        items,
+	}
+}
+
 func (e *Editor) currentDragPlan() dragPlan {
 	if e.dragID == "" || !e.dragActive || len(e.handles) == 0 || e.handleImageDrop.mode == imageDropSide || e.handleImageDrop.mode == imageDropInRow || e.handleCardDrop.active {
 		return dragPlan{}
+	}
+	if e.useTreeDrag(e.dragID) {
+		return e.treeDragPlan()
 	}
 	old := e.handleIndex(e.dragID)
 	if old < 0 {
 		return dragPlan{}
 	}
 	first, last := old, old
+	autoList := false
 	if len(e.blocks.ids) > 1 && e.blockSelected(e.dragID) {
 		first, last = e.selectionEnds()
 		if first < 0 || last < 0 {
 			return dragPlan{}
+		}
+	} else if b := e.blockByID(e.dragID); b != nil && isList(b.Kind) {
+		// Dragging a list item carries its indented child rows with it.
+		for j := old + 1; j < len(e.handles); j++ {
+			nb := e.blockByID(e.handles[j].id)
+			if nb == nil || nb.Kind == "heading" || nb.Indent <= b.Indent {
+				break
+			}
+			last = j
+			autoList = true
 		}
 	}
 	slotH := max(26, e.blockBottom(last)-e.indexedHandle(first).top)
@@ -940,6 +1258,10 @@ func (e *Editor) currentDragPlan() dragPlan {
 		target--
 	} else if target > last && e.handles[target].pairSide < 0 {
 		target++
+	}
+	// Dropping inside the item's own child rows keeps it where it is.
+	if target > first && target <= last {
+		target = first
 	}
 	insertAt := -1
 	switch {
@@ -978,6 +1300,7 @@ func (e *Editor) currentDragPlan() dragPlan {
 		slotH:      slotH,
 		floatDY:    dy,
 		leavesPair: leavesPair,
+		autoList:   autoList,
 	}
 }
 
@@ -1007,6 +1330,34 @@ func (e *Editor) updateDragShifts(dt float64) {
 		alpha = 1 - float32(math.Exp(-dt/0.038))
 	}
 	target := plan.target
+	if plan.isTree {
+		for idx, it := range plan.items {
+			var want float32
+			switch {
+			case idx == plan.first:
+				want = 0
+			case target < plan.first && idx >= target && idx < plan.first:
+				want = plan.slotH
+			case target > plan.first && idx > plan.first && idx <= target:
+				want = -plan.slotH
+			}
+			cur := m.dragShifts[it.id]
+			if alpha > 0 {
+				cur += (want - cur) * alpha
+			}
+			if math.Abs(float64(want-cur)) < motionEpsilon {
+				cur = want
+			} else {
+				m.moving = true
+			}
+			if cur == 0 && want == 0 {
+				delete(m.dragShifts, it.id)
+			} else {
+				m.dragShifts[it.id] = cur
+			}
+		}
+		return
+	}
 	for idx, h := range e.handles {
 		var want float32
 		switch {
@@ -1042,8 +1393,151 @@ func (e *Editor) isDraggedOwner(owner string, plan dragPlan) bool {
 	if !plan.active {
 		return false
 	}
+	if plan.isTree {
+		return plan.dragID == plan.dragOwnerID && owner == plan.dragOwnerID
+	}
 	idx := e.handleIndex(owner)
 	return idx >= plan.first && idx <= plan.last
+}
+
+func (e *Editor) isDraggedRow(r row, plan dragPlan) bool {
+	if !plan.active {
+		return false
+	}
+	if !plan.isTree {
+		return e.isDraggedOwner(r.leaf.Owner, plan)
+	}
+	if r.leaf.Owner != plan.dragOwnerID {
+		return false
+	}
+	if plan.dragID == plan.dragOwnerID {
+		return true
+	}
+	return r.leaf.Block != nil && (r.leaf.Block.ID == plan.dragID || (plan.dragBlock != nil && blockContainsID(plan.dragBlock, r.leaf.Block.ID)))
+}
+
+func (e *Editor) isDraggedDecoration(d decoration, plan dragPlan) bool {
+	if !plan.active {
+		return false
+	}
+	if !plan.isTree {
+		return e.isDraggedOwner(d.ownerID, plan)
+	}
+	if d.id == plan.dragID || d.ownerID == plan.dragID {
+		return true
+	}
+	if plan.dragBlock != nil {
+		if (d.id != "" && blockContainsID(plan.dragBlock, d.id)) || (d.ownerID != "" && blockContainsID(plan.dragBlock, d.ownerID)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Editor) enclosingChildHandleID(root *document.Block, leafID string) string {
+	if root == nil || leafID == "" {
+		return ""
+	}
+	for _, ch := range root.Children {
+		if ch.ID == leafID {
+			if _, ok := e.childHandleIDs[ch.ID]; ok {
+				return ch.ID
+			}
+			return ""
+		}
+		if blockContainsID(ch, leafID) {
+			if ch.Kind == "toggle" {
+				if deep := e.enclosingChildHandleID(ch, leafID); deep != "" {
+					return deep
+				}
+			}
+			if _, ok := e.childHandleIDs[ch.ID]; ok {
+				return ch.ID
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func (e *Editor) rowDragID(r row) string {
+	if r.leaf.Block == nil {
+		return r.leaf.Owner
+	}
+	bid := r.leaf.Block.ID
+	if bid == r.leaf.Owner || len(e.childHandles) == 0 {
+		return r.leaf.Owner
+	}
+	if _, ok := e.childHandleIDs[bid]; ok {
+		return bid
+	}
+	if r.leaf.Block.Kind == "cell" {
+		if tbl, _, _, ok := e.Engine.CellAt(bid); ok {
+			if _, isChild := e.childHandleIDs[tbl.ID]; isChild {
+				return tbl.ID
+			}
+		}
+	}
+	if owner := e.blockByID(r.leaf.Owner); owner != nil && owner.Kind == "toggle" {
+		if cid := e.enclosingChildHandleID(owner, bid); cid != "" {
+			return cid
+		}
+	}
+	return r.leaf.Owner
+}
+
+func (e *Editor) decDragID(d decoration) string {
+	if len(e.childHandles) == 0 {
+		return d.ownerID
+	}
+	if d.id != "" {
+		if _, ok := e.childHandleIDs[d.id]; ok {
+			return d.id
+		}
+	}
+	if d.ownerID != "" {
+		if _, ok := e.childHandleIDs[d.ownerID]; ok {
+			return d.ownerID
+		}
+		if owner := e.blockByID(d.ownerID); owner != nil && owner.Kind == "toggle" && d.id != "" {
+			if cid := e.enclosingChildHandleID(owner, d.id); cid != "" {
+				return cid
+			}
+		}
+	}
+	return d.ownerID
+}
+
+func (e *Editor) blockVisualDY(id, ownerID string) float32 {
+	if e.printing {
+		return 0
+	}
+	plan := e.currentDragPlan()
+	if plan.active && !plan.isTree && e.isDraggedOwner(ownerID, plan) {
+		return plan.floatDY
+	}
+	if e.reduceMotion {
+		return 0
+	}
+	if id == "" {
+		return e.ownerVisualDY(ownerID)
+	}
+	var dy float32
+	if b, ok := e.motion.blocks[id]; ok {
+		dy += b.dy
+	} else if ownerID != "" && ownerID != id {
+		if b, ok := e.motion.blocks[ownerID]; ok {
+			dy += b.dy
+		}
+	}
+	if s, ok := e.motion.dragShifts[id]; ok {
+		dy += s
+	} else if ownerID != "" && ownerID != id && (!plan.active || !plan.isTree) {
+		if s, ok := e.motion.dragShifts[ownerID]; ok {
+			dy += s
+		}
+	}
+	return dy
 }
 
 func abs32(v float32) float32 {
@@ -1059,7 +1553,11 @@ func (e *Editor) visualOffset(r row) (dx, dy float32) {
 		return 0, 0
 	}
 	blockID, ownerID := r.leaf.Block.ID, r.leaf.Owner
-	dy = e.ownerVisualDY(ownerID)
+	if plan := e.currentDragPlan(); plan.active && e.isDraggedRow(r, plan) {
+		dy = plan.floatDY
+	} else {
+		dy = e.blockVisualDY(e.rowDragID(r), ownerID)
+	}
 	m := &e.motion
 	if e.reduceMotion {
 		return 0, dy
@@ -1067,15 +1565,15 @@ func (e *Editor) visualOffset(r row) (dx, dy float32) {
 	if ind, ok := m.indents[blockID]; ok {
 		dx += ind.dx
 	}
-	if blockID != ownerID && r.leaf.Block.Kind == "cell" &&
-		(m.tableSliding || e.tableDrag.active && e.tableDrag.id == ownerID || e.tableColDrag.active && e.tableColDrag.id == ownerID) {
-		if _, rowIdx, colIdx, ok := e.Engine.CellAt(blockID); ok {
-			dy += e.tableRowVisualDY(ownerID, rowIdx)
-			if e.tableDrag.active && e.tableDrag.id == ownerID && e.tableDrag.from == rowIdx {
+	if blockID != ownerID && r.leaf.Block.Kind == "cell" {
+		if tbl, rowIdx, colIdx, ok := e.Engine.CellAt(blockID); ok &&
+			(m.tableSliding || e.tableDrag.active && e.tableDrag.id == tbl.ID || e.tableColDrag.active && e.tableColDrag.id == tbl.ID) {
+			dy += e.tableRowVisualDY(tbl.ID, rowIdx)
+			if e.tableDrag.active && e.tableDrag.id == tbl.ID && e.tableDrag.from == rowIdx {
 				dy += e.tableDrag.y - e.tableDrag.startY
 			}
-			dx += e.tableColVisualDX(ownerID, colIdx)
-			if e.tableColDrag.active && e.tableColDrag.id == ownerID && e.tableColDrag.from == colIdx {
+			dx += e.tableColVisualDX(tbl.ID, colIdx)
+			if e.tableColDrag.active && e.tableColDrag.id == tbl.ID && e.tableColDrag.from == colIdx {
 				dx += e.tableColDrag.x - e.tableColDrag.startX
 			}
 		}
@@ -1137,7 +1635,20 @@ func (e *Editor) commitBlockDragMotion(plan dragPlan) {
 	}
 	m := &e.motion
 	if m.blocks == nil {
-		m.blocks = make(map[string]blockSlide, len(e.handles))
+		m.blocks = make(map[string]blockSlide, len(e.handles)+len(e.childHandles))
+	}
+	if plan.isTree {
+		for idx, it := range plan.items {
+			cur := it.top + m.blocks[it.id].dy
+			if idx == plan.first {
+				cur = it.top + plan.floatDY
+			} else {
+				cur += m.dragShifts[it.id]
+			}
+			m.blocks[it.id] = blockSlide{laidY: cur}
+		}
+		clear(m.dragShifts)
+		return
 	}
 	for idx, h := range e.handles {
 		cur := h.top + m.blocks[h.id].dy

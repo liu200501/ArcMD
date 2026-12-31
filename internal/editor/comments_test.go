@@ -64,9 +64,9 @@ func TestCommentHighlightClickBadgeAndScrollToFolded(t *testing.T) {
 	parent := document.NewBlock("toggle", "Toggle Header")
 	parent.Folded = true
 	child := document.NewBlock("paragraph", "hidden target sentence")
-	child.Indent = 1
+	parent.Children = []*document.Block{child}
 	topPara := document.NewBlock("paragraph", "visible span here")
-	doc.Blocks = []*document.Block{parent, child, topPara}
+	doc.Blocks = []*document.Block{parent, topPara}
 
 	e := FromOwnedDocument(doc)
 	var clickedThread string

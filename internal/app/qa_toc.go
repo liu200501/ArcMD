@@ -447,7 +447,7 @@ func (a *App) qaThreadTOC(spaceID string, s *qaSession, rows []qaRow) {
 							// Labels exist only while the card is opening or open, so the
 							// collapsed ticks carry no hidden text.
 							ui.Show(func() bool { return open.Get() > 0 }, func() {
-								label := ui.Text(item.label).Key("label").Style(style.FontSize(12), style.SingleLine(true), style.NoShrink(true)).
+								label := qaPlainText(item.label).Key("label").Style(style.FontSize(12), style.SingleLine(true), style.NoShrink(true)).
 									Style(style.Width(on(textW-indent-6, 0)), style.Opacity(on(1, 0)), style.FontWeight(func() style.Weight {
 										if active() {
 											return 500

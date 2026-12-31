@@ -34,6 +34,8 @@ func TestAddedToMarksOnlyWhatIsNew(t *testing.T) {
 			[]string{"callout 启动快了很多[+，希望能一键重试+]。"}},
 		{"another color of a callout", "> [!NOTE]\n> 启动快了很多。\n>\n> 同步失败时看不到原因。\n", "> [!TIP]\n> **启动**快了很多。\n>\n> 同步失败时看不到原因。\n",
 			[]string{"callout", "  paragraph [~启动~]快了很多。 (高亮块颜色、加粗)", "  paragraph 同步失败时看不到原因。"}},
+		{"toggle summary and child additions", "<details>\n<summary>阶段一</summary>\n\n已完成基础建设。\n</details>\n", "<details>\n<summary>阶段一总结</summary>\n\n已完成基础建设。\n\n新增灰度验证。\n</details>\n",
+			[]string{"toggle 阶段一[+总结+]", "  paragraph 已完成基础建设。", "  + paragraph 新增灰度验证。"}},
 		{"nothing to compare with", "", "第一段。\n", []string{"+ paragraph 第一段。"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

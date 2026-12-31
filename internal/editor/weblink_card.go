@@ -40,7 +40,8 @@ func (e *Editor) paintWebCard(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme,
 	card := r.webCard
 	st := r.leaf.Block.Runs[0].Style
 	pad := 16 * z
-	p.Clip(box, 10, func() {
+	cardRad := e.page.CornerRadius(10)
+	p.Clip(box, cardRad, func() {
 		x, width := box.X+pad, box.W-2*pad
 		if card.compact {
 			if card.icon != nil && width >= 72*z {
@@ -119,7 +120,7 @@ func (e *Editor) paintWebCard(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme,
 			summary.Draw(p, x, y+66*z-sh/2, e.page.Caption)
 		}
 	})
-	p.Border(box, e.page.MathBorder, 1, 10)
+	p.Border(box, e.page.MathBorder, 1, cardRad)
 }
 
 func (e *Editor) webCardPointer(ev canvasinput.Event, open func(string)) bool {

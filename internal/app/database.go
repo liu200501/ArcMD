@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Ciao1019/ArcMD/internal/comments"
 	"github.com/Ciao1019/ArcMD/internal/database"
 	"github.com/Ciao1019/ArcMD/internal/dbview"
 	model "github.com/Ciao1019/ArcMD/internal/document"
@@ -19,6 +18,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/trashbin"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/Ciao1019/ArcMD/internal/vault"
@@ -914,15 +914,9 @@ func (a *App) trashDatabaseBackingPath(sp *space.Space, rel string) (trashbin.It
 		return trashbin.Item{}, false, false
 	}
 	a.releasePDFHandles(sp, rel)
-	itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, p)
+	itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, rel, p, kept, commentArchID)
 	if err != nil {
 		a.reopenResidentPDFs(sp, rel)
-		if ok {
-			a.bin.Forget(kept)
-		}
-		if !sp.IsExternal() && commentArchID != "" {
-			comments.DiscardTrashBackup(sp.Root, commentArchID)
-		}
 		a.notify("将 %s 移到废纸篓失败。%v", path.Base(rel), saveProblem(err))
 		return trashbin.Item{}, false, false
 	}
@@ -1824,14 +1818,17 @@ func (a *App) databasePeekContent(dbDoc *document, width float32) {
 			})
 			return
 		}
-		edOpts := a.editorOptionsFor(max(float32(220), width-24), false, pd)
-		edOpts.Outline = false
-		edOpts.SetOutline = nil
-		edOpts.Minimap = false
-		edOpts.FullWidth = true
-		edOpts.HideFrontmatter = true
-		edOpts.ShowWordBadge = false
-		edOpts.Column = max(float32(220), width-36)
+		peekDocOpts := func() editor.Options {
+			edOpts := a.editorOptionsFor(max(float32(220), width-24), false, pd)
+			edOpts.Outline = false
+			edOpts.SetOutline = nil
+			edOpts.Minimap = false
+			edOpts.FullWidth = true
+			edOpts.HideFrontmatter = true
+			edOpts.ShowWordBadge = false
+			edOpts.Column = max(float32(220), width-36)
+			return edOpts
+		}
 		a.documentStrip(func() *document { return pd })
 		ui.Column().Key("peek-body").Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0), style.Overflow(style.Clip)).Children(func() {
 			ui.DynamicOn(func() pageCover { a.watchModel(); return a.coverFor(pd) }, func(cover pageCover) {
@@ -1839,8 +1836,33 @@ func (a *App) databasePeekContent(dbDoc *document, width float32) {
 					cover.view(width)
 					return
 				}
-				editor.View(pd.ed, edOpts)
+				editor.View(pd.ed, peekDocOpts())
 				a.watchStores(pd, pd.editors)
+				type peekConfig struct {
+					menuAccent style.Color
+					options    uint64
+					dark       bool
+					readOnly   bool
+					resizing   bool
+				}
+				ui.Watch(func() peekConfig {
+					a.watchModel()
+					readOnly := false
+					if pd.ed != nil {
+						readOnly = pd.ed.ReadOnly
+					}
+					return peekConfig{
+						menuAccent: accentFill(a.look),
+						options:    a.optionsRevision,
+						dark:       a.paperDarkForDoc(pd),
+						readOnly:   readOnly,
+						resizing:   a.pageResizing(),
+					}
+				}, func(next, prev peekConfig) {
+					if next != prev && pd.ed != nil {
+						pd.ed.SetOptions(peekDocOpts())
+					}
+				})
 			})
 		})
 		return
@@ -1875,16 +1897,40 @@ func (a *App) databasePeekContent(dbDoc *document, width float32) {
 				return
 			}
 			ed.SetReadOnly(opts.ReadOnly)
-			edOpts := a.editorOptionsFor(max(float32(220), width-24), false, dbDoc)
-			edOpts.OnDocumentChange = func() { a.syncInlinePeekBody() }
-			edOpts.Outline = false
-			edOpts.SetOutline = nil
-			edOpts.Minimap = false
-			edOpts.FullWidth = true
-			edOpts.HideFrontmatter = true
-			edOpts.ShowWordBadge = false
-			edOpts.Column = max(float32(220), width-36)
-			editor.View(ed, edOpts)
+			peekInlineOpts := func() editor.Options {
+				edOpts := a.editorOptionsFor(max(float32(220), width-24), false, dbDoc)
+				edOpts.OnDocumentChange = func() { a.syncInlinePeekBody() }
+				edOpts.Outline = false
+				edOpts.SetOutline = nil
+				edOpts.Minimap = false
+				edOpts.FullWidth = true
+				edOpts.HideFrontmatter = true
+				edOpts.ShowWordBadge = false
+				edOpts.Column = max(float32(220), width-36)
+				return edOpts
+			}
+			editor.View(ed, peekInlineOpts())
+			type peekConfig struct {
+				menuAccent style.Color
+				options    uint64
+				dark       bool
+				readOnly   bool
+				resizing   bool
+			}
+			ui.Watch(func() peekConfig {
+				a.watchModel()
+				return peekConfig{
+					menuAccent: accentFill(a.look),
+					options:    a.optionsRevision,
+					dark:       a.paperDarkForDoc(dbDoc),
+					readOnly:   ed.ReadOnly,
+					resizing:   a.pageResizing(),
+				}
+			}, func(next, prev peekConfig) {
+				if next != prev {
+					ed.SetOptions(peekInlineOpts())
+				}
+			})
 		})
 	})
 }
@@ -2296,13 +2342,13 @@ func (a *App) databaseNodeMenu(m *editor.PopupMenu, sp *space.Space, n *vault.No
 
 // databaseViewTree renders a Feishu/WPS-style collapsible child tree of views
 // directly beneath a database node in the sidebar.
-func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live bool) {
+func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live bool) ui.Element {
 	if sp == nil || n == nil || n.Dir || !vault.IsDatabase(n.Path) || !sp.IsExpanded(n.Path) {
-		return
+		return ui.Element{}
 	}
 	views := a.sidebarViewsFor(sp, n.Path, n.Modified)
 	if len(views) == 0 {
-		return
+		return ui.Element{}
 	}
 	indent := float32(depth * 16)
 	isDocActive := a.doc != nil && a.doc.space == sp && a.doc.rel == n.Path && a.doc.isDatabase()
@@ -2415,6 +2461,7 @@ func (a *App) databaseViewTree(sp *space.Space, n *vault.Node, depth int, live b
 			})
 		}
 	})
+	return col
 }
 
 // isFoldedDBDir reports whether folder path dir is hidden at its own level
@@ -2740,6 +2787,7 @@ func (a *App) importCSVFromPath(sp *space.Space, dir, csvPath string, intoDoc *d
 		a.refreshOpenDatabases(sp.ID)
 		a.refreshTree()
 		a.refreshSearch()
+		a.telemetryInc(telemetry.FeatDBImport)
 		a.notify(fmt.Sprintf(i18n.T("已导入 %d 条记录"), res.CreatedRecords))
 		return intoDoc.rel, res, nil
 	}
@@ -2750,6 +2798,7 @@ func (a *App) importCSVFromPath(sp *space.Space, dir, csvPath string, intoDoc *d
 		a.notify("导入 CSV 失败。%v", err)
 		return "", res, err
 	}
+	a.telemetryInc(telemetry.FeatDBImport)
 	a.invalidatePageDBCache(sp.ID)
 	a.refreshTree()
 	a.refreshSearch()
@@ -2781,6 +2830,7 @@ func (a *App) importNotionFromPath(sp *space.Space, dir, srcPath string) (databa
 		a.notify("导入 Notion 失败。%v", err)
 		return res, err
 	}
+	a.telemetryInc(telemetry.FeatDBImport)
 	a.invalidatePageDBCache(sp.ID)
 	a.refreshTree()
 	a.refreshSearch()

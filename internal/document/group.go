@@ -33,8 +33,10 @@ func (e *Engine) paragraphRange(a, z int) []Leaf {
 
 func canGroup(b *Block, kind string) bool {
 	switch b.Kind {
-	case "paragraph", "heading", "bullet", "numbered", "task", "toggle", "quote":
+	case "paragraph", "heading", "bullet", "numbered", "task", "quote":
 		return true
+	case "toggle":
+		return kind != "code" || len(b.Children) == 0
 	case "callout":
 		return kind != "code"
 	case "code":

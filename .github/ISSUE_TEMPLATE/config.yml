@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "使用提问与交流 / Q&A & Discussions"
+    url: https://github.com/Ciao1019/ArcMD/discussions
+    about: "使用疑问、经验交流或开放式想法请前往 Discussions / Ask usage questions or start open discussions here."
+  - name: "路线图 / Roadmap"
+    url: https://github.com/Ciao1019/ArcMD/issues/80
+    about: "提交新需求前，请先查看当前规划与已知方向 / Check the roadmap before submitting a feature request."
+  - name: "文档与 CLI 指南 / Documentation & CLI Guide"
+    url: https://arcmd.wl.do/
+    about: "查阅使用说明、CLI 文档与常见问题 / Browse usage docs, CLI reference, and FAQs."

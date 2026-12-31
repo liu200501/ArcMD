@@ -58,7 +58,7 @@ func TestTitleBarControlsStayClear(t *testing.T) {
 			for _, width := range []int{640, 1240} {
 				t.Run(fmt.Sprintf("%s/%s/%d", profile.name, mode, width), func(t *testing.T) {
 					a, tt := titleBarTestApp(t, mode, width, profile.bar)
-					labels := []string{"后退", "前进", "文档路径", "更多格式", "更多"}
+					labels := []string{"后退", "前进", "文档路径", "格式", "更多"}
 					if a.topTabsActive() {
 						labels = []string{"展开侧边栏", "切换空间", "命令栏", "问答", "更多"}
 					}
@@ -473,7 +473,7 @@ func TestLongDocumentNameKeepsToolbarReachable(t *testing.T) {
 	a, tt := titleBarTestApp(t, "folded-classic", 640, windowsTitleBar)
 	a.doc.rel = "这是一篇标题很长很长的文档用于检查窄窗口中的工具栏不会丢失任何操作按钮.arcmd"
 	settle(tt)
-	for _, label := range []string{"文档路径", "更多格式", "更多"} {
+	for _, label := range []string{"文档路径", "格式", "更多"} {
 		r, ok := tt.Find(label)
 		if !ok || r.W <= 0 || r.X+r.W > 640-windowsTitleBar.Right {
 			t.Fatalf("%s is unreachable: %+v", label, r)
@@ -501,7 +501,7 @@ func TestToolbarKeepsWindowDragSpace(t *testing.T) {
 				continue
 			}
 			// Any button to the right of the address bar belongs to the right toolbar group.
-			if info.Name == "页面宽度" || info.Name == "思维导图" || info.Name == "更多格式" || info.Name == "问答" || info.Name == "更多" {
+			if info.Name == "页面宽度" || info.Name == "思维导图" || info.Name == "格式" || info.Name == "问答" || info.Name == "更多" {
 				if info.Bounds.X < minX {
 					minX = info.Bounds.X
 				}

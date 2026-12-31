@@ -12,6 +12,8 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	"github.com/Ciao1019/ArcMD/internal/prefs"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
 )
@@ -172,6 +174,24 @@ func docxEastAsiaLang() string {
 	return "zh-CN"
 }
 
+func (a *App) htmlStyleCSS() string {
+	cfg := a.activeStyleConfig()
+	if cfg == nil {
+		return ""
+	}
+	var css strings.Builder
+	if cfg.Radius != nil {
+		fmt.Fprintf(&css, "pre, img { border-radius: %gpx; }\n", prefs.ResolveRadius(8, cfg.Radius))
+		fmt.Fprintf(&css, "code { border-radius: %gpx; }\n", prefs.ResolveRadius(4, cfg.Radius))
+		fmt.Fprintf(&css, "kbd { border-radius: %gpx; }\n", prefs.ResolveRadius(5, cfg.Radius))
+		fmt.Fprintf(&css, ".arcmd-bg { border-radius: %gpx; }\n", prefs.ResolveRadius(6, cfg.Radius))
+	}
+	if cfg.TextAlign != "" && cfg.TextAlign != "left" {
+		css.WriteString("h1, h2, h3, h4, h5, h6, pre { text-align: left; }\n")
+	}
+	return css.String()
+}
+
 // exportHTML writes the open document beside it as a web page, numbered
 // when the name is taken, never replacing a file.
 func (a *App) exportHTML() {
@@ -182,10 +202,10 @@ func (a *App) exportHTML() {
 	d.ed.LeavePreedit()
 	doc := a.documentForExport(d)
 	page := htmlPage(docName(d.title()), editor.ExportHTMLPage(doc, editor.HTMLTheme{
-		Light:     editor.HTMLStyle{Theme: documentTheme(false), Page: pageStyle(false)},
-		Dark:      editor.HTMLStyle{Theme: documentTheme(true), Page: pageStyle(true)},
+		Light:     editor.HTMLStyle{Theme: documentTheme(false), Page: a.exportPageStyle(false)},
+		Dark:      editor.HTMLStyle{Theme: documentTheme(true), Page: a.exportPageStyle(true)},
 		LatinFont: a.prefs.BodyLatinFamily() != "",
-	}), a.htmlFontCSS())
+	}), a.htmlFontCSS(), a.htmlStyleCSS())
 	root, nameOnDisk, err := fileLocation(d.space, d.rel)
 	if err != nil {
 		a.notify("导出失败。%v", err)
@@ -214,6 +234,8 @@ func (a *App) exportHTML() {
 			a.notify("导出失败。%v", err)
 			return
 		}
+		a.recordCrashOp(telemetry.OpStartExport)
+		a.telemetryInc(telemetry.FeatExportHTML)
 		a.notify("已导出 %s", rel)
 		a.refreshTree()
 		if a.win != nil {

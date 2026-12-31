@@ -110,11 +110,10 @@ type cloudReading struct {
 }
 
 func (a *App) toggleCloudPanel() {
-	if a.cloud.open && !a.focus && !a.library.open {
-		a.closeCloudPanel()
+	if a.state.ActiveSpace() == nil || a.cfg.Phone {
 		return
 	}
-	a.openCloudPanel()
+	a.toggleRightbarTab("cloud")
 }
 
 func (a *App) openCloudPanel() {

@@ -80,17 +80,18 @@ type flatPDFOutline struct {
 
 // PDFOptions configures PDFView rendering and host callbacks.
 type PDFOptions struct {
-	Theme       *ui.Theme
-	Page        Page
-	Title       string
-	Compact     bool
-	Async       bool // when true (live desktop window), rasterizes pages & searches asynchronously
-	PinnedPage  int  // 1-based pinned page when > 0
-	PinPage     func(page1Based int)
-	ExpandModal func()
-	OpenSplit   func(page1Based int)
-	Done        func()
-	RevealFile  func()
+	Theme            *ui.Theme
+	Page             Page
+	Title            string
+	Compact          bool
+	Async            bool // when true (live desktop window), rasterizes pages & searches asynchronously
+	DisableWheelZoom func() bool
+	PinnedPage       int // 1-based pinned page when > 0
+	PinPage          func(page1Based int)
+	ExpandModal      func()
+	OpenSplit        func(page1Based int)
+	Done             func()
+	RevealFile       func()
 	// Knowledge Card integration callbacks.
 	CreateCardFromCrop func(pngBytes []byte, extractedText string, pageIndex int)
 	RelatedCards       func() []RelatedCardItem
@@ -1312,7 +1313,7 @@ func (v *PDFViewer) paintPages(p *ui.Painter, bounds ui.Rect, scrollY, viewH flo
 
 func (v *PDFViewer) handleViewportInput(ev canvasinput.Event, viewH float32, opts PDFOptions, scrollbars uiscroll.Handle) bool {
 
-	if ev.Kind == canvasinput.Scroll && ev.Mods&ui.Cmd != 0 {
+	if ev.Kind == canvasinput.Scroll && ev.Mods&ui.Cmd != 0 && (opts.DisableWheelZoom == nil || !opts.DisableWheelZoom()) {
 		// ⌘ + wheel zooms smoothly.
 		base := v.effectiveZoom()
 		delta := float32(-ev.DY) * 0.0025

@@ -35,7 +35,8 @@ type CommitNode struct {
 	// Unpushed says that the remote is not known to have the commit.
 	Unpushed bool
 	// Incoming marks what an unfinished merge brings in. It becomes reachable
-	// once the merge is committed.
+	// once the merge is committed. When only changes that are not committed are
+	// left to merge, the branch counts as being there already.
 	Incoming  bool
 	Files     []FileChange
 	FileCount int
@@ -170,6 +171,14 @@ func BuildTimeline(root string, limit int) (Timeline, error) {
 		tip := plumbing.NewHash(pm.RemoteHash)
 		tips = append(tips, tip)
 		walkCommits(repo, []plumbing.Hash{tip}, head, func(h plumbing.Hash) { incoming[h] = true })
+		if pm.Uncommitted {
+			// Only what is not committed is left to merge, with this version.
+			if branch != "" {
+				branchTips[headHash] = slices.DeleteFunc(branchTips[headHash], func(b string) bool { return b == branch })
+				branchTips[tip] = append(branchTips[tip], branch)
+			}
+			headHash, head = tip, reachable(repo, root+"\x00to", []plumbing.Hash{tip})
+		}
 	}
 
 	commits := topoSortChronological(newestCommits(repo, tips, headHash, limit))
@@ -204,7 +213,7 @@ func BuildTimeline(root string, limit int) (Timeline, error) {
 			TotalAdd:  st.totalAdd,
 			TotalDel:  st.totalDel,
 		}
-		if remote != "" && !n.Incoming {
+		if remote != "" && (n.Reachable || !n.Incoming) {
 			known := pushed
 			if n.Reachable {
 				known = theirs

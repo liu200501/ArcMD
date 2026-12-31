@@ -554,6 +554,40 @@ func (a *App) applyGitSpacesManifest(root string) bool {
 	return true
 }
 
+// gitDropsSpaces returns what removes the spaces that only came with a merge,
+// once that is given up and their folders are gone. One that holds something of
+// the user stays, and so does one that is known without the merge. kept are the
+// files that went to 最近删除: they come back only to a space there is.
+func (a *App) gitDropsSpaces() (drop func(kept map[string]bool)) {
+	root := a.gitRoot()
+	var there []*space.Space
+	if a.gitShares(root) {
+		for _, sp := range a.gitSpacesIn(root) {
+			if _, err := os.Stat(sp.Root); err == nil {
+				there = append(there, sp)
+			}
+		}
+	}
+	return func(kept map[string]bool) {
+		listed, _, _ := spacegit.ReadSpacesManifest(root)
+		for _, sp := range there {
+			_, folder := a.gitPlaceOf(sp)
+			_, known := listed.Spaces[folder]
+			if _, err := os.Stat(sp.Root); !os.IsNotExist(err) || known || a.state.Get(sp.ID) != sp || a.regularSpaceCount() < 2 || a.gitBranchOf(sp) != "" {
+				continue
+			}
+			used := slices.ContainsFunc(a.residentDocuments(), func(d *document) bool { return d.space == sp && d.hasUnsavedChanges() })
+			for rel := range kept {
+				used = used || strings.HasPrefix(rel, folder+"/")
+			}
+			if !used {
+				_, _ = a.forgetCloudSyncSpace(sp.ID)
+				a.detachSpace(sp)
+			}
+		}
+	}
+}
+
 func uniquePath(dir, name string) string {
 	cand := filepath.Join(dir, name)
 	if _, err := os.Lstat(cand); errors.Is(err, os.ErrNotExist) {
@@ -676,41 +710,69 @@ func (a *App) gitLockedRepoPaths() map[string]bool {
 // reloadOpenDocsForGitSpaces has the open documents of the repository at root
 // follow what it did to their files.
 func (a *App) reloadOpenDocsForGitSpaces(root string) {
+	a.gitPanel.follows = root
+	defer func() { a.gitPanel.follows = "" }()
 	for _, sp := range a.gitSpacesIn(root) {
 		a.followNames(sp)
 		a.reloadOpenDocsForSpace(sp)
 	}
 }
 
+// gitSpaceAt is a space of the repository that the panel shows. versions is where
+// the versions of its documents are.
+type gitSpaceAt struct{ id, name, root, folder, versions string }
+
+// gitPlaces returns what finds the space that a file of the repository is in,
+// and its path there. That can run in the background.
+func (a *App) gitPlaces() func(repoRel string) (at gitSpaceAt, docRel string, ok bool) {
+	var places []gitSpaceAt
+	for _, sp := range a.gitSpaces() {
+		_, folder := a.gitPlaceOf(sp)
+		places = append(places, gitSpaceAt{sp.ID, sp.Name, sp.Root, folder, a.historyRoot(sp)})
+	}
+	return func(repoRel string) (at gitSpaceAt, docRel string, ok bool) {
+		for _, p := range places {
+			if rel, in := gitPathIn(p.folder, repoRel); in && (!ok || len(p.folder) > len(at.folder)) {
+				at, docRel, ok = p, rel, true
+			}
+		}
+		return at, docRel, ok
+	}
+}
+
 // gitKeepsGlobal returns what copies a file of the repository that the panel
 // shows to 最近删除 before Git replaces it, and the files it copied.
 func (a *App) gitKeepsGlobal() (kept map[string]bool, keep func(repoRel string) error) {
-	type place struct{ id, name, root, folder string }
-	var places []place
-	for _, sp := range a.gitSpaces() {
-		_, folder := a.gitPlaceOf(sp)
-		places = append(places, place{sp.ID, sp.Name, sp.Root, folder})
-	}
-	bin, shared, now := a.bin, a.gitShares(a.gitRoot()), time.Now()
+	bin, shared, now, find := a.bin, a.gitShares(a.gitRoot()), time.Now(), a.gitPlaces()
 	kept = map[string]bool{}
 	return kept, func(repoRel string) error {
 		if shared && repoRel == spacegit.SpacesManifestFile {
 			return nil // ArcMD writes it anew
 		}
-		var in *place
-		for i, p := range places {
-			if _, ok := gitPathIn(p.folder, repoRel); ok && (in == nil || len(p.folder) > len(in.folder)) {
-				in = &places[i]
-			}
-		}
-		if in == nil {
+		in, docRel, ok := find(repoRel)
+		if !ok {
 			return nil // it is in no space, as .gitignore is
 		}
-		docRel, _ := gitPathIn(in.folder, repoRel)
 		if _, err := bin.AddFile(in.id, in.name, in.root, docRel, now); err != nil {
 			return &gitKeepError{repoRel, err}
 		}
 		kept[repoRel] = true
+		return nil
+	}
+}
+
+// gitKeepsText is gitKeepsGlobal for a text that is in no file.
+func (a *App) gitKeepsText(kept map[string]bool) func(j spacegit.Joined) error {
+	bin, now, find := a.bin, time.Now(), a.gitPlaces()
+	return func(j spacegit.Joined) error {
+		in, docRel, ok := find(j.Path)
+		if !ok || j.Path == spacegit.SpacesManifestFile {
+			return nil
+		}
+		if _, err := bin.AddText(in.id, in.name, docRel, string(j.Was), now); err != nil {
+			return &gitKeepError{j.Path, err}
+		}
+		kept[j.Path] = true
 		return nil
 	}
 }

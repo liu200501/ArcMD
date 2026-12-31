@@ -2,7 +2,9 @@ package textlayout
 
 import (
 	"bytes"
+	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -71,6 +73,19 @@ func TestLinesOfTextAndHeight(t *testing.T) {
 	}
 	if got := l.TextBetween(last.Rect.Y+last.Rect.H+1, 9999); got != (ui.TextInputRange{}) {
 		t.Errorf("below the text: %+v", got)
+	}
+}
+
+// Segoe UI Emoji draws a family to the right of where it stands. That leaves the
+// text in one piece, unlike other text in between.
+func TestSelectionAcrossAFamily(t *testing.T) {
+	const family = "👨\u200d👩\u200d👧"
+	for text, want := range map[string]int{"a" + family + "b": 1, family + family: 1, "a" + family + "\n" + family + "b": 2, "a\u05d0\u05b8|\u05d1": 2} {
+		selected, rest, _ := strings.Cut(text, "|")
+		l := ShapeText(selected+rest, style.FontSize(16), 0)
+		if rects := l.SelectionRects(ui.TextInputRange{End: len(utf16.Encode([]rune(selected)))}); len(rects) != want {
+			t.Errorf("%q is selected in %d pieces, want %d: %+v", text, len(rects), want, rects)
+		}
 	}
 }
 

@@ -257,15 +257,16 @@ func (e *Editor) paintDatabaseRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Th
 	box := r.dbRect
 	box.X += bounds.X
 	box.Y += bounds.Y
-	p.Fill(box, t.Background, 8)
-	p.Border(box, e.page.TableLine, 1, 8)
+	dbRad := e.page.CornerRadius(8)
+	p.Fill(box, t.Background, dbRad)
+	p.Border(box, e.page.TableLine, 1, dbRad)
 
 	const hdrH = float32(34)
 	hdrFill := e.page.TableHeader
 	if hdrFill.A == 0 {
 		hdrFill = t.Background.Mix(t.Text, 0.04)
 	}
-	p.Clip(box, 8, func() {
+	p.Clip(box, dbRad, func() {
 		p.Fill(ui.Rect{X: box.X, Y: box.Y, W: box.W, H: hdrH}, hdrFill, 0)
 		p.Line(box.X, box.Y+hdrH, box.X+box.W, box.Y+hdrH, 1, e.page.TableLine)
 		p.Icon(iconDatabase, ui.Rect{X: box.X + 12, Y: box.Y + 10, W: 14, H: 14}, t.Accent)

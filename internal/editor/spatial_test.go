@@ -3,7 +3,6 @@ package editor
 import (
 	"math"
 	"math/rand"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -58,19 +57,6 @@ func TestSpatialQueriesMatchExhaustiveScan(t *testing.T) {
 	}
 }
 
-// Exercise the actual MyGo callback type, which is intentionally internal to
-// MyGo, without importing it or relying on unsafe access to the tester.
-func checkAccessValue[T any](t *testing.T, access func(func(T)) ui.Element, read func() string) {
-	t.Helper()
-	var callback func(T)
-	accessTextValue(func(fn func(T)) ui.Element { callback = fn; return access(fn) }, read)
-	node := reflect.New(reflect.TypeFor[T]().Elem()).Interface().(T)
-	callback(node)
-	if got := reflect.ValueOf(node).Elem().FieldByName("Value").String(); got != read() {
-		t.Fatal("accessibility text differs", got)
-	}
-}
-
 func TestLazyTextAndAccessibilityPreservePreedit(t *testing.T) {
 	e, tt := newTester("# Title\n\n中文😀 body\n\nend")
 	focus(e, tt)
@@ -84,9 +70,9 @@ func TestLazyTextAndAccessibilityPreservePreedit(t *testing.T) {
 	if e.Text() != original {
 		t.Fatal("preedit leaked into committed text")
 	}
-	ui.NewTester(func() {
-		checkAccessValue(t, ui.Box().Access, e.displayText)
-	}, 100, 100).Frame()
+	if field, ok := tt.AccessByRole(ui.RoleTextField, "文档"); !ok || field.Value != e.displayText() {
+		t.Fatalf("accessibility text differs: got %q, want %q", field.Value, e.displayText())
+	}
 	if e.displayText() != e.Doc.PlainText() || e.displayText() == original {
 		t.Fatal("screen reader did not receive current preedit")
 	}

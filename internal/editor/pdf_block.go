@@ -290,14 +290,17 @@ func (e *Editor) paintPDFRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 	fileName := imageName(cleanURL)
 	caretSelected := !e.printing && e.focused && len(e.blocks.ids) == 0 && e.Anchor == e.Caret && e.Engine.LeafAt(e.Caret).Block.ID == r.leaf.Block.ID
 
+	cardRad := e.page.CornerRadius(10)
+	sheetRad := e.page.CornerRadius(4)
+	pillRad := e.page.CornerRadius(7)
 	if r.pdfError != nil {
-		p.Fill(box, t.Background.Mix(t.Text, 0.025), 10)
-		p.StrokeDashed(box, e.page.Caption, 10, 1)
+		p.Fill(box, t.Background.Mix(t.Text, 0.025), cardRad)
+		p.StrokeDashed(box, e.page.Caption, cardRad, 1)
 		p.Icon(iconFileDoc, ui.Rect{X: box.X + (box.W-20)/2, Y: box.Y + 14, W: 20, H: 20}, e.page.Caption)
 		ew, _ := r.pdfError.Size()
 		r.pdfError.Draw(p, box.X+(box.W-ew)/2, box.Y+42, t.TextMuted)
 		if caretSelected {
-			p.Border(box, t.Accent, 2, 10)
+			p.Border(box, t.Accent, 2, cardRad)
 		}
 		return true
 	}
@@ -307,7 +310,7 @@ func (e *Editor) paintPDFRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 	}
 
 	desk := t.Background.Mix(t.Text, 0.035)
-	p.Fill(box, desk, 10)
+	p.Fill(box, desk, cardRad)
 	border := e.page.CodeBorder
 	strokeW := float32(1)
 	switch {
@@ -317,7 +320,7 @@ func (e *Editor) paintPDFRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 	case !e.printing && e.hovered(r.pdfRect, 0):
 		border = t.Accent.Alpha(0.45)
 	}
-	p.Border(box, border, strokeW, 10)
+	p.Border(box, border, strokeW, cardRad)
 
 	v := e.pdfViewerForBlock(r.leaf.Block)
 	pageIdx := e.pdfCurrentPageForBlock(r.leaf.Block, r.pdfDoc)
@@ -343,7 +346,7 @@ func (e *Editor) paintPDFRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 	}
 
 	p.Shadow(sheet, 4, 0, 3, 12, 0, s.RGBA(0, 0, 0, 0.10))
-	p.Fill(sheet, s.RGB(255, 255, 255), 4)
+	p.Fill(sheet, s.RGB(255, 255, 255), sheetRad)
 
 	if v != nil {
 		v.drainRenderResults(p.Now())
@@ -355,12 +358,12 @@ func (e *Editor) paintPDFRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 		}
 		targetPx := int(math.Ceil(float64(pw * max(p.Scale(), 1.0))))
 		if bmp := v.pageBitmap(pageIdx, targetPx, p.Now(), invalidate); bmp != nil {
-			p.Clip(sheet, 4, func() {
+			p.Clip(sheet, sheetRad, func() {
 				p.Image(bmp, sheet, ui.Contain)
 			})
 		}
 	}
-	p.Border(sheet, s.RGBA(0, 0, 0, 0.08), 1, 4)
+	p.Border(sheet, s.RGBA(0, 0, 0, 0.08), 1, sheetRad)
 
 	if !e.printing {
 		wb := e.page.Whiteboard
@@ -378,8 +381,8 @@ func (e *Editor) paintPDFRow(p *ui.Painter, bounds ui.Rect, r row, t *ui.Theme) 
 		badge := textlayout.ShapeText(label, s.Of(s.Font("system-ui"), s.FontSize(11.5), s.FontWeight(500)), max(60, box.W*0.52))
 		bw, bh := badge.Size()
 		pill := ui.Rect{X: box.X + 10, Y: box.Y + box.H - bh - 16, W: min(box.W*0.56, bw+28), H: bh + 8}
-		p.Fill(pill, bg, 7)
-		p.Border(pill, bd, 1, 7)
+		p.Fill(pill, bg, pillRad)
+		p.Border(pill, bd, 1, pillRad)
 		p.Icon(iconFileDoc, ui.Rect{X: pill.X + 7, Y: pill.Y + (pill.H-13)/2, W: 13, H: 13}, t.Accent)
 		p.Clip(ui.Rect{X: pill.X + 23, Y: pill.Y, W: max(0, pill.W-28), H: pill.H}, 0, func() {
 			badge.Draw(p, pill.X+23, pill.Y+4, t.Text)
@@ -529,15 +532,16 @@ func (e *Editor) pdfControls(o Options, r row, bounds func() ui.Rect) {
 		})
 		card.Children(func() {
 			PDFView(v, PDFOptions{
-				Theme:       t,
-				Page:        e.page,
-				Compact:     true,
-				Async:       e.asyncPDF,
-				PinnedPage:  pinned,
-				PinPage:     pinFn,
-				ExpandModal: func() { e.openPDFModal(id) },
-				OpenSplit:   splitFn,
-				RevealFile:  revealFn,
+				Theme:            t,
+				Page:             e.page,
+				Compact:          true,
+				Async:            e.asyncPDF,
+				DisableWheelZoom: func() bool { return e.disableWheelZoom },
+				PinnedPage:       pinned,
+				PinPage:          pinFn,
+				ExpandModal:      func() { e.openPDFModal(id) },
+				OpenSplit:        splitFn,
+				RevealFile:       revealFn,
 				Done: func() {
 					if e.pdfRestPages == nil {
 						e.pdfRestPages = map[string]int{}
@@ -594,7 +598,7 @@ func (e *Editor) pdfControls(o Options, r row, bounds func() ui.Rect) {
 	hitHover := hoverSignal(hit)
 	ui.Effect(func() {
 		if hitHover.Get() {
-			e.hoverID = r.leaf.Owner
+			e.hoverID = e.hoverIDForLeaf(r.leaf)
 		}
 	})
 	hit.OnClick(func() {
@@ -883,13 +887,14 @@ func (e *Editor) pdfModalView(o Options) {
 
 				ui.Column().Key("pdf-modal-body").Style(s.Grow(1), s.MinHeight(0), s.MinWidth(0)).Children(func() {
 					PDFView(v, PDFOptions{
-						Theme:      t,
-						Page:       e.page,
-						Title:      imageName(clean),
-						Async:      e.asyncPDF,
-						PinnedPage: pinned,
-						PinPage:    pinFn,
-						RevealFile: revealFn,
+						Theme:            t,
+						Page:             e.page,
+						Title:            imageName(clean),
+						Async:            e.asyncPDF,
+						DisableWheelZoom: func() bool { return e.disableWheelZoom },
+						PinnedPage:       pinned,
+						PinPage:          pinFn,
+						RevealFile:       revealFn,
 					})
 				})
 			})

@@ -189,14 +189,27 @@ func RenderMermaidPNG(src string, width float32, theme *ui.Theme, page Page, sca
 	canvasW, canvasH, effScale, fitRatio := clampBridgeCanvas(wantW, wantH, scale)
 	finalDiagScale := diagScale * fitRatio
 
+	img := ed.renderDiagram(diag, t, canvasW, canvasH, effScale, finalDiagScale, false)
+	data, err := encodePNGImage(img)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return data, float32(canvasW), float32(canvasH), nil
+}
+
+func (ed *Editor) renderDiagram(diag mermaid.Diagram, t *ui.Theme, canvasW, canvasH int, effScale, finalDiagScale float32, transparent bool) *image.RGBA {
 	bg := t.Background
-	if bg.A < 255 {
+	if transparent {
+		bg = style.Transparent
+	} else if bg.A < 255 {
 		bg = bg.Alpha(1)
 	}
 
-	img := ui.Render(func() {
+	return ui.Render(func() {
 		c := ui.Current()
-		c.SetTheme(t)
+		canvas := *t
+		canvas.Background = bg
+		c.SetTheme(&canvas)
 		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(bg)).Draw(func(p *ui.Painter, r ui.Rect) {
 			dw := diag.W * finalDiagScale
 			dh := diag.H * finalDiagScale
@@ -211,12 +224,6 @@ func RenderMermaidPNG(src string, width float32, theme *ui.Theme, page Page, sca
 			}
 		})
 	}, canvasW, canvasH, effScale)
-
-	data, err := encodePNGImage(img)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	return data, float32(canvasW), float32(canvasH), nil
 }
 
 // RenderWhiteboardPNG renders an Excalidraw-style whiteboard scene offscreen as PNG,

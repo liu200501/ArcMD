@@ -12,6 +12,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pinyin"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/trashbin"
 	"github.com/Ciao1019/ArcMD/internal/uiscroll"
 	"github.com/Ciao1019/ArcMD/internal/uistate"
@@ -192,6 +193,12 @@ func (a *App) openLibrary(page libraryPage) {
 		l.frames = 0
 	}
 	l.open, l.page = true, page
+	if page == libCards {
+		a.recordCrashOp(telemetry.OpOpenCards)
+		a.telemetryInc(telemetry.FeatCardsOpen)
+	} else {
+		a.recordCrashOp(telemetry.OpOpenLibrary)
+	}
 	l.takeKeys()
 	a.spaceForm = spaceForm{knob: -1}
 	a.renaming = ""

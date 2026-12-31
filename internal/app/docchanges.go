@@ -42,6 +42,7 @@ type docReview struct {
 	hash    string              // the commit; "" compares the last one with the file as it is
 	node    spacegit.CommitNode // the commit as it was then
 	by      string              // who made the commit, and when
+	aside   bool                // hash holds changes that are not committed, while a merge waits
 	over    *document           // whose page it takes: the file's own, or what showed before
 	mine    bool                // over is the file's own
 	*fileVersions
@@ -394,6 +395,8 @@ func (a *App) gitReview(rel, hash string) {
 		r.node = *n
 		r.by = n.Author + " · " + gitWhen(n.When, a.gitNow())
 	}
+	pm := a.gitWorkMerge()
+	r.aside = pm != nil && hash == pm.Work
 	a.startReview(r)
 }
 
@@ -618,6 +621,11 @@ func (r *docReview) strip() docStrip {
 	st.buttons[0] = leave
 	doc := vault.IsDocument(r.rel)
 	switch {
+	case r.aside:
+		st.icon, st.text = iconGitMerge, i18n.T("没提交的改动，合并后放回来")
+		if pm := r.a.gitWorkMerge(); pm != nil && pm.Undone {
+			st.text = i18n.T("没提交的改动都留着，放弃合并就放回来")
+		}
 	case r.hash != "":
 		st.icon, st.text = iconHistory, r.by
 		if r.canRewind() {
@@ -955,6 +963,10 @@ func (a *App) refreshReviews(cloud bool) {
 		same = bytes.Equal // the sync takes other line endings too
 	}
 	for _, r := range a.reviews() {
+		if pm := a.gitWorkMerge(); !cloud && r.aside && r.repo == root && (pm == nil || pm.Uncommitted || pm.Work != r.hash) {
+			r.leave() // the changes are in the document again
+			continue
+		}
 		if r.cloud != cloud || !cloud && (r.hash != "" || r.repo != root) {
 			continue
 		}

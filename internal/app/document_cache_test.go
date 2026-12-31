@@ -341,3 +341,65 @@ func TestColdOpenDefersBaselineHashingUntilFirstEditOrSave(t *testing.T) {
 		t.Fatalf("expected two undos back to cold pre-edit state to clear dirty: dirty=%v changed=%v", d2.dirty(), d2.changed())
 	}
 }
+
+func TestToggleWithChildrenSummaryDirtyTrackingAndPlainLines(t *testing.T) {
+	doc := model.New()
+	tg := model.NewBlock("toggle", "原标题")
+	tg.Folded = false
+	tg.Children = []*model.Block{model.NewBlock("paragraph", "折叠子内容")}
+	tail := model.NewBlock("paragraph", "普通段落")
+	doc.Blocks = []*model.Block{tg, tail}
+
+	// plainLines must include both the non-empty toggle's summary and its children.
+	gotLines := plainLines(doc.Blocks)
+	wantLines := []string{"原标题", "折叠子内容", "普通段落"}
+	if len(gotLines) != len(wantLines) || gotLines[0] != wantLines[0] || gotLines[1] != wantLines[1] || gotLines[2] != wantLines[2] {
+		t.Fatalf("plainLines(toggle) = %q, want %q", gotLines, wantLines)
+	}
+
+	raw, err := doc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sp := &space.Space{ID: "tg", Name: "Toggle", Root: dir}
+	if err := os.WriteFile(filepath.Join(dir, "tg.arcmd"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := openDocument(sp, "tg.arcmd", raw, false)
+	// Materialize baseline via rememberBaseline (as after a save).
+	d.ensureBaseline()
+	d.rememberBaseline(d.ed.Doc)
+	if d.dirty() || d.changed() {
+		t.Fatal("expected clean state after rememberBaseline")
+	}
+
+	// 1. Typing and backspacing on the toggle summary must return to clean (no stuck dirty).
+	d.ed.SetSelection(0, 0)
+	d.ed.ReplaceText(nil, "X")
+	if !d.dirty() || !d.changed() {
+		t.Fatal("expected dirty after editing toggle summary")
+	}
+	d.ed.Replace(0, 1, "")
+	if d.dirty() || d.changed() {
+		t.Fatalf("expected clean after reverting toggle summary text: dirty=%v changed=%v", d.dirty(), d.changed())
+	}
+
+	// 2. Editing toggle summary, forcing rebuildTextDirty (same skeleton slow recompute),
+	// and then making a no-op edit+revert in another leaf must NOT falsely clear dirtyNow.
+	d.ed.Replace(0, 0, "新")
+	d.recomputeDirtySlow()
+	if !d.dirtyNow || !d.textDirtyKnown {
+		t.Fatalf("expected dirtyNow after recomputeDirtySlow: dirtyNow=%v known=%v", d.dirtyNow, d.textDirtyKnown)
+	}
+	tailLeaf, ok := d.ed.Engine.LeafByID(tail.ID)
+	if !ok {
+		t.Fatal("missing tail leaf")
+	}
+	d.ed.Replace(tailLeaf.Start, tailLeaf.Start, "A")
+	_ = d.dirty()
+	d.ed.Replace(tailLeaf.Start, tailLeaf.Start+1, "")
+	if !d.dirty() || !d.changed() {
+		t.Fatalf("unsaved toggle summary edit was falsely marked clean: dirty=%v changed=%v", d.dirty(), d.changed())
+	}
+}

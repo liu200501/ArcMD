@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/document"
 	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -29,10 +30,24 @@ func mountMap(t *testing.T, md string) (*Editor, *MindMap, *ui.Tester) {
 
 func blockWithText(t *testing.T, ed *Editor, text string) string {
 	t.Helper()
-	for _, b := range ed.Doc.Blocks {
-		if strings.Contains(blockPlainText(b), text) {
-			return b.ID
+	var walk func([]*document.Block) string
+	walk = func(blocks []*document.Block) string {
+		for _, b := range blocks {
+			if strings.Contains(b.Text(), text) {
+				return b.ID
+			}
+			if b.Kind == "toggle" && len(b.Children) > 0 {
+				if id := walk(b.Children); id != "" {
+					return id
+				}
+			} else if strings.Contains(blockPlainText(b), text) {
+				return b.ID
+			}
 		}
+		return ""
+	}
+	if id := walk(ed.Doc.Blocks); id != "" {
+		return id
 	}
 	t.Fatalf("no block with %q", text)
 	return ""
@@ -421,6 +436,7 @@ func TestMapChildOnlyOnOwningBlocks(t *testing.T) {
 			id := ed.Doc.Blocks[2].ID
 			depth := m.items[m.itemIndex[id]].Depth
 			before := len(ed.Doc.Blocks)
+			beforeChildren := len(ed.Doc.Blocks[2].Children)
 			if m.canAddChild(ed, id) != c.owns {
 				t.Fatalf("canAddChild = %v, want %v", !c.owns, c.owns)
 			}
@@ -437,8 +453,13 @@ func TestMapChildOnlyOnOwningBlocks(t *testing.T) {
 				}
 				return
 			}
-			added := ed.Engine.LeafAt(ed.Caret).Owner
-			if len(ed.Doc.Blocks) != before+1 || m.itemIndex[added] < 0 {
+			leaf := ed.Engine.LeafAt(ed.Caret)
+			added := leaf.Block.ID
+			if c.name == "toggle" {
+				if len(ed.Doc.Blocks[2].Children) != beforeChildren+1 || m.itemIndex[added] < 0 {
+					t.Fatal("Tab did not add a visible child inside toggle")
+				}
+			} else if len(ed.Doc.Blocks) != before+1 || m.itemIndex[added] < 0 {
 				t.Fatal("Tab did not add a visible node")
 			}
 			if got := m.items[m.itemIndex[added]].Depth; got != depth+1 {
@@ -458,8 +479,8 @@ func TestMapToggleOwnsContent(t *testing.T) {
 		t.Fatalf("toggle at depth %d, its content at %d", a, b)
 	}
 	m.addSiblingNode(ed, toggle)
-	if i := blockIndexByID(ed.Doc.Blocks, content); i != 2 {
-		t.Fatalf("the sibling separated the toggle from its content (now at %d)", i)
+	if len(ed.Doc.Blocks[1].Children) != 1 || ed.Doc.Blocks[1].Children[0].ID != content || ed.Doc.Blocks[2].Kind != "paragraph" {
+		t.Fatalf("the sibling separated the toggle from its content: %+v", ed.Doc.Blocks)
 	}
 	ed.Undo()
 	m.sync(ed, Options{Theme: ui.LightTheme()})

@@ -263,7 +263,7 @@ func (m *MarkdownSourceMap) refineAnchorAtByte(docBlk, srcBlk *document.Block, s
 		anchor.LeafID = docBlk.ID
 		anchor.UTF16Off = 0
 		anchor.FromCaret = true
-	case "math":
+	case "math", "image", "rule":
 		anchor.LeafID = docBlk.ID
 		anchor.UTF16Off = 0
 		anchor.FromCaret = true
@@ -706,6 +706,23 @@ func (m *MarkdownSourceMap) refineCaretOffset(docBlk, srcBlk *document.Block, sp
 			}
 		}
 		return sp[0]
+	case "toggle":
+		if leafID != "" && leafID != docBlk.ID {
+			for i, child := range docBlk.Children {
+				if i < len(srcBlk.Children) && blockContainsID(child, leafID) {
+					if childSpan, ok := m.spanOf(srcBlk.Children[i]); ok {
+						return m.refineCaretOffset(child, srcBlk.Children[i], childSpan, leafID, utf16Off)
+					}
+					break
+				}
+			}
+		}
+		plain := docBlk.Text()
+		if utf16Off <= 0 {
+			return sp[0]
+		}
+		plainOff := utf16ToByteOffset(plain, utf16Off)
+		return mapInlineCaretToSource(m.source, sp[0], sp[1], docBlk.Kind, plain, plainOff)
 	case "blockquote":
 		for i, child := range docBlk.Children {
 			if i < len(srcBlk.Children) && blockContainsID(child, leafID) {

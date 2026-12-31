@@ -1698,3 +1698,86 @@ func TestSourceSplitFollowsAChangeOfTheDocument(t *testing.T) {
 		t.Error("the pane no longer follows the source")
 	}
 }
+
+// The text area tells where it scrolled only after it drew, so the lines that
+// come into view need their colors before that.
+func TestSourceShowsNoLineBeforeItsColors(t *testing.T) {
+	var text strings.Builder
+	for i := range 500 { // headings, which have colors from end to end
+		fmt.Fprintf(&text, "###### Group %d\n", i+1)
+	}
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%v", split), func(t *testing.T) {
+			a, tt := newTestApp(t)
+			d := openSource(t, a, tt, "Groups.md", text.String())
+			if split {
+				a.toggleSourceSplit(d)
+			}
+			settle(tt)
+			settle(tt)
+			box, _ := tt.Find("Markdown 源码编辑器")
+			code := box.Center()
+			tt.ClickAt(code)
+			settle(tt)
+
+			// check goes through the frames from what do draws on.
+			check := func(name string, do func()) {
+				t.Helper()
+				from := d.sourceLines.ScrollY
+				do()
+				for i := range 6 {
+					if i > 0 {
+						tt.Frame()
+					}
+					img, black := tt.Image(), 0
+					for y := int(box.Y); y < int(box.Y+box.H); y++ {
+						for x := int(box.X) + 1; x < int(box.X+box.W); x++ {
+							if c := img.RGBAAt(x, y); c.R < 90 && c.G < 90 && c.B < 90 {
+								black++
+							}
+						}
+					}
+					if black > 100 { // more than the caret
+						t.Errorf("%s: frame %d, at %.0f, has text without colors", name, i, d.sourceLines.ScrollY)
+						break
+					}
+				}
+				if abs32Doc(d.sourceLines.ScrollY-from) < 100 {
+					t.Errorf("%s: scrolled from %.0f to %.0f only", name, from, d.sourceLines.ScrollY)
+				}
+				settle(tt)
+			}
+			wheel := func(at ui.Point, dy float32) func() {
+				return func() { tt.Wheel(at, 0, dy, false, 0) }
+			}
+			for range 5 {
+				check("wheel", wheel(code, 594))
+			}
+			check("typing", func() { tt.Type("x") })
+			check("wheel", wheel(code, 594))
+			check("start", func() { tt.Key(ui.Ctrl, ui.KeyHome) })
+			for range 4 {
+				check("wheel", wheel(code, 594))
+			}
+			check("start again", func() { tt.Key(ui.Ctrl, ui.KeyHome) }) // the caret is there
+			tt.Key(0, ui.KeyPageDown)                                    // the caret goes down, the view hardly
+			for range 3 {
+				check("page down", func() { tt.Key(0, ui.KeyPageDown) })
+			}
+			check("end", func() { tt.Key(ui.Ctrl, ui.KeyEnd) })
+			bar := ui.Point{X: box.X + box.W - 8, Y: box.Y + box.H/3}
+			check("scroll bar", func() { tt.Press(bar, 0) })
+			tt.Release(bar)
+			if split {
+				page, _ := tt.Find("文档")
+				for range 8 {
+					check("page beside it", wheel(ui.Point{X: page.Center().X, Y: code.Y}, 1800))
+				}
+			}
+			tt.Key(ui.Cmd, ui.KeyF)
+			settle(tt)
+			box, _ = tt.Find("Markdown 源码编辑器") // below the search field
+			check("find", func() { tt.Type("Group 90") })
+		})
+	}
+}

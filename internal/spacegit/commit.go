@@ -28,6 +28,41 @@ var ErrUnresolvedConflicts = errors.New("unresolved merge conflicts remain")
 // ErrMergeHeadMoved is returned if HEAD moved away from PendingMerge.LocalHash before completing merge.
 var ErrMergeHeadMoved = errors.New("HEAD moved since merge started; abort merge first")
 
+// MergeBranchError identifies a merge that belongs to another local branch.
+// The tip alone cannot distinguish two branches at the same commit.
+type MergeBranchError struct{ Name string }
+
+func (e *MergeBranchError) Error() string {
+	return fmt.Sprintf("switch back to %q to resume the merge", e.Name)
+}
+
+func (e *MergeBranchError) Unwrap() error { return ErrBranchMoved }
+
+func onBranch(repo *git.Repository, branch string) error {
+	now, err := currentBranch(repo)
+	if errors.Is(err, ErrDetached) || err == nil && now != branch {
+		return &MergeBranchError{branch}
+	}
+	return err
+}
+
+func (pm *PendingMerge) checkBranch(repo *git.Repository) error {
+	if pm.LocalBranch == "" { // Merges begun before the branch was recorded.
+		return nil
+	}
+	return onBranch(repo, pm.LocalBranch)
+}
+
+// CheckBranch checks just HEAD before an editor writes a resolution. The
+// repository may have switched branches since the last status refresh.
+func (pm *PendingMerge) CheckBranch(root string) error {
+	repo, err := openConfig(root)
+	if err != nil {
+		return err
+	}
+	return pm.checkBranch(repo)
+}
+
 // CommitAll stages all non-ignored working tree changes and creates a commit.
 // If a PendingMerge exists with zero unresolved conflicts, it writes a two-parent
 // merge commit and clears .git/arcmd-merge.json. Records whose numbers turn out
@@ -57,8 +92,8 @@ func CommitAllTitled(root string, titled func(files func() int) string, body, au
 	if err != nil {
 		return CommitNode{}, err
 	}
-	if pm != nil && len(pm.Conflicts) > 0 {
-		return CommitNode{}, ErrUnresolvedConflicts
+	if pm != nil && (len(pm.Conflicts) > 0 || pm.Work != "") {
+		return CommitNode{}, ErrUnresolvedConflicts // see FinishPull
 	}
 	head, err := repo.Head()
 	if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
@@ -79,7 +114,11 @@ func CommitAllTitled(root string, titled func(files func() int) string, body, au
 	var renumbered []database.Renumbered
 	undo := func() {}
 	if pm != nil {
-		if renumbered, undo, err = numberDecided(root, repo, wt, pm, locked); err != nil {
+		files, err := listedFiles(repo)
+		if err != nil {
+			return CommitNode{}, err
+		}
+		if renumbered, undo, err = numberDecided(root, repo, wt, pm, files, locked); err != nil {
 			return CommitNode{}, err
 		}
 	}
@@ -190,41 +229,7 @@ func stagedFiles(repo *git.Repository, head *plumbing.Reference) int {
 // active branch (or detached HEAD) reference to point at it. Unless it is a
 // merge it has to change something.
 func writeCommit(repo *git.Repository, message string, sig *object.Signature, parents []plumbing.Hash) (plumbing.Hash, error) {
-	idx, err := repo.Storer.Index()
-	if err != nil {
-		return plumbing.ZeroHash, err
-	}
-	treeHash, err := buildTreeFromIndex(repo.Storer, idx.Entries)
-	if err != nil {
-		return plumbing.ZeroHash, err
-	}
-	switch len(parents) {
-	case 0:
-		if len(idx.Entries) == 0 {
-			return plumbing.ZeroHash, ErrNothingToCommit
-		}
-	case 1:
-		if before, err := repo.CommitObject(parents[0]); err != nil {
-			return plumbing.ZeroHash, err
-		} else if before.TreeHash == treeHash {
-			return plumbing.ZeroHash, ErrNothingToCommit
-		}
-	}
-	// These end a name in a commit.
-	plain := strings.NewReplacer("<", "", ">", "", "\n", "")
-	by := object.Signature{Name: plain.Replace(sig.Name), Email: plain.Replace(sig.Email), When: sig.When}
-	commit := &object.Commit{
-		Author:       by,
-		Committer:    by,
-		Message:      message,
-		TreeHash:     treeHash,
-		ParentHashes: parents,
-	}
-	obj := repo.Storer.NewEncodedObject()
-	if err := commit.Encode(obj); err != nil {
-		return plumbing.ZeroHash, err
-	}
-	commitHash, err := repo.Storer.SetEncodedObject(obj)
+	commitHash, err := commitIndex(repo, message, sig, parents)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -246,6 +251,49 @@ func writeCommit(repo *git.Repository, message string, sig *object.Signature, pa
 	return commitHash, nil
 }
 
+// commitIndex builds the commit alone. Nothing leads to it yet.
+func commitIndex(repo *git.Repository, message string, sig *object.Signature, parents []plumbing.Hash) (plumbing.Hash, error) {
+	idx, err := repo.Storer.Index()
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	treeHash, err := buildTreeFromIndex(repo.Storer, idx.Entries)
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	switch len(parents) {
+	case 0:
+		if len(idx.Entries) == 0 {
+			return plumbing.ZeroHash, ErrNothingToCommit
+		}
+	case 1:
+		if before, err := repo.CommitObject(parents[0]); err != nil {
+			return plumbing.ZeroHash, err
+		} else if before.TreeHash == treeHash {
+			return plumbing.ZeroHash, ErrNothingToCommit
+		}
+	}
+	return commitTree(repo, treeHash, message, sig, parents)
+}
+
+func commitTree(repo *git.Repository, treeHash plumbing.Hash, message string, sig *object.Signature, parents []plumbing.Hash) (plumbing.Hash, error) {
+	// These end a name in a commit.
+	plain := strings.NewReplacer("<", "", ">", "", "\n", "")
+	by := object.Signature{Name: plain.Replace(sig.Name), Email: plain.Replace(sig.Email), When: sig.When}
+	commit := &object.Commit{
+		Author:       by,
+		Committer:    by,
+		Message:      message,
+		TreeHash:     treeHash,
+		ParentHashes: parents,
+	}
+	obj := repo.Storer.NewEncodedObject()
+	if err := commit.Encode(obj); err != nil {
+		return plumbing.ZeroHash, err
+	}
+	return repo.Storer.SetEncodedObject(obj)
+}
+
 // MarkConflictResolved removes rel from .git/arcmd-merge.json and returns the
 // remaining unresolved conflicts slice directly to avoid UI reload races.
 func MarkConflictResolved(root, rel string) ([]MergeConflict, error) {
@@ -262,20 +310,169 @@ func markConflictResolvedUnlocked(root, rel string) ([]MergeConflict, error) {
 	if err != nil {
 		return nil, err
 	}
-	if pm == nil {
+	switch {
+	case pm == nil:
 		return nil, nil
+	case pm.Undone: // what the file holds is not what the user was asked about
+		return nil, ErrMergeHeadMoved
 	}
-	return pm.decide(root, vault.Spelling(root, filepath.ToSlash(rel)))
+	return pm.decide(root, vault.Spelling(root, filepath.ToSlash(rel)), nil)
 }
 
 // decide takes rel off the conflicts and returns those that are left.
-func (pm *PendingMerge) decide(root, rel string) ([]MergeConflict, error) {
+func (pm *PendingMerge) decide(root, rel string, chosen *object.TreeEntry) ([]MergeConflict, error) {
 	left := slices.DeleteFunc(slices.Clone(pm.Conflicts), func(cf MergeConflict) bool { return filepath.ToSlash(cf.Path) == rel })
 	if len(left) < len(pm.Conflicts) {
 		pm.Resolved = append(pm.Resolved, rel)
+		repo, err := openRepo(root)
+		if err != nil {
+			return nil, err
+		}
+		before, err := commitEntry(repo, pm.LocalHash, rel)
+		if err != nil {
+			return nil, err
+		}
+		if !isCommitted(root, rel, before.Hash) {
+			pm.Decided = append(pm.Decided, rel)
+		}
+		if pm.Plan != "" {
+			cf := pm.conflictAt(rel)
+			pm.Conflicts = left
+			return slices.Clone(left), pm.saveChoice(root, repo, cf, chosen)
+		}
 	}
 	pm.Conflicts = left
 	return slices.Clone(left), savePendingMerge(root, pm)
+}
+
+func (pm *PendingMerge) conflictAt(rel string) MergeConflict {
+	for _, cf := range pm.Conflicts {
+		if filepath.ToSlash(cf.Path) == rel {
+			return cf
+		}
+	}
+	return MergeConflict{Path: rel}
+}
+
+// saveChoice freezes the chosen bytes and mode, or the deletion, before the
+// user can edit another file. The private commit is never a parent of the
+// public merge. Keep the old one until its replacement is durable.
+func (pm *PendingMerge) saveChoice(root string, repo *git.Repository, cf MergeConflict, chosen *object.TreeEntry) error {
+	rel := filepath.ToSlash(cf.Path)
+	files, err := commitFiles(repo, plumbing.NewHash(cmp.Or(pm.Chosen, pm.Plan)))
+	if err != nil {
+		return err
+	}
+	old := cmp.Or(cf.LocalPath, rel)
+	var entry object.TreeEntry
+	if chosen != nil {
+		entry = *chosen
+	} else {
+		dst, err := resolveRepoPath(root, rel)
+		if err != nil {
+			return err
+		}
+		f, err := readDisk(dst)
+		if err != nil {
+			return err
+		}
+		if f.info != nil {
+			if entry, err = f.store(repo, files[old], tellsModes(repo)); err != nil {
+				return err
+			}
+		}
+	}
+	delete(files, old)
+	if !entry.Hash.IsZero() {
+		files[rel] = entry
+	}
+	hash, err := commitFrom(root, repo, files, "Conflict decisions during a pull", plumbing.NewHash(pm.Plan))
+	if err != nil {
+		return err
+	}
+	made, err := keepWork(repo, hash)
+	if err != nil {
+		return err
+	}
+	previous := pm.Chosen
+	pm.Chosen = hash
+	if err := savePendingMerge(root, pm); err != nil {
+		if made {
+			forgetWork(root, repo, hash)
+		}
+		return err
+	}
+	if previous != hash {
+		forgetWork(root, repo, previous)
+	}
+	return nil
+}
+
+// commitEntry distinguishes a deletion from an unreadable tree. Treating the
+// latter as a deletion could remove the local file on a whole-file decision.
+func commitEntry(repo *git.Repository, hash, rel string) (object.TreeEntry, error) {
+	commit, err := repo.CommitObject(plumbing.NewHash(hash))
+	if err != nil {
+		return object.TreeEntry{}, err
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		return object.TreeEntry{}, err
+	}
+	e, err := tree.FindEntry(rel)
+	if errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound) {
+		return object.TreeEntry{}, nil
+	}
+	if err != nil {
+		return object.TreeEntry{}, err
+	}
+	if !e.Mode.IsFile() {
+		return object.TreeEntry{}, &InTheWayError{rel, IsFolder}
+	}
+	return *e, nil
+}
+
+// incomingEntry is shared by the whole-file preview and the decision. During
+// the second step the incoming version may include edits made in the first.
+func (pm *PendingMerge) incomingEntry(repo *git.Repository, cf MergeConflict) (object.TreeEntry, error) {
+	rel := cmp.Or(cf.RemotePath, filepath.ToSlash(cf.Path))
+	e, err := commitEntry(repo, cmp.Or(pm.Incoming, pm.RemoteHash), rel)
+	if err != nil {
+		return object.TreeEntry{}, err
+	}
+	// Older pending merges saved the blob but not a complete incoming tree.
+	if hash, ok := pm.Since[rel]; ok && pm.Incoming == "" {
+		if hash == "" {
+			return object.TreeEntry{}, nil
+		}
+		e.Hash, e.Mode = plumbing.NewHash(hash), cmp.Or(e.Mode, filemode.Regular)
+	}
+	return e, nil
+}
+
+// IncomingEdited reports whether the incoming side includes a local edit
+// made during the merge of the commits. Only a private backup has that edit.
+func (pm *PendingMerge) IncomingEdited(rel string) bool {
+	if len(pm.Since) == 0 {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	_, edited := pm.Since[cmp.Or(pm.conflictAt(rel).RemotePath, rel)]
+	return edited
+}
+
+// IncomingFile reads the other side of a pending whole-file decision.
+func (pm *PendingMerge) IncomingFile(root, rel string) ([]byte, bool, error) {
+	repo, err := openRepo(root)
+	if err != nil {
+		return nil, false, err
+	}
+	e, err := pm.incomingEntry(repo, pm.conflictAt(filepath.ToSlash(rel)))
+	if err != nil || e.Hash.IsZero() {
+		return nil, false, err
+	}
+	data, err := readBlob(repo, e.Hash)
+	return data, true, err
 }
 
 // ResolveBinaryConflict takes one side of a file whose sides cannot be merged
@@ -293,45 +490,56 @@ func ResolveBinaryConflict(root, rel string, chooseRemote bool, keep func(rel st
 	if err != nil {
 		return nil, err
 	}
-	if pm == nil {
+	switch {
+	case pm == nil:
 		return nil, nil
+	case pm.Undone:
+		return nil, ErrMergeHeadMoved
 	}
 	rel = vault.Spelling(root, filepath.ToSlash(rel))
+	var chosen *object.TreeEntry
 	if chooseRemote {
 		repo, err := openRepo(root)
 		if err != nil {
 			return nil, err
 		}
-		local, err := commitFiles(repo, plumbing.NewHash(pm.LocalHash))
-		if err != nil {
-			return nil, err
-		}
-		remote, err := commitFiles(repo, plumbing.NewHash(pm.RemoteHash))
-		if err != nil {
-			return nil, err
-		}
-		here, there := rel, rel
-		for _, cf := range pm.Conflicts {
-			if filepath.ToSlash(cf.Path) == rel {
-				here, there = cmp.Or(cf.LocalPath, rel), cmp.Or(cf.RemotePath, rel)
+		cf := pm.conflictAt(rel)
+		var local object.TreeEntry
+		if !pm.Uncommitted { // else no commit has the local side
+			if local, err = commitEntry(repo, pm.LocalHash, cmp.Or(cf.LocalPath, rel)); err != nil {
+				return nil, err
 			}
 		}
-		ch, err := replaceKept(root, repo, rel, remote[there], local[here].Hash, keep)
+		remote, err := pm.incomingEntry(repo, cf)
 		if err != nil {
 			return nil, err
 		}
-		if err := indexChanges(repo, []fileChange{ch}); err != nil {
+		ch, err := replaceKept(root, repo, rel, remote, local.Hash, keep)
+		if err != nil {
 			return nil, err
 		}
+		if pm.Work == "" {
+			if err := indexChanges(repo, []fileChange{ch}); err != nil {
+				return nil, err
+			}
+		}
+		chosen = &ch.to
 		pm.wrote(ch)
+		if pm.IncomingEdited(rel) {
+			// This version includes a user's edit. Giving up must keep a
+			// copy before dropping the private incoming commit.
+			delete(pm.Written, rel)
+		}
 	}
-	return pm.decide(root, rel)
+	return pm.decide(root, rel, chosen)
 }
 
 // wrote remembers what the merge made of a file.
 func (pm *PendingMerge) wrote(ch fileChange) {
 	pm.WrittenPaths = append(pm.WrittenPaths, ch.rel)
-	if !ch.to.Hash.IsZero() {
+	if ch.to.Hash.IsZero() {
+		delete(pm.Written, ch.rel)
+	} else {
 		if pm.Written == nil {
 			pm.Written = map[string]string{}
 		}
@@ -339,11 +547,11 @@ func (pm *PendingMerge) wrote(ch fileChange) {
 	}
 }
 
-// AbortMerge takes the documents back to the last commit, which is what they
-// were before the pull, and forgets the merge. What was written into them since
-// goes to keep first. New documents stay. It does all of it or nothing: with a
-// part of the documents back, the merge could still be committed, and would
-// then undo what the remote has in them.
+// AbortMerge takes the documents back to what they were before the pull, the
+// last commit and the changes that were not committed, and forgets the merge.
+// What was written into them since goes to keep first. New documents stay. It
+// does all of it or nothing: with a part of the documents back, the merge could
+// still be committed, and would then undo what the remote has in them.
 func AbortMerge(root string, keep func(rel string) error) error {
 	if root == "" {
 		return errors.New("empty repository root")
@@ -361,6 +569,9 @@ func AbortMerge(root string, keep func(rel string) error) error {
 	repo, wt, err := openTree(root)
 	if err != nil {
 		return err
+	}
+	if pm.Work != "" {
+		return takeBack(root, repo, wt, pm, keep)
 	}
 	head, err := repo.Head()
 	if err != nil {

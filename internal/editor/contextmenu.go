@@ -178,12 +178,12 @@ func glassMenuColors(t *ui.Theme, pg Page) glassMenuPalette {
 	}
 }
 
-func styleGlassSurface(panel ui.Element, pal glassMenuPalette, drawExtra ...func(*ui.Painter, ui.Rect)) ui.Element {
+func styleGlassSurface(panel ui.Element, pal glassMenuPalette, radius float32, drawExtra ...func(*ui.Painter, ui.Rect)) ui.Element {
 	var extra func(*ui.Painter, ui.Rect)
 	if len(drawExtra) > 0 {
 		extra = drawExtra[0]
 	}
-	return panel.Style(s.Background(s.Transparent)).Style(s.Radius(contextMenuRadius)).
+	return panel.Style(s.Background(s.Transparent)).Style(s.Radius(radius)).
 		Material(uimenu.GlassMaterial{Glass: uiglass.Glass{Style: uiglass.Regular, Tint: pal.glassTint, Clarity: pal.clarity}, Opaque: pal.opaqueBg}).
 		Style(s.BorderWidth(1)).Style(ui.BorderGradient(pal.rimGrad)).
 		Style(s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 34, Spread: -6, Color: pal.shadow})).
@@ -195,7 +195,7 @@ func styleGlassSurface(panel ui.Element, pal glassMenuPalette, drawExtra ...func
 					{Color: s.Transparent, At: 0.50},
 					{Color: pal.sheenBot, At: 1},
 				},
-			}, contextMenuRadius)
+			}, radius)
 			if extra != nil {
 				extra(pt, r)
 			}
@@ -210,14 +210,14 @@ func styleGlassSurface(panel ui.Element, pal glassMenuPalette, drawExtra ...func
 // the submenu's DrawOver with an element of a past pass.
 var glassMenuTransition = s.Of(ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut}, Colors: true, Opacity: true, Pose: true}), s.Enter(s.Opacity(0.9), s.Scale(0.96), s.Y(3)))
 
-func styleGlassMenuPanel(panel ui.Element, width float32, pal glassMenuPalette, drawExtra ...func(*ui.Painter, ui.Rect)) {
+func styleGlassMenuPanel(panel ui.Element, width, radius float32, pal glassMenuPalette, drawExtra ...func(*ui.Painter, ui.Rect)) {
 	if width > 0 {
 		panel.Style(s.Width(width))
 	} else {
 		panel.Style(s.MinWidth(196))
 	}
 
-	styleGlassSurface(panel.Style(s.Padding(6)).Style(s.Gap(2)), pal, drawExtra...).Style(glassMenuTransition)
+	styleGlassSurface(panel.Style(s.Padding(6)).Style(s.Gap(2)), pal, radius, drawExtra...).Style(glassMenuTransition)
 }
 
 // Metrics of every glass menu, for hosts that build their own panels.
@@ -255,7 +255,7 @@ func GlassMenuLookOf(t *ui.Theme, pg Page) GlassMenuLook {
 // paints over it, as a sliding highlight. The caller sets the width.
 func StyleGlassMenuPanel(panel ui.Element, t *ui.Theme, pg Page, drawExtra ...func(*ui.Painter, ui.Rect)) ui.Element {
 
-	return styleGlassSurface(panel.Style(s.Padding(6)).Style(s.Gap(2)), glassMenuColors(t, pg), drawExtra...).Style(glassMenuTransition)
+	return styleGlassSurface(panel.Style(s.Padding(6)).Style(s.Gap(2)), glassMenuColors(t, pg), pg.CornerRadius(contextMenuRadius), drawExtra...).Style(glassMenuTransition)
 }
 
 // themedOverlay opens a ui.Overlay that preserves the caller's scoped ui.Theme
@@ -274,7 +274,7 @@ func themedOverlay(fn func()) {
 func (e *Editor) glassPopover(el ui.Element, drawExtra ...func(*ui.Painter, ui.Rect)) (ui.Element, glassMenuPalette) {
 	c := ui.Current()
 	pal := glassMenuColors(ui.Untrack(func() *ui.Theme { return c.Theme() }), e.page)
-	return styleGlassSurface(el, pal, drawExtra...).Style(s.Overflow(s.Clip)).KeepFocus(), pal
+	return styleGlassSurface(el, pal, e.page.CornerRadius(contextMenuRadius), drawExtra...).Style(s.Overflow(s.Clip)).KeepFocus(), pal
 }
 
 // GlassPopoverMenuOptions styles a drawn menu at the point where it opens.
@@ -282,7 +282,7 @@ func GlassPopoverMenuOptions(t *ui.Theme, pg Page) s.Attr {
 	pal := glassMenuColors(t, pg)
 	return s.Of(
 		s.MinWidth(196),
-		s.Radius(contextMenuRadius),
+		s.Radius(pg.CornerRadius(contextMenuRadius)),
 		s.Padding(6),
 		s.Gap(2),
 		s.Background(pal.opaqueBg),
@@ -339,7 +339,7 @@ func glassTextArea(value *string) *ui.TextAreaElement {
 	return uimenu.TextArea(value)
 }
 
-func glassMenuItemContent(icon *ui.SVG, tint s.Color, label string, reserveIcon, danger, checked bool) func(ui.MenuItemContent) {
+func glassMenuItemContent[V ui.StringValue](icon *ui.SVG, tint s.Color, label V, reserveIcon, danger, checked bool) func(ui.MenuItemContent) {
 	return func(mc ui.MenuItemContent) {
 		row := ui.Row().Style(s.Align(s.Center), s.Gap(9), s.MinWidth(0))
 		row.Children(func() {
@@ -403,6 +403,17 @@ func GlassMenuItemTinted[I contentItem[I]](m itemMenu[I], icon *ui.SVG, tint s.C
 // GlassSubmenuItem adds a submenu trigger item with a crisp vector Lucide icon.
 func GlassSubmenuItem[M interface{ Submenu(string, func(M)) I }, I contentItem[I]](m M, icon *ui.SVG, label string, build func(M)) I {
 	return m.Submenu(label, build).Content(glassMenuItemContent(icon, s.Color{}, label, true, false, false))
+}
+
+// GlassLazySubmenuItem reads choices afresh each time the submenu opens.
+func GlassLazySubmenuItem(m *PopupMenu, icon *ui.SVG, label string, build func(*PopupMenu)) *PopupItem {
+	it := m.Item(label)
+	it.sub = func() *PopupMenu {
+		sub := &PopupMenu{}
+		build(sub)
+		return sub
+	}
+	return it.Content(glassMenuItemContent(icon, s.Color{}, label, true, false, false))
 }
 
 // GlassColorMenuItem adds a menu item with a circular color dot (or a hollow
@@ -652,11 +663,13 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 		// Anchor horizontally so the menu can use the full window height
 		// even when the selection is near the vertical midpoint.
 		panel.Style(s.Overflow(s.Scroll))
-		mainPill := NewGlassMenuPanel(panel, contextMenuRadius)
-		styleGlassMenuPanel(panel, contextMenuWidth, pal, func(p *ui.Painter, r ui.Rect) { mainPill.Paint(p, r, pal.highlight) })
+		menuRad := e.page.CornerRadius(contextMenuRadius)
+		rowRad := e.page.CornerRadius(contextRowRadius)
+		mainPill := NewGlassMenuPanel(panel, menuRad)
+		styleGlassMenuPanel(panel, contextMenuWidth, menuRad, pal, func(p *ui.Painter, r ui.Rect) { mainPill.Paint(p, r, pal.highlight) })
 		curPill := mainPill
 		menuRowOpts := func(item ui.Element, icon *ui.SVG, label string, opts bodyMenuRowOpts) (ui.Element, int) {
-			item.Style(s.Height(contextRowHeight), s.Padding(0, 10), s.Radius(contextRowRadius), s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Label(label).Disabled(opts.disabled)
+			item.Style(s.Height(contextRowHeight), s.Padding(0, 10), s.Radius(rowRad), s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Label(label).Disabled(opts.disabled)
 			fg, ic, mut := pal.text, opts.iconTint, pal.muted
 			color := pal.highlight
 			hiFg, hiMut := pal.onHighlight, pal.onHighlightMuted
@@ -673,7 +686,7 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 				item.Style(s.Cursor(s.CursorPointer))
 			}
 			pill := curPill
-			id := pill.Bind(item, color, contextRowRadius)
+			id := pill.Bind(item, color, rowRad)
 			active := func() bool { return pill.RowActive(item, opts.disabled) }
 			item.Children(func() {
 				if icon != nil {
@@ -706,11 +719,11 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 			menuRow(sub.Trigger, icon, s.Color{}, label, "", false, true)
 			sub.Popup(func(panel ui.Element) {
 				previous := curPill
-				curPill = NewGlassMenuPanel(panel, contextMenuRadius)
+				curPill = NewGlassMenuPanel(panel, menuRad)
 				pill := curPill
 				ui.OnCleanup(previous.OpenSubmenu(sub.Trigger))
 				defer func() { curPill = previous }()
-				styleGlassMenuPanel(panel, contextSubMenuWidth, pal, func(p *ui.Painter, r ui.Rect) { pill.Paint(p, r, pal.highlight) })
+				styleGlassMenuPanel(panel, contextSubMenuWidth, menuRad, pal, func(p *ui.Painter, r ui.Rect) { pill.Paint(p, r, pal.highlight) })
 				build(sub)
 			}, ui.Placement{Side: ui.SideRight, Offset: contextSubMenuOffset, EdgeMargin: 15})
 		}
@@ -1008,8 +1021,8 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 					} else {
 						btn = m.Item()
 					}
-					mainPill.Bind(btn, pal.highlight, contextRowRadius)
-					btn.Style(s.Width(27), s.Height(28)).Style(s.Radius(contextRowRadius)).Style(s.Align(s.Center), s.Justify(s.Center)).
+					mainPill.Bind(btn, pal.highlight, rowRad)
+					btn.Style(s.Width(27), s.Height(28)).Style(s.Radius(rowRad)).Style(s.Align(s.Center), s.Justify(s.Center)).
 						Label(label).Tooltip(tip).Style(s.Cursor(s.CursorPointer))
 					icColor := pal.icon
 					if active {
@@ -1069,6 +1082,25 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 				e.TriggerCommentSelection()
 			})
 			glassMenuSeparator(pal)
+		}
+
+		if !hasSelection && e.mount != nil && e.mount.options.ExportMermaid != nil {
+			for i := range e.decorationSpace.between(e.pointer.Y, e.pointer.Y) {
+				d := e.indexedDecoration(i)
+				if d.kind != "mermaid" || !d.mermaidHidden || !d.rect.Contains(e.pointer) {
+					continue
+				}
+				id := d.id
+				sub := m.Submenu()
+				menuRow(sub.Trigger, iconDownload, s.Color{}, i18n.T("导出图表"), "", false, true)
+				opts := GlassPopoverMenuButtonOptions(t, e.page, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideRight, Offset: contextSubMenuOffset, EdgeMargin: 15}})
+				GlassPopupPage(sub, opts, func() Page { return e.page }, nil, nil, func(menu *PopupMenu) {
+					ui.OnCleanup(mainPill.OpenSubmenu(sub.Trigger))
+					e.buildMermaidExport(menu, id)
+				})
+				glassMenuSeparator(pal)
+				break
+			}
 		}
 
 		// Clipboard actions.
@@ -1133,13 +1165,13 @@ func (e *Editor) bodyContextMenu(surface ui.Element, o Options, read func() stri
 							e.Focus()
 						})
 					}
-					curStyle := document.NormalizeTableStyle(table.TableStyle)
+					curStyle := e.effectiveTableStyle(table.TableStyle)
 					submenu(tableStyleIcon(curStyle), i18n.T("表格样式"), func(sm *ui.MenuParts) {
 						for _, item := range tableStyleItems() {
 							stRow, _ := menuRowOpts(sm.Item(), item.icon, item.label, bodyMenuRowOpts{checked: curStyle == item.value})
 							stVal := item.value
 							stRow.OnClick(func() {
-								e.Engine.SetTableStyle(tableID, stVal)
+								e.setTableStyleFromMenu(tableID, stVal)
 								e.sync()
 								e.Focus()
 							})

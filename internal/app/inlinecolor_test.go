@@ -131,7 +131,7 @@ func TestInlineColorPresetsAndShortcuts(t *testing.T) {
 	ed.SetSelection(0, 7)
 	v := ed.Version()
 	tt.Frame()
-	for _, label := range []string{"更多格式", "文字", "文字颜色", "编辑配色", "字色：蓝色", "背景色：浅绿", "保存"} {
+	for _, label := range []string{"格式", "文字", "文字颜色", "编辑配色", "字色：蓝色", "背景色：浅绿", "保存"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(label, err)
 		}

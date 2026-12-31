@@ -70,6 +70,9 @@ type Space struct {
 	// ReadOnlyDocs holds the paths the reader locked locally. Older spaces
 	// have no locks. The files themselves stay unchanged.
 	ReadOnlyDocs map[string]bool `json:"readOnlyDocs,omitempty"`
+	// FolderStyles stores optional per-folder sidebar color and icon overrides
+	// keyed by slash-separated folder path (version 16).
+	FolderStyles map[string]FolderStyle `json:"folderStyles,omitempty"`
 	// Expanded lists the folders open in the sidebar.
 	Expanded []string `json:"expanded,omitempty"`
 	// Order is the order the sidebar shows each folder's files and
@@ -363,6 +366,11 @@ func (s *Space) Renamed(from, to string) {
 	for p, locked := range locks {
 		s.SetReadOnly(re(p), locked)
 	}
+	fstyles := s.FolderStyles
+	s.FolderStyles = nil
+	for p, fs := range fstyles {
+		s.putFolderStyle(re(p), fs)
+	}
 	for i, p := range s.Expanded {
 		s.Expanded[i] = re(p)
 	}
@@ -391,6 +399,14 @@ func (s *Space) Forget(rel string) {
 		if under(p, rel) {
 			delete(s.ReadOnlyDocs, p)
 		}
+	}
+	for p := range s.FolderStyles {
+		if under(p, rel) {
+			delete(s.FolderStyles, p)
+		}
+	}
+	if len(s.FolderStyles) == 0 {
+		s.FolderStyles = nil
 	}
 	if s.AttachmentsDir != "" && under(s.AttachmentsDir, rel) {
 		s.AttachmentsDir = ""
@@ -517,6 +533,11 @@ func (st *State) MovedAcross(fromID, from, toID, to string) {
 				dst.SetReadOnly(re(p), locked)
 			}
 		}
+		for p, fs := range src.FolderStyles {
+			if under(p, from) {
+				dst.putFolderStyle(re(p), fs)
+			}
+		}
 		for _, p := range src.Expanded {
 			if under(p, from) {
 				dst.SetExpanded(re(p), true)
@@ -568,6 +589,19 @@ func (st *State) migrate() {
 	for _, s := range st.Spaces {
 		// Only an active lock needs space format v15.
 		maps.DeleteFunc(s.ReadOnlyDocs, func(_ string, locked bool) bool { return !locked })
+		if len(s.FolderStyles) > 0 {
+			for p, fs := range s.FolderStyles {
+				fs = normalizeFolderStyle(fs)
+				if fs.Empty() {
+					delete(s.FolderStyles, p)
+				} else {
+					s.FolderStyles[p] = fs
+				}
+			}
+			if len(s.FolderStyles) == 0 {
+				s.FolderStyles = nil
+			}
+		}
 		if clean, ok := CleanAttachmentsDir(s.AttachmentsDir); ok {
 			s.AttachmentsDir = clean
 		} else {
@@ -639,7 +673,9 @@ type State struct {
 // Version 14 adds Space.DocSubdirAssets and Space.AssetsDirName.
 // Version 15 adds Space.ReadOnlyDocs. A missing map means all documents
 // start unlocked, as they did on startup in earlier versions.
-const CurrentVersion = 15
+// Version 16 adds Space.FolderStyles for per-folder sidebar card colors
+// and custom icons.
+const CurrentVersion = 16
 
 // ErrNotFound reports a space ID the state does not have.
 var ErrNotFound = errors.New("space: not found")

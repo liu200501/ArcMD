@@ -127,3 +127,55 @@ func TestDecodeLegacyChapterPreservesBlockID(t *testing.T) {
 		t.Fatalf("legacy block after reopening: %+v", b)
 	}
 }
+
+func TestStructuredToggleFormatMigration(t *testing.T) {
+	// Legacy flat toggle (v21) migrates indented body blocks (including nested toggles) into Children.
+	const legacy = `{"format":"arcmd","version":21,"blocks":[` +
+		`{"id":"t1","kind":"toggle","folded":true,"runs":[{"text":"Outer"}]},` +
+		`{"id":"t2","kind":"toggle","indent":1,"runs":[{"text":"Inner"}]},` +
+		`{"id":"p1","kind":"paragraph","indent":2,"runs":[{"text":"Deep"}]},` +
+		`{"id":"p2","kind":"paragraph","indent":1,"runs":[{"text":"Sibling"}]},` +
+		`{"id":"p3","kind":"paragraph","runs":[{"text":"After"}]}` +
+		`]}`
+	doc, err := Decode(legacy)
+	if err != nil {
+		t.Fatalf("legacy toggle migration failed: %v", err)
+	}
+	if doc.Version != CurrentVersion || len(doc.Blocks) != 2 {
+		t.Fatalf("migrated top-level blocks = %d, version = %d", len(doc.Blocks), doc.Version)
+	}
+	outer := doc.Blocks[0]
+	if outer.Kind != "toggle" || len(outer.Children) != 2 || outer.Children[0].ID != "t2" || outer.Children[0].Indent != 0 ||
+		len(outer.Children[0].Children) != 1 || outer.Children[0].Children[0].ID != "p1" || outer.Children[0].Children[0].Indent != 0 ||
+		outer.Children[1].ID != "p2" || outer.Children[1].Indent != 0 || doc.Blocks[1].ID != "p3" {
+		t.Fatalf("unexpected migrated toggle tree: %+v", outer)
+	}
+	if got := doc.PlainText(); got != "Outer\nInner\nDeep\nSibling\nAfter" {
+		t.Fatalf("PlainText = %q", got)
+	}
+
+	// Pre-v22 documents must reject structured toggle children.
+	const premature = `{"format":"arcmd","version":21,"blocks":[{"id":"t1","kind":"toggle","runs":[{"text":"T"}],"children":[{"id":"p1","kind":"paragraph","runs":[{"text":"X"}]}]}]}`
+	if _, err := Decode(premature); err == nil {
+		t.Fatal("accepted structured toggle in a v21 document")
+	}
+
+	// EncodeFile writes v22 for a document with an empty toggle followed by an indented sibling
+	// so reopening never absorbs the independent sibling into the toggle.
+	d2 := New()
+	tg := NewBlock("toggle", "Empty")
+	ind := NewBlock("paragraph", "Independent")
+	ind.Indent = 1
+	d2.Blocks = []*Block{tg, ind}
+	saved, err := d2.EncodeFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Decode(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.Blocks) != 2 || len(reopened.Blocks[0].Children) != 0 || reopened.Blocks[1].Indent != 1 {
+		t.Fatalf("empty toggle absorbed independent indented sibling on round-trip: %+v", reopened.Blocks)
+	}
+}

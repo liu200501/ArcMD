@@ -2195,6 +2195,9 @@ func (a *App) ctlHistoryRestore(raw []byte) (any, error) {
 		return nil, err
 	}
 
+	if err := a.lockedForControl(sp, rel); err != nil {
+		return nil, err
+	}
 	if err := a.documentForControl(sp, rel).refusesControl(); err != nil {
 		return nil, err
 	}
@@ -2377,6 +2380,9 @@ func (a *App) writeExportOutput(sp *space.Space, rel, title, ext, explicitOut st
 		if err != nil {
 			return "", err
 		}
+		if err := a.lockedFileForControl(abs); err != nil {
+			return "", err
+		}
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 			return "", err
 		}
@@ -2420,8 +2426,9 @@ func (a *App) buildMarkdownPDFBytes(d *document) ([]byte, int, error) {
 	if d == nil || d.ed == nil {
 		return nil, 0, errors.New("markdown document unavailable for PDF export")
 	}
-	d.ed.LeavePreedit()
-	d.ed.FlushNoteSection()
+	if !d.ed.Composing() { // The agent asks for this, while the user may be writing.
+		d.ed.FlushNoteSection()
+	}
 	doc := a.documentForExport(d)
 	if doc == nil {
 		return nil, 0, errors.New("document content unavailable for PDF export")
@@ -2452,7 +2459,7 @@ func (a *App) buildMarkdownPDFBytes(d *document) ([]byte, int, error) {
 	opts := editor.Options{
 		Width:             paperWidth,
 		Theme:             documentTheme(false),
-		Page:              pageStyle(false),
+		Page:              a.exportPageStyle(false),
 		FontSize:          a.prefs.ReadingSize(),
 		LineHeight:        a.prefs.ReadingLine(),
 		FontFamily:        a.prefs.BodyBaseFamily(),
@@ -2551,7 +2558,6 @@ func (a *App) buildMDZArchiveForControl(d *document) ([]byte, int, error) {
 	if d == nil || d.ed == nil {
 		return nil, 0, errors.New("markdown document unavailable for MDZ export")
 	}
-	d.ed.LeavePreedit()
 	root, nameOnDisk, err := fileLocation(d.space, d.rel)
 	if err != nil {
 		return nil, 0, err

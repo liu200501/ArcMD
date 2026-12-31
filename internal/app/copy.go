@@ -323,14 +323,8 @@ func (a *App) trashCopied(targets []*place) {
 			a.notify("将 %s 移到废纸篓失败。%v", path.Base(t.rel), saveProblem(kErr))
 			continue
 		}
-		itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, t.rel, p)
+		itemTrashPath, assetsTrashPath, err := a.trashDocOrItemResult(sp, t.rel, p, kept, commentArchID)
 		if err != nil {
-			if ok {
-				a.bin.Forget(kept)
-			}
-			if !sp.IsExternal() && commentArchID != "" {
-				comments.DiscardTrashBackup(sp.Root, commentArchID)
-			}
 			a.notify("将 %s 移到废纸篓失败。%v", path.Base(t.rel), saveProblem(err))
 			continue
 		}

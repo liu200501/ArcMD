@@ -353,8 +353,8 @@ func TestERDiagramErrorsAndUnsupportedSentinel(t *testing.T) {
 		})
 	}
 
-	_, err := ParseAndLayout("journey\n  title My Day", nil)
+	_, err := ParseAndLayout("zenuml\n  title Demo", nil)
 	if !errors.Is(err, ErrUnsupportedDiagram) {
-		t.Fatalf("expected ErrUnsupportedDiagram for journey, got %v", err)
+		t.Fatalf("expected ErrUnsupportedDiagram for zenuml, got %v", err)
 	}
 }

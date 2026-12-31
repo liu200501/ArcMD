@@ -8,6 +8,17 @@ import (
 	"github.com/go-text/typesetting/fontscan"
 )
 
+// SystemDirs lists the folders installed fonts are in. On Linux that includes
+// the ones named by fontconfig and XDG_DATA_DIRS: NixOS and Guix have nothing
+// in /usr/share/fonts.
+func SystemDirs() []string {
+	dirs, err := fontscan.DefaultFontDirectories(log.New(io.Discard, "", 0))
+	if err != nil {
+		return nil
+	}
+	return dirs
+}
+
 // SystemFace locates an installed face for vector PDF export. The native UI
 // enumerates families; fontscan supplies files without depending on MyGo.
 type SystemFace struct {

@@ -27,6 +27,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/imagecodec"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/telemetry"
 	"github.com/Ciao1019/ArcMD/internal/tex"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
@@ -181,6 +182,8 @@ func (a *App) exportDOCX() {
 	if !canExportMarkdownDoc(d) || a.docxExport != nil {
 		return
 	}
+	a.recordCrashOp(telemetry.OpStartExport)
+	a.telemetryInc(telemetry.FeatExportDocx)
 	d.ed.LeavePreedit()
 	d.ed.FlushNoteSection()
 	doc := a.documentForExport(d)
@@ -208,7 +211,7 @@ func (a *App) exportDOCX() {
 		now:               now,
 		doc:               doc,
 		theme:             documentTheme(false),
-		page:              pageStyle(false),
+		page:              a.exportPageStyle(false),
 		palette:           docxLightPalette(),
 		fontFamily:        a.prefs.FontFamily,
 		latinFontFamily:   a.prefs.LatinFontFamily,
@@ -376,17 +379,19 @@ func (a *App) advanceDOCX(c *ui.Context, job *docxExport) {
 func (job *docxExport) buildDOCXOptions() docx.Options {
 	pg := job.page
 	return docx.Options{
-		Title:           docName(job.title),
-		Author:          "ArcMD",
-		Now:             job.now,
-		Palette:         job.palette,
-		ShowPageNumbers: true,
-		EastAsiaLang:    docxEastAsiaLang(),
-		FontFamily:      job.fontFamily,
-		LatinFontFamily: job.latinFontFamily,
-		CodeFontFamily:  job.codeFontFamily,
-		Cancelled:       func() bool { return job.cancelled.Load() },
-		MathOMML:        tex.ToOMML,
+		Title:             docName(job.title),
+		Author:            "ArcMD",
+		Now:               job.now,
+		Palette:           job.palette,
+		ShowPageNumbers:   true,
+		EastAsiaLang:      docxEastAsiaLang(),
+		FontFamily:        job.fontFamily,
+		LatinFontFamily:   job.latinFontFamily,
+		CodeFontFamily:    job.codeFontFamily,
+		DefaultTextAlign:  pg.TextAlign,
+		DefaultTableStyle: pg.TableStyle,
+		Cancelled:         func() bool { return job.cancelled.Load() },
+		MathOMML:          tex.ToOMML,
 		RenderMathPNG: func(src string, display bool) (*docx.RenderedMedia, error) {
 			trimmed := strings.TrimSpace(src)
 			if display {

@@ -307,7 +307,7 @@ func TestExtendedShapesRoundTripAndPrimitives(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Scene.Encode: %v", err)
 	}
-	var doc rawScene
+	var doc rawScene[rawElement]
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		t.Fatalf("Unmarshal rawScene: %v", err)
 	}

@@ -136,12 +136,12 @@ func codeHeaderHeightForBlock(b *document.Block, z float32) float32 {
 	return codeHeaderHeight(z)
 }
 
-// codeFoldedCardHeightFor is the visible height of a folded code card: only
-// the 40px DeepSeek banner remains, while other cards also keep their oneline
-// preview strip.
+// codeFoldedCardHeightFor is the visible height of a folded code card: the
+// DeepSeek banner plus one preview line, and other cards their own header plus
+// the same one-line preview strip.
 func codeFoldedCardHeightFor(b *document.Block, z float32) float32 {
 	if b != nil && b.DeepSeek {
-		return dsHeaderH * z
+		return dsHeaderH*z + codeFoldedPreviewH(z)
 	}
 	return codeFoldedCardHeight(z)
 }
@@ -328,8 +328,7 @@ func codeFoldedPreviewRect(d decoration) ui.Rect {
 	if d.kind != "code" || !d.codeFolded {
 		return ui.Rect{}
 	}
-	z := codeDecZoom(d)
-	hh := codeHeaderHeight(z)
+	hh := codeHeaderHeightDec(d)
 	return ui.Rect{X: d.rect.X, Y: d.rect.Y + hh, W: d.rect.W, H: max(0, d.rect.H-hh)}
 }
 
@@ -420,9 +419,7 @@ func (e *Editor) handleCodeCardPointer(d decoration, x, y float32, clicks int) b
 	if in(codeHeaderRect(d)) {
 		e.colorOpen = false
 		e.closeLangPicker()
-		if clicks >= 2 {
-			e.ToggleCodeFold(d.id)
-		}
+		e.ToggleCodeFold(d.id)
 		return true
 	}
 	return false
@@ -485,7 +482,7 @@ func (e *Editor) codeCardCursor(x, y float32) (s.CursorShape, bool) {
 			return s.CursorResizeNS, true
 		}
 		if in(codeHeaderRect(d)) {
-			return s.CursorDefault, true
+			return s.CursorPointer, true
 		}
 		if !d.codeFolded {
 			if idx, ok := e.rowIDs[d.id]; ok {
@@ -590,7 +587,7 @@ func (e *Editor) paintCodeCardDecoration(p *ui.Painter, bounds ui.Rect, d decora
 	}
 	pg, cc := e.codePalette(d)
 	z := codeDecZoom(d)
-	rad := codeCardRadius(z)
+	rad := pg.CornerRadius(codeCardRadius(z))
 	headerH := codeHeaderHeight(z)
 	cardH, openT, hoverT := e.codeVisualMetrics(d)
 
@@ -705,7 +702,7 @@ func (e *Editor) paintCodeHeaderLeft(p *ui.Painter, bounds ui.Rect, d decoration
 		fb := ui.Rect{X: fbDoc.X + bounds.X + ddx, Y: fbDoc.Y + bounds.Y + ddy, W: fbDoc.W, H: fbDoc.H}
 		foldInk := cc.HeaderMuted
 		if e.hovered(fbDoc, 0) {
-			p.Fill(fb, cc.PillHover, 6*z)
+			p.Fill(fb, cc.PillHover, e.page.CornerRadius(6*z))
 			foldInk = cc.HeaderInk
 		}
 		iconS := 14 * z
@@ -727,9 +724,9 @@ func (e *Editor) paintCodeHeaderLeft(p *ui.Painter, bounds ui.Rect, d decoration
 	langHot := !e.printing && !e.ReadOnly && ((e.langOpen && e.langID == d.id) || e.hovered(lbDoc, 0))
 	if !e.printing && !e.ReadOnly {
 		if langHot {
-			p.Fill(lb, cc.PillHover, 6*z)
+			p.Fill(lb, cc.PillHover, e.page.CornerRadius(6*z))
 		} else if cc.PillFill.A > 0 {
-			p.Fill(lb, cc.PillFill, 6*z)
+			p.Fill(lb, cc.PillFill, e.page.CornerRadius(6*z))
 		}
 	}
 	label := CodeLanguageLabel(d.label)
@@ -812,7 +809,7 @@ func (e *Editor) paintCodeCardOverlay(p *ui.Painter, bounds ui.Rect, d decoratio
 	}
 	_, cc := e.codePalette(d)
 	z := codeDecZoom(d)
-	rad := codeCardRadius(z)
+	rad := e.page.CornerRadius(codeCardRadius(z))
 	headerH := codeHeaderHeight(z)
 	ddx, ddy := e.decorationOffset(d)
 	cardH, openT, hoverT := e.codeVisualMetrics(d)
@@ -881,7 +878,7 @@ func (e *Editor) paintCodeCardOverlay(p *ui.Painter, bounds ui.Rect, d decoratio
 					ink = cc.HeaderInk
 				}
 			}
-			p.Fill(er, scaleColorAlpha(fill, visAlpha), 6*z)
+			p.Fill(er, scaleColorAlpha(fill, visAlpha), e.page.CornerRadius(6*z))
 			e.paintCodeHeaderActionContent(p, er, icon, label, scaleColorAlpha(ink, visAlpha), z)
 		}
 	}
@@ -908,7 +905,7 @@ func (e *Editor) paintCodeCardOverlay(p *ui.Painter, bounds ui.Rect, d decoratio
 					ink = cc.HeaderInk
 				}
 			}
-			p.Fill(wr, scaleColorAlpha(fill, wrapAlpha), 6*z)
+			p.Fill(wr, scaleColorAlpha(fill, wrapAlpha), e.page.CornerRadius(6*z))
 			e.paintCodeHeaderActionContent(p, wr, iconWrapText, label, scaleColorAlpha(ink, wrapAlpha), z)
 		}
 	}
@@ -941,7 +938,7 @@ func (e *Editor) paintCodeCardOverlay(p *ui.Painter, bounds ui.Rect, d decoratio
 	}
 	drawCopy := func() {
 		if fill.A > 0 {
-			p.Fill(cr, fill, 6*z)
+			p.Fill(cr, fill, e.page.CornerRadius(6*z))
 		}
 		e.paintCodeHeaderActionContent(p, cr, icon, label, ink, z)
 	}

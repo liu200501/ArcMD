@@ -79,20 +79,16 @@ func TestPullKeepsWhatIsSavedDuringTheFetch(t *testing.T) {
 			writeTestFile(t, b, "doc.md", "one\ntwo\nthree\nfour\nfive\nsaved\n")
 		}})
 		must(t, SetRemote(b, "origin", "saving://remote/notes"))
-		if res, err := Pull(context.Background(), b, RemoteConfig{Name: "origin"}); !errors.Is(err, ErrDirtyWorktree) {
-			t.Fatalf("diverged %v: pull: %+v, %v", diverged, res, err)
-		}
-		if got := readTestFile(t, b, "doc.md"); got != "one\ntwo\nthree\nfour\nfive\nsaved\n" {
-			t.Fatalf("diverged %v: what was saved is gone: %q", diverged, got)
-		}
-		// Once it is committed, both come together.
-		must(t, SetRemote(b, "origin", st.RemoteURL))
-		commitFile(t, b, "doc.md", "one\ntwo\nthree\nfour\nfive\nsaved\n", "Saved")
-		if res := pull(t, b); !res.AutoMerged {
-			t.Fatalf("diverged %v: second pull: %+v", diverged, res)
+		// Both come together, and no commit has what was saved.
+		res := pull(t, b)
+		if res.AutoMerged != diverged || res.FastForwarded == diverged || len(res.Joined) != 1 {
+			t.Fatalf("diverged %v: pull: %+v", diverged, res)
 		}
 		if got := readTestFile(t, b, "doc.md"); got != "one\nremote\nthree\nfour\nfive\nsaved\n" {
 			t.Fatalf("diverged %v: merged: %q", diverged, got)
+		}
+		if got := filesAt(t, b, headOf(t, b))["doc.md"]; got != "one\nremote\nthree\nfour\nfive\n" {
+			t.Fatalf("diverged %v: committed: %q", diverged, got)
 		}
 	}
 	client.InstallProtocol("saving", nil)

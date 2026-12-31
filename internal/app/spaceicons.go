@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Ciao1019/ArcMD/internal/editor"
+	"github.com/Ciao1019/ArcMD/internal/emoji"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/uimenu"
 	"github.com/Ciao1019/ArcMD/internal/vault"
@@ -47,9 +48,9 @@ func init() {
 		"activities": {"trophy", "活动"}, "travel": {"truck", "旅行"}, "objects": {"gift", "物品"},
 		"symbols": {"heart", "符号"}, "flags": {"flag", "旗帜"},
 	}
-	for _, d := range emojiData {
-		emojiCategories = append(emojiCategories, emojiCategory{id: d.id, icon: icons[d.id][0], label: icons[d.id][1], first: len(emojiAll)})
-		for line := range strings.SplitSeq(d.lines, "\n") {
+	for _, d := range emoji.Groups {
+		emojiCategories = append(emojiCategories, emojiCategory{id: d.ID, icon: icons[d.ID][0], label: icons[d.ID][1], first: len(emojiAll)})
+		for line := range strings.SplitSeq(d.Lines, "\n") {
 			if e, name, ok := strings.Cut(line, " "); ok {
 				emojiAll = append(emojiAll, emojiEntry{e, name})
 			}
@@ -201,6 +202,10 @@ func (a *App) iconPicker(f *spaceForm, anchor ui.Element) {
 
 // pickerHeader is the Emoji / Icon tabs and the button removing the icon.
 func (a *App) pickerHeader(f *spaceForm, symbols *ui.Signal[bool], choose func(string, string)) {
+	a.iconPickerHeader(&f.picker, f.icon, f.symbol, symbols, choose)
+}
+
+func (a *App) iconPickerHeader(p *iconPickerState, curIcon, curSymbol string, symbols *ui.Signal[bool], choose func(string, string)) {
 	phone := a.cfg.Phone
 	padL, tabH, tabPadX, tabR, tabFS, rmSize := float32(22), float32(26), float32(8), float32(6), float32(13), float32(28)
 	if phone {
@@ -233,14 +238,14 @@ func (a *App) pickerHeader(f *spaceForm, symbols *ui.Signal[bool], choose func(s
 				})
 
 				b.OnClick(func() {
-					f.picker.symbols = tab.symbols
+					p.symbols = tab.symbols
 					symbols.Set(tab.symbols)
 				})
 			}
 		})
 		ui.Spacer()
 
-		rmBtn := iconButton("remove-icon", lucideIcons["trash"], i18n.T("移除图标"), i18n.T("移除图标"), f.icon == "" && f.symbol == "").Style(s.Width(rmSize), s.Height(rmSize)).OnClick(func() {
+		rmBtn := iconButton("remove-icon", lucideIcons["trash"], i18n.T("移除图标"), i18n.T("移除图标"), curIcon == "" && curSymbol == "").Style(s.Width(rmSize), s.Height(rmSize)).OnClick(func() {
 			choose("", "")
 		})
 		if phone {
@@ -252,7 +257,10 @@ func (a *App) pickerHeader(f *spaceForm, symbols *ui.Signal[bool], choose func(s
 // emojiGrid is the Emoji tab: the search field, the grid and the category
 // bar.
 func emojiGrid(f *spaceForm, choose func(string, string), close func(), phone bool) {
-	p := &f.picker
+	iconEmojiGrid(&f.picker, f.icon, f.symbol, choose, close, phone)
+}
+
+func iconEmojiGrid(p *iconPickerState, curIcon, curSymbol string, choose func(string, string), close func(), phone bool) {
 
 	query := ui.NewSignal(p.query)
 	field := uimenu.BoundTextInput(query).Placeholder(i18n.T("搜索表情符号"))
@@ -290,7 +298,7 @@ func emojiGrid(f *spaceForm, choose func(string, string), close func(), phone bo
 	}
 	grid := ui.GridView(matches.Get, func(i int) int { return i }, func(i int, _ ui.ListRow) {
 		e := emojiAll[i]
-		on := e.emoji == f.icon && f.symbol == ""
+		on := e.emoji == curIcon && curSymbol == ""
 		cell := ui.Box().Style(s.Grow(1), s.Height(cellSize), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
 			Role(ui.RoleButton).Label(e.emoji + " " + e.name).Tooltip(e.name)
 
@@ -347,6 +355,10 @@ func emojiGrid(f *spaceForm, choose func(string, string), close func(), phone bo
 
 // symbolGrid is the symbol tab: Arc's 56 glyphs in a scrollable six-column grid.
 func symbolGrid(f *spaceForm, choose func(string, string), phone bool) {
+	iconSymbolGrid(f.symbol, choose, phone)
+}
+
+func iconSymbolGrid(curSymbol string, choose func(string, string), phone bool) {
 	ui.ScrollView().Key("symbol-scroll").Style(s.Grow(1), s.MinHeight(0), s.Margin(8, 0, 0, 0)).Children(func() {
 		grid := ui.Box().Key("symbols").Style(s.Columns(s.Repeat(6, s.Fr(1))), s.Gap(8), s.AlignSelf(s.Center)).Label(i18n.T("图标列表")).FocusGroup(ui.Horizontal)
 		cellW, cellH, tileRad, iconFS := float32(pickerCell), float32(pickerCell), float32(5), float32(15)
@@ -357,7 +369,7 @@ func symbolGrid(f *spaceForm, choose func(string, string), phone bool) {
 		grid.Children(func() {
 
 			for _, name := range spaceSymbols {
-				on := name == f.symbol
+				on := name == curSymbol
 				b := ui.Box().Key("symbol:"+name).Style(s.Width(cellW), s.Height(cellH)).Style(s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
 					Focusable().Role(ui.RoleButton).Label(i18n.T("图标 ") + name).Tooltip(name).Checked(on)
 				if phone {

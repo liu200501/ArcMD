@@ -77,6 +77,26 @@ func (e *Engine) ReplaceDocument(doc *Document) {
 	}
 }
 
+// Load shows doc, which the engine takes over, in the place of the document, as
+// its file says something else by now. The history was that of the other text and
+// goes with it, and the caret goes to the start. A locked document is loaded too.
+func (e *Engine) Load(doc *Document) {
+	if len(doc.Blocks) == 0 {
+		doc.Blocks = []*Block{NewBlock("paragraph", "")}
+	}
+	ev := TxEvent{Kind: TxReplaceDocument, BeforeRevision: e.revision, BeforeVersion: e.version, BeforeDoc: e.Doc}
+	e.Doc, e.Anchor, e.Caret, e.Typing, e.Explicit = doc, 0, 0, Style{}, false
+	e.undo, e.redo, e.toggleFolds = nil, nil, nil
+	e.OnBeforeChange, e.OnBeforeLeafChange = nil, nil // they are about the other text
+	e.version++
+	e.changed()
+	ev.AfterRevision, ev.AfterVersion = e.revision, e.version
+	if e.hasTxListeners() {
+		ev.AfterDoc = doc.Clone()
+	}
+	e.emitTx(ev)
+}
+
 // MapText runs change over the text of every run of the document, as one
 // step of the history, and reports whether anything changed: links that
 // follow a renamed document.

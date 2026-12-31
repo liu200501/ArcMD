@@ -118,14 +118,14 @@ func TestGlassMenuTitleBarHoverAndSubmenus(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	settle(tt)
 
-	// 3. "更多格式" button in titlebar: hover opens "插入" submenu.
-	if err := tt.Click("更多格式"); err != nil {
-		t.Fatalf("click 更多格式: %v", err)
+	// 3. "格式" button in titlebar: hover opens "插入" submenu.
+	if err := tt.Click("格式"); err != nil {
+		t.Fatalf("click 格式: %v", err)
 	}
 	settle(tt)
 	insR, ok := tt.Find("插入")
 	if !ok {
-		t.Fatalf("missing 插入 in 更多格式 menu; texts=%q", tt.Texts())
+		t.Fatalf("missing 插入 in 格式 menu; texts=%q", tt.Texts())
 	}
 	tt.MoveTo(ui.Point{X: insR.X + insR.W/2, Y: insR.Y + insR.H/2})
 	settle(tt)
@@ -147,7 +147,7 @@ func TestGlassMenuNestedThirdLevelSubmenuKeepsDirection(t *testing.T) {
 	settle(tt)
 	focusDocument(a, tt)
 
-	// Place caret inside the first body table cell so "更多格式" exposes "表格 → 单元格背景颜色".
+	// Place caret inside the first body table cell so "格式" exposes "表格 → 单元格背景颜色".
 	ed := a.doc.ed
 	var cellID string
 	for i := 0; i < ed.Engine.LeafCount(); i++ {
@@ -163,14 +163,14 @@ func TestGlassMenuNestedThirdLevelSubmenuKeepsDirection(t *testing.T) {
 	}
 	settle(tt)
 
-	if err := tt.Click("更多格式"); err != nil {
-		t.Fatalf("click 更多格式: %v", err)
+	if err := tt.Click("格式"); err != nil {
+		t.Fatalf("click 格式: %v", err)
 	}
 	settle(tt)
 
 	tableR, ok := tt.Find("表格")
 	if !ok {
-		t.Fatalf("missing 表格 in 更多格式 menu; texts=%q", tt.Texts())
+		t.Fatalf("missing 表格 in 格式 menu; texts=%q", tt.Texts())
 	}
 	tt.MoveTo(ui.Point{X: tableR.X + tableR.W/2, Y: tableR.Y + tableR.H/2})
 	settle(tt)
@@ -212,17 +212,17 @@ func TestGlassMenuNestedThirdLevelSubmenuKeepsDirection(t *testing.T) {
 		t.Fatalf("expected cell background light-red after choosing 浅红, got %+v", leaf.Block)
 	}
 
-	// Also verify "更多格式 → 段落 → 背景颜色" on a regular paragraph keeps left cascade.
+	// Also verify "格式 → 段落 → 背景颜色" on a regular paragraph keeps left cascade.
 	firstLeaf := ed.Engine.LeafAtIndex(0)
 	ed.SetSelection(firstLeaf.Start, firstLeaf.Start)
 	settle(tt)
-	if err := tt.Click("更多格式"); err != nil {
-		t.Fatalf("click 更多格式 (paragraph): %v", err)
+	if err := tt.Click("格式"); err != nil {
+		t.Fatalf("click 格式 (paragraph): %v", err)
 	}
 	settle(tt)
 	paraR, ok := tt.Find("段落")
 	if !ok {
-		t.Fatal("missing 段落 in 更多格式 menu")
+		t.Fatal("missing 段落 in 格式 menu")
 	}
 	tt.MoveTo(ui.Point{X: paraR.X + paraR.W/2, Y: paraR.Y + paraR.H/2})
 	settle(tt)

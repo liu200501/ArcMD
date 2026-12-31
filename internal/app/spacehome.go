@@ -742,8 +742,21 @@ func (a *App) spaceHomeView(sp *space.Space, cardWidth float32) {
 			h.revealActive = false
 		}
 	})
+	liveWidth := func() float32 {
+		if w := size.Get().Width; w > 0 {
+			return w
+		}
+		return cardWidth
+	}
+	compact := ui.NewMemo(func() bool { return liveWidth() < 940 })
+	liveContentW := ui.NewMemo(func() float32 {
+		padX := float32(36)
+		if compact.Get() {
+			padX = 20
+		}
+		return min(float32(1080), max(float32(280), liveWidth()-2*padX))
+	})
 	type deskData struct {
-		width   float32
 		cache   spaceHomeCacheKey
 		loading bool
 		shade   shade
@@ -752,52 +765,44 @@ func (a *App) spaceHomeView(sp *space.Space, cardWidth float32) {
 		ui.DynamicOn(func() deskData {
 			a.watchModel()
 			data := a.ensureSpaceHomeData(sp, now)
-			width := size.Get().Width
-			if width <= 0 {
-				width = cardWidth
-			}
-			return deskData{width, h.cacheKey, data.loading, a.paperShade}
+			return deskData{h.cacheKey, data.loading, a.paperShade}
 		}, func(state deskData) {
 			// The page belongs to the space the pager moves to, so it takes
 			// that space's own look, not the mixed one on the way there.
 			pal := spaceDeskColors(a.paperLook.Dark, a.paperLook)
-			cardWidth := state.width
 			data := a.ensureSpaceHomeData(sp, now)
-			compact := cardWidth < 940
-			padX := float32(36)
-			padTop := float32(28)
-			if compact {
-				padX = 20
-				padTop = 20
+			outerPad := func() style.Edges {
+				if compact.Get() {
+					return style.Pad(20, 20, 24, 20)
+				}
+				return style.Pad(28, 36, 24, 36)
 			}
-			innerMaxW := float32(1080)
-			contentW := min(innerMaxW, max(280, cardWidth-2*padX))
+			secGap := func() float32 {
+				if compact.Get() {
+					return 16
+				}
+				return 20
+			}
 
-			rootBounds := root.Bounds()
-
-			ui.Column().Key("space-desk-outer").Style(style.Width(style.Percent(100)), style.MinHeight(style.Percent(100)), style.Align(style.Center), style.Padding(padTop, padX, 24, padX)).Children(func() {
-				desk := ui.Column().Key("space-desk").Style(style.Width(contentW), style.Grow(1))
+			ui.Column().Key("space-desk-outer").Style(style.Width(style.Percent(100)), style.MinHeight(style.Percent(100)), style.Align(style.Center), style.Padding(outerPad)).Children(func() {
+				desk := ui.Column().Key("space-desk").Style(style.Width(liveContentW.Get), style.Grow(1))
 				desk.Children(func() {
-					a.renderDeskHeader(sp, data, pal, compact, now)
+					a.renderDeskHeader(sp, data, pal, compact.Get, now)
 
 					if data.loading || data.err != nil {
 						return
 					}
 
-					a.renderHomeFootprintSlot(sp, data, pal, contentW, compact, now)
+					a.renderHomeFootprintSlot(sp, data, pal, liveContentW.Get, compact.Get, now)
 
-					secGap := float32(20)
-					if compact {
-						secGap = 16
-					}
 					if len(data.cards) > 0 {
 						ui.Box().Style(style.Height(secGap))
-						a.renderHomeRecentDocs(sp, data, pal, contentW, compact, now)
+						a.renderHomeRecentDocs(sp, data, pal, liveContentW.Get, compact.Get, now)
 					}
 
 					if len(data.folders) > 0 {
 						ui.Box().Style(style.Height(secGap))
-						a.renderHomeFolders(sp, data, pal, contentW, rootBounds, compact, now)
+						a.renderHomeFolders(sp, data, pal, liveContentW.Get, compact.Get, now)
 					}
 				})
 			})
@@ -883,7 +888,7 @@ func formatHomeHeaderDate(t time.Time) string {
 	return fmt.Sprintf("%d 月 %d 日 · %s", int(t.Month()), t.Day(), weekdays[t.Weekday()])
 }
 
-func (a *App) renderDeskHeader(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, compact bool, now time.Time) {
+func (a *App) renderDeskHeader(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, compact func() bool, now time.Time) {
 	h := &a.home
 	clockNow := a.now
 	if clockNow.IsZero() {
@@ -897,9 +902,11 @@ func (a *App) renderDeskHeader(sp *space.Space, data spaceHomeData, pal spaceDes
 	case i18n.Traditional():
 		greetFont = "Songti TC"
 	}
-	greetSize := float32(30)
-	if compact {
-		greetSize = 24
+	greetSize := func() float32 {
+		if compact() {
+			return 24
+		}
+		return 30
 	}
 
 	header := ui.Row().Key("desk-letterhead").Style(style.Width(style.Percent(100)), style.Align(style.End), style.Justify(style.SpaceBetween), style.Gap(16), style.Wrap(true))
@@ -972,9 +979,11 @@ func (a *App) renderDeskHeader(sp *space.Space, data spaceHomeData, pal spaceDes
 		})
 
 		ui.Row().Key("lh-right").Style(style.Align(style.Center), style.Gap(10), style.NoShrink(true)).Children(func() {
-			pillW := float32(228)
-			if compact {
-				pillW = 190
+			pillW := func() float32 {
+				if compact() {
+					return 190
+				}
+				return 228
 			}
 			searchPill := ui.Row().Key("home-search-pill").Style(style.Width(pillW), style.Height(36), style.Radius(18), style.Padding(0, 4, 0, 13), style.Gap(8), style.Align(style.Center), style.Cursor(style.CursorPointer), style.Background(pal.subtleBg), style.BorderWidth(1), style.BorderColor(pal.subtleBorder)).Focusable().Role(ui.RoleButton).Label(i18n.T("搜索或打开文档…"))
 
@@ -1510,7 +1519,7 @@ func dateWithinRange(ts, start, end time.Time) bool {
 	return !d.Before(start) && !d.After(end)
 }
 
-func (a *App) renderHomeFootprintSlot(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, contentW float32, compact bool, now time.Time) {
+func (a *App) renderHomeFootprintSlot(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, contentW func() float32, compact func() bool, now time.Time) {
 	h := &a.home
 	slot := ui.Column().Key("home-footprint-slot").Style(style.Width(style.Percent(100)), style.NoShrink(true))
 	slot.Children(func() {
@@ -1521,11 +1530,13 @@ func (a *App) renderHomeFootprintSlot(sp *space.Space, data spaceHomeData, pal s
 			}
 			return ""
 		}, func(_ string) ui.Element {
-			pad := float32(14)
-			if compact {
-				pad = 10
+			padTop := func() float32 {
+				if compact() {
+					return 10
+				}
+				return 14
 			}
-			inner := ui.Column().Key("home-footprint-inner").Style(style.Width(style.Fill), style.Padding(pad, 0, 0, 0), style.NoShrink(true))
+			inner := ui.Column().Key("home-footprint-inner").Style(style.Width(style.Fill), style.PaddingTop(padTop), style.NoShrink(true))
 			inner.Children(func() { a.renderHomeHeatmapCard(sp, data, pal, contentW, compact, now) })
 			return inner
 		}, func(key string, height float32, moving bool) {
@@ -1581,14 +1592,18 @@ func homeDrawer(selected func() string, build func(string) ui.Element, measured 
 
 }
 
-func (a *App) renderHomeRecentDocs(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, contentW float32, compact bool, now time.Time) {
-	h := &a.home
-	cols := 4
+func homeGridCols(contentW float32) int {
 	if contentW < 480 {
-		cols = 1
-	} else if contentW < 860 {
-		cols = 2
+		return 1
 	}
+	if contentW < 860 {
+		return 2
+	}
+	return 4
+}
+
+func (a *App) renderHomeRecentDocs(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, contentW func() float32, compact func() bool, now time.Time) {
+	h := &a.home
 	const gap = float32(16)
 	limit := min(4, len(data.cards))
 
@@ -1608,7 +1623,9 @@ func (a *App) renderHomeRecentDocs(sp *space.Space, data spaceHomeData, pal spac
 			}
 		})
 
-		ui.Box().Key("recent-grid").Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.Gap(gap), style.Width(style.Percent(100))).Children(func() {
+		ui.Box().Key("recent-grid").Style(style.Columns(func() style.TrackList {
+			return style.Repeat(homeGridCols(contentW()), style.Fr(1))
+		}), style.Gap(gap), style.Width(style.Percent(100))).Children(func() {
 			for i := 0; i < limit; i++ {
 				a.renderHomeRecentCard(sp, data.cards[i], pal, compact, now)
 			}
@@ -1671,15 +1688,17 @@ func (a *App) renderHomeRecentDocs(sp *space.Space, data spaceHomeData, pal spac
 	a.renderUnlinkedPopover(sp, data, h, unlinkedBtn, pal)
 }
 
-func (a *App) renderHomeRecentCard(sp *space.Space, item spaceHomeCard, pal spaceDeskPalette, compact bool, now time.Time) {
+func (a *App) renderHomeRecentCard(sp *space.Space, item spaceHomeCard, pal spaceDeskPalette, compact func() bool, now time.Time) {
 	detail := item.kindDetail
 	if detail == "" {
 		detail = fmt.Sprintf("%s %s", formatCommaInt(item.words), i18n.T("字"))
 	}
 	tip := item.rel + " · " + item.modified.Local().Format("2006-01-02 15:04") + " · " + detail
-	cardH := float32(142)
-	if compact {
-		cardH = 134
+	cardH := func() float32 {
+		if compact() {
+			return 134
+		}
+		return 142
 	}
 	dt := documentTheme(pal.dark)
 	pg := pageStyle(pal.dark)
@@ -1717,16 +1736,24 @@ func (a *App) renderHomeRecentCard(sp *space.Space, item spaceHomeCard, pal spac
 	})
 }
 
-func (a *App) renderHomeHeatmapCard(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, contentW float32, compact bool, now time.Time) {
+func (a *App) renderHomeHeatmapCard(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, contentW func() float32, compact func() bool, now time.Time) {
 	h := &a.home
-	padY, padX := float32(14), float32(20)
-	if compact {
-		padY, padX = 12, 16
+	cardPad := func() style.Edges {
+		if compact() {
+			return style.Pad(12, 16)
+		}
+		return style.Pad(14, 20)
 	}
-	availW := max(180, contentW-2*padX)
+	availW := func() float32 {
+		padX := float32(20)
+		if compact() {
+			padX = 16
+		}
+		return max(180, contentW()-2*padX)
+	}
 	rangeStart, rangeEnd := homeRangeBounds(h.rangeMode, h.selectedDay, now)
 
-	card := ui.Column().Key("home-heatmap-card").Style(style.Width(style.Percent(100)), style.Radius(20), style.Padding(padY, padX), style.Gap(8), style.Background(style.Transparent), style.BorderWidth(1), style.BorderColor(pal.sheetBorder), style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: 0, Color: pal.sheetShadow})).
+	card := ui.Column().Key("home-heatmap-card").Style(style.Width(style.Percent(100)), style.Radius(20), style.Padding(cardPad), style.Gap(8), style.Background(style.Transparent), style.BorderWidth(1), style.BorderColor(pal.sheetBorder), style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 14, Spread: 0, Color: pal.sheetShadow})).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			paintSpaceDeskSheet(p, r, 20, pal, false)
 		})
@@ -1751,7 +1778,7 @@ func (a *App) renderHomeHeatmapCard(sp *space.Space, data spaceHomeData, pal spa
 			})
 		})
 
-		a.renderHalfYearCalendar(sp, data, pal, availW, compact, now, rangeStart, rangeEnd)
+		a.renderHalfYearCalendar(sp, data, pal, availW, now, rangeStart, rangeEnd)
 	})
 }
 
@@ -1762,12 +1789,8 @@ var (
 	homeFolderLiftAnim   = ui.Animation{Duration: 340 * time.Millisecond, Ease: ui.CubicBezier(0.34, 1.3, 0.5, 1)}
 )
 
-func (a *App) renderHomeFolders(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, contentW float32, rootBounds ui.Rect, compact bool, now time.Time) {
+func (a *App) renderHomeFolders(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, contentW func() float32, compact func() bool, now time.Time) {
 	h := &a.home
-	h.rowAnimating = [4]bool{}
-	h.drawerAnimating = false
-	h.revealOverflow = 0
-	h.revealHeadroom = 0
 	rangeStart, rangeEnd := homeRangeBounds(h.rangeMode, h.selectedDay, now)
 	highlightDays := 7
 	if !h.selectedDay.IsZero() || h.rangeMode == "today" {
@@ -1789,68 +1812,78 @@ func (a *App) renderHomeFolders(sp *space.Space, data spaceHomeData, pal spaceDe
 			})
 		})
 
-		cols := 4
-		if contentW < 480 {
-			cols = 1
-		} else if contentW < 860 {
-			cols = 2
-		}
 		const gap = float32(16)
-		colW := (contentW - gap*float32(max(0, cols-1))) / float32(max(1, cols))
-
-		for start := 0; start < len(data.folders); start += cols {
-			rowIdx := start / cols
-			end := min(len(data.folders), start+cols)
-			rowFolders := data.folders[start:end]
-
-			rowGroup := ui.Column().Key(fmt.Sprintf("folder-row-group-%d", start)).Style(style.Width(style.Percent(100)))
-
-			rowGroup.Children(func() {
-				ui.Box().Key(fmt.Sprintf("folder-row-%d", start)).Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.Gap(gap), style.Width(style.Percent(100))).Children(func() {
-					for _, f := range rowFolders {
-						a.renderFolderCard(f, rowIdx, pal, highlightDays, rangeStart, rangeEnd, now)
-					}
-				})
-
-				slot := ui.Column().Key(fmt.Sprintf("folder-drawer-slot-%d", start)).Style(style.Width(style.Percent(100)), style.NoShrink(true))
-				selected := func() string {
-					a.watchModel()
-					for _, f := range rowFolders {
-						if f.rel == h.openFolder {
-							return f.rel
-						}
-					}
-					return ""
+		// Only row grouping depends on the column breakpoint (1, 2, or 4).
+		ui.DynamicOn(func() int { return homeGridCols(contentW()) }, func(cols int) {
+			h.rowShown = [4]string{}
+			h.rowWasVisible = [4]bool{}
+			h.rowMeasuredH = [4]float32{}
+			h.rowAnimating = [4]bool{}
+			h.drawerAnimating = false
+			h.revealOverflow = 0
+			h.revealHeadroom = 0
+			if h.openFolder != "" {
+				if idx := slices.IndexFunc(data.folders, func(f spaceHomeFolder) bool { return f.rel == h.openFolder }); idx >= 0 {
+					h.lastOpenRowPlus1 = idx/cols + 1
+				} else {
+					h.lastOpenRowPlus1 = 0
 				}
-				slot.Children(func() {
-					homeDrawer(selected, func(key string) ui.Element {
-						col := slices.IndexFunc(rowFolders, func(f spaceHomeFolder) bool { return f.rel == key })
-						arrow := colW*(float32(col)+.5) + float32(col)*gap
-						drawer := ui.Column().Style(style.Width(style.Fill), style.NoShrink(true))
-						drawer.Children(func() {
-							type filter struct{ folder, kind string }
-							ui.DynamicOn(func() filter { a.watchModel(); return filter{h.openSubfolder, h.folderFilter} }, func(filter) {
-								a.renderExpandedFolderDrawer(sp, rowFolders[col], arrow, contentW, pal, compact, now, 1, true)
-							})
-						})
-						return drawer
-					}, func(key string, height float32, moving bool) {
-						visible := key != ""
-						if rowIdx < len(h.rowShown) {
-							h.rowWasVisible[rowIdx] = visible
-							h.rowMeasuredH[rowIdx] = height
-							h.rowShown[rowIdx] = key
-							h.rowAnimating[rowIdx] = moving
-							h.drawerAnimating = slices.Contains(h.rowAnimating[:], true)
-						}
-						if visible && h.revealActive && h.revealPending {
-							rowGroup.ScrollIntoView(ui.ScrollIntoViewOptions{})
-							h.revealPending = false
+			} else {
+				h.lastOpenRowPlus1 = 0
+			}
+			for start := 0; start < len(data.folders); start += cols {
+				rowIdx := start / cols
+				end := min(len(data.folders), start+cols)
+				rowFolders := data.folders[start:end]
+
+				rowGroup := ui.Column().Key(fmt.Sprintf("folder-row-group-%d", start)).Style(style.Width(style.Percent(100)))
+
+				rowGroup.Children(func() {
+					ui.Box().Key(fmt.Sprintf("folder-row-%d", start)).Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.Gap(gap), style.Width(style.Percent(100))).Children(func() {
+						for _, f := range rowFolders {
+							a.renderFolderCard(f, rowIdx, pal, highlightDays, rangeStart, rangeEnd, now)
 						}
 					})
+
+					slot := ui.Column().Key(fmt.Sprintf("folder-drawer-slot-%d", start)).Style(style.Width(style.Percent(100)), style.NoShrink(true))
+					selected := func() string {
+						a.watchModel()
+						for _, f := range rowFolders {
+							if f.rel == h.openFolder {
+								return f.rel
+							}
+						}
+						return ""
+					}
+					slot.Children(func() {
+						homeDrawer(selected, func(key string) ui.Element {
+							col := slices.IndexFunc(rowFolders, func(f spaceHomeFolder) bool { return f.rel == key })
+							drawer := ui.Column().Style(style.Width(style.Fill), style.NoShrink(true))
+							drawer.Children(func() {
+								type filter struct{ folder, kind string }
+								ui.DynamicOn(func() filter { a.watchModel(); return filter{h.openSubfolder, h.folderFilter} }, func(filter) {
+									a.renderExpandedFolderDrawer(sp, rowFolders[col], col, cols, contentW, pal, now, 1, true)
+								})
+							})
+							return drawer
+						}, func(key string, height float32, moving bool) {
+							visible := key != ""
+							if rowIdx < len(h.rowShown) {
+								h.rowWasVisible[rowIdx] = visible
+								h.rowMeasuredH[rowIdx] = height
+								h.rowShown[rowIdx] = key
+								h.rowAnimating[rowIdx] = moving
+								h.drawerAnimating = slices.Contains(h.rowAnimating[:], true)
+							}
+							if visible && h.revealActive && h.revealPending {
+								rowGroup.ScrollIntoView(ui.ScrollIntoViewOptions{})
+								h.revealPending = false
+							}
+						})
+					})
 				})
-			})
-		}
+			}
+		})
 	})
 }
 
@@ -2016,7 +2049,7 @@ func homeParentDir(rel string) string {
 	return "."
 }
 
-func (a *App) renderExpandedFolderDrawer(sp *space.Space, f spaceHomeFolder, arrowX, contentW float32, pal spaceDeskPalette, compact bool, now time.Time, openProg float32, wantOpen bool) ui.Element {
+func (a *App) renderExpandedFolderDrawer(sp *space.Space, f spaceHomeFolder, col, cols int, contentW func() float32, pal spaceDeskPalette, now time.Time, openProg float32, wantOpen bool) ui.Element {
 	h := &a.home
 	activeDir := f.rel
 	if h.openSubfolder != "" && within(h.openSubfolder, f.rel) {
@@ -2084,6 +2117,9 @@ func (a *App) renderExpandedFolderDrawer(sp *space.Space, f spaceHomeFolder, arr
 
 	wrap := ui.Column().Key("folder-drawer-inner").Style(style.Width(style.Percent(100)), style.NoShrink(true), style.Padding(18, 0, 0, 0)).Draw(func(p *ui.Painter, r ui.Rect) {
 		// Diamond caret pointing up to the active folder card
+		const gap = float32(16)
+		colW := (r.W - gap*float32(max(0, cols-1))) / float32(max(1, cols))
+		arrowX := colW*(float32(col)+.5) + float32(col)*gap
 		tipX := min(max(r.X+24, r.X+arrowX), r.X+r.W-24)
 		tipY := r.Y + 10
 		var caret ui.Path
@@ -2102,8 +2138,8 @@ func (a *App) renderExpandedFolderDrawer(sp *space.Space, f spaceHomeFolder, arr
 		slideY := (1 - openProg) * -10
 		scale := 0.975 + 0.025*openProg
 		originX := float32(0.5)
-		if contentW > 0 {
-			originX = min(1, max(0, arrowX/contentW))
+		if cols > 0 {
+			originX = min(1, max(0, (float32(col)+0.5)/float32(cols)))
 		}
 		wrap.Style(style.Origin(originX, 0)).Style(ui.LiveOpacity(fade)).Style(style.Translate(0, slideY)).Style(style.Scale(scale))
 	}
@@ -2240,11 +2276,14 @@ func (a *App) renderExpandedFolderDrawer(sp *space.Space, f spaceHomeFolder, arr
 				return
 			}
 
-			tileCols := max(2, min(6, int((contentW-40+14)/148)))
-			if contentW < 420 {
-				tileCols = 2
-			}
-			ui.Box().Key("drawer-grid").Style(style.Columns(style.Repeat(tileCols, style.Fr(1))), style.Gap(14), style.Width(style.Percent(100))).Children(func() {
+			ui.Box().Key("drawer-grid").Style(style.Columns(func() style.TrackList {
+				w := contentW()
+				tileCols := max(2, min(6, int((w-40+14)/148)))
+				if w < 420 {
+					tileCols = 2
+				}
+				return style.Repeat(tileCols, style.Fr(1))
+			}), style.Gap(14), style.Width(style.Percent(100))).Children(func() {
 				for _, sub := range childDirs {
 					subCount := 0
 					for _, it := range f.items {
@@ -2255,7 +2294,7 @@ func (a *App) renderExpandedFolderDrawer(sp *space.Space, f spaceHomeFolder, arr
 					a.renderFolderSubTile(sub, subCount, f.hueIdx, pal)
 				}
 				for _, item := range shownDocs {
-					a.renderFolderFileTile(sp, item, pal, compact, now)
+					a.renderFolderFileTile(sp, item, pal, now)
 				}
 			})
 		})
@@ -2306,7 +2345,7 @@ func (a *App) renderFolderSubTile(subRel string, itemCount, hueIdx int, pal spac
 	})
 }
 
-func (a *App) renderFolderFileTile(sp *space.Space, item spaceHomeCard, pal spaceDeskPalette, compact bool, now time.Time) {
+func (a *App) renderFolderFileTile(sp *space.Space, item spaceHomeCard, pal spaceDeskPalette, now time.Time) {
 	tileBg, tileBorder, badgeBg, badgeInk := homeFileTileColors(item.kind, pal.dark)
 	badgeLabel := item.kindBadge
 	if badgeLabel == "" {
@@ -2534,8 +2573,20 @@ func homeCalTextLayout(label string, size, maxW float32) *textlayout.TextLayout 
 	return tl
 }
 
-func (a *App) renderHalfYearCalendar(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, availW float32, compact bool, now, rangeStart, rangeEnd time.Time) {
-	h := &a.home
+type homeCalLayout struct {
+	visibleCols int
+	startCol    int
+	gap         float32
+	cell        float32
+	stride      float32
+	gridW       float32
+	gridH       float32
+	totalW      float32
+	totalH      float32
+	cellRadius  float32
+}
+
+func homeCalMetrics(availW float32) homeCalLayout {
 	const (
 		rows        = 7
 		leftLabelW  = float32(24)
@@ -2559,14 +2610,39 @@ func (a *App) renderHalfYearCalendar(sp *space.Space, data spaceHomeData, pal sp
 	stride := cell + gap
 	gridW := float32(visibleCols)*cell + float32(visibleCols-1)*gap
 	gridH := float32(rows)*cell + float32(rows-1)*gap
-	totalW := leftLabelW + gridW
-	totalH := monthTrackH + gridH
-	cellRadius := min(float32(3), max(1.8, cell*0.22))
+	return homeCalLayout{
+		visibleCols: visibleCols,
+		startCol:    startCol,
+		gap:         gap,
+		cell:        cell,
+		stride:      stride,
+		gridW:       gridW,
+		gridH:       gridH,
+		totalW:      leftLabelW + gridW,
+		totalH:      monthTrackH + gridH,
+		cellRadius:  min(float32(3), max(1.8, cell*0.22)),
+	}
+}
+
+func (a *App) renderHalfYearCalendar(sp *space.Space, data spaceHomeData, pal spaceDeskPalette, availW func() float32, now, rangeStart, rangeEnd time.Time) {
+	h := &a.home
+	const (
+		rows        = 7
+		leftLabelW  = float32(24)
+		monthTrackH = float32(17)
+	)
+	metrics := ui.NewMemo(func() homeCalLayout { return homeCalMetrics(availW()) })
 
 	var calBox ui.Element
 	ui.Row().Key("half-year-cal-wrap").Style(style.Width(style.Percent(100)), style.Justify(style.Center)).Children(func() {
-		calBox = ui.Box().Key("half-year-cal").Style(style.Width(totalW), style.Height(totalH)).
-			Style(style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleImage).Label(i18n.T("文档更新日历"))
+		calBox = ui.Box().Key("half-year-cal").Style(
+			style.Width(func() float32 { return metrics.Get().totalW }),
+			style.Height(func() float32 { return metrics.Get().totalH }),
+		).Style(style.Cursor(style.CursorPointer)).Focusable().Role(ui.RoleImage).Label(i18n.T("文档更新日历"))
+	})
+	ui.Effect(func() {
+		metrics.Get()
+		calBox.Repaint()
 	})
 	hover := ui.NewSignal(-1)
 	calBox.OnHover(func(in bool) {
@@ -2576,14 +2652,15 @@ func (a *App) renderHalfYearCalendar(sp *space.Space, data spaceHomeData, pal sp
 		}
 	})
 	calBox.OnPointerMove(func(px, py float32) {
+		m := ui.Untrack(metrics.Get)
 		hoverCell := -1
 		{
 			gx := px - leftLabelW
 			gy := py - monthTrackH
-			if gx >= 0 && gx <= gridW && gy >= 0 && gy <= gridH {
-				col := min(visibleCols-1, max(0, int(gx/stride)))
-				row := min(rows-1, max(0, int(gy/stride)))
-				idx := (startCol+col)*7 + row
+			if gx >= 0 && gx <= m.gridW && gy >= 0 && gy <= m.gridH {
+				col := min(m.visibleCols-1, max(0, int(gx/m.stride)))
+				row := min(rows-1, max(0, int(gy/m.stride)))
+				idx := (m.startCol+col)*7 + row
 				if idx >= 0 && idx < len(data.calCells) && !data.calCells[idx].isFuture {
 					hoverCell = idx
 				}
@@ -2617,24 +2694,25 @@ func (a *App) renderHalfYearCalendar(sp *space.Space, data spaceHomeData, pal sp
 	})
 
 	calBox.Draw(func(p *ui.Painter, r ui.Rect) {
+		m := ui.Untrack(metrics.Get)
 		rangeStart, rangeEnd := homeRangeBounds(h.rangeMode, h.selectedDay, now)
 		gridX := r.X + leftLabelW
 		gridY := r.Y + monthTrackH
 
 		// Month labels along top
 		prevCol := -4
-		for _, m := range data.calMonths {
-			if m.col < startCol {
+		for _, mo := range data.calMonths {
+			if mo.col < m.startCol {
 				continue
 			}
-			relCol := m.col - startCol
+			relCol := mo.col - m.startCol
 			if relCol-prevCol < 3 {
 				continue
 			}
 			prevCol = relCol
-			ml := homeCalTextLayout(m.label, 10.5, 52)
+			ml := homeCalTextLayout(mo.label, 10.5, 52)
 			mw, _ := ml.Size()
-			mx := gridX + float32(relCol)*stride
+			mx := gridX + float32(relCol)*m.stride
 			if mx+mw > r.X+r.W {
 				mx = r.X + r.W - mw
 			}
@@ -2652,14 +2730,14 @@ func (a *App) renderHalfYearCalendar(sp *space.Space, data spaceHomeData, pal sp
 		} {
 			wl := homeCalTextLayout(wd.label, 10.5, leftLabelW)
 			_, wh := wl.Size()
-			wy := gridY + float32(wd.row)*stride + (cell-wh)*0.5
+			wy := gridY + float32(wd.row)*m.stride + (m.cell-wh)*0.5
 			wl.Draw(p, r.X, wy, pal.faint)
 		}
 
 		// 53 x 7 (or 26 x 7 on narrow viewports) GitHub-style square cells
-		for col := 0; col < visibleCols; col++ {
+		for col := 0; col < m.visibleCols; col++ {
 			for row := 0; row < rows; row++ {
-				idx := (startCol+col)*7 + row
+				idx := (m.startCol+col)*7 + row
 				if idx < 0 || idx >= len(data.calCells) {
 					continue
 				}
@@ -2667,22 +2745,22 @@ func (a *App) renderHalfYearCalendar(sp *space.Space, data spaceHomeData, pal sp
 				if cellData.isFuture {
 					continue
 				}
-				cx := gridX + float32(col)*stride
-				cy := gridY + float32(row)*stride
-				cr := ui.Rect{X: cx, Y: cy, W: cell, H: cell}
+				cx := gridX + float32(col)*m.stride
+				cy := gridY + float32(row)*m.stride
+				cr := ui.Rect{X: cx, Y: cy, W: m.cell, H: m.cell}
 				fill := pal.heat[cellData.level]
 				if cellData.level > 0 && !dateWithinRange(cellData.date, rangeStart, rangeEnd) {
 					fill = fill.Mix(pal.heat[0], 0.45)
 				}
-				p.Fill(cr, fill, cellRadius)
-				p.Border(cr, pal.heatBorder, 1, cellRadius)
+				p.Fill(cr, fill, m.cellRadius)
+				p.Border(cr, pal.heatBorder, 1, m.cellRadius)
 				if !h.selectedDay.IsZero() && sameCalendarDay(cellData.date, h.selectedDay) {
-					p.Border(cr, pal.ink, 1.8, cellRadius)
+					p.Border(cr, pal.ink, 1.8, m.cellRadius)
 				} else if cellData.isToday {
-					p.Border(cr, pal.accent, 1.6, cellRadius)
+					p.Border(cr, pal.accent, 1.6, m.cellRadius)
 				}
 				if idx == hover.Get() {
-					p.Border(cr, pal.ink, 1.6, cellRadius)
+					p.Border(cr, pal.ink, 1.6, m.cellRadius)
 				}
 			}
 		}
@@ -2975,7 +3053,7 @@ func buildSpaceHomeData(sp *space.Space, ix *search.Index, now time.Time, captur
 			}
 		}
 		if strings.Contains(txt, "#") {
-			for _, tn := range wiki.TagNames(txt) {
+			for _, tn := range wiki.TagNamesExcluding(txt, spans) {
 				low := strings.ToLower(tn)
 				tc := tagMap[low]
 				if tc == nil {

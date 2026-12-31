@@ -24,7 +24,7 @@ const (
 	topFolderTreeWidth   = float32(256)
 )
 
-var topFolderExpandAnim = ui.Animation{Duration: 220 * time.Millisecond, Ease: ui.EaseOut}
+var topFolderExpandAnim = ui.Animation{Duration: 220 * time.Millisecond, Ease: listEase}
 
 func (a *App) topExpandedFolderPath(sp *space.Space) string {
 	if sp == nil || a.topExpandedFolder == nil {
@@ -62,8 +62,9 @@ func (a *App) visibleChildren(sp *space.Space, dir *vault.Node) []*vault.Node {
 }
 
 // topFolderTab renders a top-level folder tab in the top tab bar. Clicking it
-// expands its direct children inline inside a smooth horizontal pill group;
-// nested subfolders (depth >= 2) and overflow items open in a glass tree popover.
+// smoothly expands its direct children inline inside a persistent horizontal
+// pill group; nested subfolders (depth >= 2) and overflow items open in a glass
+// tree popover.
 func (a *App) topFolderTab(sp *space.Space, n *vault.Node, limit func() float32) {
 	wrap := ui.Row().Key("top-tab:"+n.Path).Style(
 		s.Align(s.Center),
@@ -71,44 +72,162 @@ func (a *App) topFolderTab(sp *space.Space, n *vault.Node, limit func() float32)
 	)
 	a.bindTopTab(wrap, sp, n.Path, false, limit)
 	wrap.Children(func() {
-		ui.DynamicOn(func() bool {
+		isExpanded := func() bool {
 			a.watchModel()
 			return a.topExpandedFolderPath(sp) == n.Path
-		}, func(expanded bool) {
-			holdsDoc := a.doc != nil && a.doc.space == sp && under(a.doc.rel, n.Path)
-			tip := n.Path
-			if holdsDoc {
-				tip = a.doc.rel
-			}
-			if !expanded {
-				tab := ui.Row().Key("top-folder-closed:"+n.Path).Style(
-					s.Height(topTabHeight),
-					s.Padding(0, 10),
-					s.Gap(6),
-					s.Radius(topTabRadius),
-					s.Align(s.Center),
-					s.Width(limit),
-					s.MinWidth(0),
-					s.NoShrink(true),
-					s.Cursor(s.CursorPointer),
-				).Focusable().FocusRing(false).Role(ui.RoleTab).Expanded(false).Label(n.Title()).Tooltip(tip)
-				if holdsDoc {
-					tab.Style(
-						s.Background(a.navColor(glass)),
-						s.BorderWidth(1),
-						s.BorderColor(a.navColor(topTabActiveRim)),
-					)
-				} else {
-					tab.Style(a.navHover())
+		}
+		holdsDocFn := func() bool {
+			a.watchModel()
+			return a.doc != nil && a.doc.space == sp && under(a.doc.rel, n.Path)
+		}
+		colorFn := func() string {
+			a.watchModel()
+			return sp.FolderStyleOf(n.Path).Color
+		}
+		progress := ui.AnimateTo(func() float32 { return b2f(isExpanded()) }, topFolderExpandAnim)
+		targetW := ui.NewSignal(float32(0))
+		headTargetW := ui.NewSignal(float32(0))
+		pickerShown := func() bool {
+			a.watchModel()
+			return a.folded() && a.folderIconPicker.open && a.folderIconPicker.spaceID == sp.ID && a.folderIconPicker.rel == n.Path
+		}
+		pickerPlace := ui.Placement{Side: ui.SideBottom, Align: s.Start, Offset: 6, EdgeMargin: 12}
+
+		groupBg := func() s.Color {
+			a.watchModel()
+			p := progress.Get()
+			holds := holdsDocFn()
+			cn := colorFn()
+			if cn != "" {
+				fill, _, _ := folderCardColors(a.columnLook(sp), cn)
+				if holds {
+					return fill
 				}
-				tab.OnClick(func() {
-					a.setTopExpandedFolder(sp.ID, n.Path)
-				})
-				a.contextMenu(tab, func(m *editor.PopupMenu) {
-					a.nodeMenu(m, sp, n)
-				})
-				tab.Children(func() {
-					folderGlyph(func() spaceLook { return a.paperLook }, false, holdsDoc)
+				return fill.Alpha(0.75 + 0.25*p)
+			}
+			g := glass(a.columnTheme(ui.Current(), sp))
+			if holds {
+				return g
+			}
+			return g.Alpha(p)
+		}
+		groupBorder := func() s.Color {
+			a.watchModel()
+			p := progress.Get()
+			holds := holdsDocFn()
+			cn := colorFn()
+			if cn != "" {
+				_, border, _ := folderCardColors(a.columnLook(sp), cn)
+				if holds {
+					return border
+				}
+				return border.Alpha(0.85 + 0.15*p)
+			}
+			t := a.columnTheme(ui.Current(), sp)
+			if holds {
+				return mixColor(topTabActiveRim(t), separator(t), p)
+			}
+			return separator(t).Alpha(p)
+		}
+		groupHover := func() s.Color {
+			a.watchModel()
+			cn := colorFn()
+			if cn != "" {
+				fill, _, _ := folderCardColors(a.columnLook(sp), cn)
+				return fill
+			}
+			return hoverFill(a.columnTheme(ui.Current(), sp))
+		}
+		sepColor := func() s.Color {
+			a.watchModel()
+			cn := colorFn()
+			if cn != "" {
+				_, border, _ := folderCardColors(a.columnLook(sp), cn)
+				return border
+			}
+			return separator(a.columnTheme(ui.Current(), sp))
+		}
+
+		hasBorder := func() bool {
+			return isExpanded() || colorFn() != "" || holdsDocFn()
+		}
+		group := ui.Row().Key("top-folder-group:"+n.Path).Style(
+			s.Height(topTabHeight),
+			s.PaddingStart(func() float32 { return 4 * progress.Get() }),
+			s.PaddingEnd(func() float32 { return 4 * progress.Get() }),
+			s.Radius(topTabRadius),
+			s.Align(s.Center),
+			s.NoShrink(true),
+			s.BorderWidth(func() float32 {
+				if hasBorder() {
+					return 1
+				}
+				return 0
+			}),
+			s.Background(groupBg),
+			s.BorderColor(groupBorder),
+		)
+		group.Style(s.Dynamic(func() s.Attr {
+			if isExpanded() || (colorFn() == "" && holdsDocFn()) {
+				return s.Of()
+			}
+			return s.Hover(s.Background(groupHover()))
+		}))
+		group.Children(func() {
+			head := ui.Row().Key("top-folder-head:"+n.Path).Style(
+				s.Height(func() float32 {
+					base := float32(topTabHeight)
+					if hasBorder() {
+						base -= 2
+					}
+					return lerp(base, topFolderChildHeight, progress.Get())
+				}),
+				s.PaddingStart(func() float32 { return lerp(10, 6, progress.Get()) }),
+				s.PaddingEnd(func() float32 { return lerp(10, 6, progress.Get()) }),
+				s.Radius(topFolderChildRadius),
+				s.Align(s.Center),
+				s.MinWidth(0),
+				s.NoShrink(true),
+				s.Cursor(s.CursorPointer),
+				s.Dynamic(func() s.Attr {
+					if isExpanded() {
+						return s.Hover(s.Background(hoverFill(a.columnTheme(ui.Current(), sp))))
+					}
+					return s.Of()
+				}),
+			).Focusable().FocusRing(false).Role(ui.RoleTab).Expanded(isExpanded).Label(n.Title()).Tooltip(func() string {
+				if holdsDocFn() && a.doc != nil {
+					return a.doc.rel
+				}
+				return n.Path
+			})
+			head.Style(s.Width(func() float32 {
+				p := progress.Get()
+				tw := headTargetW.Get()
+				if tw <= 0 {
+					tw = limit()
+				}
+				return lerp(limit(), tw, p)
+			}))
+			head.Style(s.MaxWidth(180))
+			head.OnClick(func() {
+				a.setTopExpandedFolder(sp.ID, n.Path)
+			})
+			a.contextMenu(head, func(m *editor.PopupMenu) {
+				a.nodeMenu(m, sp, n)
+			})
+			ui.Show(pickerShown, func() {
+				a.folderIconPickerPopover(sp, n.Path, head, pickerPlace)
+			})
+			head.Children(func() {
+				headInner := ui.Row().Key("top-folder-head-inner:"+n.Path).Style(
+					s.Gap(6),
+					s.Align(s.Center),
+					s.MinWidth(0),
+					s.Grow(1),
+				)
+				headInner.Children(func() {
+					a.folderRowIcon(sp, n.Path, ui.Untrack(isExpanded), ui.Untrack(holdsDocFn), isExpanded)
 					ui.Text(n.Title()).Style(
 						s.FontSize(13),
 						s.FontWeight(500),
@@ -117,118 +236,125 @@ func (a *App) topFolderTab(sp *space.Space, n *vault.Node, limit func() float32)
 						s.Shrink(1),
 						s.MinWidth(0),
 					)
-					ui.Icon(iconChevronRight).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-				})
-				return
-			}
-
-			// Expanded inline capsule: [folder head | child chips ... (+N overflow) (+)]
-			children := a.visibleChildren(sp, n)
-			shown, overflowCount := selectTopFolderChildren(children, a.doc, sp, topFolderMaxInline)
-
-			group := ui.Row().Key("top-folder-open:"+n.Path).Style(
-				s.Height(topTabHeight),
-				s.Padding(0, 5),
-				s.Gap(2),
-				s.Radius(topTabRadius+1),
-				s.Align(s.Center),
-				s.NoShrink(true),
-				s.Background(a.navColor(glass)),
-				s.BorderWidth(1),
-				s.BorderColor(a.navColor(separator)),
-			)
-			group.Children(func() {
-				head := ui.Row().Key("top-folder-head:"+n.Path).Style(
-					s.Height(topFolderChildHeight),
-					s.Padding(0, 6),
-					s.Gap(6),
-					s.Radius(topFolderChildRadius),
-					s.Align(s.Center),
-					s.NoShrink(true),
-					s.Cursor(s.CursorPointer),
-					a.navHover(),
-				).Focusable().FocusRing(false).Role(ui.RoleTab).Expanded(true).Label(n.Title()).Tooltip(n.Path)
-				head.OnClick(func() {
-					a.setTopExpandedFolder(sp.ID, n.Path)
-				})
-				a.contextMenu(head, func(m *editor.PopupMenu) {
-					a.nodeMenu(m, sp, n)
-				})
-				head.Children(func() {
-					folderGlyph(func() spaceLook { return a.paperLook }, true, false)
-					ui.Text(n.Title()).Style(
-						s.FontSize(13),
-						s.FontWeight(600),
-						s.TextColor(s.Palette.Text),
-						s.SingleLine(true),
-						s.MaxWidth(140),
+					ui.Icon(iconChevronRight).Style(
+						s.FontSize(11),
+						s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true),
+						ui.LivePose(func() s.Transform {
+							return s.Transform{Rotate: 90 * progress.Get()}
+						}),
 					)
-					ui.Icon(iconChevronDown).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 				})
+				if w, _ := headInner.MeasureWithin(1e30, topTabHeight); w > 0 {
+					headTargetW.Set(min(float32(180), max(float32(64), w+12)))
+				}
+			})
 
-				ui.Box().Style(
-					s.Width(1),
-					s.Height(14),
-					s.Margin(0, 2),
-					s.Background(a.navColor(separator)),
-					s.NoShrink(true),
-				)
-
-				strip := ui.Row().Key("top-folder-children:"+n.Path).Style(
-					s.Gap(2),
+			ui.Show(func() bool { return isExpanded() || progress.Get() > 0.005 }, func() {
+				stripClip := ui.Row().Key("top-folder-clip:"+n.Path).Style(
+					s.Width(func() float32 { return targetW.Get() * progress.Get() }),
+					s.Height(topTabHeight),
 					s.Align(s.Center),
-					s.NoShrink(true),
 					s.Overflow(s.Clip),
-					ui.Animate(&ui.Transition{Animation: topFolderExpandAnim, Opacity: true, Pose: true}),
-					styleEnterLeft(),
+					s.NoShrink(true),
+					ui.LiveOpacity(func() float32 { return smooth(seg(progress.Get(), 0.05, 0.85)) }),
 				)
-				strip.Children(func() {
-					if len(shown) == 0 {
-						ui.Text(i18n.T("空文件夹")).Style(
-							s.FontSize(12),
-							s.TextColor(s.Palette.TextMuted),
-							s.Padding(0, 6),
-							s.NoWrap(true),
+				stripClip.Children(func() {
+					inner := ui.Row().Key("top-folder-inner:"+n.Path).Style(
+						s.Align(s.Center),
+						s.NoShrink(true),
+						ui.LivePose(func() s.Transform {
+							return s.Transform{X: -12 * (1 - progress.Get())}
+						}),
+					)
+					inner.Children(func() {
+						ui.Box().Style(
+							s.Width(1),
+							s.Height(14),
+							s.Margin(0, 4, 0, 2),
+							s.Background(sepColor),
 							s.NoShrink(true),
 						)
-					} else {
-						for _, ch := range shown {
-							if ch.Dir {
-								a.topSubfolderTreeButton(sp, ch, ch.Title(), false)
-							} else {
-								a.topInlineChildDoc(sp, ch)
-							}
+						type stripKey struct {
+							count    int
+							active   string
+							children string
 						}
-					}
-					if overflowCount > 0 {
-						a.topSubfolderTreeButton(sp, n, fmt.Sprintf("+%d", overflowCount), true)
-					}
-					if !sp.IsExternal() {
-						addBtn := ui.Box().Key("top-folder-new:"+n.Path).Style(
-							s.Width(22),
-							s.Height(22),
-							s.Radius(topFolderChildRadius),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-							s.NoShrink(true),
-							s.Cursor(s.CursorPointer),
-							a.navHover(),
-						).Focusable().Role(ui.RoleButton).Label(i18n.T("新建文档")).Tooltip(i18n.T("新建文档"))
-						addBtn.Children(func() {
-							ui.Icon(iconPlus).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+						ui.DynamicOn(func() stripKey {
+							a.watchModel()
+							ch := a.visibleChildren(sp, n)
+							act := ""
+							if a.doc != nil && a.doc.space == sp {
+								act = a.doc.rel
+							}
+							var b string
+							for _, c := range ch {
+								b += c.Path + "\x00" + sp.FolderStyleOf(c.Path).Color + "\x00" + sp.FolderStyleOf(c.Path).Icon + "\x00" + sp.FolderStyleOf(c.Path).Symbol + "\x01"
+							}
+							return stripKey{len(ch), act, b}
+						}, func(stripKey) {
+							children := a.visibleChildren(sp, n)
+							shown, overflowCount := selectTopFolderChildren(children, a.doc, sp, topFolderMaxInline)
+							strip := ui.Row().Key("top-folder-children:"+n.Path).Style(
+								s.Gap(2),
+								s.Align(s.Center),
+								s.NoShrink(true),
+							)
+							strip.Children(func() {
+								if len(shown) == 0 {
+									ui.Text(i18n.T("空文件夹")).Style(
+										s.FontSize(12),
+										s.TextColor(s.Palette.TextMuted),
+										s.Padding(0, 6),
+										s.NoWrap(true),
+										s.NoShrink(true),
+									)
+								} else {
+									for _, ch := range shown {
+										if ch.Dir {
+											a.topSubfolderTreeButton(sp, ch, ch.Title(), false)
+										} else {
+											a.topInlineChildDoc(sp, ch)
+										}
+									}
+								}
+								if overflowCount > 0 {
+									a.topSubfolderTreeButton(sp, n, fmt.Sprintf("+%d", overflowCount), true)
+								}
+								if !sp.IsExternal() {
+									addBtn := ui.Box().Key("top-folder-new:"+n.Path).Style(
+										s.Width(22),
+										s.Height(22),
+										s.Radius(topFolderChildRadius),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.NoShrink(true),
+										s.Cursor(s.CursorPointer),
+										a.navHover(),
+									).Focusable().Role(ui.RoleButton).Label(i18n.T("新建文档")).Tooltip(i18n.T("新建文档"))
+									addBtn.Children(func() {
+										ui.Icon(iconPlus).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+									})
+									addBtn.OnClick(func() {
+										a.newDoc(n.Path)
+									})
+								}
+							})
 						})
-						addBtn.OnClick(func() {
-							a.newDoc(n.Path)
-						})
+					})
+					if w, _ := inner.MeasureWithin(1e30, topTabHeight); w > 0 {
+						targetW.Set(w)
 					}
+					sz := inner.Size()
+					ui.Watch(sz.Get, func(measured, _ ui.Size) {
+						if progress.Peek() >= 0.99 && measured.Width > 0 && abs32(measured.Width-targetW.Peek()) > 0.5 {
+							targetW.Set(measured.Width)
+						}
+					})
 				})
 			})
 		})
 	})
-}
-
-func styleEnterLeft() s.Attr {
-	return s.Enter(s.Opacity(0), s.X(-8))
 }
 
 func selectTopFolderChildren(children []*vault.Node, activeDoc *document, sp *space.Space, maxInline int) (shown []*vault.Node, overflow int) {
@@ -324,7 +450,26 @@ func (a *App) topSubfolderTreeButton(sp *space.Space, dir *vault.Node, label str
 		s.NoShrink(true),
 		s.Cursor(s.CursorPointer),
 	).Focusable().FocusRing(false).Role(ui.RoleButton).Label(a11y).Tooltip(dir.Path)
-	if holdsDoc && !isOverflow {
+	subColor := ""
+	if !isOverflow {
+		subColor = sp.FolderStyleOf(dir.Path).Color
+	}
+	if subColor != "" {
+		bgFn := func() s.Color {
+			a.watchModel()
+			fill, _, _ := folderCardColors(a.columnLook(sp), subColor)
+			if holdsDoc {
+				return fill
+			}
+			return fill.Alpha(0.75)
+		}
+		borderFn := func() s.Color {
+			a.watchModel()
+			_, border, _ := folderCardColors(a.columnLook(sp), subColor)
+			return border
+		}
+		trig.Style(s.Background(bgFn), s.BorderWidth(1), s.BorderColor(borderFn))
+	} else if holdsDoc && !isOverflow {
 		trig.Style(
 			s.Background(a.navColor(topTabActiveFill)),
 			s.BorderWidth(1),
@@ -335,7 +480,7 @@ func (a *App) topSubfolderTreeButton(sp *space.Space, dir *vault.Node, label str
 	}
 	trig.Children(func() {
 		if !isOverflow {
-			folderGlyph(func() spaceLook { return a.paperLook }, open.Get(), holdsDoc, open.Get)
+			a.folderRowIcon(sp, dir.Path, open.Peek(), holdsDoc, open.Get)
 		}
 		ui.Text(label).Style(
 			s.FontSize(12.5),
@@ -459,7 +604,7 @@ func (a *App) renderTopSubtreeNodes(
 					chev = iconChevronDown
 				}
 				ui.Icon(chev).Style(s.FontSize(11), s.TextColor(t.TextMuted), s.NoShrink(true))
-				folderGlyph(func() spaceLook { return a.look }, isOpen, holdsDoc)
+				a.folderRowIcon(sp, n.Path, isOpen, holdsDoc)
 				ui.Text(n.Title()).Style(
 					s.FontSize(13),
 					s.FontWeight(500),

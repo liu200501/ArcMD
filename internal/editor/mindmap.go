@@ -107,6 +107,21 @@ func (m *MindMap) SetActions(a MapActions) {
 	m.actions = a
 }
 
+// InvalidateImage has the map ask for picture src again, or for all of them if it is
+// empty. A node shows what it has until it is measured again.
+func (m *MindMap) InvalidateImage(src string) {
+	for _, cached := range m.cache {
+		b := cached.body
+		if b == nil || b.editor == nil {
+			continue
+		}
+		if _, ok := b.editor.images[src]; ok || src == "" && len(b.editor.images)+len(b.editor.noteSections) > 0 {
+			b.stale = true
+		}
+	}
+	m.refresh()
+}
+
 // FocusRoot returns the currently focused branch ID, or "" when showing the full map.
 func (m *MindMap) FocusRoot() string { return m.focusRoot }
 
@@ -123,6 +138,7 @@ type cachedMapBlock struct {
 }
 
 type mapBody struct {
+	stale         bool // its pictures may be others by now
 	layer         *ui.Canvas
 	codeCaption   *textlayout.TextLayout
 	moreLayout    *textlayout.TextLayout
@@ -582,7 +598,7 @@ func (b *mapBody) needsMeasure(o Options) bool {
 	if b.code != nil {
 		return false
 	}
-	if b.editor == nil {
+	if b.editor == nil || b.stale {
 		return true
 	}
 	if len(b.editor.noteSections) > 0 || isNoteSectionEmbed(b.source) {
@@ -626,6 +642,7 @@ func (b *mapBody) needsMeasure(o Options) bool {
 }
 
 func (b *mapBody) measure(o Options) {
+	b.stale = false
 	b.layer = nil
 	b.moreLayout = nil
 	b.moreHint = ""
@@ -944,6 +961,10 @@ func (b *mapBody) paint(p *ui.Painter, r ui.Rect, z float32, showBadge bool, t *
 // the map. A block the map leaves out is visited with shown false. sync and
 // the branch moves share it, so a move can check that it keeps every level.
 func walkMapBlocks(blocks []*document.Block, start int, headingsOnly bool, hints map[string]document.ListPlacement, newNode string, visit func(b *document.Block, depth, listNum int, shown bool)) {
+	walkMapBlocksAt(blocks, start, 0, headingsOnly, hints, newNode, visit)
+}
+
+func walkMapBlocksAt(blocks []*document.Block, start, baseDepth int, headingsOnly bool, hints map[string]document.ListPlacement, newNode string, visit func(b *document.Block, depth, listNum int, shown bool)) {
 	var headings, lists, counters []int
 	for i := start; i < len(blocks); i++ {
 		b := blocks[i]
@@ -959,7 +980,10 @@ func walkMapBlocks(blocks []*document.Block, start int, headingsOnly bool, hints
 			if b.Kind == "paragraph" && b.Indent == 0 {
 				lists = nil
 			}
-			visit(b, 0, listNum, false)
+			visit(b, baseDepth, listNum, false)
+			if b.Kind == "toggle" && len(b.Children) > 0 {
+				walkMapBlocksAt(b.Children, 0, baseDepth+1, headingsOnly, hints, newNode, visit)
+			}
 			continue
 		}
 		if b.Kind == "heading" {
@@ -967,13 +991,12 @@ func walkMapBlocks(blocks []*document.Block, start int, headingsOnly bool, hints
 				headings = headings[:len(headings)-1]
 			}
 		}
-		depth := len(headings)
+		depth := baseDepth + len(headings)
 		placement, known := hints[b.ID]
 		if b.MapList != nil {
 			placement, known = *b.MapList, true
 		}
-		// A toggle owns the deeper blocks after it, as a list item does.
-		level, listItem, body := b.Indent, isList(b.Kind) || b.Kind == "toggle", false
+		level, listItem, body := b.Indent, isList(b.Kind), false
 		if known {
 			level, listItem, body = placement.Depth, placement.Item, !placement.Item
 		}
@@ -995,6 +1018,9 @@ func walkMapBlocks(blocks []*document.Block, start int, headingsOnly bool, hints
 		if b.Kind == "heading" {
 			headings = append(headings, b.Level)
 		}
+		if b.Kind == "toggle" && len(b.Children) > 0 {
+			walkMapBlocksAt(b.Children, 0, depth+1, headingsOnly, hints, newNode, visit)
+		}
 	}
 }
 
@@ -1011,8 +1037,12 @@ func (m *MindMap) sync(e *Editor, o Options) {
 	if m.doc == doc && reuse && m.importSource == doc.ImportSource && m.docTitle == o.DocTitle && m.syncNewNode == m.newNode && m.itemIndex != nil {
 		if change, ok := e.TextChangeSince(m.revision); ok {
 			if leaf, exists := e.Engine.LeafByID(change.ID); exists {
-				if idx, known := m.itemIndex[leaf.Owner]; known {
-					if blk := e.blockByID(leaf.Owner); blk != nil {
+				targetID := leaf.Owner
+				if _, direct := m.itemIndex[change.ID]; direct {
+					targetID = change.ID
+				}
+				if idx, known := m.itemIndex[targetID]; known {
+					if blk := e.blockByID(targetID); blk != nil {
 						if m.tryIncrementalUpdate(blk, idx, reuse, o) {
 							m.revision = e.Revision()
 							m.layoutRevision++
@@ -1069,7 +1099,7 @@ func (m *MindMap) sync(e *Editor, o Options) {
 		} else {
 			m.title = m.buildItem(rootBlk, 0, 0, reuse, o.Theme)
 			// The root is always visible.
-			if body := m.bodies[m.title.ID]; body != nil && body.editor == nil && body.code == nil {
+			if body := m.bodies[m.title.ID]; body != nil && body.needsMeasure(o) {
 				body.measure(o)
 				m.title.Width, m.title.Height = body.w, body.h
 			}
@@ -1115,7 +1145,7 @@ func (m *MindMap) tryIncrementalUpdate(blk *document.Block, idx int, reuse bool,
 			return true
 		}
 		m.title = m.buildItem(blk, 0, 0, reuse, o.Theme)
-		if body := m.bodies[m.title.ID]; body != nil && body.editor == nil && body.code == nil {
+		if body := m.bodies[m.title.ID]; body != nil && body.needsMeasure(o) {
 			body.measure(o)
 			m.title.Width, m.title.Height = body.w, body.h
 		}

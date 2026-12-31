@@ -687,6 +687,7 @@ func (a *App) movedAcross(src *space.Space, rel string, dst *space.Space, went r
 				trashErr = a.trashDocOrItem(src, m.From, full)
 			}
 			if trashErr != nil {
+				delete(went.notes, m.From) // keep references to the original
 				err = trashErr
 			}
 		}
@@ -704,6 +705,12 @@ func (a *App) movedAcross(src *space.Space, rel string, dst *space.Space, went r
 		a.followOpen(src.ID, m.From, dst.ID, m.To)
 		a.followCopied(src.ID, m.From, dst.ID, m.To)
 		a.followSplitPaths(src.ID, m.From, dst.ID, m.To)
+	}
+	// Open hosts must have their new paths before any changes are saved.
+	for _, m := range went.named {
+		if hosts := went.notes[m.From]; len(hosts) > 0 {
+			a.followNoteHosts(noteSectionMove{src, dst, m.From, m.To}, hosts)
+		}
 	}
 	return shown, err
 }

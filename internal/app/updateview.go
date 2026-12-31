@@ -913,7 +913,7 @@ func (a *App) whatsNewDocumentView(cardWidth float32) {
 
 // whatsNewCorner draws the top-right toolbar controls while viewing the built-in
 // read-only release notes document.
-func (a *App) whatsNewCorner(cardWidth float32) {
+func (a *App) whatsNewCorner(cardWidth func() float32) {
 	c := ui.Current()
 	u := &a.updates
 	if !u.whatsNewOpen || u.whatsNewEd == nil {
@@ -929,12 +929,16 @@ func (a *App) whatsNewCorner(cardWidth float32) {
 	if from != "" {
 		pillLabel = "v" + from + " → v" + ver
 	}
-	compact := cardWidth > 0 && cardWidth < 480
+	compact := ui.NewMemo(func() bool { w := cardWidth(); return w > 0 && w < 480 })
+	showRO := ui.NewMemo(func() bool { w := cardWidth(); return w == 0 || w >= 520 })
 	ui.Row().Key("whats-new-corner").Style(style.Gap(4), style.Align(style.Center)).Children(func() {
-		if a.pageZoom() != prefs.DefaultPageZoom {
-			a.pageZoomButton(nil)
-		}
-		a.pageWidthButton(nil)
+		// Keep the More submenu mounted while the user steps through zoom levels.
+		ui.DynamicOn(func() uint64 { a.watchModel(); return a.optionsRevision }, func(uint64) {
+			if a.pageZoom() != prefs.DefaultPageZoom {
+				a.pageZoomButton(nil)
+			}
+			a.pageWidthButton(nil)
+		})
 		find := iconButton("whats-new-find", iconSearch, i18n.T("在文档中查找"), i18n.T("在文档中查找")+i18n.Keys("  ⌘F"), false)
 		if _, open := u.whatsNewEd.FindQuery(); open {
 			find.Style(style.Background(glass(t)))
@@ -942,11 +946,11 @@ func (a *App) whatsNewCorner(cardWidth float32) {
 		find.OnClick(func() {
 			u.whatsNewEd.OpenFind(false)
 		})
-		if cardWidth == 0 || cardWidth >= 520 {
+		ui.Show(showRO.Get, func() {
 			ui.Row().Key("whats-new-ro-badge").Style(style.Height(22), style.Padding(0, 7, 0, 7), style.Radius(6), style.Background(style.Palette.Text.Alpha(0.08)), style.Align(style.Center)).Children(func() {
 				ui.Text(i18n.T("只读")).Style(style.FontSize(10.5), style.FontWeight(600), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
 			})
-		}
+		})
 		verBtn := a.menuButton(func(m *editor.PopupMenu) {
 			if u.updatedFrom != "" && len(update.ReleaseNotesRange(arcmd.Changelog, u.updatedFrom, Version)) > 1 {
 				label := fmt.Sprintf(i18n.T("本次更新 (v%s → v%s)"), u.updatedFrom, Version)
@@ -979,13 +983,22 @@ func (a *App) whatsNewCorner(cardWidth float32) {
 			ui.Text(pillLabel).Style(style.FontSize(12), style.FontWeight(500), style.TextColor(style.Palette.Text), style.NoWrap(true))
 			ui.Icon(iconChevronDown).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.NoShrink(true))
 		})
-		ghBtn := ui.ButtonBase().Key("whats-new-github").Style(style.Height(28), style.Radius(8), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer)).Role(ui.RoleLink).Label(i18n.T("在 GitHub 查看")).
+		ghBtn := ui.ButtonBase().Key("whats-new-github").Style(
+			style.Height(28), style.Radius(8), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer),
+			style.Width(func() style.Length {
+				if compact.Get() {
+					return style.Px(28)
+				}
+				return style.Auto
+			}),
+			style.Padding(func() style.Edges {
+				if compact.Get() {
+					return style.Pad(0)
+				}
+				return style.Pad(0, 10)
+			}),
+		).Role(ui.RoleLink).Label(i18n.T("在 GitHub 查看")).
 			Tooltip(i18n.T("在 GitHub 查看"))
-		if compact {
-			ghBtn.Style(style.Width(28))
-		} else {
-			ghBtn.Style(style.Padding(0, 10, 0, 10))
-		}
 		ghBtn.Style(style.Hover(style.Background(hoverFill(t))))
 		if a.split == nil {
 			ghBtn.Style(style.Background(glass(t)))
@@ -993,13 +1006,16 @@ func (a *App) whatsNewCorner(cardWidth float32) {
 			ghBtn.Style(style.Background(style.Palette.Accent.Alpha(.14)))
 		}
 		ghBtn.Children(func() {
-			if compact {
+			ui.Row().Style(style.Gap(func() float32 {
+				if compact.Get() {
+					return 0
+				}
+				return 5
+			}), style.Align(style.Center)).Children(func() {
 				ui.Icon(iconExternalLink).Style(style.FontSize(12.5), style.TextColor(style.Palette.Text))
-				return
-			}
-			ui.Row().Style(style.Gap(5), style.Align(style.Center)).Children(func() {
-				ui.Icon(iconExternalLink).Style(style.FontSize(12.5), style.TextColor(style.Palette.Text))
-				ui.Text(i18n.T("在 GitHub 查看")).Style(style.FontSize(12), style.FontWeight(500), style.TextColor(style.Palette.Text), style.NoWrap(true))
+				ui.Show(func() bool { return !compact.Get() }, func() {
+					ui.Text(i18n.T("在 GitHub 查看")).Style(style.FontSize(12), style.FontWeight(500), style.TextColor(style.Palette.Text), style.NoWrap(true))
+				})
 			})
 		})
 		ghBtn.OnClick(func() {

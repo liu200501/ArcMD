@@ -4,7 +4,7 @@
 
 简体中文 · [English](README.en.md) · [官网](https://arcmd.wl.do/) · [CLI 文档](https://arcmd.wl.do/cli/) · [路线图](https://github.com/Ciao1019/ArcMD/issues/80)
 
-<a href="mygo.json"><img src="https://img.shields.io/badge/version-1.0.2-F21158" alt="版本 1.0.2"></a>
+<a href="mygo.json"><img src="https://img.shields.io/badge/version-1.0.3-F21158" alt="版本 1.0.3"></a>
 <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Android-F25F11" alt="支持 macOS、Windows、Linux 与 Android">
 <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/built%20with-Go%20%2B%20MyGo-00ADD8?logo=go&amp;logoColor=white" alt="使用 Go 与 MyGo 原生开发"></a>
 <a href=".github/workflows/build.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088ff?logo=githubactions&amp;logoColor=white" alt="CI 工作流配置"></a>
@@ -21,7 +21,9 @@
 <a href="https://github.com/Ciao1019/ArcMD/releases"><img src="docs/images/download-windows-zh-CN.svg" height="56" alt="下载 ArcMD Windows 版"></a>
 <a href="https://github.com/Ciao1019/ArcMD/releases"><img src="docs/images/download-linux-zh-CN.svg" height="56" alt="下载 ArcMD Linux 版"></a>
 
-<sub>当前版本 1.0.2 · <a href="https://github.com/Ciao1019/ArcMD/releases">全部安装包</a> · <a href="docs/building.md">从源码构建</a> · <a href="docs/plugins.md">插件规范</a> · <a href="docs/architecture.md">架构文档</a></sub>
+<sub>Linux 桌面版（含 AppImage）需要系统提供 GTK 4.14 或更高版本。</sub>
+
+<sub>当前版本 1.0.3 · <a href="https://github.com/Ciao1019/ArcMD/releases">全部安装包</a> · <a href="docs/building.md">从源码构建</a> · <a href="docs/plugins.md">插件规范</a> · <a href="docs/architecture.md">架构文档</a> · <a href="docs/telemetry.md">隐私与统计</a></sub>
 
 </div>
 
@@ -97,6 +99,14 @@ brew install ciao1019/tap/arcmd-cli
 - **复现方法**：详见[性能报告（英文）](docs/performance.md)与[基准测试工具（英文）](tools/perf/README.md)。
 
 </details>
+
+## 隐私与匿名统计
+
+ArcMD 默认本地保存全部文档，绝不上报文档内容、标题、路径、空间名、搜索词、AI 提问内容或客户端 IP。默认开启以下可独立关闭的轻量联网行为（详情见 [隐私与统计说明](docs/telemetry.md)）：
+
+- **匿名使用统计与崩溃报告**：可在 **设置 › 通用 › 隐私与统计** 中随时关闭或点击「查看待上报数据…」检查与实际发送逐字节一致的明文 JSON；也可通过命令行执行 `arcmd telemetry status` / `arcmd telemetry off` 管理。
+- **自动检查更新与无 ID 活跃 ping**：可在 **设置 › 通用 › 更新** 中关闭「自动检查更新」（或命令行执行 `arcmd telemetry off --all`）。
+- **环境变量强制关闭**：设置 `ARCMD_TELEMETRY=off` 或 `DO_NOT_TRACK=1` 将彻底停用全部统计、ping 与崩溃上报。
 
 ## 贡献者
 

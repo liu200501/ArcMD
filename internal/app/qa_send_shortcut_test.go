@@ -306,7 +306,10 @@ func TestQASendShortcutIgnoresEnterDuringIMEComposition(t *testing.T) {
 	}
 	tt.ClickAt(button.Center())
 	if len(s.turns) != 0 || a.qa.input != "你好" {
-		t.Fatal("clicking send submitted a partial draft during composition")
+		t.Fatalf("clicking send during composition changed turns or draft: turns=%d, draft=%q", len(s.turns), a.qa.input)
+	}
+	if _, marked := client.MarkedRange(); !marked || tt.TextInputState().Client != client {
+		t.Fatal("clicking disabled send disturbed the uncommitted candidate or focus")
 	}
 }
 

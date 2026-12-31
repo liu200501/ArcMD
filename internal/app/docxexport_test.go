@@ -268,8 +268,8 @@ $$
 	toggleBlk := model.NewBlock("toggle", "折叠详情标题")
 	toggleBlk.Folded = true
 	toggleChild := model.NewBlock("paragraph", "折叠块内部展开的正文。")
-	toggleChild.Indent = 1
-	doc.Blocks = append(doc.Blocks, toggleBlk, toggleChild)
+	toggleBlk.Children = []*model.Block{toggleChild}
+	doc.Blocks = append(doc.Blocks, toggleBlk)
 
 	// Add 3x3 merged table (horizontal ColSpan=2 + vertical RowSpan=2).
 	tblDoc := editor.ImportMarkdown("| 阶段 | 负责人 | 状态 |\n| --- | --- | --- |\n| 研发 | 张三 | 进行中 |\n| 研发续 | 李四 | 已验证 |\n")

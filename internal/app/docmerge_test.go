@@ -467,6 +467,42 @@ func TestMergeTakesTheKeyboardWithoutMotion(t *testing.T) {
 	t.Fatal("Tab does not go on from the page")
 }
 
+// Tab goes from button to button. The texts of the sides take the keyboard from
+// a press, to be copied, and do not show that they have it.
+func TestMergeTabStopsAtItsButtons(t *testing.T) {
+	d := newMergeDemo(t, gitDemoMinutes)
+	d.tap("解决冲突")
+	settleMerge(d.tt)
+	tabTo(d, "采用本机")
+	for _, name := range []string{"采用远端", "两段都保留", "自己改", "采用本机", "采用远端"} {
+		d.tt.Key(0, ui.KeyTab)
+		d.tt.Frame()
+		if !d.tt.Focused(name) {
+			t.Fatalf("Tab does not lead right to %q", name)
+		}
+		if strings.HasPrefix(name, "采用") {
+			continue
+		}
+		b, _ := d.tt.Find(name)
+		img := d.tt.Image()
+		for _, out := range []float32{-1, 2} { // the row must not cut the ring
+			top, bottom := img.At(int(b.X+b.W/2), int(b.Y-out)), img.At(int(b.X+b.W/2), int(b.Y+b.H+out-.5))
+			if top != bottom {
+				t.Errorf("the ring around %q shows %v at its top and %v at its bottom", name, top, bottom)
+			}
+		}
+	}
+	for _, mods := range []ui.Modifiers{0, ui.Shift} {
+		for range 60 { // all around
+			d.tt.Key(mods, ui.KeyTab)
+			d.tt.Frame()
+			if d.merge().ed.Focused() {
+				t.Fatal("Tab stops at the text, which does not show it")
+			}
+		}
+	}
+}
+
 func TestMergeKeepsWhatWasDecided(t *testing.T) {
 	d := newMergeDemo(t, gitDemoMinutes)
 	sp := d.a.state.ActiveSpace()
@@ -524,10 +560,14 @@ func TestMergeKeepsWhatWasDecided(t *testing.T) {
 	m.choose(m.places[1], chooseLocal)
 	settleMerge(d.tt)
 	d.tap("以后再说")
+	d.has("两边都改过 · 都决定好了", "去完成")
+	d.tap("去完成「周会纪要」的合并")
+	decided("all of it", chooseRemote, chooseLocal)
+	d.tap("以后再说")
 	d.write(gitDemoMinutes, strings.Replace(edited, "周一前", "今天", 1))
 	d.a.checkDisk()
 	settleGit(d.tt)
-	d.tap("解决冲突")
+	d.tap("去完成")
 	decided("text of a decision changed", chooseRemote, chooseNone)
 }
 
@@ -1978,9 +2018,9 @@ func TestMergeInEnglish(t *testing.T) {
 	settleGit(d.tt)
 	d.has("This document changed on this computer and on the remote")
 	d.tap("Resolve Conflict")
-	d.has("2 passages left for you to decide", "Before the changes", "This computer", "Remote")
+	d.has("2 passages left to decide", "Before the changes", "This computer", "Remote")
 	d.tap("Keep Both")
-	d.has("1 passage left for you to decide", "Both are kept")
+	d.has("1 passage left to decide", "Both are kept")
 	// The Chinese that is left was written by the people of the demo.
 	written := strings.Join(mergeDemoMinutes[:], "")
 	names := []string{"周会纪要", "", "首页截图", "", "待办 · ", "", "阅读笔记", "", "Q4 产品路线图", "", "旧版路线图草稿", "", "合并远端的 1 个提交", "", "决定 · ", "", "Before the changes", ""}

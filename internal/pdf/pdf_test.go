@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -692,5 +696,81 @@ func TestHelveticaNeueProAndDisplayCutsDoNotHijackRegularSans(t *testing.T) {
 				t.Errorf("host Sans %+v selected extreme/non-prose font %s", st, cands[0].path)
 			}
 		}
+	}
+}
+
+func TestScanFontDirsFollowsLinkedFolders(t *testing.T) {
+	root := t.TempDir()
+	store := filepath.Join(root, "store")
+	profile := filepath.Join(root, "profile")
+	for _, dir := range []string{filepath.Join(store, "opentype"), profile} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := "NotoSansCJK-Regular.otf"
+	if err := os.WriteFile(filepath.Join(store, "opentype", name), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Two links to the same folder, one that leads back up, and one to the font.
+	for link, target := range map[string]string{
+		filepath.Join(profile, "noto"):  store,
+		filepath.Join(profile, "again"): store,
+		filepath.Join(store, "loop"):    root,
+		filepath.Join(profile, name):    filepath.Join(store, "opentype", name),
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("no symbolic links here: %v", err)
+		}
+	}
+	got := scanFontDirs([]string{profile, filepath.Join(root, "missing")})
+	if len(got) != 1 || filepath.Base(got[0].path) != name || !got[0].cjk {
+		t.Fatalf("got %+v, want %s once", got, name)
+	}
+}
+
+func TestSystemFontDirsIncludesFontconfigFolders(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fontconfig folders are only read on Linux")
+	}
+	root := t.TempDir()
+	conf := filepath.Join(root, "fonts.conf")
+	xml := "<?xml version=\"1.0\"?><fontconfig><dir>" + root + "</dir></fontconfig>"
+	if err := os.WriteFile(conf, []byte(xml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FONTCONFIG_FILE", conf)
+	if dirs := systemFontDirs(); !slices.Contains(dirs, root) {
+		t.Fatalf("%s is missing from %v", root, dirs)
+	}
+}
+
+func TestScanFontDirsKeepsRecognizedAlias(t *testing.T) {
+	store, profile := t.TempDir(), t.TempDir()
+	target := filepath.Join(store, "font-001.ttf")
+	if err := os.WriteFile(target, goregular.TTF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	name := "NotoSansCJK-Regular.ttf"
+	if err := os.Symlink(target, filepath.Join(profile, name)); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	for _, dirs := range [][]string{{profile, store}, {store, profile}} {
+		got := scanFontDirs(dirs)
+		if len(got) != 1 || filepath.Base(got[0].path) != name || !got[0].cjk {
+			t.Errorf("scanFontDirs(%v) = %+v, want %s once", dirs, got, name)
+		}
+	}
+}
+
+func TestScanFontDirsReadsFontNames(t *testing.T) {
+	dir := t.TempDir()
+	// The filename suggests regular, but the font's name table says bold.
+	if err := os.WriteFile(filepath.Join(dir, "Helvetica.ttf"), gobold.TTF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := scanFontDirs([]string{dir})
+	if len(got) != 1 || !got[0].bold {
+		t.Fatalf("got %+v, want one bold font", got)
 	}
 }

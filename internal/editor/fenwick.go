@@ -79,6 +79,20 @@ func (e *Editor) indexedHandle(i int) *blockHandle {
 	return h
 }
 
+func (e *Editor) indexedChildHandle(i int) *blockHandle {
+	h := &e.childHandles[i]
+	if e.hasLazyY {
+		if off := e.childHandleYOff.query64(i); off != h.yApplied {
+			dy := float32(off - h.yApplied)
+			h.top += dy
+			h.bottom += dy
+			h.rect.Y += dy
+			h.yApplied = off
+		}
+	}
+	return h
+}
+
 func (e *Editor) indexedFold(i int) *foldButton {
 	f := &e.foldButtons[i]
 	if e.hasLazyY {

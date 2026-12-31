@@ -21,41 +21,27 @@ type tabEntry struct {
 	pinned bool
 }
 
-// tabEntries gathers the documents the strip shows: the shown one, the split
-// view's panes, and the pinned documents kept open, each once, pinned first.
+// tabEntries gathers the documents the strip shows: pinned tabs first, then
+// every ordinary tab in the order it was opened. Choosing a tab only changes
+// which one is shown; it never moves the tab.
 func (a *App) tabEntries() []tabEntry {
-	seen := map[string]bool{}
-	var out []tabEntry
-	add := func(sp *space.Space, rel string, shown bool) {
-		if sp == nil || rel == "" {
-			return
+	var pinnedPlaces []place
+	for _, p := range a.tabOrder {
+		if a.tabPins[p] {
+			pinnedPlaces = append(pinnedPlaces, p)
 		}
-		key := sp.ID + "\x00" + rel
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		out = append(out, tabEntry{sp: sp, rel: rel, shown: shown, pinned: a.tabPinned(sp.ID, rel)})
 	}
-	if a.doc != nil && a.doc.space != nil {
-		add(a.doc.space, a.doc.rel, true)
-	}
-	if a.split != nil {
-		for _, p := range a.split.panes {
-			if p.doc != nil && p.doc.space != nil {
-				add(p.doc.space, p.doc.rel, p.doc == a.doc)
+	hasPinned := func(p place) bool {
+		for _, q := range pinnedPlaces {
+			if q == p {
+				return true
 			}
 		}
+		return false
 	}
-	for p, d := range a.openDocs {
-		if d != nil {
-			add(a.state.Get(p.space), p.rel, d == a.doc)
-		}
-	}
-	// A tab pinned and then closed stays in the strip, without reopening it.
 	var closed []place
 	for p := range a.tabPins {
-		if !seen[p.space+"\x00"+p.rel] {
+		if !hasPinned(p) {
 			closed = append(closed, p)
 		}
 	}
@@ -65,24 +51,80 @@ func (a *App) tabEntries() []tabEntry {
 		}
 		return closed[i].rel < closed[j].rel
 	})
-	for _, p := range closed {
+	pinnedPlaces = append(pinnedPlaces, closed...)
+
+	seen := map[string]bool{}
+	var out []tabEntry
+	add := func(sp *space.Space, rel string, pinned bool) {
+		if sp == nil || rel == "" {
+			return
+		}
+		key := sp.ID + "\x00" + rel
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, tabEntry{sp: sp, rel: rel, shown: a.doc != nil && a.doc.space == sp && a.doc.rel == rel, pinned: pinned})
+	}
+	for _, p := range pinnedPlaces {
+		add(a.state.Get(p.space), p.rel, true)
+	}
+	for _, p := range a.tabOrder {
+		if a.tabPins[p] {
+			continue
+		}
 		add(a.state.Get(p.space), p.rel, false)
 	}
-	// Pinned tabs first, then the rest in insertion order.
-	pinned := out[:0:0]
-	rest := out[:0:0]
-	for _, e := range out {
-		if e.pinned {
-			pinned = append(pinned, e)
-		} else {
-			rest = append(rest, e)
+	// A document shown without going through openIn (a split pane, a restored
+	// session) still gets a tab, after those already in the strip.
+	if a.doc != nil && a.doc.space != nil {
+		add(a.doc.space, a.doc.rel, a.tabPinned(a.doc.space.ID, a.doc.rel))
+	}
+	if a.split != nil {
+		for _, p := range a.split.panes {
+			if p.doc != nil && p.doc.space != nil {
+				add(p.doc.space, p.doc.rel, a.tabPinned(p.doc.space.ID, p.doc.rel))
+			}
 		}
 	}
-	return append(pinned, rest...)
+	return out
+}
+
+// rememberTab records that the document was opened in the strip, keeping the
+// order of first opening.
+func (a *App) rememberTab(d *document) {
+	if d == nil || d.space == nil || d.rel == "" {
+		return
+	}
+	p := place{d.space.ID, d.rel}
+	for _, q := range a.tabOrder {
+		if q == p {
+			return
+		}
+	}
+	a.tabOrder = append(a.tabOrder, p)
+	a.tabStripRev++
+}
+
+func (a *App) forgetTab(p place) {
+	out := a.tabOrder[:0]
+	removed := false
+	for _, q := range a.tabOrder {
+		if q != p {
+			out = append(out, q)
+		} else {
+			removed = true
+		}
+	}
+	a.tabOrder = out
+	if removed {
+		a.tabStripRev++
+	}
 }
 
 // tabLabel is a tab's visible name: the file name (or the whole path when the
-// setting asks), truncated after the tenth character when that setting is on.
+// setting asks). A name too long for the strip is truncated by the text
+// element itself only when it no longer fits.
 func (a *App) tabLabel(rel string) string {
 	name := path.Base(rel)
 	if !a.prefs.TabsFileNameOnly {
@@ -90,11 +132,9 @@ func (a *App) tabLabel(rel string) string {
 			name = dir + "/" + path.Base(rel)
 		}
 	}
-	if a.prefs.TabsTruncateName {
-		r := []rune(name)
-		if len(r) > 10 {
-			name = string(r[:10]) + "…"
-		}
+	if e := leadingEmoji(name); e != "" {
+		// The icon already shows the leading emoji; don't repeat it in the text.
+		name = docName(name)
 	}
 	return name
 }
@@ -115,6 +155,7 @@ func (a *App) toggleTabPin(sp *space.Space, rel string) {
 	} else {
 		a.tabPins[p] = true
 	}
+	a.tabStripRev++
 	a.modelChanged()
 }
 
@@ -122,6 +163,10 @@ func (a *App) toggleTabPin(sp *space.Space, rel string) {
 // document, the shown one highlighted, pinned tabs first and sized to their
 // names, a close button on hover, and a "+" to open the command bar.
 func (a *App) tabStrip(usable float32) {
+	a.tabStripBody(usable)
+}
+
+func (a *App) tabStripBody(usable float32) {
 	t := spaceTheme(a.baseTheme(ui.Current()), a.look)
 	entries := a.tabEntries()
 	row := ui.Row().Key("tab-strip").Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(style.Fill), style.Gap(2), style.Align(style.Center), style.Overflow(style.Clip))
@@ -167,9 +212,16 @@ func (a *App) tabItem(t *ui.Theme, e tabEntry) {
 
 	tab := ui.Row().Key(key).Style(style.Height(30), style.Radius(7), style.Padding(0, 8), style.Gap(6), style.Align(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true))
 	// Width: pinned tabs and (when not equal-width) ordinary tabs size to their
-	// names; equal-width tabs share the strip evenly.
+	// names; equal-width tabs share the strip evenly. With name shortening on,
+	// a tab keeps its full name while there is room and only shrinks (and
+	// ellipsizes) when the strip runs out of space.
 	if e.pinned || !a.prefs.TabsEqualWidth {
 		tab.Style(style.MaxWidth(style.Percent(60)))
+		if a.prefs.TabsTruncateName {
+			tab.Style(style.Shrink(1), style.MinWidth(0))
+		} else {
+			tab.Style(style.NoShrink(true))
+		}
 	} else {
 		tab.Style(style.Grow(1), style.Basis(0), style.MinWidth(0))
 	}
@@ -188,13 +240,15 @@ func (a *App) tabItem(t *ui.Theme, e tabEntry) {
 		if a.prefs.TabsPinnable && e.pinned {
 			ui.Icon(iconPin).Style(style.FontSize(11), style.TextColor(t.Accent), style.NoShrink(true))
 		}
-		// Close button on every tab.
-		close := ui.ButtonBase().Key(key+":close").Style(style.Width(16), style.Height(16), style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(i18n.T("关闭"))
-		close.Style(style.Hover(style.Background(hoverFill(t))))
-		close.Children(func() { ui.Icon(iconX).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted)) })
-		close.OnClick(func() {
-			a.closeTab(e)
-		})
+		// Pinned tabs have no close button; ordinary tabs do.
+		if !e.pinned {
+			close := ui.ButtonBase().Key(key+":close").Style(style.Width(16), style.Height(16), style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true)).Label(i18n.T("关闭"))
+			close.Style(style.Hover(style.Background(hoverFill(t))))
+			close.Children(func() { ui.Icon(iconX).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted)) })
+			close.OnClick(func() {
+				a.closeTab(e)
+			})
+		}
 	})
 	tab.OnClick(func() {
 		if e.shown {
@@ -217,24 +271,33 @@ func (a *App) tabItem(t *ui.Theme, e tabEntry) {
 // closeTab closes a tab: the shown one shows the document before it, a pinned
 // one is closed but kept pinned, and an ordinary one leaves the strip.
 func (a *App) closeTab(e tabEntry) {
+	p := place{e.sp.ID, e.rel}
 	if e.pinned {
 		a.closeOpen(e.sp, e.rel)
 		return
 	}
 	if e.shown {
+		a.forgetTab(p)
 		a.closeOpen(e.sp, e.rel)
 		return
 	}
 	// An ordinary document that is open in a split pane closes that pane.
 	if a.split != nil {
-		for i, p := range a.split.panes {
-			if p.doc != nil && p.doc.space == e.sp && p.doc.rel == e.rel {
+		for i, pane := range a.split.panes {
+			if pane.doc != nil && pane.doc.space == e.sp && pane.doc.rel == e.rel {
+				a.forgetTab(p)
 				a.closePane(i)
 				return
 			}
 		}
 	}
-	if d := a.openDocs[place{e.sp.ID, e.rel}]; d != nil {
+	if d := a.openDocs[p]; d != nil {
+		a.forgetTab(p)
 		a.closeOpen(e.sp, e.rel)
+		return
 	}
+	// A background tab that has no kept document just leaves the strip.
+	a.forgetTab(p)
+	a.bounce = bounce{p, a.now}
+	a.modelChanged()
 }

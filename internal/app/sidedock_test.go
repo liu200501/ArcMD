@@ -707,7 +707,7 @@ func TestSidePanelQuestionShowsWhole(t *testing.T) {
 		if note {
 			d.click("添加备注")
 		}
-		d.a.gitPull()
+		d.askToCommit()
 		d.settle()
 		n, ok := d.tt.AccessNamed("先提交现在的 4 个改动？")
 		if b := n.Bounds; !ok || b.X < 10 || b.Y < 10 || b.X+b.W > 1090 || b.Y+b.H > 590 {

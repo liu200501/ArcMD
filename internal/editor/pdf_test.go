@@ -485,3 +485,50 @@ func TestPDFViewerScrollbarRevealsOnWheelAndKeys(t *testing.T) {
 	tt.Key(0, ui.KeySpace)
 	assertBarVisibleThenFades("KeySpace", 250*time.Millisecond)
 }
+
+func TestPDFViewerDisableWheelZoom(t *testing.T) {
+	_, pdfDoc := buildTestPDF(t)
+	v := NewPDFViewer(pdfDoc, nil)
+	defer v.Close()
+
+	th := *ui.LightTheme()
+	th.Background = style.RGB(255, 255, 255)
+	th.Accent = style.Hex("#2563EB")
+	th.ScrollbarStyle = uiscroll.StyleFor(th.Accent, th.Text, false, true)
+
+	disabled := true
+	const w, h = 1040, 720
+	tt := ui.NewTester(func() {
+		ui.Themed(&th).Style(style.Width(w), style.Height(h), style.Background(style.RGB(255, 255, 255))).Children(func() {
+			PDFView(v, PDFOptions{
+				Theme:            &th,
+				Title:            "spec.pdf",
+				DisableWheelZoom: func() bool { return disabled },
+			})
+		})
+	}, w, h)
+	tt.SetLocale("zh-Hans")
+	v.Focus()
+	tt.Frame()
+
+	at := ui.Point{X: 520, Y: 360}
+	tt.MoveTo(at)
+
+	zoomBefore := v.effectiveZoom()
+	scrollBefore := v.Scroll.Y()
+	tt.Wheel(at, 0, 120, false, ui.Cmd)
+	tt.Frame()
+	if v.effectiveZoom() != zoomBefore {
+		t.Fatalf("expected Cmd+wheel zoom disabled, zoom changed %v -> %v", zoomBefore, v.effectiveZoom())
+	}
+	if v.Scroll.Y() <= scrollBefore {
+		t.Fatalf("expected Cmd+wheel to scroll PDF when zoom disabled, scroll %v -> %v", scrollBefore, v.Scroll.Y())
+	}
+
+	disabled = false
+	tt.Wheel(at, 0, -120, false, ui.Cmd)
+	tt.Frame()
+	if v.effectiveZoom() <= zoomBefore {
+		t.Fatalf("expected Cmd+wheel to zoom in when re-enabled, zoom %v -> %v", zoomBefore, v.effectiveZoom())
+	}
+}

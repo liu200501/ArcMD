@@ -114,6 +114,12 @@ func leadingEmoji(title string) string {
 // isEmoji reports whether r starts an emoji: the pictographs, the symbols
 // and dingbats shown as emoji, and flags' letters.
 func isEmoji(r rune) bool {
+	// ★/☆ are commonly used as literal filename prefixes ("★MyDouyin待办");
+	// treat them as text rather than an icon so the tab doesn't show the star
+	// twice or hide the filename's star.
+	if r == 0x2605 || r == 0x2606 {
+		return false
+	}
 	return r >= 0x1F000 && r <= 0x1FAFF || r >= 0x2600 && r <= 0x27BF || r >= 0x2B00 && r <= 0x2BFF ||
 		r == 0x2194 || r == 0x2139 || r >= 0x2300 && r <= 0x23FF || r == 0x00A9 || r == 0x00AE
 }
